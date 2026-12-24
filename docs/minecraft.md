@@ -1,0 +1,39 @@
+# Minecraft source and data
+
+`tools/mc` does the work behind `just setup`, `just mc-diff`, `just mc-eula`, `just guard` and `just doctor`.
+
+## Cache
+
+Each version is built once in `${XDG_CACHE_HOME:-~/.cache}/papercut/mc/<version>/`, and `.mc` links to it:
+
+- `src/`: decompiled Java, plus the `data/` and `assets/` folders from the jar
+- `generated/reports/`: packets, registries, blocks with state ids, commands
+- `generated/data/`: the vanilla data pack as JSON
+- `server.jar`, `libraries/`: the real server jar and its libraries, for example for `javap`
+- `generator.log`, `decompile.log`: Vineflower lists the few methods it could not decompile here
+
+A cold build takes under a minute, needs Java 25 and downloads about 66 MB. An agent sandbox may block the
+downloads or the cache folder. In that case run `just setup` once outside it; later runs only create the link.
+
+To rebuild a version, for example after a Vineflower update, delete its folder and run `just setup`.
+
+## Update Minecraft
+
+1. `just mc-diff <old> <new>` shows changed packets, registries, blocks and source files. It builds missing versions.
+2. Change `.minecraft-version`, the only place with the version, and run `just setup`.
+
+Versions before 26.1 are obfuscated and are refused.
+
+## EULA
+
+`just setup` runs only the data generator, which does not ask for the EULA. Running a Minecraft server does.
+
+The owner accepts it with `just mc-eula` in an interactive terminal. There is no flag or variable for it, and agents
+must not run it. The acceptance is stored in `${XDG_CACHE_HOME:-~/.cache}/papercut/mc/eula-accepted.json`:
+
+```json
+{ "accepted_at": "<ISO 8601 date>", "eula_url": "https://aka.ms/MinecraftEULA" }
+```
+
+Any tool that starts a Minecraft server must first run `tools/mc eula-check` and stop if it fails. It exits with 0
+when the file is valid, and otherwise with 1 and the command the owner must run.
