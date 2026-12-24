@@ -4,7 +4,25 @@ A Minecraft server written in Blood (`package.blood` + `.blood` files).
 
 - `blood guide` prints the syntax and core rules, `blood guide std` the standard library signatures,
   `blood guide list` all topics.
-- Run `blood check` and `blood lint` after edits.
+- `just` lists the recipes. Run `just ci` after edits; `just doctor` says what is missing.
+
+## Minecraft source and data
+
+`just setup` puts the pinned version (`.minecraft-version`) in `.mc`, shared by all worktrees and read-only:
+`.mc/src` is the decompiled Java and vanilla data pack, `.mc/generated` the data generator output.
+
+- A packet's codec: `rg -A8 'STREAM_CODEC =' .mc/src/net/minecraft/network/protocol/game/ServerboundUseItemOnPacket.java`.
+  Its id: `jq '.play.serverbound["minecraft:use_item_on"]' .mc/generated/reports/packets.json`.
+- A block's behaviour: `rg -A6 'Block LEVER =' .mc/src/net/minecraft/world/level/block/Blocks.java` names the class,
+  here `LeverBlock.java` in the same folder. Its states: `jq '."minecraft:lever"' .mc/generated/reports/blocks.json`.
+- A registry: `jq '."minecraft:block_entity_type".entries' .mc/generated/reports/registries.json`.
+  Data-driven ones (biomes, enchantments) are files in `.mc/generated/data/minecraft/`.
+
+Minecraft is not open source. Read these files, but never commit them, copy code or data from them into the
+repo, or translate them line by line. `just guard` catches obvious cases only.
+
+Never accept the Minecraft EULA: only the owner runs `just mc-eula`. Before starting a Minecraft server, follow
+[docs/minecraft.md](docs/minecraft.md), which also covers `just mc-diff` and the cache.
 
 ## Comments
 
