@@ -28,9 +28,9 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `mpt/engines/papercut.unsupported.txt` lists the tests that need what Papercut does not have yet. Take a test off when it
   passes, and never add one to get a green run.
 - `just` lists the recipes. Run `just ci` once before you finish, `just net-check` too after edits in `pkg/net`, and
-  `just proxy-test` after edits in `mpt/proxy`. CI on GitHub cannot compare with vanilla, so only your own run shows such
-  a mistake. `just ci` leaves out MPT's own tests if they passed here with the same files, `just mpt-check` always runs
-  them. `just doctor` says what is missing.
+  `just proxy-test` after edits in `mpt/proxy`: CI on GitHub runs the parts of `just ci`, but neither of these.
+  `just ci` leaves out MPT's own tests if they passed here with the same files, `just mpt-check` always runs them.
+  `just doctor` says what is missing.
 - Heavy commands take turns over all worktrees, two at a time: `ci`, `mpt-check`, `mpt-calibrate`, `bench`,
   `mpt-bench` and recording. One that waits says for what. Do not start it again, and give it time or run it in the
   background. `PAPERCUT_SLOTS=3` changes the number, 0 turns the queue off. `just mpt-test` never waits.
