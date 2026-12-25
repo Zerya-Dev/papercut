@@ -102,6 +102,12 @@ export type Action =
   | { kind: "press"; window: string; button: number }
   /** Which item of the bundle in `slot` the next right click takes out, or -1. */
   | { kind: "choose"; window: string; slot: string; index: number }
+  /** Closes or opens a slot of a crafter. */
+  | { kind: "shut"; window: string; slot: number; shut: boolean }
+  /** Types a name into an anvil. */
+  | { kind: "rename"; name: string }
+  /** Lays out the known recipe that makes this item, as a click in the recipe book does. */
+  | { kind: "recipe"; window: string; item: string; all: boolean }
   | { kind: "close"; window: string }
   | { kind: "drop"; all: boolean }
   | { kind: "swing" }
@@ -221,6 +227,9 @@ export type Probe =
   /** A number that the window shows, such as the page of a lectern or how far a furnace is. */
   | { tick: number; kind: "window"; window: string; change: "value"; index: number; value: number }
   | { tick: number; kind: "window"; window: string; change: "close" }
+  /** A recipe by what it makes. A `ghost` is one that the player could not lay out. */
+  | { tick: number; kind: "recipe"; change: "add"; item?: string; count?: number; announced: boolean }
+  | { tick: number; kind: "recipe"; change: "remove" | "ghost"; item?: string; count?: number }
   /**
    * The server has handled a click, and its client no longer shows its own guess. `states` is what the player was told
    * by then about the clicked block and the one beside the clicked face.

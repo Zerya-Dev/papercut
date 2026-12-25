@@ -33,6 +33,7 @@ final class Probes {
 
     final Entities entities;
     final Inventory inventory;
+    final Recipes recipes;
     private final Consumer<JsonObject> probes;
     private float health = Float.NaN;
     private int food;
@@ -44,6 +45,7 @@ final class Probes {
         this.probes = probes;
         this.entities = new Entities(probes, faults, registries);
         this.inventory = new Inventory(probes, registries);
+        this.recipes = new Recipes(probes, registries);
     }
 
     void tickEnded(long number) {
@@ -84,7 +86,7 @@ final class Probes {
     }
 
     void handle(Packet<?> packet) {
-        if (entities.handle(packet) || inventory.handle(packet)) {
+        if (entities.handle(packet) || inventory.handle(packet) || recipes.handle(packet)) {
             return;
         }
         switch (packet) {

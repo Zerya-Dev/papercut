@@ -52,7 +52,11 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
   fall. Without it the player says that it is in the air.
 - `pick` asks for the item of a block, like a click with the middle button, without the contents of the block.
 - `write` sends the four `lines` of a sign, for its front or, with `back: true`, its back.
-- `press` presses a button of a window by its number, `choose` picks one item of the bundle in `slot`.
+- `press` presses a button of a window by its number, `choose` picks one item of the bundle in `slot`, `shut` closes a slot
+  of a crafter.
+- `rename` types a name into the anvil that is open.
+- `recipe` lays out a recipe from the recipe book. The numbers of recipes are the server's own, so it is named by what it
+  makes; if the player knows several, the first one counts.
 - `use-ahead` looks for the block with Mojang's shapes, in the blocks this player knows. Buckets are used without a block,
   because they look for fluids themselves. Entities do not stop the look, `interact` clicks on one by its name.
 - Clicks carry a number, and the server acknowledges them after it has sent the changes of blocks. Until then a client
@@ -146,6 +150,8 @@ Everything here is optional. A player or driver that cannot do it says so, and a
   does not guess the result of its own clicks: it asks the server for it and believes the answer.
 - Slots of the player have the names of vanilla's command `item`: `hotbar.0`, `inventory.0`, `armor.feet`,
   `weapon.offhand`, `player.cursor`. Slots of a window count from 0 and leave out the player's own.
+- `recipe` tells what comes into the recipe book and goes out of it, by what it makes. `announced` is whether the client
+  shows a message. A `ghost` is a recipe that the player clicked and could not lay out.
 - Items are written as in the command `give`: `diamond_sword[damage=5]`, without the prefix `minecraft:`.
 - The player has no physics. It is not pushed and does not fall.
 - An entity that moves is told every few ticks. `steps` in such a `move` are the places in between, when the server sent

@@ -98,6 +98,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.game.ServerboundPunchPacket;
+import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
 import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket;
@@ -351,6 +352,10 @@ final class TestPlayer {
                 action.get("button").getAsInt(), action.get("input").getAsString()));
             case "press" -> play(probes.inventory.press(action.get("window").getAsString(), action.get("button").getAsInt()));
             case "choose" -> play(probes.inventory.choose(action.get("window").getAsString(), action.get("slot").getAsString(), action.get("index").getAsInt()));
+            case "shut" -> play(probes.inventory.shut(action.get("window").getAsString(), action.get("slot").getAsInt(), action.get("shut").getAsBoolean()));
+            case "rename" -> play(new ServerboundRenameItemPacket(action.get("name").getAsString()));
+            case "recipe" -> play(probes.recipes.place(probes.inventory.idOf(action.get("window").getAsString()), action.get("item").getAsString(),
+                action.get("all").getAsBoolean()));
             case "close" -> play(probes.inventory.close(action.get("window").getAsString()));
             case "drop" -> play(new ServerboundPlayerActionPacket(action.get("all").getAsBoolean()
                 ? ServerboundPlayerActionPacket.Action.DROP_ALL_ITEMS
