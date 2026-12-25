@@ -1,0 +1,208 @@
+namespace net
+
+/// `tag` is the byte in front of an enum variant that has fields, `max` the longest text or list, and `state` and
+/// `side` say where in `packets.json` the packets of an enum are.
+pub struct WireAttrs { tag: u64 = 0, max: u64 = 0, state: str = "", side: str = "" }
+
+/// The bytes of one value inside a packet. `@derive(Wire)` writes and reads the fields of a struct in their order, and
+/// an enum without fields as a varint. Reading never traps, whatever the bytes are.
+@deriver(derive_wire, attrs: WireAttrs)
+pub trait Wire {
+    fn put(x: Self, mut out: std.bytes.Bytes);
+    fn read(bytes: [u8], mut at: u64) -> Self from {} fails { BadPacket };
+}
+
+/// A value whose length `@Wire(max: ..)` limits.
+pub trait Limited { fn read_up_to(bytes: [u8], mut at: u64, max: u64) -> Self from {} fails { BadPacket }; }
+
+/// All packets of one state and direction, one variant for each. A variant's position is its `kind`.
+@deriver(derive_packets, attr_owner: Wire)
+pub trait Packets {
+    fn state() -> str from {};
+    fn side() -> str from {};
+    /// As in `packets.json`, by kind.
+    fn names() -> Vec<str> from {};
+    fn kind(x: Self) -> u64;
+    fn put_fields(x: Self, mut out: std.bytes.Bytes);
+    /// Refuses bytes that are left over.
+    fn read_fields(kind: u64, bytes: [u8], mut at: u64) -> Self from {} fails { BadPacket };
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_wire(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    try {
+        let (put, read) = match std.meta.def_info(s, s.target).shape {
+            .Struct { fields, .. } => {
+                let values = [std.meta.field_expr(mut b, x, f.name) for f in fields]
+                (put_each(mut b, s, fields, values, out), std.meta.quote_record(mut b, s.target, read_each(mut b, s, fields, bytes, at)?))
+            },
+            .Enum { variants, .. } => {
+                let has_fields = variants.any({ v => !v.fields.is_empty() })
+                let what = std.meta.str_lit(mut b, "unknown ${std.meta.def_info(s, s.target).name}")
+                let puts: Vec<std.meta.MatchArm> = []
+                let reads: Vec<std.meta.MatchArm> = []
+                for i in 0..variants.len() {
+                    let v = variants[i]
+                    let tag = if has_fields { std.meta.attr_int(v.attrs, "tag", -1)?.to_u64() } else { i }
+                    if tag > 255 { fail std.meta.Refused { field: v.name.clone(), reason: "needs a `tag` up to 255" } }
+                    let number = std.meta.u64_lit(mut b, tag)
+                    let fields = put_each(mut b, s, v.fields, field_locals(mut b, v.fields), out)
+                    let put = if has_fields { quote { { put_tag(mut $out, $number); $fields } } } else { quote { put_index(mut $out, $number) } }
+                    puts.push(variant_arm(mut b, s, v, put))
+                    reads.push(number_arm(mut b, tag, read_variant(mut b, s, v, bytes, at)?))
+                }
+                let tag = if has_fields { quote { read_tag($bytes, mut $at)? } } else { quote { read_index($bytes, mut $at)? } }
+                (quote { match $x { ..$puts } }, quote { match $tag { ..$reads, _ => fail BadPacket { why: $what } } })
+            },
+            _ => { fail std.meta.Refused { field: "", reason: "Wire expects a struct or an enum" } },
+        }
+        std.meta.emit(b, [plain_fn("put", put), plain_fn("read", read)])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_packets(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (kind, bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    try {
+        let header = std.meta.def_attrs(s, s.target)
+        let state = std.meta.str_lit(mut b, std.meta.attr_str(header, "state", "")?)
+        let side = std.meta.str_lit(mut b, std.meta.attr_str(header, "side", "")?)
+        let names: Vec<std.meta.Expr> = []
+        let kinds: Vec<std.meta.MatchArm> = []
+        let puts: Vec<std.meta.MatchArm> = []
+        let reads: Vec<std.meta.MatchArm> = []
+        let variants = s.variants()
+        for i in 0..variants.len() {
+            let v = variants[i]
+            names.push(std.meta.str_lit(mut b, snake_case(v.name)))
+            let number = std.meta.u64_lit(mut b, i)
+            kinds.push(variant_arm(mut b, s, v, number))
+            puts.push(variant_arm(mut b, s, v, put_each(mut b, s, v.fields, field_locals(mut b, v.fields), out)))
+            reads.push(number_arm(mut b, i, read_packet(mut b, s, v, bytes, at)?))
+        }
+        std.meta.emit(b, [
+            plain_fn("state", state), plain_fn("side", side), plain_fn("names", quote { [..$names] }),
+            plain_fn("kind", quote { match $x { ..$kinds } }), plain_fn("put_fields", quote { match $x { ..$puts } }),
+            plain_fn("read_fields", quote { match $kind { ..$reads, _ => fail BadPacket { why: "unknown packet" } } }),
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn plain_fn(name: str, body: std.meta.Expr) -> std.meta.ImplFn {
+    std.meta.ImplFn { name: name.clone(), overflow: .Default, body }
+}
+
+/// `BlockUpdate` becomes `block_update`.
+priv fn snake_case(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let letter = name.byte(i)
+        let is_upper = letter >= 'A' && letter <= 'Z'
+        if is_upper && i > 0 { out.push_byte('_') }
+        out.push_byte(if is_upper { letter + 32 } else { letter })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn put_each(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, values: Vec<std.meta.Expr>, out: std.meta.Expr,
+) -> std.meta.Expr {
+    let wire = quote { Wire }
+    let puts: Vec<std.meta.Expr> = []
+    for i in 0..fields.len() {
+        let ty = if rule_on(s, fields[i]) is .Some(rule) { rule.base } else { fields[i].ty }
+        let value = values[i]
+        puts.push(quote { $(wire).put<$(ty)>($value, mut $out) })
+    }
+    std.meta.block_stmts(mut b, puts)
+}
+
+/// Set when the field's type is a rule on another type, such as `u8 where self < 6`, and so has the bytes of that type.
+/// `VarInt` and `VarLong` are written as rules too, but have bytes of their own.
+priv fn rule_on(s: std.meta.Schema, f: std.meta.Field) -> Option<std.meta.Refined> {
+    if std.meta.ty_node(s, f.ty) is .Named { def, .. } {
+        let name = std.meta.def_info(s, def).name
+        if name == "VarInt" || name == "VarLong" { return .None }
+    }
+    f.refined.clone()
+}
+
+/// The names that `variant_arm` gives to the fields.
+priv fn field_locals(mut b: std.meta.Builder, fields: Vec<std.meta.Field>) -> Vec<std.meta.Expr> {
+    [std.meta.local(mut b, "of_${f.name}") for f in fields]
+}
+
+priv fn variant_arm(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, body: std.meta.Expr) -> std.meta.MatchArm {
+    let pattern = std.meta.variant_bind_pat(mut b, s.target, v.name, "of_", v.fields)
+    std.meta.arm(mut b, pattern, body)
+}
+
+priv fn number_arm(mut b: std.meta.Builder, number: u64, body: std.meta.Expr) -> std.meta.MatchArm {
+    let pattern = std.meta.push_pat(mut b, .U64 { value: number })
+    std.meta.arm(mut b, pattern, body)
+}
+
+priv fn read_variant(
+    mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, bytes: std.meta.Expr, at: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let fields = read_each(mut b, s, v.fields, bytes, at)?
+    std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields })
+}
+
+/// Checks for left-over bytes before it builds the packet, because a check afterwards costs a copy of it.
+priv fn read_packet(
+    mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant, bytes: std.meta.Expr, at: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let fields = read_each(mut b, s, v.fields, bytes, at)?
+    if fields.is_empty() {
+        let packet = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields })
+        return quote { { expect_end($bytes, $at)?; $packet } }
+    }
+    let last = fields.len() - 1
+    let (ty, value) = (v.fields[last].ty, fields[last].value)
+    fields[last].value = quote { { let value: $(ty) = $value; expect_end($bytes, $at)?; value } }
+    std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields })
+}
+
+priv fn read_each(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, bytes: std.meta.Expr, at: std.meta.Expr,
+) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let (wire, limited) = (quote { Wire }, quote { Limited })
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let ty = f.ty
+        let max = std.meta.attr_int(f.attrs, "max", 0)?.to_u64()
+        let value = if max > 0 {
+            let most = std.meta.u64_lit(mut b, max)
+            quote { $(limited).read_up_to<$(ty)>($bytes, mut $at, $most)? }
+        } else if rule_on(s, f) is .Some(rule) {
+            let .Named { def, .. } = std.meta.ty_node(s, ty) else {
+                fail std.meta.Refused { field: f.name.clone(), reason: "has a rule without a name" }
+            }
+            let (base, what) = (rule.base, std.meta.str_lit(mut b, "${f.name} is not a ${std.meta.refined_what(rule)}"))
+            let read = quote { $(wire).read<$(base)>($bytes, mut $at)? }
+            std.meta.refine_guard(mut b, "raw_${f.name}", def, rule, read, quote { fail BadPacket { why: $what } })
+        } else {
+            quote { $(wire).read<$(ty)>($bytes, mut $at)? }
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    inits
+}
+
+fn put_tag(mut out: std.bytes.Bytes, tag: u64) { out.push_byte(tag.to_u8()) }
+
+fn read_tag(bytes: [u8], mut at: u64) -> u64 fails { BadPacket } { Wire.read<u8>(bytes, mut at)?.to_u64() }
+
+fn put_index(mut out: std.bytes.Bytes, index: u64) { put_varint(mut out, index.to_i32()) }
+
+fn read_index(bytes: [u8], mut at: u64) -> u64 fails { BadPacket } { read_varint(bytes, mut at)?.to_u32().to_u64() }
+
+fn expect_end(bytes: [u8], at: u64) fails { BadPacket } {
+    if at != bytes.len() { fail BadPacket { why: "packet is longer than expected" } }
+}

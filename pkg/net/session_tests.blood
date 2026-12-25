@@ -1,0 +1,229 @@
+namespace net
+
+/// A client that knows just enough of the protocol to see the order of what arrives.
+priv struct Client { fd: std.os.Fd, inbox: std.bytes.Bytes }
+
+priv fn Client.open(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
+    Client { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, inbox: std.bytes.Bytes.new() }
+}
+
+priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    let out = std.bytes.Bytes.new()
+    let p = data.packets
+    p.handshake_in.put(mut out, .Intention { protocol: VarInt(data.protocol), host: "localhost", port: 25565, next: NextState(VarInt(2)) })
+    p.login_in.put(mut out, .Hello { name: name.clone(), uuid: Uuid { high: 0, low: 0 } })
+    p.login_in.put(mut out, .LoginAcknowledged)
+    p.configuration_in.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
+    p.configuration_in.put(mut out, .FinishConfiguration)
+    std.sys.Net.send(c.fd, out)?
+    // Login finished, then brand, features and packs, then the end of the configuration.
+    for _ in 0..5 { let _ = c.next()? }
+}
+
+/// Waits for a frame and gives what is inside.
+priv fn Client.next(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    loop {
+        if next_frame(c.inbox.view_range(0, c.inbox.len()), 0)? is .Packet { from, to } {
+            let body = std.bytes.Bytes.new()
+            body.push_bytes(c.inbox.view_range(from, to))
+            c.inbox.consume(to)
+            return body
+        }
+        if std.sys.Net.recv(c.fd, mut c.inbox)? == 0 { fail BadPacket { why: "the server closed the connection" } }
+    }
+}
+
+/// All packets up to the next marker, without chunks, and the tick in that marker.
+priv fn Client.tick(mut c: Client, data: GameData) -> (Vec<PlayOut>, i64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<PlayOut> = []
+    loop {
+        // The list of commands cannot be read.
+        let packet = try { data.packets.play_out.read(c.next()?)? } catch { BadPacket { .. } => .None, _ => ? }
+        match move packet {
+            .Some(.CustomPayload { channel, data: Rest { bytes } }) => {
+                assert channel == "mpt:tick"
+                return (seen, std.bytes.load_i64_be(bytes, 0))
+            },
+            .None | .Some(.LevelChunkWithLight { .. }) => (),
+            .Some(other) => seen.push(move other),
+        }
+    }
+}
+
+priv fn confirm(teleport: i32) -> PlayIn {
+    .AcceptTeleportation { id: VarInt(teleport), place: JOINING_PLACE, look: Look { yaw: 0.0, pitch: 0.0 } }
+}
+
+priv fn click_lever(sequence: i32) -> PlayIn {
+    .UseItemOn {
+        hand: .Main, pos: world.BlockPos { x: 1, y: 66, z: 0 }, face: .Up, point: MIDDLE, is_inside: false, hits_border: false,
+        sequence: Sequence(VarInt(sequence)),
+    }
+}
+
+/// A frame that the server counts and otherwise ignores.
+priv const SWING: [u8; 3] = [2, 1, 0]
+
+priv fn count_changes(seen: Vec<PlayOut>) -> u64 {
+    let count: u64 = 0
+    for packet in seen { if packet is .BlockUpdate { .. } { count += 1 } }
+    count
+}
+
+priv fn wait_for_players(network: Network, count: u64) needs { std.sys.Clock } {
+    while network.received().len() < count { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn counts(alice: u64, bob: u64) -> Option<Map<str, u64>> {
+    let all: Map<str, u64> = Map.new()
+    all.insert("Alice", alice)
+    all.insert("Bob", bob)
+    .Some(all)
+}
+
+priv const PATIENCE_NS: u64 = 10000000000
+
+test "steps take exactly the packets they name, and a restart drops the rest" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let play = data.packets.play_in
+        let options = Options { view: 1, kick_silent: false }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), options)?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        let lever = engine.blocks.parse("lever[face=floor]")?
+        scope {
+            let io = fork { network.run(data) ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let bob = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move bob.fd)
+            bob.enter(data, "Bob")?
+            wait_for_players(network, 2)
+
+            engine.tick(network.take_inputs(counts(0, 0)))?
+            network.publish(engine, engine.take_outputs())
+            let (_, first) = alice.tick(data)?
+            assert first == 1
+            assert bob.tick(data)?.1 == 1
+
+            engine.place([(world.BlockPos { x: 1, y: 66, z: 0 }, lever)])?
+            let out = std.bytes.Bytes.new()
+            play.put(mut out, confirm(1))
+            out.push_bytes(SWING)
+            play.put(mut out, click_lever(1))
+            play.put(mut out, .ChatCommand { command: "help" })
+            play.put(mut out, click_lever(2))
+            std.sys.Net.send(alice.fd, out)?
+            std.sys.Net.send(bob.fd, out)?
+            assert network.wait_received(counts(5, 5) ?? Map.new(), PATIENCE_NS)
+            assert !network.wait_received(counts(6, 5) ?? Map.new(), 1000000)
+
+            let inputs = network.take_inputs(counts(3, 4))
+            let order: Vec<str> = []
+            for input in inputs {
+                match input {
+                    .Command { player, .. } => order.push("command ${player.raw}"),
+                    .UseBlock { player, sequence, .. } => order.push("click ${player.raw} $sequence"),
+                    .Move { player, .. } => order.push("move ${player.raw}"),
+                    _ => order.push("other"),
+                }
+            }
+            assert std.text.join(order, ", ") == "command 2, move 1, click 1 1, move 2, click 2 1"
+            engine.tick(inputs)?
+            network.publish(engine, engine.take_outputs())
+            let (seen, second) = alice.tick(data)?
+            assert second == 2
+            assert seen[seen.len() - 1] is .BlockChangedAck { .. }
+            // The changed lever for everybody, then the clicked block and the one beside it for who clicked.
+            assert count_changes(seen) == 3
+            assert !seen.any({ p => p is .SystemChat { .. } })
+            let (seen, _) = bob.tick(data)?
+            assert seen.any({ p => p is .SystemChat { .. } })
+
+            engine.reset(0)?
+            network.drop_inputs()
+            network.publish(engine, engine.take_outputs())
+            let (seen, zero) = alice.tick(data)?
+            assert zero == 0
+            assert seen.any({ p => p is .PlayerPosition { .. } }) && count_changes(seen) > 0
+            assert bob.tick(data)?.1 == 0
+
+            out.clear()
+            play.put(mut out, click_lever(3))
+            play.put(mut out, confirm(2))
+            std.sys.Net.send(alice.fd, out)?
+            assert network.wait_received(counts(7, 5) ?? Map.new(), PATIENCE_NS)
+            let inputs = network.take_inputs(counts(7, 5))
+            assert inputs.len() == 1
+            assert inputs[0] is .Move { .. }
+        }
+    }
+}
+
+test "packets that arrive in pieces stay with their connection" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let data = fake_data()?
+        let play = data.packets.play_in
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        scope {
+            let io = fork { network.run(data) ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            let bob = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move bob.fd)
+            bob.enter(data, "Bob")?
+            wait_for_players(network, 2)
+
+            let out = std.bytes.Bytes.new()
+            for sequence in 1..=8i32 { play.put(mut out, click_lever(sequence)) }
+            // Alice's packets come byte by byte, and in the middle of each of them Bob sends whole ones.
+            for i in 0..out.len() {
+                std.sys.Net.send(alice.fd, out.view_range(i, i + 1))?
+                if i % (out.len() / 8) == 5 {
+                    std.sys.Net.send(bob.fd, SWING)?
+                    let sent = (i / (out.len() / 8)) + 1
+                    assert network.wait_received(counts(sent - 1, sent) ?? Map.new(), PATIENCE_NS)
+                }
+            }
+            assert network.wait_received(counts(8, 8) ?? Map.new(), PATIENCE_NS)
+            assert !network.wait_received(counts(9, 8) ?? Map.new(), 1000000)
+        }
+    }
+}
+
+test "a pile of movement shrinks to where it ends, and clicks keep their place" {
+    let m = Mailbox {
+        player: world.PlayerId { raw: 1 }, profile: Profile { uuid: Uuid { high: 0, low: 0 }, name: "Alice" },
+        settings: Settings {}, received: 0, letters: [], bytes: 0, announced: true, gone: false,
+    }
+    let click: Request = .UseBlock { main_hand: true, pos: world.BlockPos { x: 1, y: 66, z: 0 }, face: .Up, point: world.Face.Up.middle(), sequence: 1 }
+    let ahead = Look { yaw: 90.0, pitch: 0.0 }
+    let total = CROWDED + 50000
+    for number in 1..=total {
+        let place = Place { x: number.to_f64(), y: 66.0, z: 0.5 }
+        let request: Request = if number == CROWDED + 100 { click.clone() } else if number == total {
+            .Move { place: .None, look: .Some(ahead), on_ground: true }
+        } else {
+            .Move { place: .Some(place), look: .None, on_ground: false }
+        }
+        keep_letter(mut m, Letter { number, request, bytes: 30 })
+    }
+    assert m.letters.len() == CROWDED + 2
+    assert m.bytes == (CROWDED + 2) * 30
+    // The first letter over the limit joined the one before it.
+    assert m.letters[CROWDED - 1].number == CROWDED + 99
+    assert m.letters[CROWDED].request == click
+    let last = m.letters[CROWDED + 1].clone()
+    assert last.number == total
+    let end = Place { x: (total - 1).to_f64(), y: 66.0, z: 0.5 }
+    assert last.request == .Move { place: .Some(end), look: .Some(ahead), on_ground: true }
+}

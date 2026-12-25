@@ -1,0 +1,183 @@
+namespace net
+
+priv const CREATIVE: i32 = 1
+priv const SPECTATOR: i32 = 3
+priv const LEVEL_CHUNKS_LOAD_START: u8 = 13
+priv const CHANGE_GAME_MODE: u8 = 3
+priv const EASY: i32 = 1
+/// The entity event that gives the client the rights of an operator, whose commands it then offers.
+priv const FULL_RIGHTS: u8 = 28
+priv const BLOCK_BROKEN: i32 = 2001
+priv const TORCH_BURNED_OUT: i32 = 1502
+priv const RECORDS: i32 = 2
+priv const BLOCK_SOUNDS: i32 = 4
+/// The part of the skin that the player list also shows.
+priv const HAT: u8 = 64
+priv const OVERWORLD: str = "minecraft:overworld"
+
+pub struct Profile { pub uuid: Uuid, pub name: str }
+
+/// Vanilla's id for a player without an account: a version 3 UUID of the name.
+pub fn Profile.offline(name: str) -> Profile {
+    let hash: [u8] = std.crypto.md5(std.bytes.of_str("OfflinePlayer:$name"))
+    let high = (std.bytes.load_u64_be(hash, 0) & 18446744073709490175) | 12288
+    let low = (std.bytes.load_u64_be(hash, 8) & 4611686018427387903) | 9223372036854775808
+    Profile { uuid: Uuid { high, low }, name: name.clone() }
+}
+
+fn varint(number: u64) -> VarInt { VarInt(number.to_i32()) }
+
+fn entity(player: world.PlayerId) -> VarInt { VarInt(player.raw.to_i32()) }
+
+fn mode_id(mode: world.Mode) -> VarInt { VarInt(match mode { .Creative => CREATIVE, .Spectator => SPECTATOR }) }
+
+fn StatusOut.describe(data: GameData, motd: str, online: u64, max: u64) -> StatusOut {
+    let version = "{\"name\":${std.json.encode(data.version)},\"protocol\":${data.protocol}}"
+    let players = "{\"max\":$max,\"online\":$online}"
+    .StatusResponse { json: "{\"version\":$version,\"players\":$players,\"description\":${std.json.encode(motd)}}" }
+}
+
+fn LoginOut.finished(who: Profile) -> LoginOut {
+    .LoginFinished { uuid: who.uuid, name: who.name.clone(), properties: [], session: Uuid { high: 0, low: 0 }, options: 0 }
+}
+
+/// The part of the configuration that comes before the client's list of data packs.
+fn put_known_packs(mut out: std.bytes.Bytes, data: GameData) {
+    let c = data.packets.configuration_out
+    let brand = std.bytes.Bytes.new()
+    Wire.put("Papercut", mut brand)
+    c.put(mut out, .CustomPayload { channel: "minecraft:brand", data: Rest { bytes: brand.into_vec() } })
+    c.put(mut out, .UpdateEnabledFeatures { features: ["minecraft:vanilla"] })
+    c.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
+}
+
+fn vanilla_pack(data: GameData) -> KnownPack { KnownPack { space: "minecraft", id: "core", version: data.version.clone() } }
+
+/// Everything a client needs to stand in the world, except its position and the chunks.
+fn put_enter(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, tick: i64, day_time: i64, view: i32, motd: str) {
+    let c = data.packets.play_out
+    let id = player.raw.to_i32()
+    c.put(mut out, .Login {
+        entity: id, is_hardcore: false, dimensions: [OVERWORLD], max_players: VarInt(20), view: VarInt(view), simulation: VarInt(view),
+        hides_debug: false, shows_death: true, limits_crafting: false,
+        spawn: SpawnInfo {
+            dimension_type: VarInt(data.overworld_type), dimension: OVERWORLD, mode: VarInt(CREATIVE), previous_mode: VarInt(0),
+            is_flat: true, died_at: .None, portal_cooldown: VarInt(0), sea_level: VarInt(63),
+        },
+        is_online: false, secures_chat: false,
+    })
+    c.put(mut out, .ChangeDifficulty { difficulty: VarInt(EASY), is_locked: false })
+    c.put(mut out, PlayOut.abilities(.Creative))
+    c.put(mut out, .SetHeldSlot { slot: VarInt(0) })
+    c.put(mut out, .EntityEvent { entity: id, event: FULL_RIGHTS })
+    out.push_bytes(data.commands)
+    c.put(mut out, .ServerData { motd: Text.plain(motd), icon: .None })
+    c.put(mut out, PlayOut.reach(data, player, .Creative))
+    c.put(mut out, .SetDefaultSpawnPosition {
+        dimension: OVERWORLD, pos: world.BlockPos { x: 0, y: 66, z: 0 }, look: Look { yaw: 0.0, pitch: 0.0 },
+    })
+    c.put(mut out, PlayOut.time(data, tick, day_time))
+    c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
+}
+
+fn PlayOut.time(data: GameData, tick: i64, day_time: i64) -> PlayOut {
+    // The day does not go on by itself.
+    .SetTime { tick, clocks: [Clock { clock: VarInt(data.overworld_clock), ticks: VarLong(day_time), part_of_tick: 0.0, rate: 0.0 }] }
+}
+
+/// Both modes fly from the start and cannot be hurt; only a creative player builds.
+fn PlayOut.abilities(mode: world.Mode) -> PlayOut {
+    .PlayerAbilities { flags: if mode == .Creative { 15 } else { 7 }, fly_speed: 0.05, walk_speed: 0.1 }
+}
+
+/// Without this a client reaches half a block less far than vanilla lets a creative player.
+fn PlayOut.reach(data: GameData, player: world.PlayerId, mode: world.Mode) -> PlayOut {
+    let reaches: [(i32, f64, f64, str); 2] = [
+        (data.reach.0, 4.5, 0.5, "minecraft:creative_mode_block_range"),
+        (data.reach.1, 3.0, 2.0, "minecraft:creative_mode_entity_range"),
+    ]
+    let attributes: Vec<Attribute> = []
+    for (attribute, base, amount, id) in reaches {
+        let modifiers: Vec<Modifier> = if mode == .Creative { [Modifier { id: id.clone(), amount, operation: VarInt(0) }] } else { [] }
+        attributes.push(Attribute { attribute: VarInt(attribute), base, modifiers })
+    }
+    .UpdateAttributes { entity: entity(player), attributes }
+}
+
+/// For the player whose mode changed.
+fn put_mode(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, mode: world.Mode) {
+    let c = data.packets.play_out
+    c.put(mut out, PlayOut.abilities(mode))
+    c.put(mut out, .GameEvent { event: CHANGE_GAME_MODE, value: mode_id(mode).to_f32() })
+    c.put(mut out, PlayOut.reach(data, player, mode))
+}
+
+/// Adds a player to the client's player list.
+fn PlayOut.listed(who: Profile, mode: world.Mode, skin: u8) -> PlayOut {
+    .PlayerInfoUpdate { players: .New { players: [ListedPlayer {
+        uuid: who.uuid, name: who.name.clone(), properties: [], has_chat_session: false, mode: mode_id(mode), is_listed: true,
+        has_hat: skin & HAT != 0,
+    }] } }
+}
+
+/// For everyone's player list.
+fn PlayOut.listed_mode(who: Profile, mode: world.Mode) -> PlayOut {
+    .PlayerInfoUpdate { players: .Modes { players: [PlayerMode { uuid: who.uuid, mode: mode_id(mode) }] } }
+}
+
+fn PlayOut.sound(sound: PlaceSound, pos: world.BlockPos, seed: i64) -> PlayOut {
+    .Sound {
+        sound: VarInt(sound.event + 1), category: VarInt(if sound.records { RECORDS } else { BLOCK_SOUNDS }),
+        // The middle of the block.
+        x: pos.x * 8 + 4, y: pos.y * 8 + 4, z: pos.z * 8 + 4, volume: sound.volume, pitch: sound.pitch, seed,
+    }
+}
+
+/// The sound and the particles of a broken block.
+fn PlayOut.broken(pos: world.BlockPos, state: world.BlockState) -> PlayOut {
+    .LevelEvent { event: BLOCK_BROKEN, pos, detail: state.id.to_i32(), is_global: false }
+}
+
+/// The hiss and the smoke of a torch that went out for longer.
+fn PlayOut.burned_out(pos: world.BlockPos) -> PlayOut { .LevelEvent { event: TORCH_BURNED_OUT, pos, detail: 0, is_global: false } }
+
+fn PlayOut.position(teleport: Teleport) -> PlayOut {
+    let still = Place { x: 0.0, y: 0.0, z: 0.0 }
+    .PlayerPosition { id: VarInt(teleport.id), place: teleport.place, motion: still, look: teleport.look, relative: 0 }
+}
+
+fn PlayOut.block_update(pos: world.BlockPos, state: world.BlockState) -> PlayOut { .BlockUpdate { pos, state: VarInt(state.id.to_i32()) } }
+
+fn PlayOut.message(move text: Text) -> PlayOut { .SystemChat { text, above_hotbar: false } }
+
+/// A message in the words of the client's language.
+fn PlayOut.reply(key: str, words: Vec<world.Word>, failed: bool) -> PlayOut {
+    let with: Vec<Text> = []
+    for word in words {
+        with.push(match word {
+            .Text { text } => Text.plain(text),
+            .Key { key: word_key } => Text { says: .Key { key: word_key.clone(), with: [] } },
+        })
+    }
+    PlayOut.message(Text { says: .Key { key: key.clone(), with }, color: if failed { "red" } else { "" } })
+}
+
+priv const SHOWN_BEFORE_MISTAKE: u64 = 10
+
+/// Shows where a command stops making sense, as vanilla does under the reason.
+fn PlayOut.mistake(command: str, at: u64) -> PlayOut {
+    let from = command.floor_char_boundary(if at > SHOWN_BEFORE_MISTAKE { at - SHOWN_BEFORE_MISTAKE } else { 0 })
+    let split = command.floor_char_boundary(at)
+    let dots = if from > 0 { "..." } else { "" }
+    PlayOut.message(Text { says: .Words { text: "$dots${command[from..split]}" }, color: "gray", extra: [
+        Text { says: .Words { text: command[split..].clone() }, color: "red", underlined: true },
+        Text { says: .Key { key: "command.context.here", with: [] }, color: "red", italic: true },
+    ] })
+}
+
+/// See `mpt/PROTOCOL.md`: the end of everything that belongs to a tick.
+fn PlayOut.tick_marker(tick: i64) -> PlayOut {
+    let bytes = std.bytes.Bytes.new()
+    Wire.put(tick, mut bytes)
+    .CustomPayload { channel: "mpt:tick", data: Rest { bytes: bytes.into_vec() } }
+}

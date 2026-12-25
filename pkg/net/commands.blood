@@ -1,0 +1,92 @@
+namespace net
+
+priv const LITERAL: u8 = 1
+priv const ARGUMENT: u8 = 2
+priv const RUNS: u8 = 4
+priv const ONE_PLAYER: [u8; 1] = [3]
+priv const PLAYERS: [u8; 1] = [2]
+/// At least 0, as an integer.
+priv const NOT_NEGATIVE: [u8; 5] = [1, 0, 0, 0, 0]
+/// A whole number means the middle of the block.
+priv const CENTERED: [u8; 1] = [1]
+priv const ANY_NUMBER: [u8; 1] = [0]
+
+/// A word or an argument of a command. The root node has no name.
+@derive(Eq, Show)
+pub struct CommandNode { flags: u8, children: Vec<VarInt>, name: str = "", parser: VarInt = VarInt(0), options: Vec<u8> = [] }
+
+impl Wire for CommandNode {
+    fn put(x: CommandNode, mut out: std.bytes.Bytes) {
+        out.push_byte(x.flags)
+        Wire.put(x.children, mut out)
+        if x.flags & (LITERAL | ARGUMENT) != 0 { Wire.put(x.name, mut out) }
+        if x.flags & ARGUMENT != 0 {
+            Wire.put(x.parser, mut out)
+            out.push_bytes(x.options)
+        }
+    }
+    /// The length of an argument's options depends on its parser, whose ids change with the version.
+    fn read(bytes: [u8], mut at: u64) -> CommandNode fails { BadPacket } {
+        let flags = Wire.read<u8>(bytes, mut at)?
+        if flags & ARGUMENT != 0 { fail BadPacket { why: "the options of a command's argument have no length" } }
+        let children = Wire.read<Vec<VarInt>>(bytes, mut at)?
+        CommandNode { flags, children, name: if flags & LITERAL != 0 { Wire.read<str>(bytes, mut at)? } else { "" } }
+    }
+}
+
+priv struct Tree { parsers: Map<str, i32>, nodes: Vec<CommandNode> }
+
+/// The commands of `pkg/world/commands.blood`, for the client's colours and completion.
+pub fn command_tree(move parsers: Map<str, i32>) -> Vec<CommandNode> fails { DataError } {
+    let t = Tree { parsers, nodes: [CommandNode { flags: 0, children: [] }] }
+    let root: u64 = 0
+
+    let setblock = t.literal(root, "setblock", false)
+    let pos = t.argument(setblock, "pos", "block_pos", [], false)?
+    let block = t.argument(pos, "block", "block_state", [], true)?
+    for mode in ["destroy", "keep", "replace"] { let _ = t.literal(block, mode, true) }
+
+    for name in ["tp", "teleport"] {
+        let tp = t.literal(root, name, false)
+        let _ = t.argument(tp, "location", "vec3", CENTERED, true)?
+        let _ = t.argument(tp, "destination", "entity", ONE_PLAYER, true)?
+        let targets = t.argument(tp, "targets", "entity", PLAYERS, false)?
+        let place = t.argument(targets, "location", "vec3", CENTERED, true)?
+        let _ = t.argument(place, "rotation", "rotation", [], true)?
+        let _ = t.argument(targets, "destination", "entity", ONE_PLAYER, true)?
+    }
+
+    let gamemode = t.literal(root, "gamemode", false)
+    for mode in ["creative", "spectator"] {
+        let chosen = t.literal(gamemode, mode, true)
+        let _ = t.argument(chosen, "target", "entity", PLAYERS, true)?
+    }
+
+    let time = t.literal(root, "time", false)
+    let set = t.literal(time, "set", false)
+    let _ = t.argument(set, "time", "time", NOT_NEGATIVE, true)?
+    for marker in ["day", "noon", "night", "midnight"] { let _ = t.literal(set, marker, true) }
+    let add = t.literal(time, "add", false)
+    let _ = t.argument(add, "time", "time", ANY_NUMBER, true)?
+    let query = t.literal(time, "query", false)
+    for what in ["time", "gametime"] { let _ = t.literal(query, what, true) }
+
+    t.nodes
+}
+
+priv fn Tree.literal(mut t: Tree, parent: u64, name: str, runs: bool) -> u64 {
+    t.add(parent, CommandNode { flags: LITERAL | (if runs { RUNS } else { 0 }), children: [], name: name.clone() })
+}
+
+priv fn Tree.argument(mut t: Tree, parent: u64, name: str, parser: str, options: [u8], runs: bool) -> u64 fails { DataError } {
+    let .Some(id) = t.parsers.get_cloned_str(parser) else { fail DataError { what: "no command argument $parser" } }
+    let flags = ARGUMENT | (if runs { RUNS } else { 0 })
+    t.add(parent, CommandNode { flags, children: [], name: name.clone(), parser: VarInt(id), options: options.to_vec() })
+}
+
+priv fn Tree.add(mut t: Tree, parent: u64, move node: CommandNode) -> u64 {
+    let index = t.nodes.len()
+    t.nodes.push(move node)
+    t.nodes[parent].children.push(VarInt(index.to_i32()))
+    index
+}

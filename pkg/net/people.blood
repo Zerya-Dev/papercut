@@ -1,0 +1,180 @@
+namespace net
+
+/// How far players are seen, in blocks, even with a longer view.
+priv const FARTHEST: f64 = 512.0
+
+priv const SNEAKING: u8 = 2
+priv const SPRINTING: u8 = 8
+priv const INVISIBLE: u8 = 32
+
+// Numbers of entity data fields in Minecraft 26.4. No report lists them.
+priv const FIELD_FLAGS: u8 = 0
+priv const FIELD_POSE: u8 = 6
+priv const FIELD_HEALTH: u8 = 9
+priv const FIELD_MAIN_HAND: u8 = 15
+priv const FIELD_SKIN: u8 = 16
+priv const STANDING: i32 = 0
+priv const CROUCHING: i32 = 5
+/// The usual swing, a whack of 6 ticks.
+priv const WHACK: i32 = 1
+priv const WHACK_TICKS: i32 = 6
+
+/// What others see of a player.
+@derive(Copy, Eq)
+pub struct Body {
+    pub place: Place,
+    pub look: Look,
+    pub on_ground: bool,
+    pub held: Held,
+    pub sneaking: bool,
+    pub sprinting: bool,
+    pub flying: bool,
+    pub mode: world.Mode,
+    pub settings: Settings,
+}
+
+/// A player as others learn about them after one tick.
+pub struct Person {
+    pub player: world.PlayerId,
+    pub old: Body,
+    pub now: Body,
+    pub swung: bool,
+    /// Who sees them from now on.
+    pub appears_to: Vec<world.PlayerId>,
+    /// Who saw them before and still does.
+    pub seen_by: Vec<world.PlayerId>,
+}
+
+pub struct People { pub present: Vec<Person>, pub gone: Vec<(world.PlayerId, world.PlayerId)> }
+
+/// Who sees whom after this tick. Costs nothing while nobody moves or does anything others see.
+pub fn look_around(mut seats: Vec<Seat>) -> People {
+    let people = People { present: [], gone: [] }
+    if !seats.any({ s => s.touched || s.looks_anew }) { return people }
+    for b in 0..seats.len() {
+        if !seats[b].in_world { continue }
+        let player = seats[b].player
+        let touched = seats[b].touched
+        let now = seats[b].body()
+        let old = seats[b].shown ?? now
+        let changed = touched && (seats[b].swung || old != now)
+        let person = Person { player, old, now, swung: seats[b].swung, appears_to: [], seen_by: [] }
+        for v in 0..seats.len() {
+            if v == b || !seats[v].in_world || !(touched || seats[v].looks_anew) { continue }
+            let sees = seats[v].can_see(now)
+            if seats[v].seen.contains(player.raw) {
+                if !sees {
+                    seats[v].seen.remove(player.raw)
+                    people.gone.push((seats[v].player, player))
+                } else if changed { person.seen_by.push(seats[v].player) }
+            } else if sees {
+                seats[v].seen.insert(player.raw)
+                person.appears_to.push(seats[v].player)
+            }
+        }
+        if touched { seats[b].shown = .Some(now) }
+        if !person.appears_to.is_empty() || !person.seen_by.is_empty() { people.present.push(move person) }
+    }
+    for s in mut seats {
+        s.touched = false
+        s.looks_anew = false
+        s.swung = false
+    }
+    people
+}
+
+priv fn Seat.can_see(s: Seat, body: Body) -> bool {
+    if body.mode == .Spectator && s.mode != .Spectator { return false }
+    let x = body.place.x - s.place.x
+    let z = body.place.z - s.place.z
+    let range = std.num.min(s.radius.to_f64() * 16.0, FARTHEST)
+    x * x + z * z <= range * range && s.has_chunk(ChunkPos.around(body.place))
+}
+
+/// Everything a client needs to show a player it has not seen until now.
+pub fn put_appears(mut out: std.bytes.Bytes, data: GameData, who: Profile, person: Person) {
+    let c = data.packets.play_out
+    let id = entity(person.player)
+    let body = person.now
+    let turn = turn_of(body.look)
+    c.put(mut out, .AddEntity {
+        entity: id, uuid: who.uuid, kind: VarInt(data.player_type), place: body.place, motion: 0, pitch: turn.pitch, yaw: turn.yaw,
+        head_yaw: turn.yaw, detail: VarInt(0),
+    })
+    let fields: Vec<DataField> = [DataField { number: FIELD_HEALTH, value: .Float { value: 20.0 } }]
+    fields.append_move(looks(body))
+    c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } })
+    if body.held.count > 0 { c.put(mut out, equipment(person)) }
+}
+
+pub fn put_changes(mut out: std.bytes.Bytes, data: GameData, person: Person) {
+    let c = data.packets.play_out
+    let Person { player, old, now, swung, .. } = person
+    let id = entity(player)
+    put_movement(mut out, data, id, old, now)
+    if has_other_looks(old, now) { c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields: looks(now) } }) }
+    if old.held.item != now.held.item || old.held.count != now.held.count { c.put(mut out, equipment(person)) }
+    if swung { c.put(mut out, .SwingAnimation { entity: id, hand: .Main, style: VarInt(WHACK), ticks: VarInt(WHACK_TICKS) }) }
+}
+
+/// Small steps are sent as a difference, everything else as the whole position.
+priv fn put_movement(mut out: std.bytes.Bytes, data: GameData, id: VarInt, old: Body, now: Body) {
+    let c = data.packets.play_out
+    let x = steps(now.place.x) - steps(old.place.x)
+    let y = steps(now.place.y) - steps(old.place.y)
+    let z = steps(now.place.z) - steps(old.place.z)
+    let on_ground = now.on_ground
+    if on_ground != old.on_ground || !fits_step(x) || !fits_step(y) || !fits_step(z) {
+        c.put(mut out, .EntityPositionSync { entity: id, path: VarInt(0), place: now.place, look: now.look, head_yaw: now.look.yaw, on_ground })
+        return
+    }
+    let step = Step { x: x.to_i16(), y: y.to_i16(), z: z.to_i16() }
+    let turn = turn_of(now.look)
+    let has_moved = x != 0 || y != 0 || z != 0
+    let has_turned = turn != turn_of(old.look)
+    if has_moved && has_turned {
+        c.put(mut out, .MoveEntityPosRot { entity: id, on_ground, step, turn })
+    } else if has_moved {
+        c.put(mut out, .MoveEntityPos { entity: id, on_ground, step })
+    } else if has_turned {
+        c.put(mut out, .MoveEntityRot { entity: id, on_ground, turn })
+    }
+    if turn.yaw != angle(old.look.yaw) { c.put(mut out, .RotateHead { entity: id, yaw: turn.yaw }) }
+}
+
+priv fn has_other_looks(a: Body, b: Body) -> bool {
+    a.sneaking != b.sneaking || a.sprinting != b.sprinting || a.flying != b.flying || a.mode != b.mode
+        || a.settings.skin != b.settings.skin || a.settings.left_handed != b.settings.left_handed
+}
+
+/// The entity data that can change.
+priv fn looks(body: Body) -> Vec<DataField> {
+    let flags: u8 = (if body.sneaking { SNEAKING } else { 0 }) | (if body.sprinting { SPRINTING } else { 0 })
+        | (if body.mode == .Spectator { INVISIBLE } else { 0 })
+    let pose = if body.sneaking && !body.flying { CROUCHING } else { STANDING }
+    [
+        DataField { number: FIELD_FLAGS, value: .Byte { value: flags } },
+        DataField { number: FIELD_POSE, value: .Pose { value: VarInt(pose) } },
+        DataField { number: FIELD_MAIN_HAND, value: .Arm { value: VarInt(if body.settings.left_handed { 0 } else { 1 }) } },
+        DataField { number: FIELD_SKIN, value: .Byte { value: body.settings.skin } },
+    ]
+}
+
+/// What the main hand holds.
+priv fn equipment(person: Person) -> PlayOut {
+    let Held { item, count, .. } = person.now.held
+    .SetEquipment { entity: entity(person.player), slot: 0, item: PlainItems { items: Items { count, item } } }
+}
+
+priv fn turn_of(look: Look) -> Turn { Turn { yaw: angle(look.yaw), pitch: angle(look.pitch) } }
+
+priv fn steps(coordinate: f64) -> i64 { std.f64.floor(coordinate * 4096.0 + 0.5).to_i64() }
+
+priv fn fits_step(difference: i64) -> bool { difference >= -32768 && difference <= 32767 }
+
+/// A full turn has 256 steps.
+priv fn angle(degrees: f32) -> u8 {
+    let step = std.f64.floor(degrees.to_f64() * 256.0 / 360.0)
+    // Clients may send any finite or infinite number.
+    if step.abs() < 1000000000000.0 { (step.to_i64() & 255).to_u8() } else { 0 }
+}

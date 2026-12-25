@@ -1,0 +1,452 @@
+namespace net
+
+/// Gives ids to `first` in their order, which the recorded packets depend on, and then to all other packets of `P`.
+priv fn fake_side<P: Packets>(first: [str]) -> str {
+    let names = first.to_vec()
+    for name in Packets.names<P>() { if !names.contains(name) { names.push(name.clone()) } }
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"minecraft:${names[i]}\":{\"protocol_id\":$i}")
+    }
+    "{$out}"
+}
+
+/// Made up, so the tests need no Mojang files. State 0 is air, 4 is a fluid.
+priv fn fake_data() -> GameData fails { DataError } {
+    let play_in = fake_side<PlayIn>([
+        "accept_teleportation", "swing", "move_player_pos", "move_player_pos_rot", "move_player_rot",
+        "move_player_status_only", "use_item_on", "use_item", "player_action", "set_creative_mode_slot",
+        "set_carried_item", "chat_command", "chat_command_signed", "keep_alive", "client_information",
+        "chunk_batch_received", "punch", "player_input", "player_command", "player_abilities",
+    ])
+    let play_out = fake_side<PlayOut>([
+        "login", "player_abilities", "player_info_update", "player_info_remove", "set_default_spawn_position",
+        "set_time", "game_event", "set_chunk_cache_center", "player_position", "chunk_batch_start",
+        "chunk_batch_finished", "level_chunk_with_light", "forget_level_chunk", "block_update",
+        "block_changed_ack", "system_chat", "custom_payload", "keep_alive", "disconnect", "change_difficulty",
+        "set_held_slot", "entity_event", "commands", "server_data", "update_attributes", "sound", "level_event", "block_event",
+        "add_entity", "remove_entities", "entity_position_sync", "move_entity_pos", "move_entity_pos_rot",
+        "move_entity_rot", "rotate_head", "set_entity_data", "set_equipment", "swing_animation",
+    ])
+    let config_in = fake_side<ConfigurationIn>(["select_known_packs", "finish_configuration", "client_information"])
+    let config_out = fake_side<ConfigurationOut>([
+        "disconnect", "keep_alive", "custom_payload", "update_enabled_features", "select_known_packs",
+        "registry_data", "update_tags", "finish_configuration",
+    ])
+    let login_in = fake_side<LoginIn>(["hello", "login_acknowledged"])
+    let login_out = fake_side<LoginOut>(["login_disconnect", "login_finished"])
+    let status_in = fake_side<StatusIn>(["status_request", "ping_request"])
+    let status_out = fake_side<StatusOut>(["status_response", "pong_response"])
+    let hand_in = fake_side<HandshakeIn>(["intention"])
+    let text = "{\"handshake\":{\"serverbound\":$hand_in},\"status\":{\"serverbound\":$status_in,\"clientbound\":$status_out},\"login\":{\"serverbound\":$login_in,\"clientbound\":$login_out},\"configuration\":{\"serverbound\":$config_in,\"clientbound\":$config_out},\"play\":{\"serverbound\":$play_in,\"clientbound\":$play_out}}"
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    let packets = Codecs.load(raw.view_range(0, raw.len()).to_vec())?
+    let kinds: Vec<BlockKind> = Vec.filled(3000u64, .Solid)
+    kinds[0] = .Air
+    kinds[4] = .Fluid
+    // As in the game, a full block takes all light. State 5 is a lamp, 6 is a leaf, 9 is closed only at the top.
+    let light: Vec<u8> = Vec.filled(3000u64, 15u8)
+    light[0] = 0
+    light[4] = 1
+    light[5] = 255
+    light[6] = 1
+    light[9] = 0
+    let closed: Vec<u8> = Vec.filled(3000u64, 0u8)
+    closed[9] = 2
+    let sorts: Vec<u8> = Vec.filled(3000u64, ANY_BLOCK | STOPS_MOVEMENT | STOPS_MOVEMENT_NOT_LEAVES)
+    sorts[0] = 0
+    sorts[6] = ANY_BLOCK | STOPS_MOVEMENT
+    sorts[7] = ANY_BLOCK
+    GameData {
+        player_type: 1, reach: (8, 13), commands: std.bytes.Bytes.new(),
+        sounds: Sounds { placing: [.Some(PlaceSound { event: 3 })], voices: Map.new() },
+        packets, version: "test", protocol: 1, overworld_type: 0, overworld_clock: 0, plains: 5,
+        blocks: BlockTable { kinds, sorts, light, closed, sounds: Vec.filled(3000u64, 0u8), direct_bits: 12 }, registries: std.bytes.Bytes.new(),
+        block_of_item: [0, 7, 8], default_states: Map.new(),
+    }
+}
+
+priv const FAR: Settings = Settings { view: 8 }
+priv const ALICE: world.PlayerId = world.PlayerId { raw: 1 }
+
+/// Writes a value and reads it again.
+priv fn again<T: Wire>(value: T) -> T fails { BadPacket } {
+    let out = std.bytes.Bytes.new()
+    Wire.put(value, mut out)
+    let at: u64 = 0
+    let read = Wire.read<T>(out, mut at)?
+    assert at == out.len()
+    read
+}
+
+test "varints survive a round trip" {
+    for value in [0i32, 1, 127, 128, 300, 2097151, 2147483647, -1, -2147483648] { assert again(VarInt(value))? == value }
+    for value in [0i64, 300, 9223372036854775807, -1, -9223372036854775808] { assert again(VarLong(value))? == value }
+}
+
+test "varints have the length the protocol gives them" {
+    let out = std.bytes.Bytes.new()
+    Wire.put(VarInt(-1), mut out)
+    assert out.len() == 5
+    out.clear()
+    Wire.put(VarLong(-1), mut out)
+    assert out.len() == 10
+}
+
+test "a varint of six bytes is refused" {
+    let at: u64 = 0
+    let refused: bool = try { Wire.read<VarInt>([255, 255, 255, 255, 255, 1], mut at)? == 0 } catch { BadPacket { .. } => true }
+    assert refused
+}
+
+test "block positions survive a round trip" {
+    for pos in [
+        world.BlockPos { x: 0, y: 0, z: 0 },
+        world.BlockPos { x: -1, y: -64, z: -1 },
+        world.BlockPos { x: 29999999, y: 319, z: -30000000 },
+        world.BlockPos { x: -33554432, y: -2048, z: 33554431 },
+    ] { assert again(pos)? == pos }
+}
+
+test "strings are limited in UTF-16 units" {
+    let out = std.bytes.Bytes.new()
+    Wire.put("ab\u{1F600}", mut out)
+    let at: u64 = 0
+    assert Limited.read_up_to<str>(out, mut at, 4)? == "ab\u{1F600}"
+    at = 0
+    let refused: bool = try { Limited.read_up_to<str>(out, mut at, 3)? == "" } catch { BadPacket { .. } => true }
+    assert refused
+}
+
+test "text uses the encoding of Java strings" {
+    let out = std.bytes.Bytes.new()
+    Wire.put(Text.plain("a\u{17C}\u{1F600}"), mut out)
+    let want: Vec<u8> = [8, 0, 9, 97, 197, 188, 237, 160, 189, 237, 184, 128]
+    assert out.len() == want.len()
+    for i in 0..want.len() { assert out.view_range(0, out.len())[i] == want[i] }
+}
+
+test "frames of every header size are found again" {
+    for size in [1u64, 100, 126, 127, 16382, 16383, 70000] {
+        let out = std.bytes.Bytes.new()
+        let mark = begin_frame(mut out)
+        out.push_byte(5)
+        out.resize(out.len() + size, 9)
+        end_frame(mut out, mark)
+        out.push_byte(1)
+        let .Packet { from, to } = next_frame(out.view_range(0, out.len()), 0)? else { assert false; return }
+        assert to - from == size + 1
+        assert to + 1 == out.len()
+        assert next_frame(out.view_range(0, to - 1), 0)? is .Incomplete
+        assert next_frame(out.view_range(0, out.len()), to)? is .Incomplete
+    }
+}
+
+priv fn block_at(states: Vec<u16>) -> std.bytes.Bytes fails { DataError } {
+    let data = fake_data()?
+    let writer = ChunkWriter.new(data.blocks)
+    let out = std.bytes.Bytes.new()
+    put_section(mut writer, mut out, data.blocks, states)
+    out
+}
+
+test "a section of one state has no block array" {
+    let out = block_at(Vec.filled(4096u64, 7u16))?
+    let want: Vec<u8> = [16, 0, 0, 0, 0, 7]
+    assert out.len() == want.len()
+    for i in 0..want.len() { assert out.view_range(0, out.len())[i] == want[i] }
+}
+
+test "sections pick the smallest format that fits" {
+    for case in [(2u64, 4u64), (16, 4), (17, 5), (256, 8), (257, 12)] {
+        let states: Vec<u16> = []
+        for i in 0u64..4096 { states.push((i % case.0).to_u16()) }
+        let out = block_at(states)?
+        assert out.view_range(0, out.len())[4].to_u64() == case.1
+        let words = (4096 + 64 / case.1 - 1) / (64 / case.1)
+        assert out.len() > words * 8
+    }
+}
+
+test "a section with an unknown state does not trap" {
+    let out = block_at(Vec.filled(4096u64, 65535u16))?
+    assert out.view_range(0, out.len())[5] == 0
+}
+
+test "clicks are ignored until the client confirms its teleport" {
+    let seat = Seat.new(ALICE, FAR)
+    let teleport = seat.teleport(JOINING_PLACE, Look { yaw: 0.0, pitch: 0.0 })
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    let click: Request = .UseBlock { main_hand: true, pos: world.BlockPos { x: 0, y: 0, z: 0 }, face: .Up, point: world.Face.Up.middle(), sequence: 4 }
+    seat.handle(click, mut commands, mut rest)
+    assert rest.is_empty()
+    assert seat.take_ack() == .Some(4)
+    assert seat.take_ack() == .None
+    seat.handle(.AcceptTeleport { id: teleport.id, place: JOINING_PLACE, look: teleport.look }, mut commands, mut rest)
+    let click: Request = .UseBlock { main_hand: true, pos: world.BlockPos { x: 0, y: 0, z: 0 }, face: .Up, point: world.Face.Up.middle(), sequence: 5 }
+    seat.handle(click, mut commands, mut rest)
+    assert rest.len() == 2
+    assert seat.take_ack() == .None
+}
+
+test "after a restart everything old is dropped" {
+    let seat = Seat.new(ALICE, FAR)
+    let first = seat.teleport(JOINING_PLACE, Look { yaw: 0.0, pitch: 0.0 })
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    seat.handle(.AcceptTeleport { id: first.id, place: JOINING_PLACE, look: first.look }, mut commands, mut rest)
+    rest.clear()
+    seat.ignore_until_teleport()
+    let second = seat.teleport(JOINING_PLACE, Look { yaw: 0.0, pitch: 0.0 })
+    seat.handle(.Command { text: "old" }, mut commands, mut rest)
+    seat.handle(.StartBreak { pos: world.BlockPos { x: 0, y: 0, z: 0 }, sequence: 1 }, mut commands, mut rest)
+    assert commands.is_empty() && rest.is_empty()
+    seat.handle(.AcceptTeleport { id: second.id, place: JOINING_PLACE, look: second.look }, mut commands, mut rest)
+    seat.handle(.Command { text: "new" }, mut commands, mut rest)
+    assert commands.len() == 1
+}
+
+test "the view follows the player" {
+    let seat = Seat.new(ALICE, FAR)
+    let first = seat.update_view(2, 10)
+    assert first.center == .Some(ChunkPos { x: 0, z: 0 })
+    assert first.add.len() == 10
+    assert first.add[0] == ChunkPos { x: 0, z: 0 }
+    // Vanilla sends 49 chunks to a client with view distance 2.
+    assert seat.update_view(2, 100).add.len() == 39
+    assert seat.update_view(2, 100).add.is_empty()
+    seat.place = Place { x: -0.5, y: 0.0, z: 0.0 }
+    let moved = seat.update_view(2, 100)
+    assert moved.center == .Some(ChunkPos { x: -1, z: 0 })
+    assert moved.forget.len() == 7 && moved.add.len() == 7
+}
+
+test "a client sees as far as it asks for, within the server's limit" {
+    let seat = Seat.new(ALICE, Settings { view: 2 })
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    assert seat.update_view(8, 1000).add.len() == 49
+    seat.handle(.Settings { settings: Settings { view: 32 } }, mut commands, mut rest)
+    assert seat.update_view(8, 1000).add.len() == 329 - 49
+    seat.handle(.Settings { settings: Settings { view: 2 } }, mut commands, mut rest)
+    assert seat.update_view(8, 1000).forget.len() == 329 - 49
+}
+
+test "a slow client gets no chunks until it answers" {
+    let seat = Seat.new(ALICE, FAR)
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    assert seat.update_view(8, seat.pace(64)).add.len() == 9
+    assert seat.pace(64) == 0
+    seat.handle(.ChunksReceived { wanted: 25.5 }, mut commands, mut rest)
+    assert seat.pace(64) == 25
+    for _ in 0..10 { assert !seat.update_view(8, seat.pace(8)).add.is_empty() }
+    assert seat.pace(64) == 0
+}
+
+priv const MIDDLE: world.Point = world.Point { x: 0.5, y: 0.5, z: 0.5 }
+priv const CLICKED: world.BlockPos = world.BlockPos { x: 1, y: 2, z: 3 }
+
+/// One valid packet of every kind that the server reads from a player, with its id in front.
+priv fn samples(data: GameData) -> Vec<std.bytes.Bytes> {
+    let place = Place { x: 1.5, y: 1.5, z: 1.5 }
+    let look = Look { yaw: 1.5, pitch: 1.5 }
+    let halves = Look { yaw: 0.5, pitch: 0.5 }
+    let none = Rest { bytes: [] }
+    let packets: Vec<PlayIn> = [
+        .AcceptTeleportation { id: VarInt(1), place, look }, .MovePlayerPos { place, flags: 1 }, .MovePlayerPosRot { place, look, flags: 1 },
+        .MovePlayerRot { look, flags: 1 }, .MovePlayerStatusOnly { flags: 1 }, click(MIDDLE, .Up),
+        .UseItem { hand: .Off, sequence: Sequence(VarInt(9)), look: halves },
+        .PlayerAction { action: ActionId(VarInt(0)), pos: CLICKED, face: 1, sequence: Sequence(VarInt(9)) },
+        .SetCreativeModeSlot { slot: 36, item: Items { count: 1, item: 2 }, components: none.clone() }, .SetCarriedItem { slot: HotbarSlot(3) },
+        .ChatCommand { command: "say hi" }, .ChatCommandSigned { command: "say hi", signatures: none }, .KeepAlive { id: 18446744073709551611 },
+        .ClientInformation { client: ClientInformation {
+            language: "en_us", view: 5, chat: VarInt(0), has_chat_colors: true, skin: 127, main_hand: VarInt(1), filters_text: false,
+            is_listed: true, particles: VarInt(0),
+        } },
+        .ChunkBatchReceived { chunks_per_tick: 12.5 }, .Punch, .PlayerInput { keys: 33 },
+        .PlayerCommand { entity: VarInt(7), action: VarInt(1), jump: VarInt(0) }, .PlayerAbilities { flags: 2 },
+    ]
+    let all: Vec<std.bytes.Bytes> = []
+    for packet in packets {
+        all.push(body_of(data, packet))
+        // The packet with id 1 is one that the server does not know.
+        if all.len() == 1 { all.push(std.bytes.Bytes.from_vec([1])) }
+    }
+    all
+}
+
+priv fn body_of(data: GameData, packet: PlayIn) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    data.packets.play_in.put(mut out, packet)
+    // All of these are so short that their length is one byte.
+    out.consume(1)
+    out
+}
+
+priv fn click(point: world.Point, face: world.Face) -> PlayIn {
+    .UseItemOn { hand: .Main, pos: CLICKED, face, point, is_inside: false, hits_border: false, sequence: Sequence(VarInt(9)) }
+}
+
+priv fn accepts(data: GameData, body: [u8]) -> bool {
+    try {
+        let _ = read_request(data, body)?
+        true
+    } catch { BadPacket { .. } => false }
+}
+
+test "every known packet is read" {
+    let data = fake_data()?
+    let packets = samples(data)
+    for out in packets { assert accepts(data, out.view_range(0, out.len())) }
+    let click = packets[6].view_range(0, packets[6].len())
+    assert read_request(data, click)? == .UseBlock { main_hand: true, pos: CLICKED, face: .Up, point: MIDDLE, sequence: 9 }
+    let slot = packets[9].view_range(0, packets[9].len())
+    assert read_request(data, slot)? == .CreativeSlot { slot: 36, held: Held { item: 2, count: 1, state: world.BlockState { id: 8 } } }
+    let options = packets[14].view_range(0, packets[14].len())
+    assert read_request(data, options)? == .Settings { settings: Settings { view: 5, skin: 127, left_handed: false } }
+}
+
+test "packets cut anywhere are refused" {
+    let data = fake_data()?
+    for out in samples(data) {
+        if out.view_of() == [1] { continue }
+        for len in 0..out.len() { assert !accepts(data, out.view_range(0, len)) }
+    }
+}
+
+test "numbers that are not finite are refused" {
+    let data = fake_data()?
+    for bits in [0x7FF0000000000000u64, 0xFFF0000000000000, 0x7FF8000000000001] {
+        let x = std.f64.from_bits(bits)
+        let out = body_of(data, .MovePlayerPos { place: Place { x, y: x, z: x }, flags: 1 })
+        assert !accepts(data, out.view_range(0, out.len()))
+    }
+}
+
+test "the point of a click reaches the world, and is kept inside the block" {
+    let data = fake_data()?
+    let seat = Seat.new(ALICE, FAR)
+    let commands: Vec<world.Input> = []
+    let cases: Vec<((f32, f32, f32), (f32, f32, f32))> = [
+        ((1.0, 0.25, 0.75), (1.0, 0.25, 0.75)),
+        ((-0.25, 1.25, 0.5), (0.0, 1.0, 0.5)),
+        ((-3.4e38, 3.4e38, 0.5), (0.0, 1.0, 0.5)),
+    ]
+    for (sent, kept) in cases {
+        let rest: Vec<world.Input> = []
+        let out = body_of(data, click(world.Point { x: sent.0, y: sent.1, z: sent.2 }, .East))
+        seat.handle(read_request(data, out.view_range(0, out.len()))?, mut commands, mut rest)
+        let point = world.Point { x: kept.0, y: kept.1, z: kept.2 }
+        assert rest == [.UseBlock { player: ALICE, pos: world.BlockPos { x: 1, y: 2, z: 3 }, face: .East, point, sequence: 9 }]
+    }
+}
+
+test "a click at a point that is not finite is refused" {
+    let data = fake_data()?
+    let zero: f32 = 0.0
+    for broken in [zero / zero, 1.0 / zero, -1.0 / zero] {
+        for point in [world.Point { x: broken, ..MIDDLE }, world.Point { y: broken, ..MIDDLE }, world.Point { z: broken, ..MIDDLE }] {
+            assert !accepts(data, body_of(data, click(point, .Up)))
+        }
+    }
+}
+
+test "the largest numbers are kept inside the world" {
+    let data = fake_data()?
+    let seat = Seat.new(ALICE, FAR)
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    for x in [1.7e308f64, -1.7e308] {
+        let out = body_of(data, .MovePlayerPos { place: Place { x, y: x, z: x }, flags: 1 })
+        seat.handle(read_request(data, out.view_range(0, out.len()))?, mut commands, mut rest)
+        assert seat.update_view(8, 1000).add.len() == 329
+    }
+}
+
+/// Random bytes, damaged packets and what the seat makes of them. A trap would end the test run.
+test "random packets never trap" (seed: u64) {
+    let data = fake_data()?
+    let packets = samples(data)
+    let seat = Seat.new(ALICE, FAR)
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    let state = 0x9E3779B97F4A7C15 ^ seed
+    let read: u64 = 0
+    for round in 0u64..20000 {
+        let body = std.bytes.Bytes.new()
+        state = scramble(state)
+        if round % 2 == 0 {
+            body.push_byte((state % 22).to_u8())
+            for _ in 0..(state >> 32) % 60 {
+                state = scramble(state)
+                body.push_byte((state >> 56).to_u8())
+            }
+        } else {
+            let sample = packets[(state % 20)]
+            body.push_bytes(sample.view_range(0, sample.len()))
+            for _ in 0..1 + (state >> 40) % 3 {
+                state = scramble(state)
+                body.set((state >> 8) % body.len(), (state >> 56).to_u8())
+            }
+        }
+        let bytes = body.view_range(0, body.len())
+        let request: Option<Request> = try { .Some(read_request(data, bytes)?) } catch { BadPacket { .. } => .None }
+        if move request is .Some(known) {
+            read = read + 1
+            seat.handle(move known, mut commands, mut rest)
+            let _ = seat.update_view(2, 4)
+        }
+        let _: bool = try { next_frame(bytes, 0)? is .Incomplete } catch { BadPacket { .. } => false }
+    }
+    assert read > 2000
+}
+
+@overflow(wrap)
+priv fn scramble(state: u64) -> u64 {
+    let x = state ^ (state << 13)
+    let y = x ^ (x >> 7)
+    y ^ (y << 17)
+}
+
+test "sounds have the names that vanilla gives them" {
+    let events: Map<str, i32> = Map.new()
+    let blocks: Map<str, i32> = Map.new()
+    let cases = [
+        ("polished_blackstone_button", "block.stone_button.click_on"), ("dark_oak_button", "block.wooden_button.click_on"),
+        ("bamboo_door", "block.bamboo_wood_door.open"), ("warped_trapdoor", "block.nether_wood_trapdoor.open"), ("oak_fence_gate", "block.fence_gate.open"),
+        ("cherry_fence_gate", "block.cherry_wood_fence_gate.open"), ("waxed_oxidized_copper_door", "block.copper_door.open"),
+        ("iron_trapdoor", "block.iron_trapdoor.open"), ("sticky_piston", "block.piston.extend"),
+    ]
+    for i in 0..cases.len() {
+        blocks.insert(cases[i].0.clone(), 100 + i.to_i32())
+        events.insert(cases[i].1.clone(), i.to_i32())
+        events.insert(std.text.replace(std.text.replace(std.text.replace(cases[i].1, ".open", ".close"), "_on", "_off"), "extend", "contract"), 50)
+    }
+    let registries: Map<str, Map<str, i32>> = Map.new()
+    registries.insert("block", move blocks)
+    registries.insert("sound_event", move events)
+    for i in 0..cases.len() {
+        assert has_voice(cases[i].0)
+        let voice = voice_of(Speaker { state: 1, block: cases[i].0.clone(), instrument: "" }, registries)?
+        assert voice.on == .Some(i.to_i32()) && voice.off == .Some(50) && voice.block == 100 + i.to_i32()
+    }
+    assert !has_voice("oak_fence")
+}
+
+test "random pitches stay in the range of vanilla and are the same in every run" {
+    let pos = world.BlockPos { x: -3, y: 70, z: 12 }
+    let range = PISTON.on
+    let lowest: f32 = 1.0
+    let highest: f32 = 0.0
+    for tick in 0..500i64 {
+        let pitch = range.at(pos, tick)
+        assert pitch >= 0.6 && pitch < 0.85 && pitch == range.at(pos, tick)
+        lowest = if pitch < lowest { pitch } else { lowest }
+        highest = if pitch > highest { pitch } else { highest }
+    }
+    assert lowest < 0.61 && highest > 0.84
+}

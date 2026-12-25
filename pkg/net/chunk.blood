@@ -1,0 +1,141 @@
+namespace net
+
+pub const MIN_SECTION: i32 = -4
+pub const SECTION_COUNT: u64 = 24
+pub const SECTION_BLOCKS: u64 = 4096
+priv const NO_SLOT: u16 = 65535
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ChunkPos { pub x: i32, pub z: i32 }
+
+/// Position of a 16x16x16 cube of blocks, in units of 16 blocks.
+@derive(Copy, Eq, Show)
+pub struct SectionPos { pub x: i32, pub y: i32, pub z: i32 }
+
+/// Block state ids of one chunk from the lowest section up, each ordered by y, then z, then x.
+/// An empty section is all air.
+pub struct ChunkBlocks { pub pos: ChunkPos, pub sections: Vec<Vec<u16>> }
+
+pub fn ChunkPos.around(place: Place) -> ChunkPos { ChunkPos { x: block_of(place.x) >> 4, z: block_of(place.z) >> 4 } }
+
+pub fn ChunkPos.of(pos: world.BlockPos) -> ChunkPos { ChunkPos { x: pos.x >> 4, z: pos.z >> 4 } }
+
+/// Turns chunks into packets. It keeps its working memory between calls.
+pub struct ChunkWriter { priv slots: Vec<u16>, priv palette: Vec<u16> }
+
+pub fn ChunkWriter.new(blocks: BlockTable) -> ChunkWriter {
+    ChunkWriter { slots: Vec.filled(blocks.len(), NO_SLOT), palette: [] }
+}
+
+pub fn ChunkWriter.packet(mut w: ChunkWriter, data: GameData, chunk: ChunkBlocks, light: Light) -> PlayOut {
+    let sections = std.bytes.Bytes.new()
+    for i in 0..SECTION_COUNT {
+        let blocks: [u16] = if i < chunk.sections.len() { chunk.sections[i] } else { [] }
+        put_section(mut w, mut sections, data.blocks, blocks)
+        sections.push_byte(0)
+        put_varint(mut sections, data.plains)
+    }
+    .LevelChunkWithLight {
+        x: chunk.pos.x, z: chunk.pos.z, heights: heightmaps(data.blocks, chunk.sections),
+        sections: Blob { bytes: sections.into_vec() }, block_entities: [], light: light.packed(chunk.pos),
+    }
+}
+
+/// Writes the block part of a section.
+priv fn put_section(mut w: ChunkWriter, mut out: std.bytes.Bytes, table: BlockTable, blocks: [u16]) {
+    if blocks.len() != SECTION_BLOCKS {
+        out.push_u32_be(0)
+        out.push_byte(0)
+        out.push_byte(0)
+        return
+    }
+    let solid: u16 = 0
+    let fluid: u16 = 0
+    w.palette.clear()
+    for raw in blocks {
+        let id = known_state(table, raw)
+        match table.kind(id) {
+            .Air => (),
+            .Solid => { solid = solid + 1 },
+            .Fluid => {
+                solid = solid + 1
+                fluid = fluid + 1
+            },
+        }
+        if w.slots[id.to_u64()] == NO_SLOT {
+            w.slots[id.to_u64()] = w.palette.len().to_u16()
+            w.palette.push(id)
+        }
+    }
+    out.push_u16_be(solid)
+    out.push_u16_be(fluid)
+    let direct = w.palette.len() > 256
+    let bits: u32 = if direct { table.direct_bits } else { palette_bits(w.palette.len()) }
+    out.push_byte(bits.to_u8())
+    if bits == 0 {
+        put_varint(mut out, w.palette[0].to_i32())
+    } else if !direct {
+        put_varint(mut out, w.palette.len().to_i32())
+        for id in w.palette { put_varint(mut out, id.to_i32()) }
+    }
+    if bits > 0 {
+        let word: u64 = 0
+        let used: u32 = 0
+        for raw in blocks {
+            let id = known_state(table, raw)
+            if used + bits > 64 {
+                out.push_u64_be(word)
+                word = 0
+                used = 0
+            }
+            word = word | ((if direct { id } else { w.slots[id.to_u64()] }).to_u64() << used)
+            used = used + bits
+        }
+        out.push_u64_be(word)
+    }
+    for id in w.palette { w.slots[id.to_u64()] = NO_SLOT }
+}
+
+priv fn known_state(table: BlockTable, id: u16) -> u16 {
+    if id.to_u64() < table.len() { id } else { 0 }
+}
+
+priv fn palette_bits(size: u64) -> u32 {
+    if size <= 1 { return 0 }
+    let bits: u32 = 4
+    while (1u64 << bits) < size { bits = bits + 1 }
+    bits
+}
+
+/// For each column the height above the highest block of three sorts: any, one that stops movement or is a fluid, and
+/// the same without leaves.
+priv fn heightmaps(table: BlockTable, sections: Vec<Vec<u16>>) -> Vec<Heightmap> {
+    let maps: Vec<Heightmap> = []
+    for (kind, sort) in [(1i32, ANY_BLOCK), (4, STOPS_MOVEMENT), (5, STOPS_MOVEMENT_NOT_LEAVES)] {
+        let heights = heights_of(table, sections, sort)
+        let packed: Vec<u64> = Vec.filled(37u64, 0u64)
+        for column in 0u64..256 { packed[column / 7] = packed[column / 7] | (heights[column] << (column % 7 * 9).to_u32()) }
+        maps.push(Heightmap { kind: VarInt(kind), packed })
+    }
+    maps
+}
+
+priv fn heights_of(table: BlockTable, sections: Vec<Vec<u16>>, sort: u8) -> Vec<u64> {
+    let heights: Vec<u64> = Vec.filled(256u64, 0u64)
+    let missing: u64 = 256
+    let i = sections.len()
+    while i > 0 && missing > 0 {
+        i = i - 1
+        if sections[i].len() != SECTION_BLOCKS { continue }
+        let at = SECTION_BLOCKS
+        while at > 0 && missing > 0 {
+            at = at - 1
+            let column = at & 255
+            if heights[column] == 0 && table.is_sort(sections[i][at], sort) {
+                heights[column] = i * 16 + (at >> 8) + 1
+                missing = missing - 1
+            }
+        }
+    }
+    heights
+}

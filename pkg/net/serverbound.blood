@@ -1,0 +1,102 @@
+namespace net
+
+priv const HORIZONTAL_LIMIT: f64 = 30000000.0
+priv const SNEAK_KEY: u8 = 32
+priv const FLYING: u8 = 2
+priv const START_BREAKING: i32 = 0
+priv const START_SPRINTING: i32 = 1
+priv const STOP_SPRINTING: i32 = 2
+priv const NOTHING: Held = Held { item: 0, count: 0, state: world.BlockState { id: 0 } }
+priv const VERTICAL_LIMIT: f64 = 20000000.0
+
+/// What a player holds. Components of the item, such as enchantments, are not kept.
+@derive(Copy, Eq, Show)
+pub struct Held { pub item: i32, pub count: i32, pub state: world.BlockState }
+
+/// The client's options that concern the server.
+@derive(Copy, Eq, Show)
+pub struct Settings { pub view: i32 = 2, pub skin: u8 = 0, pub left_handed: bool = false }
+
+/// What a player asked for, before it is matched with what the server knows about them.
+@derive(Eq, Show)
+pub enum Request {
+    AcceptTeleport { id: i32, place: Place, look: Look }
+    Move { place: Option<Place>, look: Option<Look>, on_ground: bool }
+    UseBlock { main_hand: bool, pos: world.BlockPos, face: world.Face, point: world.Point, sequence: i32 }
+    UseItem { sequence: i32 }
+    StartBreak { pos: world.BlockPos, sequence: i32 }
+    OtherAction { sequence: i32 }
+    CreativeSlot { slot: i32, held: Held }
+    CarriedSlot { slot: i32 }
+    Command { text: str }
+    KeepAlive { id: i64 }
+    Settings { settings: Settings }
+    ChunksReceived { wanted: f32 }
+    Punch
+    Sneak { on: bool }
+    Sprint { on: bool }
+    Fly { on: bool }
+    Skipped
+}
+
+/// The name of a player who wants to log in, once it is allowed.
+fn checked_name(name: str) -> str fails { BadPacket } {
+    if name.is_empty() { fail BadPacket { why: "name is empty" } }
+    for c in name.chars() {
+        if c <= 32 || c >= 127 { fail BadPacket { why: "name has characters that are not allowed" } }
+    }
+    name.clone()
+}
+
+/// What a packet from a player means. `body` starts with the packet id.
+pub fn read_request(data: GameData, body: [u8]) -> Request fails { BadPacket } {
+    let .Some(packet) = data.packets.play_in.read(body)? else { return .Skipped }
+    match packet {
+        .AcceptTeleportation { id, place, look } => .AcceptTeleport { id, place: place.inside(), look: look.upright() },
+        .MovePlayerPos { place, flags } => .Move { place: .Some(place.inside()), look: .None, on_ground: on_ground(flags) },
+        .MovePlayerPosRot { place, look, flags } =>
+            .Move { place: .Some(place.inside()), look: .Some(look.upright()), on_ground: on_ground(flags) },
+        .MovePlayerRot { look, flags } => .Move { place: .None, look: .Some(look.upright()), on_ground: on_ground(flags) },
+        .MovePlayerStatusOnly { flags } => .Move { place: .None, look: .None, on_ground: on_ground(flags) },
+        .UseItemOn { hand, pos, face, point, sequence, .. } =>
+            .UseBlock { main_hand: hand == .Main, pos, face, point: inside_block(point), sequence },
+        .UseItem { sequence, .. } => .UseItem { sequence },
+        .PlayerAction { action, pos, sequence, .. } =>
+            if action == START_BREAKING { .StartBreak { pos, sequence } } else { .OtherAction { sequence } },
+        .SetCreativeModeSlot { slot, item: Items { count, item }, .. } => .CreativeSlot {
+            slot: slot.to_i32(), held: if count > 0 { Held { item, count, state: data.held_state(item) } } else { NOTHING },
+        },
+        .SetCarriedItem { slot } => .CarriedSlot { slot: slot.to_i32() },
+        .ChatCommand { command } | .ChatCommandSigned { command, .. } => .Command { text: command.clone() },
+        .KeepAlive { id } => .KeepAlive { id: id.to_i64() },
+        .ClientInformation { client } => .Settings { settings: client.settings() },
+        .ChunkBatchReceived { chunks_per_tick } => .ChunksReceived { wanted: chunks_per_tick },
+        .Punch => .Punch,
+        .PlayerInput { keys } => .Sneak { on: keys & SNEAK_KEY != 0 },
+        .PlayerCommand { action, .. } =>
+            if action == START_SPRINTING || action == STOP_SPRINTING { .Sprint { on: action == START_SPRINTING } } else { .Skipped },
+        .PlayerAbilities { flags } => .Fly { on: flags & FLYING != 0 },
+    }
+}
+
+/// The view is never below 2, as in vanilla.
+fn ClientInformation.settings(c: ClientInformation) -> Settings {
+    Settings { view: std.num.max(c.view.to_i32(), 2), skin: c.skin, left_handed: c.main_hand == 0 }
+}
+
+priv fn on_ground(flags: u8) -> bool { flags & 1 == 1 }
+
+priv fn Place.inside(p: Place) -> Place {
+    Place {
+        x: std.f64.clamp(p.x, -HORIZONTAL_LIMIT, HORIZONTAL_LIMIT),
+        y: std.f64.clamp(p.y, -VERTICAL_LIMIT, VERTICAL_LIMIT),
+        z: std.f64.clamp(p.z, -HORIZONTAL_LIMIT, HORIZONTAL_LIMIT),
+    }
+}
+
+priv fn Look.upright(l: Look) -> Look { Look { yaw: l.yaw, pitch: std.f32.clamp(l.pitch, -90.0, 90.0) } }
+
+/// Some blocks reach a little out of their place, and so does a click on them.
+priv fn inside_block(p: world.Point) -> world.Point {
+    world.Point { x: std.f32.clamp(p.x, 0.0, 1.0), y: std.f32.clamp(p.y, 0.0, 1.0), z: std.f32.clamp(p.z, 0.0, 1.0) }
+}
