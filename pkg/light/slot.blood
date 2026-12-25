@@ -1,21 +1,11 @@
 namespace light
 
-/// The four words of a layer.
-const LAYER_WORDS: u64 = 4
-const NOWHERE: [u64; 4] = [0; 4]
-const EVERYWHERE: [u64; 4] = [std.u64.MAX; 4]
-
-/// The first and the last place of the rows in a word.
-const WEST_EDGE: u64 = 281479271743489
-const EAST_EDGE: u64 = WEST_EDGE << 15
-const NORTH_EDGE: u64 = 65535
-
 /// The levels of one sort of light in a section.
 @derive(Eq)
 enum Levels {
     Even { level: u8 }
-    /// Bit b of the level of each cell lies in the 64 words from b * 64.
-    Planes { words: Vec<u64> }
+    /// See `cells_with`.
+    Planes { rows: Vec<u16> }
 }
 
 /// A section while light moves through it.
@@ -26,193 +16,136 @@ struct Slot {
     chunk: u64,
     section: u64,
     /// The cells that let light in.
-    open: [u64; 64],
+    open: [u16; 256],
     /// Per side the cells whose light can leave there, as far as the shapes of blocks decide it. Empty if none is closed.
-    ways: Vec<u64>,
-    levels: [u64; 256],
+    ways: Vec<u16>,
+    levels: [u16; 1024],
     /// While light goes: the cells that lose theirs. While it comes: those that have to pass it on.
-    marked: [u64; 64],
+    marked: [u16; 256],
     /// By level: the layers in which marked cells of this level may be.
     layers: [u16; 16],
     /// The cells that have lost their light.
-    lost: [u64; 64],
-    /// The cells under the open sky, in layers where that may have changed.
-    sunny: [u64; 64],
+    lost: [u16; 256],
+    /// The cells under the open sky, in sections where that may have changed.
+    sunny: [u16; 256],
 }
 
-/// All ones if the bit of the level is set.
+/// Gives those of the cells that have less this level, and marks them.
 @inline
-fn ones(level: u64, bit: u32) -> u64 { 0u64.wrapping_sub(level >> bit & 1) }
-
-/// The marked cells of the layer with this level.
-@inline
-fn Slot.front(s: Slot, y: u64, level: u64) -> [u64; 4] {
-    let front = NOWHERE
-    let (m0, m1, m2, m3) = (~ones(level, 0), ~ones(level, 1), ~ones(level, 2), ~ones(level, 3))
-    for j in 0..LAYER_WORDS {
-        let i = y * LAYER_WORDS + j
-        front[j] = s.marked[i] & (s.levels[i] ^ m0) & (s.levels[64 + i] ^ m1) & (s.levels[128 + i] ^ m2) & (s.levels[192 + i] ^ m3)
-    }
-    front
-}
-
-/// Gives those of the cells that have less this level, and marks them. The cells must be open.
-@inline
-fn Slot.raise(mut s: Slot, y: u64, cells: [u64; 4], level: u64) {
-    let (m0, m1, m2, m3) = (ones(level, 0), ones(level, 1), ones(level, 2), ones(level, 3))
-    let any: u64 = 0
-    for j in 0..LAYER_WORDS {
-        let i = y * LAYER_WORDS + j
-        let (a, b, c, d) = (s.levels[i], s.levels[64 + i], s.levels[128 + i], s.levels[192 + i])
-        let less = ~a & m0
-        less = ~b & m1 | ~(b ^ m1) & less
-        less = ~c & m2 | ~(c ^ m2) & less
-        less = ~d & m3 | ~(d ^ m3) & less
-        let raised = cells[j] & less
-        s.levels[i] = a ^ (a ^ m0) & raised
-        s.levels[64 + i] = b ^ (b ^ m1) & raised
-        s.levels[128 + i] = c ^ (c ^ m2) & raised
-        s.levels[192 + i] = d ^ (d ^ m3) & raised
-        s.marked[i] |= raised
-        any |= raised
-    }
-    if any != 0 { s.layers[level] |= 1u16 << y.to_u16() }
+fn Slot.raise(mut s: Slot, y: u64, cells: simd<u16, 16>, level: u64) {
+    let (m0, m1, m2, m3) = (if_bit(level, 0), if_bit(level, 1), if_bit(level, 2), if_bit(level, 3))
+    let (a, b, c, d) = (sheet_at(s.levels, y), sheet_at(s.levels, 16 + y), sheet_at(s.levels, 32 + y), sheet_at(s.levels, 48 + y))
+    let less = ~a & m0
+    less = (~b & m1) | (~(b ^ m1) & less)
+    less = (~c & m2) | (~(c ^ m2) & less)
+    less = (~d & m3) | (~(d ^ m3) & less)
+    let raised = cells & less
+    if !any_of(raised) { return }
+    put_sheet(mut s.levels, y, a ^ ((a ^ m0) & raised))
+    put_sheet(mut s.levels, 16 + y, b ^ ((b ^ m1) & raised))
+    put_sheet(mut s.levels, 32 + y, c ^ ((c ^ m2) & raised))
+    put_sheet(mut s.levels, 48 + y, d ^ ((d ^ m3) & raised))
+    add_to(mut s.marked, y, raised)
+    s.layers[level] |= 1u16 << y.to_u16()
 }
 
 /// Marks those of the cells that have exactly this level.
 @inline
-fn Slot.lose(mut s: Slot, y: u64, cells: [u64; 4], level: u64) {
-    let (m0, m1, m2, m3) = (~ones(level, 0), ~ones(level, 1), ~ones(level, 2), ~ones(level, 3))
-    let any: u64 = 0
-    for j in 0..LAYER_WORDS {
-        let i = y * LAYER_WORDS + j
-        let lost = cells[j] & ~s.marked[i] & (s.levels[i] ^ m0) & (s.levels[64 + i] ^ m1) & (s.levels[128 + i] ^ m2) & (s.levels[192 + i] ^ m3)
-        s.marked[i] |= lost
-        any |= lost
-    }
-    if any != 0 { s.layers[level] |= 1u16 << y.to_u16() }
+fn Slot.lose(mut s: Slot, y: u64, cells: simd<u16, 16>, level: u64) {
+    let marked = sheet_at(s.marked, y)
+    let lost = cells & ~marked & cells_with(s.levels, y, level)
+    if !any_of(lost) { return }
+    put_sheet(mut s.marked, y, marked | lost)
+    s.layers[level] |= 1u16 << y.to_u16()
 }
 
 /// Marks cells whatever their level is.
-fn Slot.mark(mut s: Slot, y: u64, cells: [u64; 4]) {
-    for j in 0..LAYER_WORDS { s.marked[y * LAYER_WORDS + j] |= cells[j] }
-    for level in s.levels_in(y, cells) { s.layers[level] |= 1u16 << y.to_u16() }
-}
-
-/// The levels from 2 up that these cells of a layer have, from the highest. Less has nothing to pass on.
-fn Slot.levels_in(s: Slot, y: u64, cells: [u64; 4]) -> Vec<u64> {
-    let found: Vec<u64> = []
-    for back in 0..14u64 {
-        let level = 15 - back
-        if any_of(cells_at(s.levels, y, level, cells)) { found.push(level) }
-    }
-    found
-}
-
-/// Those of the cells in a layer that have this level.
-@inline
-fn cells_at(levels: [u64], y: u64, level: u64, cells: [u64; 4]) -> [u64; 4] requires levels.len() == 256 {
-    let found = NOWHERE
-    for j in 0..LAYER_WORDS {
-        let i = y * LAYER_WORDS + j
-        found[j] = cells[j] & (levels[i] ^ ~ones(level, 0)) & (levels[64 + i] ^ ~ones(level, 1)) & (levels[128 + i] ^ ~ones(level, 2)) & (levels[192 + i] ^ ~ones(level, 3))
-    }
-    found
-}
-
-@inline
-fn any_of(cells: [u64; 4]) -> bool { cells[0] | cells[1] | cells[2] | cells[3] != 0 }
-
-/// The cells of this layer that touch the given ones in the same layer.
-@inline
-fn beside(cells: [u64; 4]) -> [u64; 4] {
-    let near = NOWHERE
-    for j in 0..LAYER_WORDS {
-        near[j] = (cells[j] & ~EAST_EDGE) << 1 | (cells[j] & ~WEST_EDGE) >> 1 | cells[j] << 16 | cells[j] >> 16
-        if j > 0 { near[j] |= cells[j - 1] >> 48 }
-        if j < 3 { near[j] |= cells[j + 1] << 48 }
-    }
-    near
-}
-
-/// The cells one step to a side, within a layer.
-fn moved(cells: [u64; 4], side: u64) -> [u64; 4] {
-    match side {
-        2 => [cells[0] >> 16 | cells[1] << 48, cells[1] >> 16 | cells[2] << 48, cells[2] >> 16 | cells[3] << 48, cells[3] >> 16],
-        3 => [cells[0] << 16, cells[1] << 16 | cells[0] >> 48, cells[2] << 16 | cells[1] >> 48, cells[3] << 16 | cells[2] >> 48],
-        4 => [(cells[0] & ~WEST_EDGE) >> 1, (cells[1] & ~WEST_EDGE) >> 1, (cells[2] & ~WEST_EDGE) >> 1, (cells[3] & ~WEST_EDGE) >> 1],
-        5 => [(cells[0] & ~EAST_EDGE) << 1, (cells[1] & ~EAST_EDGE) << 1, (cells[2] & ~EAST_EDGE) << 1, (cells[3] & ~EAST_EDGE) << 1],
-        _ => cells,
+fn Slot.mark(mut s: Slot, y: u64, cells: simd<u16, 16>) {
+    add_to(mut s.marked, y, cells)
+    let rest = cells
+    while s.brightest(y, rest) is .Some(level) {
+        rest = rest & ~cells_with(s.levels, y, level)
+        s.layers[level] |= 1u16 << y.to_u16()
     }
 }
 
-/// The cells of the next section that touch the given ones over a side. Those above and below are the same in their layer.
-fn across(cells: [u64; 4], side: u64) -> [u64; 4] {
-    match side {
-        2 => [0, 0, 0, (cells[0] & NORTH_EDGE) << 48],
-        3 => [cells[3] >> 48, 0, 0, 0],
-        4 => [(cells[0] & WEST_EDGE) << 15, (cells[1] & WEST_EDGE) << 15, (cells[2] & WEST_EDGE) << 15, (cells[3] & WEST_EDGE) << 15],
-        5 => [(cells[0] & EAST_EDGE) >> 15, (cells[1] & EAST_EDGE) >> 15, (cells[2] & EAST_EDGE) >> 15, (cells[3] & EAST_EDGE) >> 15],
-        _ => cells,
+fn Slot.brightest(s: Slot, y: u64, cells: simd<u16, 16>) -> Option<u64> { brightest(s.levels, y, cells) }
+
+/// The highest level that one of the cells has. Less than 2 has nothing to pass on and is left out.
+fn brightest(rows: [u16], y: u64, cells: simd<u16, 16>) -> Option<u64> {
+    let (level, rest) = (0u64, cells)
+    for back in 0..4u64 {
+        let bright = rest & sheet_at(rows, (3 - back) * 16 + y)
+        if !any_of(bright) { continue }
+        level |= 8u64 >> back.to_u32()
+        rest = bright
     }
+    if level < 2 { .None } else { .Some(level) }
 }
 
 /// The marked cells of a level, with an empty layer below and above them.
-fn Slot.fronts(s: Slot, level: u64) -> [u64; 72] {
-    let fronts: [u64; 72] = [0; 72]
-    let layers = s.layers[level]
+fn Slot.fronts(s: Slot, level: u64) -> [u16; 288] {
+    let fronts: [u16; 288] = [0; 288]
     for y in 0..16u64 {
-        if layers >> y.to_u16() & 1 == 0 { continue }
-        let front = s.front(y, level)
-        for j in 0..LAYER_WORDS { fronts[(y + 1) * LAYER_WORDS + j] = front[j] }
+        if s.layers[level] >> y.to_u16() & 1 == 0 { continue }
+        put_sheet(mut fronts, y + 1, sheet_at(s.marked, y) & cells_with(s.levels, y, level))
     }
     fronts
 }
 
 /// Moves the light of this level one step on within the section.
-fn Slot.step(mut s: Slot, fronts: [u64; 72], level: u64, comes: bool) {
+fn Slot.step(mut s: Slot, fronts: [u16; 288], level: u64, comes: bool) {
     let layers = s.layers[level]
-    let near = layers | layers << 1 | layers >> 1
+    let near = layers | (layers << 1) | (layers >> 1)
     for y in 0..16u64 {
         if near >> y.to_u16() & 1 == 0 { continue }
-        let cells = if comes && !s.ways.is_empty() { s.reached(fronts, y) } else { reached(fronts, y) }
-        if comes {
-            for j in 0..LAYER_WORDS { cells[j] &= s.open[y * LAYER_WORDS + j] }
-            s.raise(y, cells, level - 1)
+        if !comes {
+            s.lose(y, reached(fronts, y), level - 1)
+        } else if s.ways.is_empty() {
+            s.raise(y, reached(fronts, y) & sheet_at(s.open, y), level - 1)
         } else {
-            s.lose(y, cells, level - 1)
+            s.raise(y, s.reached(fronts, y) & sheet_at(s.open, y), level - 1)
         }
     }
 }
 
+/// The cells of a layer that touch marked ones.
 @inline
-fn reached(fronts: [u64; 72], y: u64) -> [u64; 4] {
-    let here = (y + 1) * LAYER_WORDS
-    let cells = beside([fronts[here], fronts[here + 1], fronts[here + 2], fronts[here + 3]])
-    for j in 0..LAYER_WORDS { cells[j] |= fronts[here - LAYER_WORDS + j] | fronts[here + LAYER_WORDS + j] }
-    cells
+fn reached(fronts: [u16; 288], y: u64) -> simd<u16, 16> {
+    let (here, one) = (sheet_at(fronts, y + 1), std.simd.u16x16.splat(1))
+    let north = std.simd.u16x16.load_slice(fronts, (y + 1) * SIDE - 1) & std.simd.u16x16.from_array(NOT_FIRST)
+    let south = std.simd.u16x16.load_slice(fronts, (y + 1) * SIDE + 1) & std.simd.u16x16.from_array(NOT_LAST)
+    (here << one) | (here >> one) | north | south | sheet_at(fronts, y) | sheet_at(fronts, y + 2)
 }
 
 /// The same between blocks whose shape can close the way.
-fn Slot.reached(s: Slot, fronts: [u64; 72], y: u64) -> [u64; 4] {
-    let cells = NOWHERE
+fn Slot.reached(s: Slot, fronts: [u16; 288], y: u64) -> simd<u16, 16> {
+    let cells = no_cells()
     for side in 0..SIDES {
         // The layer from where light goes to this side.
         let from = if side == 0 { y + 1 } else if side == 1 { y.wrapping_sub(1) } else { y }
-        if from > 15 { continue }
-        let leaving = moved(s.leaving(layer_of(fronts, (from + 1) * LAYER_WORDS), from, side), side)
-        for j in 0..LAYER_WORDS { cells[j] |= leaving[j] }
+        if from < 16 { cells = cells | moved(s.leaving(sheet_at(fronts, from + 1), from, side), side) }
     }
     cells
 }
 
-@inline
-fn layer_of(words: [u64], at: u64) -> [u64; 4] { [words[at], words[at + 1], words[at + 2], words[at + 3]] }
-
 /// Those of the cells in a layer whose light can leave to a side. The same ways lead in from there.
 @inline
-fn Slot.leaving(s: Slot, cells: [u64; 4], y: u64, side: u64) -> [u64; 4] {
-    if s.ways.is_empty() { return cells }
-    let at = side * SECTION_WORDS + y * LAYER_WORDS
-    [cells[0] & s.ways[at], cells[1] & s.ways[at + 1], cells[2] & s.ways[at + 2], cells[3] & s.ways[at + 3]]
+fn Slot.leaving(s: Slot, cells: simd<u16, 16>, y: u64, side: u64) -> simd<u16, 16> { if s.ways.is_empty() { cells } else { cells & sheet_at(s.ways, side * SIDE + y) } }
+
+/// Gives light to cells that it reaches over a side of the section.
+fn Slot.enter(mut s: Slot, y: u64, cells: simd<u16, 16>, side: u64, level: u64) { s.raise(y, s.leaving(cells, y, side) & sheet_at(s.open, y), level) }
+
+/// Puts out the marked cells, and marks the lit ones beside them instead.
+fn Slot.put_out(mut s: Slot) {
+    s.lost = s.marked
+    s.marked = [0; 256]
+    s.layers = [0; 16]
+    let around: [u16; 288] = [0; 288]
+    for y in 0..16u64 {
+        let lost = sheet_at(s.lost, y)
+        put_sheet(mut around, y + 1, lost)
+        for plane in 0..4u64 { take_from(mut s.levels, plane * 16 + y, lost) }
+    }
+    for y in 0..16u64 { s.mark(y, reached(around, y) & ~sheet_at(s.lost, y)) }
 }
