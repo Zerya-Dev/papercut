@@ -195,7 +195,9 @@ test("forgets everything when the memory has a wrong entry", async () => {
   const { version, runs: known } = JSON.parse(await readFile(memory, "utf8"))
   for (const wrong of [null, {}, { ...known[id], entry: null }, { ...known[id], entry: {} }, { ...known[id], entry: { ...known[id].entry, blocks: 1 } }]) {
     await writeFile(memory, JSON.stringify({ version, runs: { [id]: wrong } }))
-    expect(await new Runs(runs, memory).list()).toEqual(right)
+    const next = new Runs(runs, memory)
+    expect(await next.list()).toEqual(right)
+    next.close()
   }
 })
 
