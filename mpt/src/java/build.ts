@@ -21,7 +21,7 @@ const HEARTBEAT = 1_000
 /** Whoever builds may be killed, and then nobody unlocks. */
 const DEAD_AFTER = 10_000
 
-export type Part = "game" | "driver" | "player" | "proxy" | "proxy-check"
+export type Part = "game" | "driver" | "player" | "generator" | "proxy" | "proxy-check"
 
 const FOLDERS: Partial<Record<Part, string>> = { proxy: PROXY, "proxy-check": join(PROXY, "test") }
 /** Parts that are compiled against another one. */

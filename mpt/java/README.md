@@ -1,10 +1,11 @@
 # The Java half of MPT
 
-Two programs that speak [the MPT protocol](../docs/protocol.md), and the build of the packet proxy in [`../proxy`](../proxy):
+Three programs that speak [the MPT protocol](../docs/protocol.md), and the build of the packet proxy in [`../proxy`](../proxy):
 
 - **driver**: changes to a real vanilla server, written with Mixin, that make it tick only when it is told to.
 - **player**: one process for any number of test players, built on Mojang's own packet classes. It knows nothing about
   the server except the Minecraft protocol and the marker `mpt:tick`, so it also works against Papercut.
+- **generator**: vanilla's world generation as a library, for `mpt worldgen`. It starts no server and asks for no EULA.
 
 ## Usage
 
@@ -13,6 +14,7 @@ Needs Java 25, Node 26 and `.mc` (`just setup`).
 ```sh
 MPT_READY=/tmp/x/ready.json mpt/java/run vanilla /tmp/x/server   # writes the ports to ready.json
 mpt/java/run player                                              # JSON lines on stdin and stdout
+mpt/java/run generator                                           # vanilla's chunks without a server, JSON lines again
 mpt/java/run proxy help                                          # record and compare packets, also `just proxy`
 mpt/java/run proxy gateway                                       # lets people join for `mpt codegen`, JSON lines again
 mpt/java/run proxy-test                                          # test its questions on made-up captures, also `just proxy-test`
@@ -83,6 +85,9 @@ They serve `mpt driver` and debugging, and are not part of the protocol.
 | Program | Method | Answer |
 | --- | --- | --- |
 | driver | `vanilla:blocks` `{from, to}` | the server's blocks that are not air, and `unsent`: positions not yet told to players |
+| generator | `vanilla:traits` `{chunks, threads}` | what is special about each chunk: biomes, blocks, heights, how much is carved |
+| generator | `vanilla:structures` `{chunk, radius}` | the structures that start in a square of chunks, each with the chunks that its pieces touch |
+| generator | `vanilla:ties` `{chunks, threads}` | the places in and around each chunk where two biomes fit equally well |
 | player | `debug:chat` `{player, text}` | types a line into the chat |
 | player | `debug:blocks` `{player}` | the blocks this player knows |
 | player | `player:inventory` `{player}` | the selected hotbar slot and every item the server told this player about |
