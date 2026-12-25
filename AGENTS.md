@@ -16,10 +16,10 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - Read `mpt/docs/writing.md` before you write a scene.
 - `mpt/engines/papercut.unsupported.txt` lists the tests that need what Papercut does not have yet. Take a test off when it
   passes, and never add one to get a green run.
-- `just` lists the recipes. Run `just ci` once before you finish, and `just net-check` too after edits in `pkg/net`. CI
-  on GitHub cannot compare with vanilla, so only your own run shows such a mistake. `just ci` leaves out MPT's own
-  tests if they passed here with the same files, `just mpt-check` always runs them. `just doctor` says what is
-  missing.
+- `just` lists the recipes. Run `just ci` once before you finish, `just net-check` too after edits in `pkg/net`, and
+  `just proxy-test` after edits in `mpt/proxy`. CI on GitHub cannot compare with vanilla, so only your own run shows such
+  a mistake. `just ci` leaves out MPT's own tests if they passed here with the same files, `just mpt-check` always runs
+  them. `just doctor` says what is missing.
 
 ## Looking into a server
 
@@ -31,6 +31,13 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `papercut memory` shows what holds the memory of a running server, and what rises steadily, which needs two minutes.
 - After a crash: `papercut status --recording FILE`, then `inputs`, `changes` and `diff`. The recording of a server is in
   `.papercut/`, the one of an MPT run next to its `MPT_READY` file.
+- `just proxy` shows what a server really sends. Reach for it when a client misbehaves although the MPT events are equal,
+  or before writing a packet: `just proxy explore <file> -t <name> -e vanilla-recorded -e papercut-recorded --name try`
+  records both, `just proxy compare vanilla-try papercut-try --test joining` compares joining, `--test <name>` a test.
+  With `--baseline <file>` only differences that the file does not accept fail; `--accept "<why>"` adds them to it.
+- `just events-check` compares the sounds, block events and level events of vanilla and Papercut in
+  `mpt/proxy/events.test.ts`. MPT itself does not see them. It starts a Minecraft server, so it is not part of `just ci`:
+  run it after a change of what blocks do, and give a block that sounds a scene there.
 
 ## Minecraft source and data
 

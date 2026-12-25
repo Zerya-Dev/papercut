@@ -15,8 +15,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - The server binds the game port and the driver port to `127.0.0.1` with port 0, and writes the real ports to that file
   under a temporary name, then renames it. So parallel runs never fight for a port.
 - That file may also hold `"tests": "<path>"`. Then the runner appends one JSON line `{ "at", "test" }` to that path before
-  each `reset`, with the time in milliseconds and the name of the test. It is for servers that record what passes, and
-  changes nothing else.
+  each `reset`, with the time in milliseconds and the name of the test. It is for servers that record what passes, such
+  as the packet proxy, and changes nothing else.
 - With `MPT_VIEW=<chunks>` the test needs more room than usual. The server then has at least this view distance and ticks
   everything that a player sees with it. A server that ignores it is noticed when the player joins.
 - With `MPT_COMPRESSION=<bytes>` it compresses packets from this size on. Without it, it compresses nothing. A server that

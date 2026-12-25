@@ -62,6 +62,32 @@ mpt *args: mpt-install
 mpt-test *args: mpt-install
     @node "{{ justfile_directory() }}/mpt/src/cli.ts" test "$@"
 
+# Sounds, events and corrected positions against vanilla. A name keeps the captures, which hold Mojang data
+[group("compare with vanilla"), positional-arguments]
+events-check name="": build mpt-install
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name=$1
+    if [ -z "$name" ]; then
+        name=events
+        MPT_CAPTURES=$(mktemp -d)
+        export MPT_CAPTURES
+        trap 'rm -rf "$MPT_CAPTURES"' EXIT
+    fi
+    packets=sound,block_event,level_event,player_position
+    said=$(mpt/java/run proxy explore mpt/proxy/events.test.ts -e vanilla-recorded -e papercut-recorded --name "$name" 2>&1) ||
+        { status=$?; echo "$said"; exit "$status"; }
+    worst=0
+    for player in 1 2; do
+        if [ -z "$(mpt/java/run proxy list "vanilla-$name/$player" --name "$packets" --json --limit 1)" ]; then
+            echo "events-check: vanilla-$name/$player holds none of $packets, so there is nothing to compare" >&2
+            exit 1
+        fi
+        mpt/java/run proxy compare "vanilla-$name/$player" "papercut-$name/$player" --name "$packets" \
+            --baseline mpt/proxy/events-accepted.json || worst=$?
+    done
+    exit "$worst"
+
 # MPT itself: types, tests against fake servers
 [group("check one part")]
 mpt-check *arguments: mpt-install
@@ -84,10 +110,25 @@ net-check: extract mpt-install
     @node mpt/src/cli.ts test joining chunks clicks broken-clients
     @node mpt/engines/papercut.check.ts
 
+# The questions that the packet proxy answers, on small made-up captures
+[group("check one part")]
+proxy-test:
+    mpt/java/run proxy-test
+
+# The packet proxy against real vanilla, takes minutes and a quiet machine
+[group("check one part")]
+proxy-check:
+    mpt/java/run proxy-check
+
 # How long loading, ticks, recording and replay take
 [group("look into it")]
 measure:
     blood run --release measure.main
+
+# Record and compare the packets of a client and a server: `just proxy help`
+[group("look into it"), no-cd, no-exit-message, positional-arguments]
+proxy *args:
+    @"{{ justfile_directory() }}/mpt/java/run" proxy "$@"
 
 # Fail if the repo contains Mojang files
 [group("Minecraft's files")]
@@ -132,7 +173,7 @@ mpt-check-parts *arguments:
     # The tests open nothing of what is left out here. The scenes in mpt/tests only matter for the typecheck.
     counted() {
         find -L justfile mpt \
-            \( -name node_modules -o -path mpt/java -o -path mpt/tests \) -prune -o \
+            \( -name node_modules -o -path mpt/java -o -path mpt/proxy -o -path mpt/tests \) -prune -o \
             "$@" ! -name '*.md' ! -path 'mpt/engines/*.txt' -print0 | sort -z
     }
     inputs=$({
