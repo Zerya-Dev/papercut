@@ -18,6 +18,8 @@ export interface Engine {
   player: string[]
   /** Lets people join for `mpt codegen`. */
   gateway?: string[]
+  /** Makes chunks for `mpt worldgen`, see "World generation" in docs/protocol.md. */
+  generator?: { command: string[]; before?: (string[] | NamedCommand)[] }
   cwd: string
   /** Commands that must succeed before the first start. They may take their time, for example to build something. */
   before?: (string[] | NamedCommand)[]
@@ -70,6 +72,7 @@ const builtin: Engine[] = [
     // Otherwise a binary from before the last edit could pass.
     before: [{ command: ["just", "build"], doing: "Building papercut" }, buildPlayer],
     server: ["./papercut"],
+    generator: { command: ["./generator"], before: [["just", "extract"], ["blood", "build", "--release", "generator.main", "-o", "./generator"]] },
     unsupported: resolve(repository, "mpt/engines/papercut.unsupported.txt"),
     player: PLAYER,
     gateway,
@@ -93,6 +96,7 @@ const builtin: Engine[] = [
     name: "vanilla",
     before: [{ command: ["mpt/java/run", "build-vanilla"], doing: "Preparing vanilla" }],
     server: ["mpt/java/run", "vanilla", "{workdir}"],
+    generator: { command: ["mpt/java/run", "generator"] },
     player: PLAYER,
     gateway,
     cwd: repository,
@@ -145,8 +149,18 @@ export interface PrepareOptions {
 }
 
 /** Runs once before any test, so that a missing program is one message instead of one for each test. */
-export async function prepare(engine: Engine, { onStep, onOutput, signal }: PrepareOptions = {}): Promise<void> {
-  for (const step of engine.before ?? []) {
+export async function prepare(engine: Engine, options: PrepareOptions = {}): Promise<void> {
+  await runBefore(engine, engine.before, options)
+  if (options.signal?.aborted) return
+  const missing = missingProgram(engine)
+  if (missing) {
+    const hint = engine.hint && missing === resolve(engine.cwd, engine.server[0]!) ? `, ${engine.hint}` : ""
+    throw new Failure("error", `cannot start ${engine.name}: ${missing} does not exist${hint}`)
+  }
+}
+
+export async function runBefore(engine: Engine, commands: Engine["before"] = [], { onStep, onOutput, signal }: PrepareOptions = {}): Promise<void> {
+  for (const step of commands) {
     if (signal?.aborted) return
     const { command, doing } = Array.isArray(step) ? { command: step, doing: `Preparing ${engine.name}` } : step
     onStep?.(doing)
@@ -169,11 +183,6 @@ export async function prepare(engine: Engine, { onStep, onOutput, signal }: Prep
     } finally {
       signal?.removeEventListener("abort", stop)
     }
-  }
-  const missing = missingProgram(engine)
-  if (missing) {
-    const hint = engine.hint && missing === resolve(engine.cwd, engine.server[0]!) ? `, ${engine.hint}` : ""
-    throw new Failure("error", `cannot start ${engine.name}: ${missing} does not exist${hint}`)
   }
 }
 

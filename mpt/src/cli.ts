@@ -31,6 +31,7 @@ const HELP = `mpt: one test suite for every Minecraft server
   mpt why <part of a name> [-e engine]
       Say why a test fails: the first difference, what led to it, and what to do next. See mpt why --help.
   mpt fuzz [-e engine]...   Look for differences between two engines with random scenes, see mpt fuzz --help.
+  mpt worldgen [world...]   Compare the chunks that a server makes with vanilla's, see mpt worldgen --help.
   mpt explore <file> [-t name] [-e engine]...
       Run scenes without an expected result. With several engines, show where they differ from the first one.
       A schematic file works too: then each of its levers, buttons and plates is tried in a scene of its own.
@@ -72,6 +73,7 @@ const OWN: Record<string, ((args: string[]) => Promise<number | undefined>) | un
   watch: async (args) => (await import("./watch/client.ts")).watch(args),
   schematic: async (args) => (await import("./schematic/client.ts")).schematic(args),
   why: async (args) => (await import("./why/why.ts")).why(args),
+  worldgen: async (args) => (await import("./worldgen/worldgen.ts")).worldgen(args),
   fuzz: async (args) => (await import("./fuzz/fuzz.ts")).fuzz(args),
 }
 
