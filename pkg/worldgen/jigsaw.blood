@@ -1,0 +1,382 @@
+namespace worldgen
+
+/// A structure whose parts come from pools and meet at joints.
+struct Jigsaw {
+    start_pool: u32,
+    /// How many parts can lie between the first and the last.
+    depth: i32,
+    start_height: HeightSource,
+    /// Whether the start lies on the ground, and then whether that is the ground of the sea.
+    on_ground: Option<bool>,
+    start_joint: Option<u32>,
+    /// How far parts reach from the middle.
+    reach: (i32, i32),
+    is_expanding: bool,
+    aliases: Vec<Alias>,
+    /// The blocks to leave free at the bottom and at the top of the world.
+    padding: (i32, i32),
+    keeps_dry: bool,
+}
+
+/// Lets a pool stand for another one, drawn for each structure.
+enum Alias {
+    Direct { from: u32, to: u32 },
+    Random { from: u32, choices: Vec<(i32, u32)>, total: i32 },
+    Group { choices: Vec<AliasGroup>, total: i32 },
+}
+
+struct AliasGroup { weight: i32, aliases: Vec<Alias> }
+
+const MOST_DEPTH: i32 = 20
+const MOST_REACH: i32 = 128
+const TALLEST_REACH: i32 = 4064
+
+fn PoolLoader.read_jigsaw(mut l: PoolLoader, json: Json, heights: Heights) -> Jigsaw fails { pack.BadPack } {
+    let far = json.get("max_distance_from_center")?
+    let reach = if far.node.is_number() {
+        let both = far.int_between(1, MOST_REACH)?
+        (both, both)
+    } else {
+        let up = if far.find("vertical") is .Some(given) { given.int_between(1, TALLEST_REACH)? } else { TALLEST_REACH }
+        (far.get("horizontal")?.int_between(1, MOST_REACH)?, up)
+    }
+    let padding = (0i32, 0i32)
+    if json.find("dimension_padding") is .Some(given) {
+        if given.node.is_number() {
+            let both = given.int_between(0, std.i32.MAX)?
+            padding = (both, both)
+        } else {
+            if given.find("bottom") is .Some(bottom) { padding.0 = bottom.int_between(0, std.i32.MAX)? }
+            if given.find("top") is .Some(top) { padding.1 = top.int_between(0, std.i32.MAX)? }
+        }
+    }
+    let on_ground: Option<bool> = match json.find("project_start_to_heightmap") {
+        .None => .None,
+        .Some(map) => match map.text()? {
+            "WORLD_SURFACE_WG" => .Some(false),
+            "OCEAN_FLOOR_WG" => .Some(true),
+            other => fail map.bad("there is no height map $other before the features"),
+        },
+    }
+    let keeps_dry = match json.find("liquid_settings") {
+        .None => false,
+        .Some(given) => match given.text()? {
+            "apply_waterlogging" => false,
+            "ignore_waterlogging" => true,
+            other => fail given.bad("we do not know the setting $other"),
+        },
+    }
+    let start_joint: Option<u32> = .None
+    if json.find("start_jigsaw_name") is .Some(name) { start_joint = .Some(l.name(name.id()?)) }
+    let aliases: Vec<Alias> = []
+    if json.find("pool_aliases") is .Some(list) { aliases = l.read_aliases(list)? }
+    Jigsaw {
+        start_pool: l.pool(json.get("start_pool")?.id()?), depth: json.get("size")?.int_between(0, MOST_DEPTH)?,
+        start_height: HeightSource.read(json.get("start_height")?, heights)?, on_ground, start_joint, reach,
+        is_expanding: json.get("use_expansion_hack")?.bool()?, aliases, padding, keeps_dry,
+    }
+}
+
+fn PoolLoader.read_aliases(mut l: PoolLoader, list: Json) -> Vec<Alias> fails { pack.BadPack } {
+    let aliases: Vec<Alias> = []
+    for i in 0..list.count()? {
+        let json = list.at(i)?
+        let kind = json.get("type")?
+        match kind.id()? {
+            "minecraft:direct" => aliases.push(.Direct { from: l.pool(json.get("alias")?.id()?), to: l.pool(json.get("target")?.id()?) }),
+            "minecraft:random" => {
+                let targets = json.get("targets")?
+                let (choices, total): (Vec<(i32, u32)>, i32) = ([], 0)
+                for j in 0..targets.count()? {
+                    let target = targets.at(j)?
+                    let weight = target.get("weight")?.int_between(0, std.i32.MAX - total)?
+                    total += weight
+                    choices.push((weight, l.pool(target.get("data")?.id()?)))
+                }
+                if total == 0 { fail targets.bad("nothing has a weight") }
+                aliases.push(.Random { from: l.pool(json.get("alias")?.id()?), choices, total })
+            },
+            "minecraft:random_group" => {
+                let groups = json.get("groups")?
+                let (choices, total): (Vec<AliasGroup>, i32) = ([], 0)
+                for j in 0..groups.count()? {
+                    let group = groups.at(j)?
+                    let weight = group.get("weight")?.int_between(0, std.i32.MAX - total)?
+                    total += weight
+                    choices.push(AliasGroup { weight, aliases: l.read_aliases(group.get("data")?)? })
+                }
+                if total == 0 { fail groups.bad("nothing has a weight") }
+                aliases.push(.Group { choices, total })
+            },
+            other => fail kind.bad("we do not know the alias $other"),
+        }
+    }
+    aliases
+}
+
+/// Notes for each alias the pool that it stands for.
+fn draw_aliases(aliases: Vec<Alias>, mut random: StageRandom, mut found: Vec<(u32, u32)>) {
+    for alias in aliases {
+        match alias {
+            .Direct { from, to } => found.push((from, to)),
+            .Random { from, choices, total } => {
+                let rest = random.below(total)
+                for (weight, to) in choices {
+                    rest -= weight
+                    if rest < 0 {
+                        found.push((from, to))
+                        break
+                    }
+                }
+            },
+            .Group { choices, total } => {
+                let rest = random.below(total)
+                for group in choices {
+                    rest -= group.weight
+                    if rest < 0 {
+                        draw_aliases(group.aliases, mut random, mut found)
+                        break
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Room for parts: a box without the boxes in it that are taken.
+struct Space { outer: Box, taken: Vec<Box> }
+
+fn Space.fits(space: Space, box: Box) -> bool {
+    let (low, high, a, b) = (box.low, box.high, space.outer.low, space.outer.high)
+    if low.0 < a.0 || low.1 < a.1 || low.2 < a.2 || high.0 > b.0 || high.1 > b.1 || high.2 > b.2 { return false }
+    for taken in space.taken { if taken.touches(box) { return false } }
+    true
+}
+
+/// A part whose joints still have to find neighbours.
+@derive(Copy)
+struct WaitingPiece { piece: u64, depth: i32, priority: i32, space: u64 }
+
+struct Layout {
+    pieces: Vec<Piece>,
+    aliases: Vec<(u32, u32)>,
+    spaces: Vec<Space>,
+    waiting: Vec<WaitingPiece>,
+}
+
+/// The joints of an element in the order in which they are tried.
+fn Element.joint_order(e: Element, mut random: StageRandom, mut order: Vec<u32>) {
+    order.clear()
+    for i in 0..e.joints[0].len() { order.push(i.to_u32()) }
+    shuffle(mut order, mut random)
+    if e.has_order { order.sort_by { a, b => compare(e.joints[0][b.to_u64()].selection.to_i64(), e.joints[0][a.to_u64()].selection.to_i64()) } }
+}
+
+/// The number of the pool that a name stands for in this structure.
+fn Layout.pool(layout: Layout, number: u32) -> u64 {
+    for (from, to) in layout.aliases { if from == number { return to.to_u64() } }
+    number.to_u64()
+}
+
+/// Lays out all parts of a structure that begins in a chunk, or nothing if it cannot stand there.
+fn Worker.lay_out_jigsaw(mut w: Worker, g: Generator, structure: u32, jigsaw: Jigsaw, chunk: (i32, i32), mut random: StageRandom) -> Option<Vec<Piece>> {
+    let pools = g.dimension.structures.pools
+    let room = g.dimension.room
+    let from = (chunk.0 * 16, jigsaw.start_height.draw(mut random), chunk.1 * 16)
+    let layout = Layout { pieces: [], aliases: [], spaces: [], waiting: [] }
+    if !jigsaw.aliases.is_empty() {
+        let own = rng.Random.legacy(g.seeds.seed)
+        let source = StageRandom.new(own.places().at(from.0, from.1, from.2))
+        draw_aliases(jigsaw.aliases, mut source, mut layout.aliases)
+    }
+    let turns = random.below(4)
+    let list = pools.pools[layout.pool(jigsaw.start_pool)].list
+    if list.is_empty() { return .None }
+    let number = list[random.below(list.len().to_i32()).to_u64()]
+    let element = pools.elements[number.to_u64()]
+    if element.is_empty { return .None }
+    let anchor = (0i32, 0i32, 0i32)
+    if jigsaw.start_joint is .Some(name) {
+        let order: Vec<u32> = []
+        element.joint_order(mut random, mut order)
+        let joints = element.joints[turns.to_u64()]
+        let at = order.find_index { i => joints[i.to_u64()].name == name && !joints[i.to_u64()].is_open } ?? return .None
+        anchor = joints[order[at].to_u64()].at
+    }
+    let place = plus(from, (0 - anchor.0, 0 - anchor.1, 0 - anchor.2))
+    let box = element.boxes[turns.to_u64()].moved(place)
+    let (middle_x, middle_z) = ((box.low.0 + box.high.0) / 2, (box.low.2 + box.high.2) / 2)
+    let base = match jigsaw.on_ground {
+        .None => place.1,
+        .Some(on_floor) => {
+            if !w.is_allowed_in_column(g, structure, middle_x, middle_z) { return .None }
+            from.1 + w.free_height(g, middle_x, middle_z, on_floor)
+        },
+    }
+    let up = base - (box.low.1 + 1)
+    box = box.moved((0, up, 0))
+    if jigsaw.padding != (0, 0) && (box.low.1 < room.lowest + jigsaw.padding.0 || box.high.1 > room.lowest + room.height - 1 - jigsaw.padding.1) { return .None }
+    let middle_y = base + anchor.1
+    if !w.is_allowed(g, structure, (middle_x, middle_y, middle_z)) { return .None }
+
+    let part = JigsawPart { element: number, at: (place.0, place.1 + up, place.2), turns, ground: 1, is_rigid: element.is_rigid, junctions: [] }
+    layout.pieces.push(Piece { box, kind: .Jigsaw { part } })
+    if jigsaw.depth == 0 { return .Some(layout.pieces) }
+    let (far, tall) = jigsaw.reach
+    let outer = Box {
+        low: (middle_x - far, std.num.max(middle_y - tall, room.lowest + jigsaw.padding.0), middle_z - far),
+        high: (middle_x + far, std.num.min(middle_y + tall, room.lowest + room.height - 1 - jigsaw.padding.1), middle_z + far),
+    }
+    layout.spaces.push(Space { outer, taken: [box] })
+    layout.waiting.push(WaitingPiece { piece: 0, depth: 0, priority: 0, space: 0 })
+    while layout.next_waiting() is .Some(next) { w.grow_piece(g, jigsaw, next, mut layout, mut random) }
+    .Some(layout.pieces)
+}
+
+/// Takes the part with the highest priority, and of equal ones the oldest.
+fn Layout.next_waiting(mut layout: Layout) -> Option<WaitingPiece> {
+    if layout.waiting.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..layout.waiting.len() { if layout.waiting[i].priority > layout.waiting[best].priority { best = i } }
+    let found = layout.waiting[best]
+    let _ = layout.waiting.remove(best) ?? found
+    .Some(found)
+}
+
+/// A joint of a part that looks for a neighbour.
+struct Seeker {
+    box: Box,
+    ground: i32,
+    is_rigid: bool,
+    joint: Joint,
+    at: (i32, i32, i32),
+    /// The block in front of it.
+    out: (i32, i32, i32),
+    space: u64,
+    /// The first free block above the ground at the joint, once somebody asked.
+    free: Option<i32> = .None,
+}
+
+/// Looks for a neighbour at each joint of a part.
+fn Worker.grow_piece(mut w: Worker, g: Generator, jigsaw: Jigsaw, from: WaitingPiece, mut layout: Layout, mut random: StageRandom) {
+    let pools = g.dimension.structures.pools
+    let .Jigsaw { part } = layout.pieces[from.piece].kind.clone() else { return }
+    let element = pools.elements[part.element.to_u64()]
+    let box = layout.pieces[from.piece].box
+    let junctions = part.junctions.clone()
+    let inner: Option<u64> = .None
+    let (order, candidates, turn_order): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    element.joint_order(mut random, mut order)
+    for i in order {
+        let joint = element.joints[part.turns.to_u64()][i.to_u64()]
+        let at = plus(part.at, joint.at)
+        let out = plus(at, SIDE_STEPS[joint.front.to_u64()])
+        if !layout.find_candidates(pools, joint.pool, from.depth == jigsaw.depth, mut random, mut candidates) { continue }
+        let space = from.space
+        if box.has(out) {
+            space = inner ?? {
+                layout.spaces.push(Space { outer: box, taken: [] })
+                layout.spaces.len() - 1
+            }
+            inner = .Some(space)
+        }
+        let seeker = Seeker { box, ground: part.ground, is_rigid: part.is_rigid, joint, at, out, space }
+        let found: Option<Junction> = .None
+        for number in candidates {
+            if pools.elements[number.to_u64()].is_empty { break }
+            turn_order.clear()
+            for turns in 0..4u32 { turn_order.push(turns) }
+            shuffle(mut turn_order, mut random)
+            for turns in turn_order {
+                found = w.join(g, jigsaw, mut seeker, number, turns.to_i32(), mut layout, mut random)
+                if found.is_some() { break }
+            }
+            if found.is_some() { break }
+        }
+        let .Some(junction) = found else { continue }
+        junctions.push(junction)
+        if from.depth + 1 <= jigsaw.depth {
+            layout.waiting.push(WaitingPiece { piece: layout.pieces.len() - 1, depth: from.depth + 1, priority: joint.placement, space })
+        }
+    }
+    layout.pieces[from.piece].kind = .Jigsaw { part: JigsawPart { junctions, ..part } }
+}
+
+fn plus(a: (i32, i32, i32), b: (i32, i32, i32)) -> (i32, i32, i32) { (a.0 + b.0, a.1 + b.1, a.2 + b.2) }
+
+/// The elements that can stand at a joint, in the order in which they are tried. False if the pool is of no use.
+fn Layout.find_candidates(layout: Layout, pools: Pools, number: u32, is_last: bool, mut random: StageRandom, mut out: Vec<u32>) -> bool {
+    let pool = pools.pools[layout.pool(number)]
+    let fallback = pools.pools[layout.pool(pool.fallback)]
+    if !pool.can_give() || !fallback.can_give() { return false }
+    out.clear()
+    if !is_last {
+        for element in pool.list { out.push(element) }
+        shuffle(mut out, mut random)
+    }
+    let rest = fallback.list.clone()
+    shuffle(mut rest, mut random)
+    for element in rest { out.push(element) }
+    true
+}
+
+/// How tall the parts inside of an element can become, for structures that make room for them.
+fn Layout.height_inside(layout: Layout, pools: Pools, joints: Vec<Joint>, shape: Box) -> i32 {
+    let height: i32 = 0
+    for joint in joints {
+        if !shape.has(plus(joint.at, SIDE_STEPS[joint.front.to_u64()])) { continue }
+        let pool = pools.pools[layout.pool(joint.pool)]
+        height = std.num.max(height, std.num.max(pool.tallest, pools.pools[layout.pool(pool.fallback)].tallest))
+    }
+    height
+}
+
+const TALLEST_TO_EXPAND: i32 = 16
+
+fn Joint.matches(joint: Joint, other: Joint) -> bool {
+    other.front == (joint.front ^ 1) && (joint.is_rollable || joint.top == other.top) && (other.is_open || joint.target == other.name)
+}
+
+/// Puts an element at a joint if one of its own joints matches and there is room. Gives the junction for the part that has
+/// the joint.
+fn Worker.join(
+    mut w: Worker, g: Generator, jigsaw: Jigsaw, mut from: Seeker, number: u32, turns: i32, mut layout: Layout, mut random: StageRandom,
+) -> Option<Junction> {
+    let pools = g.dimension.structures.pools
+    let element = pools.elements[number.to_u64()]
+    let joints = element.joints[turns.to_u64()]
+    let shape = element.boxes[turns.to_u64()]
+    let order: Vec<u32> = []
+    element.joint_order(mut random, mut order)
+    let expands = jigsaw.is_expanding && shape.high.1 - shape.low.1 + 1 <= TALLEST_TO_EXPAND
+    let inside = if expands { layout.height_inside(pools, joints, shape) } else { 0 }
+    let height_in_part = from.at.1 - from.box.low.1
+    for i in order {
+        let other = joints[i.to_u64()]
+        if !from.joint.matches(other) { continue }
+        let rise = height_in_part - other.at.1 + SIDE_STEPS[from.joint.front.to_u64()].1
+        let bottom = if from.is_rigid && element.is_rigid { from.box.low.1 + rise } else { w.free_at(g, mut from) - other.at.1 }
+        let corner = (from.out.0 - other.at.0, bottom - shape.low.1, from.out.2 - other.at.2)
+        let box = shape.moved(corner)
+        if inside > 0 { box.high.1 = box.low.1 + std.num.max(inside + 1, box.high.1 - box.low.1) }
+        if !layout.spaces[from.space].fits(box) { continue }
+        layout.spaces[from.space].taken.push(box)
+
+        let ground = if element.is_rigid { from.ground - rise } else { 1 }
+        let height = if from.is_rigid { from.at.1 } else { w.free_at(g, mut from) + if element.is_rigid { 0 } else { rise / 2 } }
+        let theirs = Junction { at: (from.at.0, height - other.at.1 + ground, from.at.2), rise: 0 - rise, is_rigid: from.is_rigid }
+        let part = JigsawPart { element: number, at: corner, turns, ground, is_rigid: element.is_rigid, junctions: [theirs] }
+        layout.pieces.push(Piece { box, kind: .Jigsaw { part } })
+        return .Some(Junction { at: (from.out.0, height - height_in_part + from.ground, from.out.2), rise, is_rigid: element.is_rigid })
+    }
+    .None
+}
+
+fn Worker.free_at(mut w: Worker, g: Generator, mut seeker: Seeker) -> i32 {
+    let height = seeker.free ?? w.free_height(g, seeker.at.0, seeker.at.2, false)
+    seeker.free = .Some(height)
+    height
+}
+
+/// The empty pool is fine, other pools need something to give.
+fn Pool.can_give(pool: Pool) -> bool { pool.exists && (!pool.list.is_empty() || pool.id == EMPTY_POOL) }

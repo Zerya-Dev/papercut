@@ -1,0 +1,262 @@
+namespace worldgen
+
+/// A box of blocks, both ends included.
+@derive(Copy, Eq, Show)
+pub struct Box { pub low: (i32, i32, i32), pub high: (i32, i32, i32) }
+
+fn Box.touches(a: Box, b: Box) -> bool {
+    a.low.0 <= b.high.0 && a.high.0 >= b.low.0 && a.low.1 <= b.high.1 && a.high.1 >= b.low.1 && a.low.2 <= b.high.2 && a.high.2 >= b.low.2
+}
+
+fn Box.with(a: Box, b: Box) -> Box {
+    Box {
+        low: (std.num.min(a.low.0, b.low.0), std.num.min(a.low.1, b.low.1), std.num.min(a.low.2, b.low.2)),
+        high: (std.num.max(a.high.0, b.high.0), std.num.max(a.high.1, b.high.1), std.num.max(a.high.2, b.high.2)),
+    }
+}
+
+fn Box.grown(b: Box, by: i32) -> Box {
+    Box { low: (b.low.0 - by, b.low.1 - by, b.low.2 - by), high: (b.high.0 + by, b.high.1 + by, b.high.2 + by) }
+}
+
+fn Box.moved(b: Box, by: (i32, i32, i32)) -> Box {
+    Box { low: (b.low.0 + by.0, b.low.1 + by.1, b.low.2 + by.2), high: (b.high.0 + by.0, b.high.1 + by.1, b.high.2 + by.2) }
+}
+
+fn Box.has(b: Box, at: (i32, i32, i32)) -> bool { b.touches(Box { low: at, high: at }) }
+
+/// A part of a structure in the world.
+struct Piece { box: Box, kind: PieceKind }
+
+enum PieceKind { Jigsaw { part: JigsawPart } }
+
+struct JigsawPart {
+    /// The number of the element in `Pools`.
+    element: u32,
+    at: (i32, i32, i32),
+    turns: i32,
+    /// How far above its lowest block the ground lies.
+    ground: i32,
+    is_rigid: bool,
+    junctions: Vec<Junction>,
+}
+
+/// Where two parts meet, with the height of the ground. `is_rigid` is about the other part.
+@derive(Copy)
+struct Junction { at: (i32, i32, i32), rise: i32, is_rigid: bool }
+
+/// A structure that begins in a chunk.
+struct StructureStart {
+    structure: u32,
+    chunk: (i32, i32),
+    /// Around all pieces, with some room where the ground adapts.
+    box: Box,
+    pieces: Vec<Piece>,
+}
+
+/// How the ground adapts to a structure.
+@derive(Copy, Eq, Show)
+enum Adaptation { None, Bury, ThinBeard, BoxBeard, Encapsulate }
+
+/// What all structures have in common. Their layouts belong to the types.
+struct Structure {
+    id: str,
+    /// For each biome whether it can begin there.
+    biomes: Vec<bool>,
+    step: u32,
+    adaptation: Adaptation,
+    kind: StructureKind,
+}
+
+/// How a structure is laid out.
+enum StructureKind {
+    /// TODO: until every type is there, these structures are left out.
+    Unknown,
+    Jigsaw { jigsaw: Jigsaw },
+}
+
+const STRUCTURE_STEPS: [str; 11] = [
+    "raw_generation", "lakes", "local_modifications", "underground_structures", "surface_structures", "strongholds", "underground_ores",
+    "underground_decoration", "fluid_springs", "vegetal_decoration", "top_layer_modification",
+]
+
+/// How the places of a set are chosen.
+enum Placement {
+    /// One place in each square of `spacing` chunks.
+    Spread { spacing: i32, separation: i32, is_triangular: bool },
+    Rings { distance: i32, spread: i32, count: i32, preferred: Vec<bool> },
+    Origin,
+}
+
+/// How a set leaves out some of its places.
+@derive(Copy, Eq)
+enum Thinning { Salted, Regions, FixedSalt, Double }
+
+@derive(Copy)
+struct StructureChoice { weight: i32, structure: u32 }
+
+/// Structures that share their places.
+struct StructureSet {
+    id: str,
+    placement: Placement,
+    salt: i32,
+    frequency: f32,
+    thinning: Thinning,
+    /// No place within so many chunks of a place of the other set.
+    zone: Option<(u32, i32)>,
+    choices: Vec<StructureChoice>,
+    /// Whether any of them has a biome of this dimension. Other sets keep away from its places even if not.
+    can_begin: bool = false,
+}
+
+/// All structures and sets, in the order of vanilla's registry.
+struct Structures {
+    list: Vec<Structure> = [],
+    sets: Vec<StructureSet> = [],
+    pools: Pools = Pools {},
+    /// What is missing in the packs.
+    notes: Vec<str> = [],
+}
+
+const STRUCTURE_FOLDER: str = "worldgen/structure"
+const SET_FOLDER: str = "worldgen/structure_set"
+
+fn Structure.read(id: str, json: Json, biomes: Biomes, tags: pack.Tags, move kind: StructureKind) -> Structure fails { pack.BadPack } {
+    let step = json.get("step")?
+    let name = step.text()?
+    let adaptation: Adaptation = match json.find("terrain_adaptation") {
+        .None => .None,
+        .Some(given) => match given.text()? {
+            "none" => .None,
+            "bury" => .Bury,
+            "beard_thin" => .ThinBeard,
+            "beard_box" => .BoxBeard,
+            "encapsulate" => .Encapsulate,
+            other => fail given.bad("we do not know the adaptation $other"),
+        },
+    }
+    Structure {
+        id: id.clone(), biomes: biomes.chosen(json.get("biomes")?, tags)?, adaptation, kind,
+        step: (STRUCTURE_STEPS.find_index { known => known == name } ?? fail step.bad("there is no step $name")).to_u32(),
+    }
+}
+
+/// Which biomes are meant: by an id, a list of ids or a tag.
+fn Biomes.chosen(biomes: Biomes, json: Json, tags: pack.Tags) -> Vec<bool> fails { pack.BadPack } {
+    let chosen = Vec.filled(biomes.ids.len(), false)
+    if json.node.is_str() && json.text()?.starts_with("#") {
+        let tag = pack.full_id(json.text()?.replace("#", ""))
+        for member in tags.get(tag) ?? fail json.bad("there is no tag $tag") { chosen[member.to_u64()] = true }
+    } else if json.node.is_array() {
+        for i in 0..json.count()? { chosen[biomes.number(json.at(i)?)?.to_u64()] = true }
+    } else { chosen[biomes.number(json)?.to_u64()] = true }
+    chosen
+}
+
+/// Reads all sets that the biomes of the dimension allow.
+fn Structures.load(packs: pack.Packs, biomes: Biomes, source: BiomeSource, heights: Heights) -> Structures needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let tags = packs.tags("worldgen/biome", biomes.numbers, .Refuse, mut notes)?
+    let possible = source.possible(biomes.ids.len())
+    let found = Structures {}
+    let (loader, checker) = (PoolLoader.start(packs), PoolLoader.start(packs))
+    let numbers: Map<str, u32> = Map.new()
+    for id in packs.list(STRUCTURE_FOLDER) {
+        let file = packs.read(STRUCTURE_FOLDER, id)?
+        let doc = file.json()?
+        numbers.insert(id.clone(), found.list.len().to_u32())
+        let json = Json.of(file, doc)
+        let kind: StructureKind = match json.get("type")?.id()? {
+            "minecraft:jigsaw" => .Jigsaw { jigsaw: checker.read_jigsaw(json, heights)? },
+            _ => .Unknown,
+        }
+        let structure = Structure.read(id, json, biomes, tags, move kind)?
+        // Structures of other dimensions are only checked. Their templates would double the time to load.
+        if structure.can_begin(possible) && structure.kind is .Jigsaw { .. } { structure.kind = .Jigsaw { jigsaw: loader.read_jigsaw(json, heights)? } }
+        found.list.push(structure)
+    }
+    let set_ids = packs.list(SET_FOLDER)
+    for id in set_ids {
+        let file = packs.read(SET_FOLDER, id)?
+        let doc = file.json()?
+        let set = StructureSet.read(id, Json.of(file, doc), numbers, set_ids, biomes, tags)?
+        set.can_begin = std.slice.any(set.choices, { choice => found.list[choice.structure.to_u64()].can_begin(possible) })
+        found.sets.push(set)
+    }
+    check_zones(found.sets)?
+    loader.load_all()?
+    found.pools = std.mem.replace(mut loader.found, Pools {})
+    found.notes = loader.notes.clone()
+    found
+}
+
+fn Structure.can_begin(s: Structure, possible: Vec<bool>) -> bool {
+    for at in 0..possible.len() { if possible[at] && s.biomes[at] { return true } }
+    false
+}
+
+/// Sets that avoid each other in a circle would ask each other forever.
+fn check_zones(sets: Vec<StructureSet>) fails { pack.BadPack } {
+    for first in sets {
+        let (steps, next) = (0u64, first.zone)
+        while next is .Some((other, _reach)) {
+            steps += 1
+            if steps > sets.len() { fail pack.BadPack { place: "$SET_FOLDER ${first.id}", why: "its exclusion_zone leads back to itself" } }
+            next = sets[other.to_u64()].zone
+        }
+    }
+}
+
+fn StructureSet.read(id: str, json: Json, numbers: Map<str, u32>, set_ids: Vec<str>, biomes: Biomes, tags: pack.Tags) -> StructureSet fails { pack.BadPack } {
+    let given = json.get("placement")?
+    let kind = given.get("type")?
+    let placement: Placement = match kind.id()? {
+        "minecraft:random_spread" => {
+            let spacing = given.get("spacing")?.int_between(1, MOST_SPACING)?
+            let spread = if given.find("spread_type") is .Some(found) { found.text()? } else { "linear" }
+            if spread != "linear" && spread != "triangular" { fail given.bad("we do not know the spread $spread") }
+            .Spread { spacing, separation: given.get("separation")?.int_between(0, spacing - 1)?, is_triangular: spread == "triangular" }
+        },
+        "minecraft:concentric_rings" => .Rings {
+            distance: given.get("distance")?.int_between(0, MOST_IN_RINGS)?, spread: given.get("spread")?.int_between(1, MOST_IN_RINGS)?,
+            count: given.get("count")?.int_between(1, MOST_IN_RINGS)?, preferred: biomes.chosen(given.get("preferred_biomes")?, tags)?,
+        },
+        "minecraft:dimension_origin" => .Origin,
+        other => fail kind.bad("we do not know the placement $other"),
+    }
+    let thinning: Thinning = match given.find("frequency_reduction_method") {
+        .None => .Salted,
+        .Some(method) => match method.text()? {
+            "default" => .Salted,
+            "legacy_type_1" => .Regions,
+            "legacy_type_2" => .FixedSalt,
+            "legacy_type_3" => .Double,
+            other => fail method.bad("we do not know the method $other"),
+        },
+    }
+    let zone: Option<(u32, i32)> = match given.find("exclusion_zone") {
+        .None => .None,
+        .Some(area) => {
+            let other = area.get("other_set")?.id()?
+            let number = set_ids.find_index { known => known == other } ?? fail area.bad("there is no structure set $other")
+            .Some((number.to_u32(), area.get("chunk_count")?.int_between(1, WIDEST_ZONE)?))
+        },
+    }
+    let list = json.get("structures")?
+    let choices: Vec<StructureChoice> = []
+    let total: i32 = 0
+    for i in 0..list.count()? {
+        let choice = list.at(i)?
+        let name = choice.get("structure")?.id()?
+        let weight = choice.get("weight")?.int_between(1, std.i32.MAX - total)?
+        total += weight
+        choices.push(StructureChoice { weight, structure: numbers.get(name) ?? fail choice.bad("there is no structure $name") })
+    }
+    let frequency = if given.find("frequency") is .Some(share) { share.float_between(0.0, 1.0)? } else { 1.0 }
+    let salt = if given.find("salt") is .Some(number) { number.int()? } else { 0 }
+    StructureSet { id: id.clone(), placement, salt, frequency, thinning, zone, choices }
+}
+
+const MOST_SPACING: i32 = 4096
+const MOST_IN_RINGS: i32 = 4095
+const WIDEST_ZONE: i32 = 16

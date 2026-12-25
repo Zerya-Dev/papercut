@@ -1,0 +1,345 @@
+namespace worldgen
+
+/// A block at which two parts of a structure can meet, relative to its part.
+@derive(Copy)
+struct Joint {
+    at: (i32, i32, i32),
+    /// Sides as in `SIDE_NAMES`.
+    front: u32,
+    top: u32,
+    is_rollable: bool,
+    /// Every target finds it, whatever its name is.
+    is_open: bool = false,
+    name: u32,
+    target: u32,
+    pool: u32,
+    /// Higher ones go first when a part looks for its neighbours, and when the neighbours look for theirs.
+    selection: i32 = 0,
+    placement: i32 = 0,
+}
+
+/// The opposite of each side is its number with the last bit flipped.
+const SIDE_NAMES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+const DOWN_SIDE: u32 = 0
+const UP_SIDE: u32 = 1
+const SOUTH_SIDE: u32 = 3
+const SIDE_STEPS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+/// The sides after a clockwise turn.
+const TURNED_SIDES: [u32; 6] = [0, 1, 5, 4, 2, 3]
+
+/// What the layout has to know of a template.
+struct Outline { id: str, size: (i32, i32, i32), joints: Vec<Joint> }
+
+/// A part that a pool can give. The arrays go by the number of clockwise turns.
+struct Element {
+    /// As in the recordings: the templates, joined with +.
+    name: str,
+    /// It ends the search instead of placing something.
+    is_empty: bool = false,
+    is_rigid: bool = true,
+    boxes: [Box; 4],
+    joints: Vec<Vec<Joint>>,
+    has_order: bool = false,
+}
+
+struct Pool {
+    id: str,
+    exists: bool = false,
+    /// Each element as often as its weight says.
+    list: Vec<u32> = [],
+    fallback: u32 = 0,
+    tallest: i32 = 0,
+    /// The number of its first element. The others follow in the order of the file.
+    first: u32 = 0,
+}
+
+/// Everything that jigsaw structures are made of.
+struct Pools {
+    pools: Vec<Pool> = [],
+    elements: Vec<Element> = [],
+}
+
+const POOL_FOLDER: str = "worldgen/template_pool"
+const TEMPLATE_FOLDER: str = "structure"
+const EMPTY_POOL: str = "minecraft:empty"
+/// The number of the empty pool.
+const NO_POOL: u32 = 0
+const NO_BOX: Box = Box { low: (0, 0, 0), high: (0, 0, 0) }
+
+struct PoolLoader {
+    packs: view pack.Packs,
+    found: Pools = Pools {},
+    pool_numbers: Map<str, u32> = Map.new(),
+    /// The names of joints.
+    names: Map<str, u32> = Map.new(),
+    outlines: Vec<Outline> = [],
+    outline_numbers: Map<str, u32> = Map.new(),
+    notes: Vec<str> = [],
+}
+
+fn PoolLoader.start(packs: pack.Packs) -> PoolLoader from { packs } {
+    let l = PoolLoader { packs }
+    let _ = l.pool(EMPTY_POOL)
+    l
+}
+
+fn PoolLoader.name(mut l: PoolLoader, text: str) -> u32 {
+    let id = pack.full_id(text)
+    if l.names.get_cloned(id) is .Some(known) { return known }
+    let number = l.names.len().to_u32()
+    l.names.insert(id, number)
+    number
+}
+
+/// The number of a pool. `load_all` reads it later, so that pools can lead back to each other.
+fn PoolLoader.pool(mut l: PoolLoader, text: str) -> u32 {
+    let id = pack.full_id(text)
+    if l.pool_numbers.get_cloned(id) is .Some(known) { return known }
+    let number = l.found.pools.len().to_u32()
+    l.found.pools.push(Pool { id: id.clone() })
+    l.pool_numbers.insert(id, number)
+    number
+}
+
+/// Reads the pools with a number, and all that they lead to.
+fn PoolLoader.load_all(mut l: PoolLoader) needs { std.sys.Fs } fails { pack.BadPack } {
+    let known = l.packs.list(POOL_FOLDER)
+    let at: u64 = 0
+    while at < l.found.pools.len() {
+        let id = l.found.pools[at].id.clone()
+        if known.contains(id) {
+            let pool = l.read_pool(id)?
+            l.found.pools[at] = move pool
+        }
+        at += 1
+    }
+    l.found.pools[NO_POOL.to_u64()].exists = true
+}
+
+const MOST_WEIGHT: i32 = 150
+
+fn PoolLoader.read_pool(mut l: PoolLoader, id: str) -> Pool needs { std.sys.Fs } fails { pack.BadPack } {
+    let file = l.packs.read(POOL_FOLDER, id)?
+    let doc = file.json()?
+    let json = Json.of(file, doc)
+    let pool = Pool { id: id.clone(), exists: true, first: l.found.elements.len().to_u32(), fallback: l.pool(json.get("fallback")?.id()?) }
+    let elements = json.get("elements")?
+    for i in 0..elements.count()? {
+        let choice = elements.at(i)?
+        let element = l.read_element(choice.get("element")?)?
+        let weight = choice.get("weight")?.int_between(1, MOST_WEIGHT)?
+        for _ in 0..weight { pool.list.push(pool.first + i.to_u32()) }
+        if !element.is_empty { pool.tallest = std.num.max(pool.tallest, element.boxes[0].high.1 - element.boxes[0].low.1 + 1) }
+        l.found.elements.push(move element)
+    }
+    pool
+}
+
+fn PoolLoader.read_element(mut l: PoolLoader, json: Json) -> Element needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("element_type")?
+    let id = kind.id()?
+    if id == "minecraft:empty_pool_element" { return Element { name: "empty", is_empty: true, boxes: [NO_BOX; 4], joints: [[], [], [], []] } }
+    // TODO: vanilla's data has none of these. See section 5 of the description of jigsaw structures.
+    if json.find("corner_constraint") is .Some(constraint) { fail constraint.bad("we do not know constraints for corners yet") }
+    let projection = json.get("projection")?
+    let is_rigid = match projection.text()? {
+        "rigid" => true,
+        "terrain_matching" => false,
+        other => fail projection.bad("we do not know the projection $other"),
+    }
+    match id {
+        "minecraft:single_pool_element" | "minecraft:legacy_single_pool_element" => {
+            let number = l.outline(json.get("location")?.id()?)
+            let element = l.outlines[number.to_u64()].element(is_rigid)
+            element
+        },
+        "minecraft:feature_pool_element" => {
+            let name = json.get("feature")?
+            let own = Joint { at: (0, 0, 0), front: DOWN_SIDE, top: SOUTH_SIDE, is_rollable: true, is_open: true, name: 0, target: 0, pool: NO_POOL }
+            let outline = Outline { id: "feature:${if name.node.is_str() { name.id()? } else { "-" }}", size: (1, 1, 1), joints: [own] }
+            outline.element(is_rigid)
+        },
+        "minecraft:list_pool_element" => {
+            let list = json.get("elements")?
+            if list.count()? == 0 { fail list.bad("the list is empty") }
+            let whole = l.read_element(list.at(0)?)?
+            whole.is_rigid = is_rigid
+            for i in 1..list.count()? {
+                let part = l.read_element(list.at(i)?)?
+                whole.name = "${whole.name}+${part.name}"
+                if part.is_empty { continue }
+                for turns in 0..4u64 { whole.boxes[turns] = if whole.is_empty { part.boxes[turns] } else { whole.boxes[turns].with(part.boxes[turns]) } }
+                whole.is_empty = false
+            }
+            if whole.is_empty { fail list.bad("all elements are empty") }
+            whole
+        },
+        other => fail kind.bad("we do not know the element $other"),
+    }
+}
+
+/// Reads the size and the joints of a template. One that is missing has neither, and a note names it.
+fn PoolLoader.outline(mut l: PoolLoader, id: str) -> u32 needs { std.sys.Fs } {
+    if l.outline_numbers.get_cloned(id) is .Some(known) { return known }
+    let outline = Outline { id: id.clone(), size: (0, 0, 0), joints: [] }
+    try {
+        let file = l.packs.read_file(TEMPLATE_FOLDER, id, ".nbt")?
+        l.read_outline(file, mut outline)?
+    } catch { bad => l.notes.push("template $id: ${bad.text()}") }
+    let number = l.outlines.len().to_u32()
+    l.outlines.push(move outline)
+    l.outline_numbers.insert(id.clone(), number)
+    number
+}
+
+/// How a joint may turn.
+@derive(Copy, Eq)
+enum Rolling { Unknown, Free, Fixed }
+
+/// A block of a template with the data that a joint would have.
+@derive(Copy)
+struct JointBlock { state: u64, joint: Joint, rolling: Rolling, has_data: bool }
+
+const NO_JOINT: Joint = Joint { at: (0, 0, 0), front: 0, top: 0, is_rollable: false, name: 0, target: 0, pool: NO_POOL }
+
+fn PoolLoader.read_joint(mut l: PoolLoader, mut r: NbtReader) -> JointBlock fails { pack.BadPack } {
+    let block = JointBlock { state: 0, joint: NO_JOINT, rolling: .Unknown, has_data: false }
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if name == "pos" { block.joint.at = r.position(tag)? } else if name == "state" && tag == TAG_INT { block.state = r.number(4)? } else if name == "nbt" && tag == TAG_OBJECT {
+            block.has_data = true
+            l.read_joint_data(mut r, mut block)?
+        } else { r.skip(tag, 0)? }
+        tag = r.tag()?
+    }
+    block
+}
+
+/// Chests and signs have data too, so nothing here may be an error.
+fn PoolLoader.read_joint_data(mut l: PoolLoader, mut r: NbtReader, mut block: JointBlock) fails { pack.BadPack } {
+    let (own_name, target, pool) = (EMPTY_POOL, EMPTY_POOL, EMPTY_POOL)
+    let is_joint = false
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if tag == TAG_TEXT {
+            let text = r.text()?
+            match name {
+                "name" => own_name = text,
+                "target" => target = text,
+                "pool" => {
+                    pool = text
+                    is_joint = true
+                },
+                "joint" => block.rolling = if text == "rollable" { .Free } else { .Fixed },
+                _ => {},
+            }
+        } else if tag == TAG_INT && name == "selection_priority" { block.joint.selection = r.int()? } else if tag == TAG_INT && name == "placement_priority" { block.joint.placement = r.int()? } else { r.skip(tag, 0)? }
+        tag = r.tag()?
+    }
+    block.joint.name = l.name(own_name)
+    block.joint.target = l.name(target)
+    if is_joint { block.joint.pool = l.pool(pool) }
+}
+
+fn PoolLoader.read_outline(mut l: PoolLoader, file: pack.File, mut outline: Outline) fails { pack.BadPack } {
+    let r = NbtReader { bytes: unpack_gzip(file)?, at: 0, place: file.place.clone() }
+    if r.tag()? != TAG_OBJECT { fail r.bad("it does not start with an object") }
+    let _ = r.text()?
+    // For each state its front and its top, if it is a joint.
+    let sides: Vec<Option<(u32, u32)>> = []
+    let found: Vec<JointBlock> = []
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if name == "size" { outline.size = r.position(tag)? } else if name == "palette" { sides = read_sides(mut r, tag)? } else if name == "palettes" {
+            for i in 0..r.list(tag, TAG_LIST)? {
+                let own = read_sides(mut r, TAG_LIST)?
+                if i == 0 { sides = move own }
+            }
+        } else if name == "blocks" {
+            for _ in 0..r.list(tag, TAG_OBJECT)? {
+                let block = l.read_joint(mut r)?
+                if block.has_data { found.push(block) }
+            }
+        } else { r.skip(tag, 0)? }
+        tag = r.tag()?
+    }
+    for block in found {
+        if block.state >= sides.len() { fail r.bad("a block has a state that no palette has") }
+        let .Some((front, top)) = sides[block.state] else { continue }
+        let joint = block.joint
+        joint.is_rollable = if block.rolling == .Unknown { front <= UP_SIDE } else { block.rolling == .Free }
+        joint.front = front
+        joint.top = top
+        outline.joints.push(joint)
+    }
+    outline.joints.sort_by { a, b => compare_places(a.at, b.at) }
+}
+
+fn compare_places(a: (i32, i32, i32), b: (i32, i32, i32)) -> std.Ordering {
+    compare(((a.1.to_i64() * 4096) + a.0.to_i64()) * 4096 + a.2.to_i64(), ((b.1.to_i64() * 4096) + b.0.to_i64()) * 4096 + b.2.to_i64())
+}
+
+fn read_sides(mut r: NbtReader, tag: u8) -> Vec<Option<(u32, u32)>> fails { pack.BadPack } {
+    let sides: Vec<Option<(u32, u32)>> = []
+    for _ in 0..r.list(tag, TAG_OBJECT)? {
+        let (is_joint, orientation) = (false, "north_up")
+        let kind = r.tag()?
+        while kind != 0 {
+            let name = r.text()?
+            if (name == "id" || name == "Name") && kind == TAG_TEXT { is_joint = pack.full_id(r.text()?) == "minecraft:jigsaw" } else if (name == "properties" || name == "Properties") && kind == TAG_OBJECT {
+                let property = r.tag()?
+                while property != 0 {
+                    if r.text()? == "orientation" && property == TAG_TEXT { orientation = r.text()? } else { r.skip(property, 0)? }
+                    property = r.tag()?
+                }
+            } else { r.skip(kind, 0)? }
+            kind = r.tag()?
+        }
+        sides.push(if is_joint { sides_of(orientation) } else { .None })
+    }
+    sides
+}
+
+/// The front and the top in a name like `north_up`.
+fn sides_of(orientation: str) -> Option<(u32, u32)> {
+    let words = orientation.split("_")
+    if words.len() != 2 { return .None }
+    let front = SIDE_NAMES.find_index { name => name == words[0] } ?? return .None
+    let top = SIDE_NAMES.find_index { name => name == words[1] } ?? return .None
+    .Some((front.to_u32(), top.to_u32()))
+}
+
+/// The box and the joints of an element after a number of turns.
+fn Outline.element(outline: Outline, is_rigid: bool) -> Element {
+    let far = (outline.size.0 - 1, outline.size.1 - 1, outline.size.2 - 1)
+    let element = Element { name: outline.id.clone(), is_rigid, boxes: [NO_BOX; 4], joints: [], has_order: std.slice.any(outline.joints, { joint => joint.selection != 0 }) }
+    for turns in 0..4i32 {
+        let corner = turned(far, turns)
+        element.boxes[turns.to_u64()] = NO_BOX.with(Box { low: corner, high: corner })
+        element.joints.push([joint.turned(turns) for joint in outline.joints])
+    }
+    element
+}
+
+/// A place after some clockwise turns around the origin.
+fn turned(at: (i32, i32, i32), turns: i32) -> (i32, i32, i32) {
+    let (x, y, z) = at
+    match turns {
+        0 => at,
+        1 => (0 - z, y, x),
+        2 => (0 - x, y, 0 - z),
+        _ => (z, y, 0 - x),
+    }
+}
+
+fn Joint.turned(joint: Joint, turns: i32) -> Joint {
+    let (front, top) = (joint.front, joint.top)
+    for _ in 0..turns {
+        front = TURNED_SIDES[front.to_u64()]
+        top = TURNED_SIDES[top.to_u64()]
+    }
+    Joint { at: turned(joint.at, turns), front, top, ..joint }
+}

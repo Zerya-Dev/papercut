@@ -1,0 +1,148 @@
+namespace worldgen
+
+/// A part of a structure to which the ground adapts. `ground` is the height on which it stands.
+@derive(Copy)
+struct BeardBox { box: Box, ground: i32, adaptation: Adaptation }
+
+/// What structures near a chunk add to its density. Without any the chunk stays as it is.
+@derive(std.Default)
+struct Beards {
+    boxes: Vec<BeardBox> = [],
+    /// Where two parts of a structure meet, with the height of the ground.
+    junctions: Vec<(i32, i32, i32)> = [],
+}
+
+/// Around a block, how far structures still count.
+const BEARD_REACH: i32 = 12
+const BEARD_WIDTH: i32 = 24
+
+fn Beards.is_empty(b: Beards) -> bool { b.boxes.is_empty() && b.junctions.is_empty() }
+
+fn Beards.clear(mut b: Beards) {
+    b.boxes.clear()
+    b.junctions.clear()
+}
+
+/// Between which heights structures can add something.
+fn Beards.heights(b: Beards) -> (i32, i32) {
+    let (low, high) = (std.i32.MAX, std.i32.MIN)
+    for part in b.boxes {
+        low = std.num.min(low, std.num.min(part.box.low.1, part.ground) - BEARD_REACH)
+        high = std.num.max(high, std.num.max(part.box.high.1, part.ground) + BEARD_REACH)
+    }
+    for (_x, y, _z) in b.junctions {
+        low = std.num.min(low, y - BEARD_REACH)
+        high = std.num.max(high, y + BEARD_REACH)
+    }
+    (low, high)
+}
+
+/// Adds a box if it is near enough to the chunk.
+fn Beards.add_box(mut b: Beards, chunk: (i32, i32), box: Box, ground: i32, adaptation: Adaptation) {
+    let (x, z) = (chunk.0 * 16, chunk.1 * 16)
+    let is_near = box.high.0 >= x - BEARD_REACH && box.low.0 <= x + 15 + BEARD_REACH && box.high.2 >= z - BEARD_REACH && box.low.2 <= z + 15 + BEARD_REACH
+    if is_near { b.boxes.push(BeardBox { box, ground, adaptation }) }
+}
+
+fn Beards.add_junction(mut b: Beards, chunk: (i32, i32), at: (i32, i32, i32)) {
+    let (x, z) = (chunk.0 * 16, chunk.1 * 16)
+    if at.0 > x - BEARD_REACH && at.0 < x + 15 + BEARD_REACH && at.2 > z - BEARD_REACH && at.2 < z + 15 + BEARD_REACH { b.junctions.push(at) }
+}
+
+/// Adds what the ground adapts to: the parts that do not follow it themselves, and where parts meet.
+fn Beards.add_piece(mut b: Beards, chunk: (i32, i32), piece: Piece, adaptation: Adaptation) {
+    match piece.kind {
+        .Jigsaw { part } => {
+            if part.is_rigid { b.add_box(chunk, piece.box, piece.box.low.1 + part.ground, adaptation) }
+            for junction in part.junctions { b.add_junction(chunk, junction.at) }
+        },
+    }
+}
+
+/// How much a place counts, for each distance along the three axes.
+fn beard_weights() -> Vec<f32> {
+    let weights: Vec<f32> = []
+    for x in -BEARD_REACH..BEARD_REACH {
+        for z in -BEARD_REACH..BEARD_REACH {
+            for y in -BEARD_REACH..BEARD_REACH {
+                let (a, b, c) = (x.to_f64(), y.to_f64() + 0.5, z.to_f64())
+                weights.push(std.f64.pow(E, (0.0 - (a * a + b * b + c * c)) / 16.0).to_f32())
+            }
+        }
+    }
+    weights
+}
+
+const E: f64 = 2.718281828459045
+
+@inline
+fn beard_index(x: i32, y: i32, z: i32) -> u64 {
+    (((x + BEARD_REACH) * BEARD_WIDTH + z + BEARD_REACH) * BEARD_WIDTH + y + BEARD_REACH).to_u64()
+}
+
+/// The famous fast inverse square root, which decides the last bits here.
+@overflow(wrap)
+fn inverse_root(value: f64) -> f64 {
+    let guess = std.f64.from_bits(6910469410427058090 - (value.to_bits() >> 1))
+    guess * (1.5 - 0.5 * value * guess * guess)
+}
+
+/// Solid below and open above a place `down` blocks under this one.
+@inline
+fn beard(weight: f32, x: i32, down: i32, z: i32) -> f32 {
+    let above = down.to_f32() + 0.5
+    let square = (x * x + z * z).to_f64() + (above * above).to_f64()
+    (0.0 - above) * inverse_root(square / 2.0).to_f32() / 2.0 * weight
+}
+
+/// Solid around a place, less with the distance.
+@inline
+fn buried(x: f32, y: f32, z: f32) -> f32 {
+    let square = x * x + y * y + z * z
+    if square >= 36.0 { 0.0 } else { 1.0 - std.f32.sqrt(square) / 6.0 }
+}
+
+/// How far a coordinate is outside of a range.
+@inline
+fn outside(value: i32, low: i32, high: i32) -> i32 { std.num.max(0, std.num.max(low - value, value - high)) }
+
+/// Adds one box to a column of values. `rows` are its heights.
+fn BeardBox.add(b: BeardBox, weights: Vec<f32>, x: i32, z: i32, rows: Line, mut out: [f32]) {
+    let (dx, dz) = (outside(x, b.box.low.0, b.box.high.0), outside(z, b.box.low.2, b.box.high.2))
+    if dx >= BEARD_REACH || dz >= BEARD_REACH { return }
+    for row in 0..rows.count {
+        let y = rows.at(row)
+        let down = y - b.ground
+        let share = match b.adaptation {
+            .None => 0.0,
+            .Bury => buried(dx.to_f32(), down.to_f32() / 2.0, dz.to_f32()),
+            .ThinBeard => if down < -BEARD_REACH || down >= BEARD_REACH { 0.0 } else { beard(weights[beard_index(dx, down, dz)], dx, down, dz) * 0.8 },
+            .BoxBeard => {
+                let dy = outside(y, b.ground, b.box.high.1)
+                if dy >= BEARD_REACH { 0.0 } else { beard(weights[beard_index(dx, dy, dz)], dx, down, dz) * 0.8 }
+            },
+            .Encapsulate => buried(dx.to_f32() / 2.0, outside(y, b.box.low.1, b.box.high.1).to_f32() / 2.0, dz.to_f32() / 2.0) * 0.8,
+        }
+        out[row] += share
+    }
+}
+
+/// The sum for all blocks of a grid. Its order decides the last bit: first the boxes, then the junctions.
+fn Beards.fill(b: Beards, weights: Vec<f32>, grid: Grid, mut out: Vec<f32>) {
+    let height = grid.y.count
+    for column in 0..grid.columns() {
+        let (x, z) = (grid.x.at(column / grid.z.count), grid.z.at(column % grid.z.count))
+        let values = out.slice_mut(column * height, (column + 1) * height)
+        for value in mut values { value = 0.0 }
+        for box in b.boxes { box.add(weights, x, z, grid.y, mut values) }
+        for (at_x, at_y, at_z) in b.junctions {
+            let (dx, dz) = (x - at_x, z - at_z)
+            if dx < -BEARD_REACH || dx >= BEARD_REACH || dz < -BEARD_REACH || dz >= BEARD_REACH { continue }
+            for row in 0..height {
+                let down = grid.y.at(row) - at_y
+                if down < -BEARD_REACH || down >= BEARD_REACH { continue }
+                values[row] += beard(weights[beard_index(dx, down, dz)], dx, down, dz) * 0.4
+            }
+        }
+    }
+}

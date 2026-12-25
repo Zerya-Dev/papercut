@@ -1,0 +1,161 @@
+namespace worldgen
+
+/// One line for each set of structures: dimension, seed, set, then a hash of all places with chunk x and z from -128 to 127
+/// and how many there are. For rings all places follow.
+priv const RECORDED_STARTS: str = "pkg/worldgen/data/starts.txt"
+
+priv fn hash_places(places: Vec<(i32, i32)>) -> str {
+    let bytes: Vec<u8> = []
+    for (x, z) in places {
+        for value in [x, z] { for i in 0..4u32 { bytes.push(((value.to_u32() >> (8 * i)) & 255).to_u8()) } }
+    }
+    hash_bytes(bytes)
+}
+
+/// The lines that differ from vanilla: only the rings, or all the others.
+priv fn differing_places(only_rings: bool) -> Vec<str>
+    needs { std.sys.Fs } fails { pack.BadPack, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let packs = vanilla()?
+    let blocks = Blocks.read(BLOCK_REPORT)?
+    let (world, generators): (str, Vec<Generator>) = ("", [])
+    let wrong: Vec<str> = []
+    for line in std.sys.Fs.read_text(RECORDED_STARTS)?.lines() {
+        let words = [word.clone() for word in line.split(" ")]
+        if (words[3] == "rings") != only_rings { continue }
+        if world != "${words[0]} ${words[1]}" {
+            world = "${words[0]} ${words[1]}"
+            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${words[0]}")?, std.num.parse_i64(words[1])?)
+            if only_rings { g.find_rings() }
+            generators = [g]
+        }
+        let sets = generators[0].dimension.structures.sets
+        let number = sets.find_index { set => set.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such set" }
+        if only_rings {
+            let found = std.text.join(["$x,$z" for (x, z) in generators[0].ring_places[number]], " ")
+            if found != std.text.join([words[i].clone() for i in 5..words.len()], " ") { wrong.push("$world ${words[2]}: $found") }
+            continue
+        }
+        let places: Vec<(i32, i32)> = []
+        for x in -128..128i32 { for z in -128..128i32 { if generators[0].is_place(number.to_u32(), x, z) { places.push((x, z)) } } }
+        if "${hash_places(places)} ${places.len()}" != "${words[3]} ${words[4]}" { wrong.push("$world ${words[2]}: ${places.len()}") }
+    }
+    wrong
+}
+
+@tag("minecraft")
+test "the places of structures in a grid as in vanilla" {
+    provide { std.sys.Host } {
+        let wrong = differing_places(false)?
+        for line in wrong { dbg(line.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+@tag("minecraft")
+@tag("slow")
+test "the places of strongholds as in vanilla" {
+    provide { std.sys.Host } {
+        let wrong = differing_places(true)?
+        for line in wrong { dbg(line.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+/// One line for each chunk near a structure: dimension, seed, structure, the chunk where it begins, the chunk, then what
+/// the structure adds to the density (a hash and how many are not 0) and the hashes of density, substances, mask, blocks
+/// and updates.
+priv const RECORDED_BEARDS: str = "pkg/worldgen/data/beards.txt"
+
+@tag("minecraft")
+@tag("slow")
+test "the ground around structures as in vanilla" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
+        // The recording did not ask for the biome.
+        for number in 0..g.dimension.structures.list.len() { g.dimension.structures.list[number].biomes = Vec.filled(g.dimension.biomes.ids.len(), true) }
+        let wrong: Vec<str> = []
+        for line in std.sys.Fs.read_text(RECORDED_BEARDS)?.lines() {
+            let words = [word.clone() for word in line.split(" ")]
+            assert words[0] == "overworld" && words[1] == "42"
+            let places = [std.num.parse_i64(words[i])?.to_i32() for i in 3..7u64]
+            let structures = g.dimension.structures.list
+            let number = structures.find_index { structure => structure.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such structure" }
+            let w = Worker.new(g)
+            let (x, z) = (places[2], places[3])
+            let start = w.try_start(g, number.to_u32(), places[0], places[1]) ?? fail pack.BadPack { place: line.clone(), why: "nothing begins there" }
+            for piece in start.pieces { w.evaluator.beards.add_piece((x, z), piece, structures[number].adaptation) }
+            let added: Vec<f32> = Vec.filled(256 * g.dimension.heights.count(), 0.0)
+            w.evaluator.beards.fill(beard_weights(), Grid { x: chunk_line(x), y: g.dimension.heights.line(), z: chunk_line(z) }, mut added)
+            let count: u64 = 0
+            for value in added { if value != 0.0 { count += 1 } }
+            let layers = hash_layers(blocks, g, mut w, x, z)
+            let found: Vec<str> = [hex_of(hash_floats(added)), "$count"]
+            for i in 2..7u64 { found.push(layers[i].clone()) }
+            for i in 0..found.len() { if found[i] != words[7 + i] { wrong.push("${words[2]} $x $z, $i: ${found[i]} ${words[7 + i]}") } }
+        }
+        for line in wrong { dbg(line.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+/// One line for each layout: dimension, seed, structure, chunk x and z, whether the biome lets it stand, then how many
+/// pieces it has and a hash of their descriptions.
+priv const RECORDED_LAYOUTS: str = "pkg/worldgen/data/layouts.txt"
+
+priv fn text_of_place(at: (i32, i32, i32)) -> str { "${at.0},${at.1},${at.2}" }
+
+priv fn projection_name(is_rigid: bool) -> str { if is_rigid { "rigid" } else { "terrain_matching" } }
+
+/// A line as in the recordings.
+priv fn Piece.text(piece: Piece, pools: Pools) -> str {
+    let .Jigsaw { part } = piece.kind else { return "" }
+    let element = pools.elements[part.element.to_u64()]
+    let line = "pool ${element.name} ${text_of_place(part.at)} ${TURN_NAMES[part.turns.to_u64()]} ${part.ground} ${projection_name(part.is_rigid)} ${text_of_place(piece.box.low)},${text_of_place(piece.box.high)}"
+    for i in 0..part.junctions.len() {
+        let Junction { at, rise, is_rigid } = part.junctions[i]
+        line = "$line${if i == 0 { " " } else { ";" }}${text_of_place(at)},$rise,${projection_name(is_rigid)}"
+    }
+    line
+}
+
+@tag("minecraft")
+@tag("slow")
+test "the layout of jigsaw structures as in vanilla" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let (world, generators, count): (str, Vec<Generator>, u64) = ("", [], 0)
+        let wrong: Vec<str> = []
+        for line in std.sys.Fs.read_text(RECORDED_LAYOUTS)?.lines() {
+            let words = [word.clone() for word in line.split(" ")]
+            if world != "${words[0]} ${words[1]}" {
+                world = "${words[0]} ${words[1]}"
+                generators = [Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${words[0]}")?, std.num.parse_i64(words[1])?)]
+            }
+            let id = "minecraft:${words[2]}"
+            let (x, z) = (std.num.parse_i64(words[3])?.to_i32(), std.num.parse_i64(words[4])?.to_i32())
+            let number = generators[0].dimension.structures.list.find_index { structure => structure.id == id } ?? fail pack.BadPack { place: id, why: "no such structure" }
+            let w = Worker.new(generators[0])
+            let biomes = generators[0].dimension.structures.list[number].biomes.clone()
+            if words[5] == "0" {
+                assert w.try_start(generators[0], number.to_u32(), x, z).is_none()
+                // The recording holds what would stand there without the test of the biome.
+                generators[0].dimension.structures.list[number].biomes = Vec.filled(generators[0].dimension.biomes.ids.len(), true)
+            }
+            let text = ""
+            let pieces: Vec<Piece> = []
+            if w.try_start(generators[0], number.to_u32(), x, z) is .Some(start) { pieces = start.pieces.clone() }
+            for piece in pieces { text = "$text${piece.text(generators[0].dimension.structures.pools)}\n" }
+            if "${pieces.len()} ${hex_of(std.hash.fnv1a(std.bytes.of_str(text)))}" != "${words[6]} ${words[7]}" {
+                wrong.push("$line, here ${pieces.len()}")
+            }
+            generators[0].dimension.structures.list[number].biomes = move biomes
+            count += 1
+        }
+        assert wrong.is_empty()
+        assert count == 105
+    }
+}
