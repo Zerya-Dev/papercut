@@ -1,0 +1,254 @@
+namespace world
+
+// Measures where ticks spend their time. Nothing here changes the game, and while it is off every call is one check.
+
+/// The first nine are the parts of a tick, the others are the work on single blocks inside them.
+@derive(Copy, Eq, Show)
+pub enum Work {
+    Tick, Receive, Record, Inputs, BlockTicks, Pistons, Hash, Collect, Send,
+    Click, Dig, OtherInput, Neighbour, Shape, ScheduledTick, Stroke, Arrival,
+}
+
+const PARTS: u64 = 9
+const WORKS: [Work; 17] = [
+    .Tick, .Receive, .Record, .Inputs, .BlockTicks, .Pistons, .Hash, .Collect, .Send,
+    .Click, .Dig, .OtherInput, .Neighbour, .Shape, .ScheduledTick, .Stroke, .Arrival,
+]
+
+fn Work.index(work: Work) -> u64 {
+    match work {
+        .Tick => 0, .Receive => 1, .Record => 2, .Inputs => 3, .BlockTicks => 4, .Pistons => 5, .Hash => 6,
+        .Collect => 7, .Send => 8, .Click => 9, .Dig => 10, .OtherInput => 11, .Neighbour => 12, .Shape => 13,
+        .ScheduledTick => 14, .Stroke => 15, .Arrival => 16,
+    }
+}
+
+pub fn Work.is_part(work: Work) -> bool { work.index() < PARTS }
+
+/// Time, and what this thread asked the heap for: how often, and how many bytes. Freeing does not lower them.
+@derive(Copy, Eq, Show)
+pub struct Cost { pub ns: u64 = 0, pub allocs: u64 = 0, pub bytes: u64 = 0 }
+
+fn Cost.now(ns: u64) -> Cost { Cost { ns, allocs: std.perf.heap_allocs(), bytes: std.perf.heap_bytes() } }
+
+fn Cost.since(now: Cost, then: Cost) -> Cost {
+    Cost { ns: now.ns - then.ns, allocs: now.allocs - then.allocs, bytes: now.bytes - then.bytes }
+}
+
+fn Cost.add(mut a: Cost, b: Cost) {
+    a.ns += b.ns
+    a.allocs += b.allocs
+    a.bytes += b.bytes
+}
+
+/// `own` is without the measured work that ran inside, `total` with it.
+@derive(Copy, Eq, Show)
+pub struct WorkCost { pub count: u64 = 0, pub own: Cost = Cost {}, pub total: Cost = Cost {} }
+
+@derive(Copy, Eq, Show)
+pub struct WorkLine { pub work: Work, pub block: u16, pub cost: WorkCost }
+
+/// One piece of work for a timeline. Those of one tick lie inside each other like calls.
+@derive(Copy, Eq, Show)
+pub struct Slice {
+    pub work: Work,
+    pub block: u16,
+    pub pos: BlockPos,
+    pub began: u64,
+    pub took: u64,
+    /// The piece around it, or `NO_SLICE`.
+    pub parent: u32,
+}
+
+/// A block that a piece of work changed, after `began` pieces had begun. `slice` is `NO_SLICE` when it was not kept.
+@derive(Copy, Eq, Show)
+pub struct SliceChange {
+    pub slice: u32,
+    pub began: u64,
+    pub pos: BlockPos,
+    pub from: BlockState,
+    pub to: BlockState,
+    /// The strength that a comparator gave before and gives now, which its state does not show.
+    pub strength: Option<(u8, u8)>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TickCost { pub tick: u64, pub cost: Cost }
+
+pub struct Profile {
+    pub ticks: Vec<TickCost>,
+    pub lines: Vec<WorkLine>,
+    pub slices: Vec<Slice>,
+    pub changes: Vec<SliceChange>,
+    /// Pieces of work that did not fit into `slices`, and changes that did not fit into `changes`.
+    pub left_out: u64,
+    /// What measuring one piece adds to the times, roughly.
+    pub cost_ns: u64,
+}
+
+/// Work that has begun and not ended.
+@derive(Copy)
+struct Span { row: u32, slice: u32, began: Cost }
+
+pub const NO_SLICE: u32 = 4294967295
+const NO_PLACE: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+
+pub struct Meter {
+    priv is_on: bool = false,
+    priv blocks: u64 = 0,
+    /// The parts of a tick, then for each other work one row per block.
+    priv rows: Vec<WorkCost> = [],
+    /// The innermost is the last one, and time belongs to it.
+    priv open: Vec<Span> = [],
+    /// Until when everything was given to some work. What the meter itself asks the heap for is given to none.
+    priv since: Cost = Cost {},
+    /// The sum of everything that was given to some work, so it leaves out the meter.
+    priv spent: Cost = Cost {},
+    priv ticks: Vec<TickCost> = [],
+    priv slices: Vec<Slice> = [],
+    priv changes: Vec<SliceChange> = [],
+    priv slice_limit: u64 = 0,
+    priv left_out: u64 = 0,
+}
+
+/// Starts to measure, best between two ticks. The first `slice_limit` pieces of work are kept for a timeline.
+pub fn Engine.start_profile(mut e: Engine, slice_limit: u64) {
+    let blocks = e.blocks.names_len()
+    e.world.meter = Meter {
+        is_on: true, blocks, slice_limit, rows: Vec.filled(PARTS + (WORKS.len() - PARTS) * blocks, WorkCost {}),
+    }
+}
+
+/// How many ticks were measured so far, or `.None` when nothing is measured.
+pub fn Engine.profiled_ticks(e: Engine) -> Option<u64> {
+    if e.world.meter.is_on { .Some(e.world.meter.ticks.len()) } else { .None }
+}
+
+pub fn Engine.end_profile(mut e: Engine) -> Profile {
+    let meter = std.mem.replace(mut e.world.meter, Meter {})
+    let lines: Vec<WorkLine> = []
+    for i in 0..meter.rows.len() {
+        if meter.rows[i].count > 0 {
+            let (work, block) = meter.work_of(i)
+            lines.push(WorkLine { work, block, cost: meter.rows[i] })
+        }
+    }
+    let Meter { ticks, slices, changes, left_out, .. } = move meter
+    Profile { ticks, lines, slices, changes, left_out, cost_ns: cost_of_measuring() }
+}
+
+/// Everything between `begin_tick` and `end_tick` belongs to the tick, also what the owner of the engine does.
+pub fn Engine.begin_tick(mut e: Engine) {
+    if !e.world.meter.is_on { return }
+    e.world.meter.open.clear()
+    e.world.meter.begin(.Tick, 0, NO_PLACE)
+}
+
+pub fn Engine.end_tick(mut e: Engine) {
+    if !e.world.meter.is_on || e.world.meter.open.is_empty() { return }
+    let began = e.world.meter.open[0].began
+    e.world.meter.end()
+    e.world.meter.ticks.push(TickCost { tick: e.world.tick, cost: e.world.meter.spent.since(began) })
+}
+
+/// What begins must end, in reverse order.
+@inline
+pub fn Engine.begin(mut e: Engine, work: Work) { e.world.meter.begin(work, 0, NO_PLACE) }
+
+@inline
+pub fn Engine.end(mut e: Engine) { e.world.meter.end() }
+
+@inline
+fn World.begin(mut w: World, blocks: Blocks, work: Work, pos: BlockPos) {
+    if w.meter.is_on { w.begin_block(blocks, work, pos) }
+}
+
+@cold
+fn World.begin_block(mut w: World, blocks: Blocks, work: Work, pos: BlockPos) {
+    w.meter.begin_at(work, blocks.block_of(w.chunks.get(pos)), pos, std.perf.now_ns())
+}
+
+@inline
+fn Meter.begin(mut m: Meter, work: Work, block: u16, pos: BlockPos) {
+    if m.is_on { m.begin_at(work, block, pos, std.perf.now_ns()) }
+}
+
+@inline
+fn Meter.end(mut m: Meter) {
+    if m.is_on { m.end_at(std.perf.now_ns()) }
+}
+
+@cold
+fn Meter.begin_at(mut m: Meter, work: Work, block: u16, pos: BlockPos, now: u64) {
+    m.spend_until(Cost.now(now))
+    let row = if work.is_part() { work.index() } else { PARTS + (work.index() - PARTS) * m.blocks + block.to_u64() }
+    m.rows[row].count += 1
+    let slice = NO_SLICE
+    if m.slices.len() < m.slice_limit {
+        slice = m.slices.len().to_u32()
+        m.slices.push(Slice { work, block, pos, began: now, took: 0, parent: m.innermost() })
+    } else {
+        m.left_out += 1
+    }
+    m.open.push(Span { row: row.to_u32(), slice, began: m.spent })
+    m.since = Cost.now(now)
+}
+
+fn Meter.innermost(m: Meter) -> u32 { if m.open.is_empty() { NO_SLICE } else { m.open[m.open.len() - 1].slice } }
+
+@inline
+fn Meter.note_change(mut m: Meter, pos: BlockPos, from: BlockState, to: BlockState) {
+    if m.is_on { m.keep_change(pos, from, to, .None) }
+}
+
+@inline
+fn Meter.note_strength(mut m: Meter, pos: BlockPos, state: BlockState, before: u8, now: u8) {
+    if m.is_on { m.keep_change(pos, state, state, .Some((before, now))) }
+}
+
+@cold
+fn Meter.keep_change(mut m: Meter, pos: BlockPos, from: BlockState, to: BlockState, strength: Option<(u8, u8)>) {
+    if m.slice_limit == 0 { return }
+    let now = std.perf.now_ns()
+    m.spend_until(Cost.now(now))
+    if m.changes.len() < m.slice_limit {
+        m.changes.push(SliceChange { slice: m.innermost(), began: m.slices.len(), pos, from, to, strength })
+    } else {
+        m.left_out += 1
+    }
+    m.since = Cost.now(now)
+}
+
+@cold
+fn Meter.end_at(mut m: Meter, now: u64) {
+    m.spend_until(Cost.now(now))
+    let .Some(span) = m.open.try_pop() else { return }
+    let total = m.spent.since(span.began)
+    m.rows[span.row.to_u64()].total.add(total)
+    if span.slice != NO_SLICE { m.slices[span.slice.to_u64()].took = total.ns }
+}
+
+fn Meter.spend_until(mut m: Meter, now: Cost) {
+    if !m.open.is_empty() {
+        let own = now.since(m.since)
+        m.spent.add(own)
+        m.rows[m.open[m.open.len() - 1].row.to_u64()].own.add(own)
+    }
+    m.since = now
+}
+
+fn Meter.work_of(m: Meter, row: u64) -> (Work, u16) {
+    if row < PARTS { return (WORKS[row], 0) }
+    (WORKS[PARTS + (row - PARTS) / m.blocks], ((row - PARTS) % m.blocks).to_u16())
+}
+
+fn cost_of_measuring() -> u64 {
+    let m = Meter { is_on: true, blocks: 1, rows: Vec.filled(WORKS.len(), WorkCost {}) }
+    let pieces: u64 = 1000
+    let began = std.perf.now_ns()
+    for _ in 0..pieces {
+        m.begin(.Shape, 0, NO_PLACE)
+        m.end()
+    }
+    (std.perf.now_ns() - began) / pieces
+}

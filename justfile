@@ -35,6 +35,10 @@ build: extract
 run: extract
     blood run papercut.main
 
+# Measure the world: loading, ticks, recording, replay (needs `just setup`)
+measure:
+    blood run --release measure.main
+
 # Everything to run before you finish. The workflow on GitHub does the same without Minecraft's data
 ci: guard check lint test build
 

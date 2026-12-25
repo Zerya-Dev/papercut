@@ -1,0 +1,171 @@
+namespace world
+
+/// A stroke is worked out as a list of these before it changes anything, and then played from first to last.
+@derive(Copy)
+enum Act {
+    /// The place becomes air, and no neighbour hears about it here.
+    Empty { pos: BlockPos, seen: bool }
+    /// The block is on its way from now on, and its new place is taken.
+    SetOff { moving: Moving, sticky: bool }
+    TellShape { pos: BlockPos, told: BlockState, hidden: bool }
+    TellPower { pos: BlockPos }
+    /// What a block tells that broke before.
+    Farewell { pos: BlockPos, broken: BlockState }
+    /// An ordinary change.
+    Turn { pos: BlockPos, into: BlockState }
+    EndEarly { pos: BlockPos }
+}
+
+/// What a piston that goes back does with its head and with the block two places in front.
+enum Return {
+    HeadGoes,
+    /// The block is still on its way out and stays where it arrives.
+    BlockStays,
+    Pull { push: Push },
+    /// Something holds the block back. The head is gone, but players are not told.
+    GhostHead,
+}
+
+fn World.run_stroke(mut w: World, blocks: Blocks, stroke: Stroke) {
+    let state = w.chunks.get(stroke.pos)
+    let kind = blocks.kind(state)
+    if kind.block != stroke.block { return }
+    if stroke.kind == .Note { w.play_note(blocks, stroke.pos, state) }
+    if kind.behavior != .Piston { return }
+    let powered = w.is_piston_powered(blocks, stroke.pos, stroke.facing)
+    if powered != (stroke.kind == .Out) || kind.is(kind.extended, state) == powered { return }
+    if stroke.kind == .Out {
+        let acts = w.acts_out(blocks, stroke, state)
+        if acts.is_empty() { return }
+        w.play(blocks, acts)
+    } else {
+        w.play(blocks, w.acts_of_base(blocks, stroke, state))
+        // The neighbours may have reacted to the base, so the rest is worked out in the world as it is now.
+        w.play(blocks, w.acts_ahead(blocks, stroke, w.return_of(blocks, stroke, kind.sticky)))
+    }
+    w.sound(.None, stroke.pos, state, powered)
+    let action = match stroke.kind { .Out | .Note => 0, .Pull => 1, .LetGo => 2 }
+    w.outputs.push(.BlockActed { pos: stroke.pos, state, action, value: stroke.facing.index() })
+}
+
+fn World.play(mut w: World, blocks: Blocks, acts: [Act]) {
+    for act in acts {
+        match act {
+            .Empty { pos, seen } => w.put_silently(blocks, pos, BlockState.AIR, seen),
+            .SetOff { moving, sticky } => {
+                w.put_silently(blocks, moving.pos, blocks.moving_state(moving.facing, sticky), false)
+                w.pistons.moving.push(moving)
+            }
+            .TellShape { pos, told, hidden } => {
+                w.tell(blocks, News { kind: .ShapeRound, pos, told, reach: Reach { hidden } })
+            }
+            .TellPower { pos } => w.tell_round(blocks, pos),
+            .Farewell { pos, broken } => {
+                w.speak_leaving(blocks, pos, broken)
+                if blocks.is_wire(broken) { w.tell_far_wires(blocks, pos, broken, Reach {}) }
+                w.tell(blocks, News { kind: .PowerRound, pos, gone: blocks.block_of(broken) })
+            }
+            .Turn { pos, into } => w.change(blocks, pos, into, .Ordinary),
+            .EndEarly { pos } => w.finish_early(blocks, pos),
+        }
+    }
+}
+
+/// Without news, except from an observer in the middle of its pulse.
+fn World.put_silently(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, seen: bool) {
+    let old = w.chunks.get(pos)
+    w.replace(blocks, pos, state, seen)
+    w.end_pulse(blocks, pos, old)
+}
+
+/// Nothing at all when something is in the way.
+fn World.acts_out(w: World, blocks: Blocks, stroke: Stroke, state: BlockState) -> Vec<Act> {
+    let Stroke { pos, facing, .. } = stroke
+    let .Some(push) = plan_push(blocks, w.chunks, pos, facing, true) else { return [] }
+    let kind = blocks.kind(state)
+    let becomes = blocks.head_state(facing, kind.sticky)
+    let arm = Moving { pos: pos.step(facing), becomes, facing, outward: true, part: .Arm }
+    let acts = w.acts_of_push(blocks, push, facing, .Some(arm))
+    acts.push(.Turn { pos, into: kind.with_flag(state, kind.extended, true) })
+    acts
+}
+
+fn World.acts_of_base(w: World, blocks: Blocks, stroke: Stroke, state: BlockState) -> Vec<Act> {
+    let Stroke { pos, facing, .. } = stroke
+    let kind = blocks.kind(state)
+    let becomes = kind.with_flag(state, kind.extended, false)
+    let moving = Moving { pos, becomes, facing, outward: false, part: .Base }
+    let front = pos.step(facing)
+    let acts: Vec<Act> = if w.pistons.is_leaving(front, facing) { [.EndEarly { pos: front }] } else { [] }
+    acts.push(.SetOff { moving, sticky: kind.sticky })
+    acts.push(.TellPower { pos })
+    acts.push(.TellShape { pos, told: blocks.moving_state(facing, kind.sticky), hidden: false })
+    acts
+}
+
+fn World.return_of(w: World, blocks: Blocks, stroke: Stroke, sticky: bool) -> Return {
+    let Stroke { pos, facing, .. } = stroke
+    let target = pos.step(facing).step(facing)
+    if !sticky { return .HeadGoes }
+    if w.pistons.is_leaving(target, facing) { return .BlockStays }
+    if stroke.kind == .LetGo || !blocks.can_move(w.chunks.get(target)) { return .HeadGoes }
+    if plan_push(blocks, w.chunks, pos, facing, false) is .Some(push) { .Pull { push } } else { .GhostHead }
+}
+
+fn World.acts_ahead(w: World, blocks: Blocks, stroke: Stroke, what: Return) -> Vec<Act> {
+    let front = stroke.pos.step(stroke.facing)
+    let vanish: Act = .Empty { pos: front, seen: false }
+    match what {
+        .HeadGoes => {
+            let has_head = blocks.kind(w.chunks.get(front)).behavior is .PistonHead | .MovingPiston
+            if has_head { [.Turn { pos: front, into: BlockState.AIR }] } else { [] }
+        }
+        .BlockStays => [.EndEarly { pos: front.step(stroke.facing) }],
+        .GhostHead => [vanish],
+        .Pull { push } => {
+            let acts: Vec<Act> = [vanish]
+            acts.append_move(w.acts_of_push(blocks, push, stroke.facing, .None))
+            acts
+        }
+    }
+}
+
+/// Places taken, places left and then power, each heard by the neighbours before the next begins.
+fn World.acts_of_push(w: World, blocks: Blocks, push: Push, facing: Face, arm: Option<Moving>) -> Vec<Act> {
+    let acts: Vec<Act> = [.Empty { pos, seen: true } for pos in push.broken]
+    let starting = [
+        Moving {
+            pos: pos.step(push.toward),
+            becomes: w.chunks.get(pos),
+            facing,
+            outward: push.toward == facing,
+            part: .Block,
+        }
+        for pos in push.moved
+    ]
+    if arm is .Some(m) { starting.push(m) }
+    for moving in starting {
+        let sticky = moving.part == .Arm && moving.becomes == blocks.head_state(facing, true)
+        acts.push(.SetOff { moving, sticky })
+        acts.push(.TellShape { pos: moving.pos, told: blocks.moving_state(facing, sticky), hidden: true })
+    }
+    let left = places_left(push, starting)
+    for pos in left { acts.push(.Empty { pos, seen: true }) }
+    for pos in left { acts.push(.TellShape { pos, told: BlockState.AIR, hidden: false }) }
+    for pos in push.broken { acts.push(.Farewell { pos, broken: w.chunks.get(pos) }) }
+    for pos in push.moved { acts.push(.TellPower { pos }) }
+    if arm is .Some(m) { acts.push(.TellPower { pos: m.pos }) }
+    acts
+}
+
+/// The places that nothing moves into, by their place in Java's hash table, the later started first.
+fn places_left(push: Push, taken: Vec<Moving>) -> Vec<BlockPos> {
+    let left: Vec<BlockPos> = []
+    for bucket in 0..16u32 {
+        for i in 0..push.moved.len() {
+            let pos = push.moved[push.moved.len() - 1 - i]
+            if java_bucket(pos) == bucket && taken.find_index({ m => m.pos == pos }).is_none() { left.push(pos) }
+        }
+    }
+    left
+}

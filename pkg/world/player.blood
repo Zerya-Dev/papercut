@@ -1,0 +1,106 @@
+namespace world
+
+const SPAWN_X: f64 = 0.5
+const SPAWN_Y: f64 = 66.0
+const SPAWN_Z: f64 = 0.5
+
+/// A creative player. The fields below `held` only collect what to send after this tick.
+pub struct Player {
+    pub id: PlayerId,
+    pub uuid_high: u64,
+    pub uuid_low: u64,
+    pub name: str,
+    pub x: f64 = SPAWN_X,
+    pub y: f64 = SPAWN_Y,
+    pub z: f64 = SPAWN_Z,
+    pub yaw: f32 = 0.0,
+    /// Follows `yaw` at the end of each tick, and it decides which way most blocks are placed.
+    pub head_yaw: f32 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub on_ground: bool = false,
+    pub held: BlockState = BlockState.AIR,
+    pub mode: Mode = .Creative,
+    /// Moved by the server in this tick: what the client sent before it knew that no longer counts.
+    priv teleported: bool = false,
+    priv leap: Leap = .None,
+    /// Where the player was when the tick began, or where a command put them since.
+    priv tick_start: Spot = Spot { x: SPAWN_X, y: SPAWN_Y, z: SPAWN_Z },
+    /// Moves in this tick so far.
+    priv moves: u32 = 0,
+    /// Which of `BODY_HEIGHTS` the player has during this tick.
+    priv height: u8 = 0,
+    /// This only saves work, so the hash leaves it out.
+    priv fitted: Fitted = Fitted { version: 0, at: Spot { x: SPAWN_X, y: SPAWN_Y, z: SPAWN_Z }, mode: .Creative },
+    /// The hash of what never changes, so that a move does not go through the name again.
+    priv identity: u64 = 0,
+    /// What `players_hash` contains for this player. It is out of date while `changed`, until the tick ends.
+    priv hash: u64 = 0,
+    priv changed: bool = false,
+    priv moved: bool = false,
+    priv acknowledged: i32 = -1,
+}
+
+fn Player.new(id: PlayerId, uuid_high: u64, uuid_low: u64, move name: str) -> Player {
+    let identity = identity_of(id, uuid_high, uuid_low, name)
+    Player { id, uuid_high, uuid_low, name, identity }
+}
+
+fn identity_of(id: PlayerId, uuid_high: u64, uuid_low: u64, name: str) -> u64 {
+    let letters: u64 = 0
+    let bytes: [u8] = name
+    for byte in bytes { letters = mix2(letters, byte.to_u64()) }
+    mix2(mix2(id.raw.to_u64(), uuid_high), mix2(uuid_low, letters))
+}
+
+fn Player.entry(p: Player) -> u64 {
+    let hash = mix2(p.identity, p.x.to_bits())
+    hash = mix2(hash, p.y.to_bits())
+    hash = mix2(hash, p.z.to_bits())
+    hash = mix2(hash, p.yaw.to_bits().to_u64() << 32 | p.pitch.to_bits().to_u64())
+    hash = mix2(hash, p.head_yaw.to_bits().to_u64())
+    let flags = (if p.on_ground { 1u64 } else { 0 }) | (if p.mode == .Spectator { 2 } else { 0 }) | p.leap.code() << 2 | p.height.to_u64() << 4
+    mix2(hash, p.held.id.to_u64() << 6 | flags)
+}
+
+fn World.find_player(w: World, id: PlayerId) -> Option<u64> { w.players.find_index({ p => p.id == id }) }
+
+fn World.join(mut w: World, move player: Player) {
+    if w.find_player(player.id) is .Some(_) { return }
+    w.outputs.push(.PlayerJoined { player: player.id })
+    player.hash = player.entry()
+    w.players_hash = replaced(w.players_hash, 0, player.hash)
+    w.players.push(move player)
+}
+
+/// Heads follow, and players who did several things in this tick are hashed once.
+fn World.end_player_ticks(mut w: World) {
+    for i in 0..w.players.len() {
+        if w.players[i].head_yaw != w.players[i].yaw {
+            w.players[i].head_yaw = w.players[i].yaw
+            w.players[i].changed = true
+        }
+        if w.players[i].changed { w.rehash_player(i) }
+    }
+}
+
+fn World.leave(mut w: World, i: u64) {
+    let .Some(player) = w.players.try_remove(i) else { return }
+    w.players_hash = replaced(w.players_hash, player.hash, 0)
+    w.outputs.push(.PlayerLeft { player: player.id })
+}
+
+fn World.rehash_player(mut w: World, i: u64) {
+    let hash = w.players[i].entry()
+    w.players_hash = replaced(w.players_hash, w.players[i].hash, hash)
+    w.players[i].hash = hash
+    w.players[i].changed = false
+}
+
+fn World.use_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face, point: Point) {
+    if w.players[i].mode == .Spectator || !pos.in_world() { return }
+    if !w.players[i].teleported && !w.click_block(blocks, i, pos, face, point) { return }
+    let player = w.players[i].id
+    for shown in [pos, pos.step(face)] {
+        w.outputs.push(.BlockShown { player, pos: shown, state: w.chunks.get(shown) })
+    }
+}

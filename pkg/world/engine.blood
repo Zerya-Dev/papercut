@@ -1,0 +1,183 @@
+namespace world
+
+/// A world with its rules. Every change goes through these functions, which record it first.
+pub struct Engine { pub blocks: Blocks, pub world: World, priv log: std.bytes.Bytes }
+
+pub fn Engine.new(move blocks: Blocks, seed: i64) -> Engine needs { Journal } fails { std.sys.IoError } {
+    let start: Entry = .Start { format: RECORDING_FORMAT, blocks: blocks.fingerprint }
+    let e = Engine { blocks, world: World { seed }, log: std.bytes.Bytes.new() }
+    start.write(mut e.log)
+    e.reset(seed)?
+    e
+}
+
+/// Empties the world. Players stay, back at the joining position, and every block that goes away is an output.
+pub fn Engine.reset(mut e: Engine, seed: i64) needs { Journal } fails { std.sys.IoError } {
+    e.record(.Reset { seed })
+    e.write_log()?
+    e.world.reset(seed)
+}
+
+/// Places blocks between two ticks without causing updates.
+pub fn Engine.place(mut e: Engine, changes: [(BlockPos, BlockState)]) needs { Journal } fails { std.sys.IoError } {
+    for (pos, state) in changes { e.record(.Placed { pos, state }) }
+    e.write_log()?
+    for (pos, state) in changes { e.world.put_block(e.blocks, pos, state) }
+}
+
+/// Runs one tick that starts with these inputs.
+pub fn Engine.tick(mut e: Engine, inputs: [Input]) needs { Journal } fails { std.sys.IoError } {
+    e.begin(.Record)
+    for input in inputs { e.record(.Received { input: input.clone() }) }
+    e.write_log()?
+    e.end()
+    e.world.run_tick(e.blocks, inputs)
+    e.begin(.Hash)
+    let hashes = e.world.hashes()
+    e.end()
+    // Written together with the next inputs: losing it in a crash loses a check, not an input.
+    e.record(.Ticked { tick: e.world.tick, hashes })
+}
+
+/// Hands over what is still in memory. Needed before the process ends or somebody reads the recording.
+pub fn Engine.flush(mut e: Engine) needs { Journal } fails { std.sys.IoError } { e.write_log()? }
+
+/// What happened since the last call, in the order in which players learn it.
+pub fn Engine.take_outputs(mut e: Engine) -> Vec<Output> {
+    e.begin(.Collect)
+    let outputs = e.world.take_outputs()
+    e.end()
+    outputs
+}
+
+pub fn Engine.block(e: Engine, pos: BlockPos) -> BlockState { e.world.chunks.get(pos) }
+
+pub fn Engine.hashes(e: Engine) -> Hashes { e.world.hashes() }
+
+pub fn Engine.scheduled(e: Engine) -> Vec<ScheduledTick> { e.world.schedule.list() }
+
+fn Engine.record(mut e: Engine, entry: Entry) { entry.write(mut e.log) }
+
+fn Engine.write_log(mut e: Engine) needs { Journal } fails { std.sys.IoError } {
+    if e.log.is_empty() { return }
+    Journal.append(e.log)?
+    e.log.clear()
+}
+
+pub fn World.hashes(w: World) -> Hashes {
+    Hashes {
+        blocks: w.chunks.hash,
+        ticks: mix2(w.schedule.hash, w.redstone_hash()),
+        players: w.players_hash,
+        time: mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64()),
+    }
+}
+
+fn World.reset(mut w: World, seed: i64) {
+    let players = std.mem.take(mut w.players)
+    let gone = std.mem.take(mut w.changed)
+    gone.append_move(w.chunks.placed())
+    for pos in w.unseen.items_view() { gone.push(pos) }
+    let pending = std.mem.take(mut w.outputs)
+    let meter = std.mem.replace(mut w.meter, Meter {})
+    if w.day_time != NOON { pending.push(.TimeChanged) }
+    w = World { seed, outputs: pending, meter }
+    for pos in gone { w.mark_changed(pos) }
+    for player in move players {
+        let Player { id, uuid_high, uuid_low, name, mode, .. } = move player
+        if mode != .Creative { w.outputs.push(.ModeChanged { player: id, mode: .Creative }) }
+        w.players.push(Player.new(id, uuid_high, uuid_low, name))
+        w.rehash_player(w.players.len() - 1)
+        w.outputs.push(.PlayerTeleported { player: id })
+    }
+    w.show_changes()
+}
+
+fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
+    w.meter.begin(.Inputs, 0, NO_PLACE)
+    w.begin_moves()
+    // As in vanilla, a command overtakes the other packets that arrived with it.
+    for pass in 0..3u8 {
+        for input in inputs {
+            if input_pass(input) == pass {
+                if w.meter.is_on { w.begin_input(blocks, input) }
+                w.apply(blocks, input)
+                w.meter.end()
+            }
+        }
+    }
+    w.end_moves()
+    w.meter.end()
+    w.tick += 1
+    w.meter.begin(.BlockTicks, 0, NO_PLACE)
+    w.run_scheduled(blocks)
+    w.meter.end()
+    // As in vanilla, players learn in the next tick what pistons do from here on.
+    w.show_changes()
+    w.meter.begin(.Pistons, 0, NO_PLACE)
+    w.run_piston_events(blocks)
+    w.advance_moving_blocks(blocks)
+    w.meter.end()
+    w.fit_bodies(blocks)
+    w.end_player_ticks()
+}
+
+@cold
+fn World.begin_input(mut w: World, blocks: Blocks, input: Input) {
+    match input {
+        .UseBlock { pos, .. } => w.begin(blocks, .Click, pos),
+        .BreakBlock { pos, .. } => w.begin(blocks, .Dig, pos),
+        _ => w.meter.begin(.OtherInput, 0, NO_PLACE),
+    }
+}
+
+fn input_pass(input: Input) -> u8 {
+    match input { .Join { .. } => 0, .Command { .. } => 1, _ => 2 }
+}
+
+fn World.apply(mut w: World, blocks: Blocks, input: Input) {
+    match input {
+        .Join { player, uuid_high, uuid_low, name } => {
+            w.join(Player.new(player, uuid_high, uuid_low, name.clone()))
+        }
+        .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(i) },
+        .Move { player, x, y, z, yaw, pitch, on_ground, flying } => if w.find_player(player) is .Some(i) {
+            let is_real = x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
+            if is_real { w.move_player(blocks, i, Arrival { spot: Spot { x, y, z }, yaw, pitch, on_ground, flying }) }
+        },
+        .UseBlock { player, pos, face, point, sequence } => if w.find_player(player) is .Some(i) {
+            w.acknowledge(i, sequence)
+            w.use_block(blocks, i, pos, face, point)
+        },
+        .BreakBlock { player, pos, sequence } => if w.find_player(player) is .Some(i) {
+            w.acknowledge(i, sequence)
+            if w.players[i].mode == .Creative { w.break_block(blocks, i, pos) }
+        },
+        .HoldBlock { player, state } => if w.find_player(player) is .Some(i) {
+            w.players[i].held = state
+            w.players[i].changed = true
+        },
+        .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, i, text) },
+        .ToolSetBlock { pos, state } => w.put_block(blocks, pos, state),
+    }
+}
+
+fn World.acknowledge(mut w: World, i: u64, sequence: i32) {
+    w.players[i].acknowledged = std.num.max(w.players[i].acknowledged, sequence)
+}
+
+fn World.show_changes(mut w: World) {
+    for pos in w.changed { w.outputs.push(.BlockChanged { pos, state: w.chunks.get(pos) }) }
+    w.changed.clear()
+    w.changed_keys.clear()
+}
+
+fn World.take_outputs(mut w: World) -> Vec<Output> {
+    for p in mut w.players {
+        if p.moved { w.outputs.push(.PlayerMoved { player: p.id }) }
+        if p.acknowledged >= 0 { w.outputs.push(.BlockAck { player: p.id, sequence: p.acknowledged }) }
+        p.moved = false
+        p.acknowledged = -1
+    }
+    std.mem.take(mut w.outputs)
+}

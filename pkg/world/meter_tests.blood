@@ -1,0 +1,103 @@
+namespace world
+
+/// Clicks a lever beside a lamp a few times, and returns the hashes after every tick.
+fn play_lamp(mut e: Engine, is_measured: bool) -> Vec<Hashes> needs { Journal } fails { BadState, std.sys.IoError } {
+    let lever = BlockPos { x: 0, y: 65, z: 0 }
+    let player = PlayerId { raw: 1 }
+    e.place([(lever.step(.Down), e.blocks.parse("stone")?), (lever, e.blocks.parse("lever[face=floor]")?), (lever.step(.East), e.blocks.parse("redstone_lamp")?)])?
+    e.tick([.Join { player, uuid_high: 0, uuid_low: 0, name: "Alice" }])?
+    if is_measured { e.start_profile(1000) }
+    let found: Vec<Hashes> = []
+    for i in 0..12u64 {
+        let inputs: Vec<Input> = if i % 6 == 0 { [.UseBlock { player, pos: lever, face: .Up, point: Face.Up.middle(), sequence: 1 }] } else { [] }
+        e.begin_tick()
+        e.tick(inputs)?
+        let _ = e.take_outputs()
+        e.end_tick()
+        found.push(e.hashes())
+    }
+    found
+}
+
+test "a profile counts the work of its ticks and changes nothing" {
+    provide { Journal.Off } {
+        let plain = Engine.new(Blocks.sample()?, 0)?
+        let watched = Engine.new(Blocks.sample()?, 0)?
+        assert play_lamp(mut plain, false)? == play_lamp(mut watched, true)?
+        assert plain.profiled_ticks() is .None
+        assert watched.profiled_ticks() == .Some(12)
+        let p = watched.end_profile()
+        assert watched.profiled_ticks() is .None
+
+        let whole = Cost {}
+        for t in p.ticks { whole.add(t.cost) }
+        let own = Cost {}
+        let parts = Cost {}
+        let lamp = watched.blocks.block_of(watched.blocks.parse("redstone_lamp")?)
+        for line in p.lines {
+            own.add(line.cost.own)
+            assert line.cost.own.ns <= line.cost.total.ns && line.cost.own.allocs <= line.cost.total.allocs
+            if line.work.is_part() && line.work != .Tick { parts.add(line.cost.total) }
+            if line.work == .Click { assert line.cost.count == 2 }
+            // The lamp goes on at once and off with a delay.
+            if line.work == .ScheduledTick { assert line.block == lamp && line.cost.count == 1 }
+        }
+        assert own == whole
+        assert parts.ns <= whole.ns && parts.allocs <= whole.allocs && parts.bytes <= whole.bytes
+        assert p.ticks[0].tick == 2 && p.ticks.len() == 12
+    }
+}
+
+test "the slices of a tick lie inside each other" {
+    provide { Journal.Off } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        let _ = play_lamp(mut e, true)?
+        let p = e.end_profile()
+        assert p.left_out == 0
+        let open: Vec<u64> = []
+        for s in p.slices {
+            while !open.is_empty() && open[open.len() - 1] <= s.began && s.work != .Tick && open.len() > 1 { let _ = open.try_pop() }
+            if s.work == .Tick { open.clear() }
+            assert open.is_empty() == (s.work == .Tick)
+            if !open.is_empty() { assert s.began + s.took <= open[open.len() - 1] }
+            open.push(s.began + s.took)
+        }
+    }
+}
+
+test "a full timeline counts what it leaves out" {
+    provide { Journal.Off } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        e.start_profile(1)
+        e.begin_tick()
+        e.tick([])?
+        e.end_tick()
+        let p = e.end_profile()
+        assert p.slices.len() == 1 && p.slices[0].work == .Tick
+        // Recording, inputs, scheduled ticks, pistons and hashing.
+        assert p.left_out == 5
+    }
+}
+
+test "a profile counts what ticks ask the heap for, without its own needs" {
+    provide { Journal.Off } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        e.start_profile(1000)
+        for i in 0..100u64 {
+            e.begin_tick()
+            if i == 7 {
+                e.begin(.Receive)
+                let taken: Vec<u64> = Vec.with_capacity(1000)
+                assert taken.is_empty()
+                e.end()
+            }
+            e.end_tick()
+        }
+        let p = e.end_profile()
+        for t in p.ticks {
+            assert t.cost.allocs == 0 || t.cost.allocs == 1 && t.cost.bytes >= 8000 && t.cost.bytes < 8100
+        }
+        assert p.ticks.filter({ t => t.cost.allocs == 1 }).len() == 1
+        assert p.lines.filter({ l => l.work == .Receive })[0].cost.own.allocs == 1
+    }
+}

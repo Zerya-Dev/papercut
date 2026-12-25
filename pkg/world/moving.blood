@@ -1,0 +1,116 @@
+namespace world
+
+const WHOLE_WAY: u8 = 2
+
+@derive(Copy, Eq)
+enum MovingPart { Block, Arm, Base }
+
+/// A block on its way. It already belongs to the place that it goes to.
+@derive(Copy)
+struct Moving {
+    pos: BlockPos,
+    becomes: BlockState,
+    facing: Face,
+    /// Away from the piston, not back to it.
+    outward: bool,
+    part: MovingPart,
+    /// Halves of the way.
+    covered: u8 = 0,
+    gone: bool = false,
+}
+
+/// Note blocks wait in the same row as pistons.
+@derive(Copy, Eq)
+enum StrokeKind { Out, Pull, LetGo, Note }
+
+@derive(Copy, Eq)
+struct Stroke { pos: BlockPos, block: u16, facing: Face, kind: StrokeKind }
+
+/// Strokes that wait and blocks on their way, each in the order of their turns.
+struct Pistons {
+    strokes: Vec<Stroke> = [],
+    next_stroke: u64 = 0,
+    moving: Vec<Moving> = [],
+    /// The number of the block that has its move now, while blocks move on.
+    arriving: Option<u64> = .None,
+}
+
+fn Pistons.find(p: Pistons, pos: BlockPos) -> Option<u64> { p.moving.find_index({ m => m.pos == pos && !m.gone }) }
+
+/// Only marks it, because blocks may be moving on right now.
+fn Pistons.forget(mut p: Pistons, pos: BlockPos) {
+    if p.find(pos) is .Some(i) { p.moving[i].gone = true }
+}
+
+fn Pistons.is_returning_base(p: Pistons, pos: BlockPos) -> bool {
+    p.find(pos) is .Some(i) && p.moving[i].part == .Base
+}
+
+fn Pistons.is_leaving(p: Pistons, pos: BlockPos, facing: Face) -> bool {
+    p.find(pos) is .Some(i) && p.moving[i].outward && p.moving[i].facing == facing
+}
+
+fn Pistons.entry(p: Pistons) -> u64 {
+    let hash: u64 = 0
+    for s in p.strokes {
+        let kind: u64 = match s.kind { .Out => 1, .Pull => 2, .LetGo => 3, .Note => 4 }
+        hash = mix2(hash, mix2(s.pos.pack(), s.block.to_u64() << 8 | s.facing.index().to_u64() << 4 | kind))
+    }
+    for m in p.moving {
+        if m.gone { continue }
+        let part: u64 = match m.part { .Block => 4, .Arm => 5, .Base => 6 }
+        let way = m.covered.to_u64() << 8 | m.facing.index().to_u64() << 4 | part << 1 | (if m.outward { 1 } else { 0 })
+        hash = mix2(hash, mix2(m.pos.pack(), m.becomes.id.to_u64() << 16 | way))
+    }
+    hash
+}
+
+/// How much of a block on its way can hold something.
+fn World.is_moving_firm(w: World, blocks: Blocks, pos: BlockPos, side: Face) -> bool {
+    let .Some(i) = w.pistons.find(pos) else { return false }
+    let m = w.pistons.moving[i]
+    if m.part == .Base { return m.covered == WHOLE_WAY || side == m.facing.opposite() }
+    if m.covered < WHOLE_WAY {
+        let comes_from = if m.outward { m.facing.opposite() } else { m.facing }
+        if m.part == .Arm || m.covered == 0 || side != comes_from { return false }
+    }
+    w.is_firm(blocks, pos, m.becomes, side)
+}
+
+/// Moves on every block that a piston has set in motion.
+fn World.advance_moving_blocks(mut w: World, blocks: Blocks) {
+    if w.pistons.moving.is_empty() { return }
+    for i in 0..w.pistons.moving.len() {
+        if w.pistons.moving[i].gone { continue }
+        w.pistons.arriving = .Some(i)
+        if w.pistons.moving[i].covered < WHOLE_WAY {
+            w.pistons.moving[i].covered += 1
+            // How firm it is depends on the way it covered.
+            w.net.version += 1
+        } else {
+            w.begin(blocks, .Arrival, w.pistons.moving[i].pos)
+            w.arrive(blocks, w.pistons.moving[i])
+            w.meter.end()
+        }
+    }
+    w.pistons.arriving = .None
+    w.pistons.moving.retain({ m => !m.gone })
+}
+
+/// The block takes the shape for its new surroundings and becomes itself.
+fn World.arrive(mut w: World, blocks: Blocks, m: Moving) {
+    w.change(blocks, m.pos, w.fitted(blocks, m.pos, m.becomes), .Ordinary)
+    w.tell_power(blocks, m.pos)
+}
+
+/// Ends the way of a block that a returning piston meets.
+fn World.finish_early(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let .Some(i) = w.pistons.find(pos) else { return }
+    let m = w.pistons.moving[i]
+    if m.part == .Arm {
+        w.remove(blocks, pos)
+        w.tell_power(blocks, pos)
+    } else {
+        w.arrive(blocks, m)
+    }
+}

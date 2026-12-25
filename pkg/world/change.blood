@@ -1,0 +1,188 @@
+namespace world
+
+/// An ordinary change tells its neighbours power news and then shape news, a quiet one only shape news.
+@derive(Copy, Eq)
+enum Loudness { Ordinary, Quiet }
+
+/// Changes the block and nothing else. Every change while a tick runs goes through here.
+fn World.replace(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, seen: bool) {
+    let old = w.chunks.set(pos, state)
+    if seen { w.mark_changed(pos) } else { let _ = w.unseen.insert(pos) }
+    if old == state { return }
+    w.meter.note_change(pos, old, state)
+    w.agenda.version += 1
+    if blocks.block_of(old) != blocks.block_of(state) {
+        w.chunks.set_output(pos, 0)
+        if blocks.kind(old).behavior == .MovingPiston { w.pistons.forget(pos) }
+        w.shapes_version += 1
+    } else if blocks.kind(state).can_reshape() {
+        w.shapes_version += 1
+    }
+    w.update_net(blocks, pos, old, state)
+}
+
+/// Changes a block with everything that follows from it.
+fn World.change(
+    mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, loudness: Loudness, reach: Reach = Reach {},
+) {
+    if !pos.in_world() { return }
+    let old = w.chunks.get(pos)
+    if old == state { return }
+    let block = blocks.block_of(state)
+    let arrives = blocks.block_of(old) != block
+    let new = state
+    w.replace(blocks, pos, new, !reach.hidden || arrives)
+    if arrives {
+        w.speak_leaving(blocks, pos, old)
+        if blocks.block_of(w.chunks.get(pos)) != block { return }
+        if w.has_idle_pulse(blocks, pos, new) {
+            let kind = blocks.kind(new)
+            new = kind.with_flag(new, kind.powered, false)
+            w.replace(blocks, pos, new, true)
+            w.tell_front(blocks, pos, new)
+            return
+        }
+    }
+    w.speak_present(blocks, pos, new, arrives)
+    if w.chunks.get(pos) != new { return }
+    if loudness == .Ordinary {
+        w.tell(blocks, News { kind: .PowerRound, pos, gone: if arrives { blocks.block_of(old) } else { 0 } })
+    }
+    w.tell_shape(blocks, pos, old, new, if arrives { Reach { left: reach.left } } else { reach })
+}
+
+fn World.remove(mut w: World, blocks: Blocks, pos: BlockPos, reach: Reach = Reach {}) {
+    w.change(blocks, pos, BlockState.AIR, .Ordinary, reach)
+}
+
+/// It breaks because something else did, which every client has to be told.
+fn World.fall_off(mut w: World, blocks: Blocks, pos: BlockPos, reach: Reach = Reach {}) {
+    w.outputs.push(.BlockBroken { player: .None, pos, state: w.chunks.get(pos) })
+    w.remove(blocks, pos, reach)
+}
+
+/// `by` is the number of the player whose client already played it.
+fn World.sound(mut w: World, by: Option<u64>, pos: BlockPos, state: BlockState, on: bool) {
+    let player: Option<PlayerId> = if by is .Some(i) { .Some(w.players[i].id) } else { .None }
+    w.outputs.push(.SoundPlayed { player, pos, state, sound: if on { .On } else { .Off } })
+}
+
+fn World.tell_shape(
+    mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState, new: BlockState, reach: Reach = Reach {},
+) {
+    if reach.left == 0 { return }
+    if blocks.is_wire(old) { w.tell_far_wires(blocks, pos, old, reach) }
+    w.tell(blocks, News { kind: .ShapeRound, pos, told: new, reach })
+    if blocks.is_wire(new) { w.tell_far_wires(blocks, pos, new, reach) }
+}
+
+/// What a block tells because it goes away, before the block that takes its place says anything.
+fn World.speak_leaving(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState) {
+    let kind = blocks.kind(old)
+    match kind.behavior {
+        .Lever | .Button => if kind.is(kind.powered, old) { w.tell_switch(blocks, pos, old) },
+        .Torch | .WallTorch => w.tell_six_rounds(blocks, pos),
+        .Repeater | .Comparator => w.tell_front(blocks, pos, old),
+        .Observer => w.end_pulse(blocks, pos, old),
+        .Wire => w.speak_leaving_wire(blocks, pos, old),
+        .Piston | .PistonHead => w.remove_other_part(blocks, pos, old),
+        .Unsupported | .Air | .Cube | .PowerSource | .Lamp | .Trapdoor | .Gate | .Door | .NoteBlock
+        | .MovingPiston => {}
+    }
+}
+
+/// What the new state tells before its own round. `arrives` is false when the same block only changed its state.
+fn World.speak_present(mut w: World, blocks: Blocks, pos: BlockPos, new: BlockState, arrives: bool) {
+    match blocks.kind(new).behavior {
+        .Torch | .WallTorch => w.tell_six_rounds(blocks, pos),
+        .Repeater | .Comparator => w.tell_front(blocks, pos, new),
+        .Wire => if arrives { w.speak_new_wire(blocks, pos) },
+        .Piston => if arrives { w.look_at_power(blocks, pos, new) },
+        .Unsupported | .Air | .Cube | .PowerSource | .Lever | .Button | .Lamp | .Observer | .Trapdoor | .Gate
+        | .Door | .NoteBlock | .PistonHead | .MovingPiston => {}
+    }
+}
+
+/// Power news reached this block.
+fn World.hear_power(mut w: World, blocks: Blocks, pos: BlockPos, gone: u16) {
+    if w.net.is_settled(pos) { return }
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    if !kind.hears_power() || (kind.behavior == .Door && kind.block == gone) { return }
+    if kind.behavior == .Wire {
+        w.hear_power_wire(blocks, pos, state)
+        return
+    }
+    if !w.agenda.must_look(pos) { return }
+    match kind.behavior {
+        .Lamp => w.hear_power_lamp(blocks, pos, state),
+        .Torch | .WallTorch => w.hear_power_torch(blocks, pos, state),
+        .Repeater | .Comparator => w.hear_power_diode(blocks, pos, state),
+        .Trapdoor | .Gate | .Door => w.hear_power_openable(blocks, pos, state),
+        .NoteBlock => w.hear_power_note_block(blocks, pos, state),
+        .Piston => w.look_at_power(blocks, pos, state),
+        .PistonHead => {
+            let base = pos.step(kind.face(state).opposite())
+            if blocks.is_fitting_base(state, w.chunks.get(base)) { w.tell_power(blocks, base) }
+        }
+        _ => {}
+    }
+}
+
+/// Shape news: the block on this `side` is `told` now.
+fn World.hear_shape(mut w: World, blocks: Blocks, pos: BlockPos, side: Face, told: BlockState, reach: Reach) {
+    let state = w.chunks.get(pos)
+    match blocks.kind(state).behavior {
+        .Unsupported | .Air | .Cube | .PowerSource | .Lamp | .Trapdoor | .Gate | .Piston | .MovingPiston => {}
+        .Observer => w.watch(blocks, pos, state, side),
+        _ => {
+            let next = w.shaped(blocks, pos, state, side, told)
+            if next == BlockState.AIR {
+                w.fall_off(blocks, pos, reach.further())
+            } else if next != state {
+                w.change(blocks, pos, next, .Quiet, reach.further())
+            }
+        }
+    }
+}
+
+/// The state that a block takes for the surroundings in which a command or a piston puts it. An observer sees its front
+/// for the first time and starts a pulse, whatever is there. One that a player places does not.
+fn World.fitted(mut w: World, blocks: Blocks, pos: BlockPos, given: BlockState) -> BlockState {
+    let state = given
+    for side in SHAPE_ORDER {
+        if blocks.kind(state).behavior == .Observer {
+            w.watch(blocks, pos, state, side)
+        } else {
+            state = w.shaped(blocks, pos, state, side, w.chunks.get(pos.step(side)))
+        }
+    }
+    state
+}
+
+/// The state this block takes because of shape news, or air when it loses its place.
+fn World.shaped(
+    w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState,
+) -> BlockState {
+    let kind = blocks.kind(state)
+    match kind.behavior {
+        .Lever | .Button | .Torch | .WallTorch => {
+            if side == kind.holder_side(state) && !w.is_held(blocks, pos, state) { BlockState.AIR } else { state }
+        }
+        .Wire => {
+            if side != .Down { return w.reshaped_wire(blocks, pos, state, side) }
+            if w.is_firm(blocks, pos.step(.Down), told, .Up) { state } else { BlockState.AIR }
+        }
+        .Repeater | .Comparator => {
+            if side == .Down && !w.is_firm(blocks, pos.step(.Down), told, .Up) { return BlockState.AIR }
+            if kind.behavior == .Comparator || side.is_same_axis(kind.face(state)) { return state }
+            kind.with_flag(state, kind.locked, w.is_locked(blocks, pos, state))
+        }
+        .Door => w.shaped_door(blocks, pos, state, side, told),
+        .NoteBlock => if side.is_horizontal() { state } else { w.tuned(blocks, pos, state) },
+        .PistonHead => {
+            if side == kind.face(state).opposite() && !w.has_base(blocks, pos, state) { BlockState.AIR } else { state }
+        }
+        _ => state,
+    }
+}

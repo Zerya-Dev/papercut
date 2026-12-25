@@ -2,7 +2,7 @@
 
 A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
 
-- `app`: the program.
+- `app`: the program. `pkg/world`: state, tick, recording.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 

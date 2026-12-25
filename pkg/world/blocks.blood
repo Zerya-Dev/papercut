@@ -1,0 +1,543 @@
+namespace world
+
+@derive(Eq, Show)
+pub struct LoadError { pub message: str }
+
+@derive(Eq, Show)
+pub struct BadState { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Behavior {
+    Unsupported, Air, Cube, PowerSource, Lever, Button, Lamp, Wire, Torch, WallTorch, Repeater, Comparator,
+    Observer, Trapdoor, Gate, Door, NoteBlock, Piston, PistonHead, MovingPiston,
+}
+
+/// What happens to a block that a piston runs into.
+@derive(Copy, Eq, Show)
+pub enum PushResult { Moves, Breaks, Stays }
+
+@derive(Copy, Eq, Show)
+pub enum Glue { None, Slime, Honey }
+
+/// Where one property sits inside a state id, and what its values mean to a behaviour.
+@derive(Copy)
+pub struct Property {
+    priv stride: u16 = 1,
+    priv count: u16 = 1,
+    priv codes: [u8; 28] = [0; 28],
+    priv indexes: [u8; 28] = [0; 28],
+}
+
+const BOOLS: [str; 2] = ["false", "true"]
+const FACES: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+const MOUNTS: [str; 3] = ["floor", "wall", "ceiling"]
+const HEAD_TYPES: [str; 2] = ["normal", "sticky"]
+const MODES: [str; 2] = ["compare", "subtract"]
+const SIDES: [str; 3] = ["none", "side", "up"]
+const HALVES: [str; 4] = ["bottom", "top", "lower", "upper"]
+const HINGES: [str; 2] = ["left", "right"]
+const NUMBERS: [str; 25] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
+    "21", "22", "23", "24",
+]
+
+/// A block together with its behaviour. Every name it needs was resolved when the pack was loaded.
+pub struct Kind {
+    pub behavior: Behavior = .Unsupported,
+    pub block: u16 = 0,
+    priv first: u16 = 0,
+    pub default: BlockState = BlockState { id: 0 },
+    pub height: u8 = 0,
+    pub conductor: bool = false,
+    pub delay: u32 = 0,
+    pub wall_kind: u16 = 0,
+    pub facing: Property = Property {},
+    pub mount: Property = Property {},
+    pub powered: Property = Property {},
+    pub lit: Property = Property {},
+    pub locked: Property = Property {},
+    pub mode: Property = Property {},
+    pub steps: Property = Property {},
+    pub power: Property = Property {},
+    pub open: Property = Property {},
+    pub half: Property = Property {},
+    pub hinge: Property = Property {},
+    pub note: Property = Property {},
+    pub instrument: Property = Property {},
+    pub extended: Property = Property {},
+    pub head_type: Property = Property {},
+    pub push: PushResult = .Moves,
+    pub glue: Glue = .None,
+    /// Whether a piston takes its block back.
+    pub sticky: bool = false,
+    /// Only a signal moves it, a player's hand does not.
+    pub needs_power: bool = false,
+    /// What a note block on top of it plays, as a code of `instrument`.
+    pub sounds_like: u8 = 0,
+    /// North, south, west, east.
+    pub sides: [Property; 4] = [Property {}; 4],
+}
+
+struct NamedProperty { name: str, values: Vec<str>, stride: u16 }
+
+struct Block { name: str, first: u16, count: u16, default: u16, properties: Vec<NamedProperty> }
+
+/// All block states of the loaded packs. Ids and names come from Mojang's report, behaviours from our own rules file.
+pub struct Blocks {
+    /// Hash of the block report, which gives the state ids their meaning.
+    pub fingerprint: u64,
+    priv blocks: Vec<Block>,
+    priv by_name: Map<str, u16>,
+    priv block_of: Vec<u16>,
+    priv kind_of: Vec<u16>,
+    priv kinds: Vec<Kind>,
+    priv head_kind: u16 = 0,
+    priv moving_kind: u16 = 0,
+    /// Nothing here changes after loading.
+    pub room: Room = Room {},
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Rule {
+    behavior: str,
+    blocks: Vec<str>,
+    /// Collision height in sixteenths. Only a full block has sturdy faces.
+    height: u8 = 0,
+    conductor: bool = false,
+    delay: u32 = 0,
+    wall_block: str = "",
+    needs_power: bool = false,
+    push: str = "moves",
+    glue: str = "",
+    sticky: bool = false,
+    instrument: str = "harp",
+}
+
+pub fn Blocks.load(report_path: str, rules_path: str) -> Blocks needs { std.sys.Fs } fails { LoadError, std.sys.IoError } {
+    let report = std.sys.Fs.read(report_path)?
+    let rules = std.sys.Fs.read(rules_path)?
+    Blocks.from_json(report, rules)?
+}
+
+pub fn Blocks.from_json(report: [u8], rules: [u8]) -> Blocks fails { LoadError } {
+    let fingerprint = std.hash.xxh64(report, 0)
+    let blocks = Blocks { fingerprint, blocks: [], by_name: Map.new(), block_of: [], kind_of: [], kinds: [Kind {}] }
+    read_report(mut blocks, report)?
+    let parsed: Vec<Rule> = try { std.json.decode_bytes<Vec<Rule>>(rules)? } catch {
+        bad => fail LoadError { message: "block rules: ${bad.format_in(rules)}" }
+    }
+    for rule in parsed { add_rule(mut blocks, rule)? }
+    for rule in parsed { link_wall_block(mut blocks, rule)? }
+    for rule in parsed { link_instrument(mut blocks, rule)? }
+    if blocks.kind_of.is_empty() || blocks.kind(BlockState.AIR).behavior != .Air {
+        fail LoadError { message: "state 0 must have the behavior air" }
+    }
+    blocks.room = blocks.measure()
+    blocks
+}
+
+pub const BlockState.AIR: BlockState = BlockState { id: 0 }
+
+fn read_report(mut blocks: Blocks, report: [u8]) fails { LoadError } {
+    let found = try { parse_report(report)? } catch {
+        LoadError { message } => fail LoadError { message },
+        bad => fail LoadError { message: "block report: ${bad.format_in(report)}" },
+    }
+    found.sort_by { a, b => a.first.cmp(b.first) }
+    for block in move found {
+        if block.first.to_u64() != blocks.block_of.len() {
+            fail LoadError { message: "state ids have a gap or overlap before ${block.name}" }
+        }
+        let index = blocks.blocks.len().to_u16()
+        for _ in 0..block.count {
+            blocks.block_of.push(index)
+            blocks.kind_of.push(0)
+        }
+        blocks.by_name.insert(block.name.clone(), index)
+        blocks.blocks.push(move block)
+    }
+}
+
+fn parse_report(report: [u8]) -> Vec<Block> fails { LoadError, std.json.Bad } {
+    let json = std.json.Pull.new(report)
+    let found: Vec<Block> = []
+    json.enter_object()?
+    while json.next_field_key()? is .Some(key) {
+        let name = std.json.key_str(key)?
+        found.push(parse_block(mut json, short_name(name))?)
+    }
+    found
+}
+
+fn parse_block(mut json: std.json.Pull, name: str) -> Block fails { LoadError, std.json.Bad } {
+    let block = Block { name: name.clone(), first: 0, count: 0, default: 0, properties: [] }
+    json.enter_object()?
+    while json.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "properties") && block.count == 0 {
+            parse_properties(mut json, mut block)?
+        } else if std.json.key_eq(key, "states") {
+            parse_states(mut json, mut block)?
+        } else {
+            json.skip_value()?
+        }
+    }
+    if block.count.to_u64() != state_count(block) {
+        fail LoadError { message: "$name has ${block.count} states, its properties make ${state_count(block)}" }
+    }
+    block
+}
+
+fn parse_properties(mut json: std.json.Pull, mut block: Block) fails { std.json.Bad } {
+    json.enter_object()?
+    while json.next_field_key()? is .Some(key) {
+        let property = NamedProperty { name: std.json.key_str(key)?, values: [], stride: 1 }
+        json.enter_array()?
+        while json.next_elem_kind()? is .Some(_) { property.values.push(json.read_str()?) }
+        block.properties.push(move property)
+    }
+    // The report lists them in the order of the Java code, but ids and MPT's notation follow the names.
+    block.properties.sort_by { a, b => a.name.cmp(b.name) }
+    let stride: u64 = 1
+    for i in 0..block.properties.len() {
+        let at = block.properties.len() - 1 - i
+        block.properties[at].stride = stride.to_u16()
+        stride *= block.properties[at].values.len()
+    }
+}
+
+/// States are listed so that the last property changes fastest. Everything later relies on it, so it is checked.
+fn parse_states(mut json: std.json.Pull, mut block: Block) fails { LoadError, std.json.Bad } {
+    let count: u64 = 0
+    json.enter_array()?
+    while json.next_elem_kind()? is .Some(_) {
+        let id: u64 = 0
+        let default = false
+        let matching: u64 = 0
+        json.enter_object()?
+        while json.next_field_key()? is .Some(key) {
+            if std.json.key_eq(key, "id") {
+                id = json.read_u64()?
+            } else if std.json.key_eq(key, "default") {
+                default = json.read_bool()?
+            } else if std.json.key_eq(key, "properties") {
+                json.enter_object()?
+                while json.next_field_key()? is .Some(name) {
+                    let at = block.properties.find_index({ p => std.json.key_eq(name, p.name) }) ?? {
+                        fail out_of_order(block, id)
+                    }
+                    let p = block.properties[at]
+                    let expected = p.values[count / p.stride.to_u64() % p.values.len()]
+                    if !std.json.key_eq(json.read_str_raw()?, expected) { fail out_of_order(block, id) }
+                    matching += 1
+                }
+            } else {
+                json.skip_value()?
+            }
+        }
+        if count == 0 { block.first = id.to_u16() }
+        if matching != block.properties.len() || id != block.first.to_u64() + count || id >= 65536 {
+            fail out_of_order(block, id)
+        }
+        if default { block.default = id.to_u16() }
+        count += 1
+    }
+    block.count = count.to_u16()
+}
+
+fn out_of_order(block: Block, id: u64) -> LoadError {
+    LoadError { message: "${block.name}: state $id is not where its properties put it" }
+}
+
+fn state_count(block: Block) -> u64 { block.properties.fold(1, { n, p => n * p.values.len() }) }
+
+fn short_name(name: str) -> str {
+    if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() }
+}
+
+fn add_rule(mut blocks: Blocks, rule: Rule) fails { LoadError } {
+    let behavior: Behavior = match rule.behavior {
+        "air" => .Air,
+        "cube" => .Cube,
+        "power_source" => .PowerSource,
+        "lever" => .Lever,
+        "button" => .Button,
+        "redstone_lamp" => .Lamp,
+        "redstone_wire" => .Wire,
+        "redstone_torch" => .Torch,
+        "redstone_wall_torch" => .WallTorch,
+        "repeater" => .Repeater,
+        "comparator" => .Comparator,
+        "observer" => .Observer,
+        "trapdoor" => .Trapdoor,
+        "fence_gate" => .Gate,
+        "door" => .Door,
+        "note_block" => .NoteBlock,
+        "piston" => .Piston,
+        "piston_head" => .PistonHead,
+        "moving_piston" => .MovingPiston,
+        _ => fail LoadError { message: "unknown behavior ${rule.behavior}" },
+    }
+    let push: PushResult = match rule.push {
+        "moves" => .Moves,
+        "breaks" => .Breaks,
+        "stays" => .Stays,
+        _ => fail LoadError { message: "unknown push ${rule.push}" },
+    }
+    let glue: Glue = match rule.glue {
+        "" => .None,
+        "slime" => .Slime,
+        "honey" => .Honey,
+        _ => fail LoadError { message: "unknown glue ${rule.glue}" },
+    }
+    for name in rule.blocks {
+        let index = blocks.index_of(name)?
+        let block = blocks.blocks[index.to_u64()]
+        let kind = Kind {
+            behavior,
+            block: index,
+            first: block.first,
+            default: BlockState { id: block.default },
+            height: rule.height,
+            conductor: rule.conductor,
+            delay: rule.delay,
+            needs_power: rule.needs_power,
+            push,
+            glue,
+            sticky: rule.sticky,
+        }
+        match behavior {
+            .Unsupported => {}
+            .Air | .Cube | .PowerSource => if !block.properties.is_empty() {
+                fail LoadError { message: "$name has properties, which ${rule.behavior} ignores" }
+            },
+            .Lever | .Button => {
+                kind.mount = resolve(block, "face", MOUNTS)?
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Lamp | .Torch => { kind.lit = resolve(block, "lit", BOOLS)? }
+            .WallTorch => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.lit = resolve(block, "lit", BOOLS)?
+            }
+            .Repeater => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.steps = resolve(block, "delay", NUMBERS)?
+                kind.locked = resolve(block, "locked", BOOLS)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Comparator => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.mode = resolve(block, "mode", MODES)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Trapdoor => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.half = resolve(block, "half", HALVES)?
+                kind.open = resolve(block, "open", BOOLS)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Gate => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.open = resolve(block, "open", BOOLS)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Door => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.half = resolve(block, "half", HALVES)?
+                kind.hinge = resolve(block, "hinge", HINGES)?
+                kind.open = resolve(block, "open", BOOLS)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .NoteBlock => {
+                kind.note = resolve(block, "note", NUMBERS)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+                kind.instrument = own_codes(block, "instrument")?
+            }
+            .Piston => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.extended = resolve(block, "extended", BOOLS)?
+            }
+            .PistonHead | .MovingPiston => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.head_type = resolve(block, "type", HEAD_TYPES)?
+                let parts = blocks.kinds.len().to_u16()
+                if behavior == .PistonHead { blocks.head_kind = parts } else { blocks.moving_kind = parts }
+            }
+            .Observer => {
+                kind.facing = resolve(block, "facing", FACES)?
+                kind.powered = resolve(block, "powered", BOOLS)?
+            }
+            .Wire => {
+                kind.power = resolve(block, "power", NUMBERS)?
+                for i in 0..4u64 { kind.sides[i] = resolve(block, FACES[i + 2], SIDES)? }
+            }
+        }
+        let first = block.first.to_u64()
+        let end = first + block.count.to_u64()
+        for id in first..end { blocks.kind_of[id] = blocks.kinds.len().to_u16() }
+        blocks.kinds.push(move kind)
+    }
+}
+
+fn link_wall_block(mut blocks: Blocks, rule: Rule) fails { LoadError } {
+    if rule.behavior == "redstone_torch" {
+        let wall = blocks.blocks[blocks.index_of(rule.wall_block)?.to_u64()].first
+        let wall_kind = blocks.kind_of[wall.to_u64()]
+        if blocks.kinds[wall_kind.to_u64()].behavior != .WallTorch {
+            fail LoadError { message: "${rule.wall_block} is not a redstone_wall_torch" }
+        }
+        for name in rule.blocks {
+            let first = blocks.blocks[blocks.index_of(name)?.to_u64()].first
+            let kind = blocks.kind_of[first.to_u64()]
+            blocks.kinds[kind.to_u64()].wall_kind = wall_kind
+        }
+    }
+}
+
+/// Instruments are numbered as the note block lists them, so the rules only name them.
+fn link_instrument(mut blocks: Blocks, rule: Rule) fails { LoadError } {
+    let .Some(note_block) = blocks.kinds.find_index({ k => k.behavior == .NoteBlock }) else { return }
+    let named = blocks.blocks[blocks.kinds[note_block].block.to_u64()].properties
+    let at = named.find_index({ p => p.name == "instrument" }) ?? 0
+    let code = position(named[at].values, rule.instrument) ?? {
+        fail LoadError { message: "unknown instrument ${rule.instrument}" }
+    }
+    for name in rule.blocks {
+        let first = blocks.blocks[blocks.index_of(name)?.to_u64()].first
+        let kind = blocks.kind_of[first.to_u64()]
+        blocks.kinds[kind.to_u64()].sounds_like = code.to_u8()
+    }
+}
+
+fn Blocks.index_of(blocks: Blocks, name: str) -> u16 fails { LoadError } {
+    blocks.by_name.lookup_str(name) ?? fail LoadError { message: "the block report has no block $name" }
+}
+
+fn position(names: [str], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+fn resolve(block: Block, name: str, meanings: [str]) -> Property fails { LoadError } {
+    for named in block.properties {
+        if named.name == name {
+            let property = Property { stride: named.stride, count: named.values.len().to_u16() }
+            for i in 0..named.values.len() {
+                let code = position(meanings, named.values[i]) ?? {
+                    fail LoadError { message: "${block.name}: unknown value $name=${named.values[i]}" }
+                }
+                property.codes[i] = code.to_u8()
+                property.indexes[code] = i.to_u8()
+            }
+            return property
+        }
+    }
+    fail LoadError { message: "${block.name} has no property $name" }
+}
+
+/// A property whose values mean nothing here except which one it is.
+fn own_codes(block: Block, name: str) -> Property fails { LoadError } {
+    let at = block.properties.find_index({ p => p.name == name }) ?? {
+        fail LoadError { message: "${block.name} has no property $name" }
+    }
+    resolve(block, name, block.properties[at].values)?
+}
+
+pub fn Blocks.len(blocks: Blocks) -> u64 { blocks.kind_of.len() }
+
+pub fn Blocks.kind(blocks: Blocks, state: BlockState) -> view Kind {
+    blocks.kinds[blocks.kind_of[state.id.to_u64()].to_u64()]
+}
+
+pub fn Blocks.kind_at(blocks: Blocks, index: u16) -> view Kind { blocks.kinds[index.to_u64()] }
+
+fn Blocks.head_state(blocks: Blocks, facing: Face, sticky: bool) -> BlockState {
+    blocks.kind_at(blocks.head_kind).piston_part(facing, sticky)
+}
+
+fn Blocks.moving_state(blocks: Blocks, facing: Face, sticky: bool) -> BlockState {
+    blocks.kind_at(blocks.moving_kind).piston_part(facing, sticky)
+}
+
+fn Kind.piston_part(kind: Kind, facing: Face, sticky: bool) -> BlockState {
+    kind.with_flag(kind.with(kind.default, kind.facing, facing.index()), kind.head_type, sticky)
+}
+
+pub fn Blocks.is_supported(blocks: Blocks, state: BlockState) -> bool {
+    state.id.to_u64() < blocks.len() && blocks.kind(state).behavior != .Unsupported
+}
+
+/// How many blocks there are, without counting their states.
+pub fn Blocks.names_len(blocks: Blocks) -> u64 { blocks.blocks.len() }
+
+pub fn Blocks.name_of(blocks: Blocks, block: u16) -> view str { blocks.blocks[block.to_u64()].name }
+
+pub fn Blocks.behavior_of(blocks: Blocks, block: u16) -> Behavior {
+    blocks.kind(BlockState { id: blocks.blocks[block.to_u64()].first }).behavior
+}
+
+pub fn Blocks.block_of(blocks: Blocks, state: BlockState) -> u16 { blocks.block_of[state.id.to_u64()] }
+
+pub fn Kind.get(kind: Kind, property: Property, state: BlockState) -> u8 {
+    property.codes[((state.id - kind.first) / property.stride % property.count).to_u64()]
+}
+
+pub fn Kind.is(kind: Kind, property: Property, state: BlockState) -> bool { kind.get(property, state) == 1 }
+
+pub fn Kind.with(kind: Kind, state: BlockState, property: Property, code: u8) -> BlockState {
+    let now = (state.id - kind.first) / property.stride % property.count
+    let next = property.indexes[code.to_u64()].to_u16()
+    BlockState { id: state.id - now * property.stride + next * property.stride }
+}
+
+pub fn Kind.with_flag(kind: Kind, state: BlockState, property: Property, on: bool) -> BlockState {
+    kind.with(state, property, if on { 1 } else { 0 })
+}
+
+pub fn Kind.face(kind: Kind, state: BlockState) -> Face { Face.from_index(kind.get(kind.facing, state)) }
+
+/// `lever[face=floor,facing=north,powered=false]`, as in MPT: every property, sorted by name.
+pub fn Blocks.format(blocks: Blocks, state: BlockState) -> str {
+    let block = blocks.blocks[blocks.block_of[state.id.to_u64()].to_u64()]
+    if block.properties.is_empty() { return block.name.clone() }
+    let offset = (state.id - block.first).to_u64()
+    let parts = [
+        "${p.name}=${p.values[offset / p.stride.to_u64() % p.values.len()]}"
+        for p in block.properties
+    ]
+    "${block.name}[${std.text.join(parts, ",")}]"
+}
+
+/// Reads the same notation. A property left out has its default value.
+pub fn Blocks.parse(blocks: Blocks, text: str) -> BlockState fails { BadState } {
+    let open = text.find("[") ?? text.len()
+    let name = text[..open]
+    let .Some(index) = blocks.by_name.lookup_str(name) else { fail BadState { message: "unknown block: $name" } }
+    let block = blocks.blocks[index.to_u64()]
+    if open == text.len() { return BlockState { id: block.default } }
+    if !text.ends_with("]") { fail BadState { message: "missing ] in $text" } }
+    let id = block.default
+    let inner = text[open + 1..text.len() - 1].clone()
+    for part in std.text.split(inner, ",") { id = block.with_text(id, part)? }
+    BlockState { id }
+}
+
+fn Block.with_text(block: Block, id: u16, part: str) -> u16 fails { BadState } {
+    let equals = part.find("=") ?? { fail BadState { message: "expected property=value, found '$part'" } }
+    let name = part[..equals]
+    let text = part[equals + 1..]
+    for p in block.properties {
+        if p.name == name {
+            let value = position(p.values, text) ?? {
+                fail BadState { message: "${block.name}: $name cannot be $text" }
+            }
+            let now = (id - block.first) / p.stride % p.values.len().to_u16()
+            return id - now * p.stride + value.to_u16() * p.stride
+        }
+    }
+    fail BadState { message: "${block.name} has no property $name" }
+}

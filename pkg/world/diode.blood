@@ -1,0 +1,153 @@
+namespace world
+
+const MAX_STEPS: u8 = 4
+const SUBTRACT: u8 = 1
+
+/// Power news for the block at the back of a repeater, comparator or observer, and for what is around that block.
+fn World.tell_front(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let facing = blocks.kind(state).face(state)
+    let front = pos.step(facing.opposite())
+    w.tell_power(blocks, front)
+    w.tell_round_without(blocks, front, facing)
+}
+
+fn Blocks.is_diode(blocks: Blocks, state: BlockState) -> bool {
+    blocks.kind(state).behavior is .Repeater | .Comparator
+}
+
+/// Whether it gives into another repeater or comparator that does not give back into it.
+fn World.feeds_diode(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let facing = blocks.kind(state).face(state)
+    let front = w.chunks.get(pos.step(facing.opposite()))
+    blocks.is_diode(front) && blocks.kind(front).face(front) != facing.opposite()
+}
+
+fn World.is_locked(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let side = blocks.kind(state).face(state).clockwise()
+    for face in [side, side.opposite()] {
+        let beside = pos.step(face)
+        if blocks.is_diode(w.chunks.get(beside)) && w.power_out(blocks, beside, face.opposite(), false, .Ignored) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// A wire behind counts with its own power, whether it points here or not.
+fn World.diode_input(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> u8 {
+    let facing = blocks.kind(state).face(state)
+    std.num.max(w.power_in(blocks, pos, facing), blocks.wire_power(w.chunks.get(pos.step(facing))))
+}
+
+fn World.side_input(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> u8 {
+    let side = blocks.kind(state).face(state).clockwise()
+    let strongest: u8 = 0
+    for face in [side, side.opposite()] {
+        let beside = pos.step(face)
+        let giver = w.chunks.get(beside)
+        let power = match blocks.kind(giver).behavior {
+            .PowerSource | .Repeater | .Comparator | .Observer => {
+                w.power_out(blocks, beside, face.opposite(), false, .Ignored)
+            }
+            .Wire => blocks.wire_power(giver),
+            _ => 0,
+        }
+        strongest = std.num.max(strongest, power)
+    }
+    strongest
+}
+
+fn World.comparator_output(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> u8 {
+    let kind = blocks.kind(state)
+    let back = w.diode_input(blocks, pos, state)
+    let side = w.side_input(blocks, pos, state)
+    if side > back { return 0 }
+    if kind.get(kind.mode, state) == SUBTRACT { back - side } else { back }
+}
+
+fn World.hear_power_diode(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    if !w.is_held(blocks, pos, state) {
+        w.remove(blocks, pos)
+        w.tell_six_rounds(blocks, pos)
+    } else if blocks.kind(state).behavior == .Repeater {
+        w.look_at_repeater(blocks, pos, state)
+    } else {
+        w.look_at_comparator(blocks, pos, state)
+    }
+}
+
+fn World.look_at_repeater(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    if w.is_locked(blocks, pos, state) { return }
+    let on = kind.is(kind.powered, state)
+    if on == (w.diode_input(blocks, pos, state) > 0) || w.schedule.is_due(pos, kind.block) { return }
+    let priority = if w.feeds_diode(blocks, pos, state) { PRIORITY_EXTREMELY_HIGH }
+        else if on { PRIORITY_VERY_HIGH }
+        else { PRIORITY_HIGH }
+    w.schedule_tick(pos, kind.block, kind.repeater_delay(state), priority)
+}
+
+fn Kind.repeater_delay(kind: Kind, state: BlockState) -> u32 { kind.get(kind.steps, state).to_u32() * kind.delay }
+
+fn World.turn_repeater(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    if w.is_locked(blocks, pos, state) { return }
+    let kind = blocks.kind(state)
+    let input = w.diode_input(blocks, pos, state) > 0
+    if kind.is(kind.powered, state) {
+        if !input { w.change(blocks, pos, kind.with_flag(state, kind.powered, false), .Quiet) }
+        return
+    }
+    w.change(blocks, pos, kind.with_flag(state, kind.powered, true), .Quiet)
+    if !input { w.schedule_tick(pos, kind.block, kind.repeater_delay(state), PRIORITY_VERY_HIGH) }
+}
+
+fn World.click_repeater(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    w.change(blocks, pos, kind.with(state, kind.steps, kind.get(kind.steps, state) % MAX_STEPS + 1), .Ordinary)
+}
+
+fn World.look_at_comparator(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    if w.schedule.is_due(pos, kind.block) { return }
+    let output = w.comparator_output(blocks, pos, state)
+    if output == w.chunks.output(pos) && kind.is(kind.powered, state) == (output > 0) { return }
+    let priority = if w.feeds_diode(blocks, pos, state) { PRIORITY_HIGH } else { PRIORITY_NORMAL }
+    w.schedule_tick(pos, kind.block, kind.delay, priority)
+}
+
+fn World.turn_comparator(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    let output = w.comparator_output(blocks, pos, state)
+    let before = w.chunks.output(pos)
+    let is_same = output == before
+    if !is_same {
+        w.meter.note_strength(pos, state, before, output)
+        w.chunks.set_output(pos, output)
+        w.agenda.version += 1
+        w.net.forget_near(pos)
+    }
+    if is_same && kind.get(kind.mode, state) == SUBTRACT { return }
+    let next = kind.with_flag(state, kind.powered, output > 0)
+    w.change(blocks, pos, next, .Quiet)
+    w.tell_front(blocks, pos, next)
+}
+
+fn World.click_comparator(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    let next = kind.with(state, kind.mode, kind.get(kind.mode, state) ^ 1)
+    w.sound(.Some(i), pos, state, kind.get(kind.mode, next) == SUBTRACT)
+    w.change(blocks, pos, next, .Quiet)
+    if w.chunks.get(pos) == next { w.turn_comparator(blocks, pos, next) }
+}
+
+/// One that is placed with input does not wait for news.
+fn World.start_diode(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let has_input = match kind.behavior {
+        .Repeater => w.diode_input(blocks, pos, state) > 0,
+        .Comparator => w.comparator_output(blocks, pos, state) > 0,
+        _ => false,
+    }
+    if has_input { w.schedule_tick(pos, kind.block, 1, PRIORITY_NORMAL) }
+}

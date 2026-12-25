@@ -1,0 +1,201 @@
+namespace measure
+
+const ROUNDS: u64 = 7
+const HOUR: u64 = 72000
+
+/// Prints how long loading, ticking, recording and replaying take: `blood run --release measure.main`. With
+/// `record FOLDER` it writes recordings of its loads instead, and `idle TICKS` is the load that needs no recording.
+pub fn main()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { world.LoadError, world.BadState, world.BadRecording, std.sys.IoError }
+{
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "record" {
+        record_loads(args[1])?
+        return
+    }
+    if args.len() == 2 && args[0] == "idle" {
+        provide { world.Journal.Off } { tick_idle(std.num.parse_u64(args[1]) ?? 0)? }
+        return
+    }
+    let samples: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        let start = std.perf.now_ns()
+        let blocks = load()?
+        samples.push(std.perf.now_ns() - start)
+        let _ = blocks.len().black_box()
+    }
+    show("load the block tables", samples, 1, "ms", 1000000)?
+    let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/papercut-measure.rec"
+    for name in ["idle", "lever and lamp", "15 wires", "15 repeaters"] {
+        let ticks: u64 = 20000
+        provide { world.Journal.Off } { show("$name, not recorded", run(name, ticks)?, ticks, "ns/tick", 1)? }
+        let file = std.sys.Fs.open(path, .Truncate)?
+        provide { world.Journal.File(move file) } { show("$name, recorded", run(name, ticks)?, ticks, "ns/tick", 1)? }
+        provide { std.tasks.PoolTasks } {
+            show("$name, recorded on a thread", run_behind(name, path, ticks)?, ticks, "ns/tick", 1)?
+        }
+    }
+    let recording = std.sys.Fs.read(path)?
+    let start = std.perf.now_ns()
+    let result = world.Replay.new(load()?, recording)?
+    let difference = result.finish(recording)?
+    let took = std.perf.now_ns() - start
+    assert_same(difference.is_none())
+    std.sys.Stdio.write_out("replay: ${result.ticks} ticks, ${recording.len()} bytes, ${took / 1000000} ms with loading\n")?
+    measure_hour(path)?
+    std.sys.Fs.remove(path)?
+}
+
+/// Each load takes about a quarter of a second to repeat, long enough to hide the start of a process.
+fn record_loads(folder: str) needs { std.sys.Fs } fails { world.LoadError, world.BadState, std.sys.IoError } {
+    for (name, scene, ticks) in [("wires", "15 wires", 10000u64), ("repeaters", "15 repeaters", 150000), ("idle", "idle", 1000000)] {
+        let file = std.sys.Fs.open("$folder/$name.rec", .Truncate)?
+        provide { world.Journal.File(move file) } { let _ = run_rounds(scene, ticks, 1)? }
+    }
+    record_players("$folder/players.rec", HOUR / 2)?
+}
+
+/// An hour of a small server: 20 players who move in every tick next to a lever, a lamp and 15 repeaters.
+fn measure_hour(path: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { world.LoadError, world.BadState, world.BadRecording, std.sys.IoError }
+{
+    record_players(path, HOUR)?
+    let samples: Vec<u64> = []
+    let size: u64 = 0
+    for _ in 0..3u8 {
+        let start = std.perf.now_ns()
+        let recording = std.sys.Fs.read(path)?
+        size = recording.len()
+        let result = world.Replay.new(load()?, recording)?
+        assert_same(result.finish(recording)? is .None)
+        samples.push(std.perf.now_ns() - start)
+    }
+    std.sys.Stdio.write_out("an hour with 20 players is ${size / 1000000} MB\n")?
+    show("jump to its last tick", samples, 1, "ms", 1000000)?
+}
+
+fn record_players(path: str, ticks: u64) needs { std.sys.Fs } fails { world.LoadError, world.BadState, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    provide { world.Journal.File(move file) } {
+        let e = world.Engine.new(load()?, 0)?
+        place_scene(mut e, "15 repeaters")?
+        let players: u32 = 20
+        let inputs: Vec<world.Input> = []
+        for i in 0..players {
+            inputs.push(.Join { player: world.PlayerId { raw: i }, uuid_high: 0, uuid_low: i.to_u64(), name: "Player$i" })
+        }
+        for tick in 0..ticks {
+            for i in 0..players {
+                let x = (tick % 1000).to_f64() / 100.0 + i.to_f64() / 4.0
+                inputs.push(.Move {
+                    player: world.PlayerId { raw: i }, x, y: 66.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true, flying: true,
+                })
+            }
+            if tick % 10 == 0 {
+                inputs.push(.UseBlock { player: world.PlayerId { raw: 1 }, pos: at(0, 65, 0), face: .Up, point: world.Face.Up.middle(), sequence: 1 })
+            }
+            e.tick(inputs)?
+            let _ = e.take_outputs()
+            inputs.clear()
+        }
+        e.flush()?
+    }
+}
+
+fn assert_same(same: bool) requires same {}
+
+fn load() -> world.Blocks needs { std.sys.Fs } fails { world.LoadError, std.sys.IoError } {
+    world.Blocks.load(".mc/generated/reports/blocks.json", "pkg/world/data/vanilla.json")?
+}
+
+fn at(x: i32, y: i32, z: i32) -> world.BlockPos { world.BlockPos { x, y, z } }
+
+fn run(name: str, ticks: u64) -> Vec<u64>
+    needs { std.sys.Fs, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+{
+    run_rounds(name, ticks, ROUNDS)?
+}
+
+/// As a normal server records.
+fn run_behind(name: str, path: str, ticks: u64) -> Vec<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { world.LoadError, world.BadState, std.sys.IoError }
+{
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    let recorder = world.Recorder.new(world.RECORDER_LIMIT)
+    defer world.Recorder.release(move recorder)
+    provide { world.Journal.Behind(recorder) } {
+        scope {
+            let writer = fork { recorder.run(file) }
+            defer std.tasks.Task.join_ok(move writer)
+            defer recorder.finish()
+            run(name, ticks)?
+        }
+    }
+}
+
+fn run_rounds(name: str, ticks: u64, rounds: u64) -> Vec<u64>
+    needs { std.sys.Fs, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+{
+    let e = world.Engine.new(load()?, 0)?
+    let player = world.PlayerId { raw: 1 }
+    let lever = at(0, 65, 0)
+    place_scene(mut e, name)?
+    e.tick([.Join { player, uuid_high: 0, uuid_low: 0, name: "Measure" }])?
+    let click: Vec<world.Input> = [.UseBlock { player, pos: lever, face: .Up, point: world.Face.Up.middle(), sequence: 1 }]
+    let samples: Vec<u64> = []
+    for _ in 0..rounds {
+        let start = std.perf.now_ns()
+        for tick in 0..ticks {
+            if tick % 10 == 0 && name != "idle" { e.tick(click)? } else { e.tick([])? }
+            let _ = e.take_outputs()
+        }
+        samples.push(std.perf.now_ns() - start)
+    }
+    e.flush()?
+    samples
+}
+
+/// One player who does nothing. The last line has to be the same for two versions that are compared.
+fn tick_idle(ticks: u64)
+    needs { std.sys.Fs, std.sys.Stdio, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+{
+    let e = world.Engine.new(load()?, 0)?
+    place_scene(mut e, "idle")?
+    e.tick([.Join { player: world.PlayerId { raw: 1 }, uuid_high: 0, uuid_low: 0, name: "Measure" }])?
+    for _ in 0..ticks {
+        e.tick([])?
+        let _ = e.take_outputs()
+    }
+    std.sys.Stdio.write_out("tick ${e.world.tick}: ${e.hashes()}\n")?
+}
+
+fn place_scene(mut e: world.Engine, name: str) needs { world.Journal } fails { world.BadState, std.sys.IoError } {
+    let scene: Vec<(world.BlockPos, str)> = [(at(0, 64, 0), "stone"), (at(0, 65, 0), "lever[face=floor]"), (at(0, 64, 1), "redstone_lamp")]
+    if name == "15 wires" {
+        for x in 1..16i32 {
+            scene.push((at(x, 64, 0), "stone"))
+            scene.push((at(x, 65, 0), "redstone_wire[east=side,west=side]"))
+        }
+    }
+    if name == "15 repeaters" {
+        for x in 1..16i32 {
+            scene.push((at(x, 64, 0), "stone"))
+            scene.push((at(x, 65, 0), "repeater[facing=west]"))
+        }
+    }
+    let changes: Vec<(world.BlockPos, world.BlockState)> = []
+    for (pos, state) in scene { changes.push((pos, e.blocks.parse(state)?)) }
+    e.place(changes)?
+}
+
+fn show(name: str, samples: Vec<u64>, count: u64, unit: str, divisor: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let sorted = samples.clone()
+    sorted.sort()
+    let scaled = [s.to_f64() / (count * divisor).to_f64() for s in sorted]
+    let middle = scaled[scaled.len() / 2]
+    std.sys.Stdio.write_out("$name: median $middle $unit, from ${scaled[0]} to ${scaled[scaled.len() - 1]}\n")?
+}

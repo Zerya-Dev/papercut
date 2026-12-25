@@ -1,0 +1,328 @@
+namespace world
+
+const CLICKER: PlayerId = PlayerId { raw: 1 }
+
+fn at(x: i32, y: i32, z: i32) -> BlockPos { BlockPos { x, y, z } }
+
+fn click(pos: BlockPos) -> Input { .UseBlock { player: CLICKER, pos, face: .Up, point: Face.Up.middle(), sequence: 0 } }
+
+/// A world with one player who has already joined, still before tick 1.
+fn scene(placed: [(BlockPos, str)]) -> Engine needs { Journal } fails { LoadError, BadState, std.sys.IoError } {
+    let e = Engine.new(Blocks.sample()?, 7)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" }])?
+    e.reset(7)?
+    let changes: Vec<(BlockPos, BlockState)> = []
+    for (pos, state) in placed { changes.push((pos, e.blocks.parse(state)?)) }
+    e.place(changes)?
+    e.world.show_changes()
+    let _ = e.take_outputs()
+    e
+}
+
+fn text_at(e: Engine, pos: BlockPos) -> str { e.blocks.format(e.block(pos)) }
+
+/// Runs ticks up to `last` and lists each change of `watched` as `tick:state`. Clicks happen at the start of a tick.
+fn changes_until(mut e: Engine, last: u64, watched: BlockPos, clicks: [(u64, BlockPos)]) -> str
+    needs { Journal } fails { std.sys.IoError }
+{
+    let seen: Vec<str> = []
+    while e.world.tick < last {
+        let inputs = [click(c.1) for c in clicks if c.0 == e.world.tick + 1]
+        e.tick(inputs)?
+        for output in e.take_outputs() {
+            if output is .BlockChanged { pos, state } && pos == watched {
+                seen.push("${e.world.tick}:${e.blocks.format(state)}")
+            }
+        }
+    }
+    std.text.join(seen, " ")
+}
+
+test "a lever lights a lamp at once and it goes out three ticks after the tick of the click" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), "lever[face=floor]"), (at(1, 64, 0), "redstone_lamp")])?
+        let seen = changes_until(mut e, 12, at(1, 64, 0), [(1, at(0, 65, 0)), (6, at(0, 65, 0))])?
+        assert seen == "1:redstone_lamp[lit=true] 9:redstone_lamp[lit=false]"
+    }
+}
+
+test "a lamp whose power returns in time stays lit" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 65, 0), "redstone_lamp"), (at(0, 66, 0), "lever[face=floor]")])?
+        let lever = at(0, 66, 0)
+        let seen = changes_until(mut e, 12, at(0, 65, 0), [(1, lever), (3, lever), (5, lever)])?
+        assert seen == "1:redstone_lamp[lit=true]"
+        assert e.scheduled().is_empty()
+    }
+}
+
+test "a click is answered with both states and an acknowledgement after the change" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), "lever[face=floor]")])?
+        e.tick([.UseBlock { player: CLICKER, pos: at(0, 65, 0), face: .North, point: Face.North.middle(), sequence: 5 }])?
+        let on = e.blocks.parse("lever[face=floor,powered=true]")?
+        let off = e.blocks.parse("lever[face=floor,powered=false]")?
+        let expected: Vec<Output> = [
+            .SoundPlayed { player: .None, pos: at(0, 65, 0), state: off, sound: .On },
+            .BlockUsed { player: CLICKER, pos: at(0, 65, 0) },
+            .BlockShown { player: CLICKER, pos: at(0, 65, 0), state: on },
+            .BlockShown { player: CLICKER, pos: at(0, 65, -1), state: BlockState.AIR },
+            .BlockChanged { pos: at(0, 65, 0), state: on },
+            .BlockAck { player: CLICKER, sequence: 5 },
+        ]
+        assert e.take_outputs() == expected
+    }
+}
+
+test "breaking the holder drops the lever and darkens the lamp" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(0, 65, 0), "lever[face=floor,powered=true]"),
+            (at(1, 64, 0), "redstone_lamp[lit=true]"),
+        ])?
+        e.tick([.BreakBlock { player: CLICKER, pos: at(0, 64, 0), sequence: 1 }])?
+        assert text_at(e, at(0, 65, 0)) == "air"
+        let _ = changes_until(mut e, 3, at(1, 64, 0), [])?
+        assert text_at(e, at(1, 64, 0)) == "redstone_lamp[lit=true]"
+        e.tick([])?
+        assert text_at(e, at(1, 64, 0)) == "redstone_lamp[lit=false]"
+    }
+}
+
+test "power fades by one along a wire" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        let placed: Vec<(BlockPos, BlockState)> = []
+        for x in 0..17i32 {
+            placed.push((at(x, 64, 0), e.blocks.parse("stone")?))
+            if x > 0 { placed.push((at(x, 65, 0), e.blocks.parse("redstone_wire[east=side,west=side]")?)) }
+        }
+        placed.push((at(0, 65, 0), e.blocks.parse("lever[face=floor]")?))
+        e.place(placed)?
+        e.tick([click(at(0, 65, 0))])?
+        for x in 1..17i32 {
+            assert text_at(e, at(x, 65, 0)) == "redstone_wire[east=side,north=none,power=${16 - x},south=none,west=side]"
+        }
+        e.tick([click(at(0, 65, 0))])?
+        assert text_at(e, at(1, 65, 0)) == "redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+    }
+}
+
+test "a wire climbs a block and connects down again" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(1, 64, 0), "stone"),
+            (at(1, 65, 0), "stone"),
+            (at(1, 66, 0), "redstone_wire"),
+        ])?
+        let wire = e.blocks.parse("redstone_wire")?
+        e.tick([.HoldBlock { player: CLICKER, state: wire }, click(at(0, 64, 0))])?
+        assert text_at(e, at(0, 65, 0)) == "redstone_wire[east=up,north=none,power=0,south=none,west=side]"
+        assert text_at(e, at(1, 66, 0)) == "redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+    }
+}
+
+test "a click turns a lone wire into a dot and back" {
+    provide { Journal.Off } {
+        let cross = "redstone_wire[east=side,north=side,power=0,south=side,west=side]"
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), cross.clone())])?
+        e.tick([click(at(0, 65, 0))])?
+        assert text_at(e, at(0, 65, 0)) == "redstone_wire[east=none,north=none,power=0,south=none,west=none]"
+        e.tick([click(at(0, 65, 0))])?
+        assert text_at(e, at(0, 65, 0)) == cross
+    }
+}
+
+test "a torch inverts its holder after two ticks" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(0, 65, 0), "lever[face=floor]"),
+            (at(1, 64, 0), "redstone_wall_torch[facing=east]"),
+        ])?
+        let lever = at(0, 65, 0)
+        let seen = changes_until(mut e, 12, at(1, 64, 0), [(1, lever), (6, lever)])?
+        // The click runs before the tick counts up, so the two ticks end in ticks 2 and 7.
+        let off = "redstone_wall_torch[facing=east,lit=false]"
+        assert seen == "2:$off 7:redstone_wall_torch[facing=east,lit=true]"
+    }
+}
+
+test "a torch that powers its own holder burns out" {
+    provide { Journal.Off } {
+        let wire = "redstone_wire[east=side,west=side]"
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(2, 66, 0), "stone"),
+            (at(1, 64, 0), "redstone_wall_torch[facing=east]"),
+            (at(0, 65, 0), wire.clone()),
+            (at(1, 65, 0), "stone"),
+            (at(1, 66, 0), wire),
+        ])?
+        // Updating the upper wire starts the loop: torch, block above it, upper wire, lower wire, the torch's holder.
+        e.tick([.BreakBlock { player: CLICKER, pos: at(2, 66, 0), sequence: 0 }])?
+        let seen = changes_until(mut e, 60, at(1, 64, 0), [])?
+        assert std.text.split(seen, " ").len() == 15
+        assert text_at(e, at(1, 64, 0)) == "redstone_wall_torch[facing=east,lit=false]"
+    }
+}
+
+test "a repeater waits two ticks for each step and lengthens a short pulse" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(1, 64, 0), "stone"),
+            (at(0, 65, 0), "lever[face=floor]"),
+            (at(1, 65, 0), "repeater[facing=west,delay=2]"),
+        ])?
+        let lever = at(0, 65, 0)
+        let seen = changes_until(mut e, 20, at(1, 65, 0), [(1, lever), (2, lever)])?
+        let state = "repeater[delay=2,facing=west,locked=false,powered"
+        assert seen == "4:$state=true] 8:$state=false]"
+    }
+}
+
+test "a powered repeater locks the one it points at" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(1, 64, 0), "stone"),
+            (at(0, 64, 0), "stone"),
+            (at(1, 64, 1), "stone"),
+            (at(1, 64, 2), "stone"),
+            (at(1, 65, 2), "lever[face=floor]"),
+            (at(1, 65, 1), "repeater[facing=south]"),
+            (at(1, 65, 0), "repeater[facing=west]"),
+            (at(0, 65, 0), "lever[face=floor]"),
+        ])?
+        let watched = at(1, 65, 0)
+        let seen = changes_until(mut e, 12, watched, [(1, at(1, 65, 2)), (5, at(0, 65, 0)), (8, at(1, 65, 2))])?
+        let state = "repeater[delay=1,facing=west,locked"
+        assert seen == "2:$state=true,powered=false] 9:$state=false,powered=false] 11:$state=false,powered=true]"
+    }
+}
+
+test "a moving block is in the hash although no block shows it" {
+    provide { Journal.Off } {
+        let e = scene([
+            (at(0, 64, 0), "stone"),
+            (at(0, 65, 0), "lever[face=floor]"),
+            (at(1, 65, 0), "sticky_piston[facing=east]"),
+            (at(2, 65, 0), "stone"),
+        ])?
+        e.tick([click(at(0, 65, 0))])?
+        let first = e.hashes()
+        e.tick([])?
+        assert e.hashes().blocks == first.blocks
+        assert e.hashes().ticks != first.ticks
+        e.tick([])?
+        assert text_at(e, at(3, 65, 0)) == "stone"
+        assert text_at(e, at(2, 65, 0)) == "piston_head[facing=east,short=false,type=sticky]"
+    }
+}
+
+test "a player places what is held where vanilla would" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "stone")])?
+        let hold = e.blocks.parse("lever")?
+        e.tick([
+            .Move { player: CLICKER, x: 0.5, y: 66.0, z: -2.5, yaw: 0.0, pitch: 30.0, on_ground: false, flying: true },
+            .HoldBlock { player: CLICKER, state: hold },
+            .UseBlock { player: CLICKER, pos: at(0, 64, 0), face: .Up, point: Face.Up.middle(), sequence: 1 },
+            .UseBlock { player: CLICKER, pos: at(0, 64, 0), face: .North, point: Face.North.middle(), sequence: 2 },
+        ])?
+        assert text_at(e, at(0, 65, 0)) == "lever[face=floor,facing=south,powered=false]"
+        assert text_at(e, at(0, 64, -1)) == "lever[face=wall,facing=north,powered=false]"
+        let repeater = e.blocks.parse("repeater")?
+        let torch = e.blocks.parse("redstone_torch")?
+        e.tick([
+            .HoldBlock { player: CLICKER, state: torch },
+            .UseBlock { player: CLICKER, pos: at(0, 64, 0), face: .West, point: Face.West.middle(), sequence: 3 },
+            .HoldBlock { player: CLICKER, state: repeater },
+            .UseBlock { player: CLICKER, pos: at(0, 64, 0), face: .East, point: Face.East.middle(), sequence: 4 },
+        ])?
+        assert text_at(e, at(-1, 64, 0)) == "redstone_wall_torch[facing=west,lit=true]"
+        assert text_at(e, at(1, 64, 0)) == "air"
+    }
+}
+
+test "a player cannot build into itself, too far away, or what Papercut does not know" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 65, 0), "stone"), (at(20, 65, 0), "stone")])?
+        let stone = e.blocks.parse("stone")?
+        let piston = e.blocks.parse("piston")?
+        let _ = e.take_outputs()
+        e.tick([.HoldBlock { player: CLICKER, state: stone }, click(at(0, 65, 0)), click(at(20, 65, 0))])?
+        assert text_at(e, at(0, 66, 0)) == "air"
+        assert text_at(e, at(20, 66, 0)) == "air"
+        e.tick([.HoldBlock { player: CLICKER, state: piston }, click(at(0, 65, 0))])?
+        let message: Output = .Message { player: CLICKER, text: "Papercut cannot place piston yet" }
+        assert e.take_outputs().contains(message)
+    }
+}
+
+test "reset reports every removed block and sends players back" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "stone")])?
+        e.tick([.Move { player: CLICKER, x: 5.0, y: 70.0, z: 5.0, yaw: 0.0, pitch: 0.0, on_ground: false, flying: true }])?
+        let _ = e.take_outputs()
+        e.reset(8)?
+        let expected: Vec<Output> = [
+            .PlayerTeleported { player: CLICKER },
+            .BlockChanged { pos: at(0, 64, 0), state: BlockState.AIR },
+        ]
+        assert e.take_outputs() == expected
+        assert e.world.tick == 0
+        assert e.world.players[0].x == 0.5
+    }
+}
+
+test "after a reset nothing of the old world is left to run" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 65, 0), "redstone_lamp"), (at(0, 66, 0), "lever[face=floor]")])?
+        let fresh = e.hashes()
+        let _ = changes_until(mut e, 2, at(0, 65, 0), [(1, at(0, 66, 0)), (2, at(0, 66, 0))])?
+        assert e.scheduled().len() == 1
+        e.reset(7)?
+        assert e.scheduled().is_empty()
+        assert e.hashes().ticks == fresh.ticks
+        assert e.hashes().time == fresh.time
+        e.reset(8)?
+        assert e.hashes().time != fresh.time
+    }
+}
+
+test "a changed wire updates its neighbours in the order of Java's hash set" {
+    // Printed by a Java program that put these positions into a HashSet.
+    let cases = [
+        (at(0, 0, 0), "self north west south east down up"),
+        (at(-7, 65, 12), "up north west self down south east"),
+        (at(1000, -60, -2345), "down south east self up north west"),
+    ]
+    let names = ["down", "up", "north", "south", "west", "east"]
+    for (origin, expected) in cases {
+        let listed: Vec<str> = []
+        for pos in hash_set_order(origin) {
+            let name = "self"
+            for i in 0..6u8 {
+                if origin.step(Face.from_index(i)) == pos { name = names[i.to_u64()].clone() }
+            }
+            listed.push(move name)
+        }
+        assert std.text.join(listed, " ") == expected
+    }
+}
+
+test "the middle of a block is in neither half, and a broken point is in none" {
+    let middle = Point { x: 0.5, y: 0.5, z: 0.5 }
+    let zero: f32 = 0.0
+    let nowhere = Point { x: zero / zero, y: zero / zero, z: zero / zero }
+    for face in ALL_FACES {
+        assert face.middle().is_toward(face)
+        assert !face.middle().is_toward(face.opposite())
+        assert face.middle().seen_from(face) == face.opposite().middle()
+        assert !middle.is_toward(face)
+        assert !nowhere.is_toward(face)
+    }
+}
