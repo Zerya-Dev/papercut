@@ -334,6 +334,17 @@ test("visitors come in together, and are gone when the next test begins", async 
   expect(file.observed.Tester).toEqual([])
 })
 
+test("visitors of the last test are gone before new players join, which takes ticks", async () => {
+  const session = await start()
+  const first = await outcomeOf(session, async ({ server, step }) => {
+    await server.visit(["Ann"])
+    await step(3)
+  })
+  expect(first.reason).toBeUndefined()
+  const { reason } = await outcomeOf(session, async ({ step }) => step(1), { players: ["Tester", "Sam"] })
+  expect(reason).toBeUndefined()
+})
+
 test("a visitor with a taken name replaces the first one", async () => {
   const { file, reason } = await outcomeOf(await start(), async ({ server, step, check }) => {
     const [first] = await server.visit(["Twin"])

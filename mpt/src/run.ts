@@ -219,6 +219,8 @@ export async function openRun(session: Session, file: RunFile, options: Options,
     throw new Failure("unsupported", `${session.hello.engine} cannot step tick by tick (capability "exact-step" or "command-step")`)
   }
   try {
+    // Before anybody joins: that takes ticks which the session does not count, up to the reset.
+    await session.dismiss()
     // Outside of the test's own timeout, because a cold JVM takes seconds to join.
     await session.join(options.players ?? DEFAULT_PLAYERS)
     if (options.compression !== undefined) {
@@ -402,7 +404,6 @@ export class Run {
   }
 
   async begin(): Promise<void> {
-    await this.#session.dismiss()
     await this.#session.reset(this.#seed, this.#file.test.name)
     for (const player of this.#names) {
       this.#begin({ tick: 0, kind: "join", player })
