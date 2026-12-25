@@ -1,6 +1,6 @@
 # Data packs
 
-Minecraft's own data packs leave out what its code knows about blocks and biomes. Papercut adds seven kinds of
+Minecraft's own data packs leave out what its code knows about blocks and biomes. Papercut adds eight kinds of
 files for that, below `data/<namespace>/papercut/`. `just build` writes the first three, the names and the climates for
 vanilla, see [extractor.md](extractor.md).
 
@@ -188,6 +188,24 @@ nobody can place it.
 Sides are `below`, `above`, and by the facing of the block `front` and `behind`. Besides blocks and tags there are `full`,
 `center` and `rigid` (the sturdy sides from above), `legacy_solid`, `floor` (the collision shape is full there), `top` (it
 is not empty there), `water` (a source) and `anything` (no air).
+
+## `block_data/<name>.json`
+
+What blocks keep beside their state, like the text of a sign. `block_entity` in the file of a block names the kind, and our
+own files are in `packs/papercut/data/papercut/papercut/block_data/`.
+
+| field | default | meaning |
+| --- | --- | --- |
+| `block_entity` | the name of the file | the kind |
+| `id` | | number in the client's registry of block entities |
+| `slots` | 0 | how many stacks it holds in `Items` |
+| `new` | `{}` | the data of a new block, written as in commands |
+| `missing` | `new` | fields that are something else when data comes without them |
+| `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, or `any` |
+| `sent` | `[]` | the fields that clients see, or `all` |
+
+The server only stores what differs from a new block. A field that nobody named here goes away when a command brings it and
+stays when it comes from a saved world.
 
 ## `mob/<name>.json`
 
