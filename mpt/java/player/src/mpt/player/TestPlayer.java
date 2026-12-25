@@ -1,6 +1,7 @@
 package mpt.player;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
@@ -99,6 +100,7 @@ import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.game.ServerboundPunchPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
+import net.minecraft.network.protocol.game.ServerboundSignUpdatePacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemPacket;
 import net.minecraft.network.protocol.login.ClientLoginPacketListener;
@@ -120,6 +122,7 @@ import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.phys.BlockHitResult;
@@ -359,6 +362,9 @@ final class TestPlayer {
             case "break" -> destroy(blockPos(action), phase(action));
             case "say" -> say(action.get("text").getAsString());
             case "pick" -> play(new ServerboundPickItemFromBlockPacket(blockPos(action), false));
+            case "write" -> play(new ServerboundSignUpdatePacket(blockPos(action),
+                action.getAsJsonArray("lines").asList().stream().map(JsonElement::getAsString).toList(),
+                action.has("back") ? SignTextSlot.BACK : SignTextSlot.FRONT));
             case "respawn" -> play(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
             case "hold" -> hold(action.get("item").getAsString(), action.get("count").getAsInt(),
                 action.has("slot") ? action.get("slot").getAsInt() : 0);
