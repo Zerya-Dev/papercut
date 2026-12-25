@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs"
-import { resolve } from "node:path"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 import type { RunFile } from "./protocol.ts"
+import { continueBench, runBench } from "./bench/main.ts"
 import { findEngine, lacking, loadEngines, prepare } from "./engines.ts"
 import type { Mode } from "./execute.ts"
 import { Failure, messageOf } from "./failure.ts"
-import { readRun, testFiles } from "./files.ts"
+import { projectOf, readRun, testFiles } from "./files.ts"
 import { Gaps } from "./gaps.ts"
 import { firstDifference, show } from "./judge.ts"
 import { matrix } from "./matrix.ts"
 import { describeCause, describeRun, place, TextReporter } from "./reporter.ts"
 import { firstMessageDifference, resultOf } from "./result.ts"
-import { DEFAULT_TESTS } from "./paths.ts"
+import { DEFAULT_TESTS, PACKAGE } from "./paths.ts"
+import type { Runner } from "./runner.ts"
 import { EXTENSIONS } from "./schematic/load.ts"
 import type { WarmPool } from "./watch/pool.ts"
 import { workersFor } from "./workers.ts"
@@ -39,8 +42,18 @@ const HELP = `mpt: one test suite for every Minecraft server
   mpt show <run file>       Print a run as text.
   mpt watch [file...]       Rerun the affected tests after every save, see mpt watch --help.
   mpt view [folder]         Open the viewer in a browser, on .mpt by default. It also shows a schematic file.
+  mpt bench [file...] [-t name] [-e engine]... [--full] [--rounds n]
+      Measure servers from outside while they run by their own clock (default: vanilla and papercut). Each is
+      compared with the first one. A scene counts only for a server that does the same as vanilla in it.
+      Quick by default and only good for large differences; --full takes hours and needs an idle machine.
+  mpt bench --continue      Go on with the newest bench that was stopped, after its last whole round.
+  mpt flint [part of a path...] [-e engine]...
+      Run the tests of Flint, another suite. "mpt flint record" finds out which of them vanilla passes.
   mpt engines               List the engines.
   mpt driver [-e engine]... Check that the driver of a server keeps the promises of docs/protocol.md.
+  mpt site build <folder> [--from <runs folder>]... [--before <runs folder>]...
+      Write the public comparison of servers as static files, from .mpt/runs by default. --before adds an
+      earlier set, to show what broke and what got fixed since.
 
   -t takes a part of the name as plain text, not a pattern.
   --dir <folder>            Where to look for *.test.ts (default: mpt/tests).
@@ -81,9 +94,14 @@ function parse() {
         name: { type: "string", short: "t" },
         repeat: { type: "string", default: "1" },
         runs: { type: "string", default: String(MINIMUM_RECORDINGS) },
+        rounds: { type: "string" },
+        full: { type: "boolean", default: false },
+        continue: { type: "boolean", default: false },
         draft: { type: "boolean" },
         confirm: { type: "boolean" },
         dir: { type: "string" },
+        from: { type: "string", multiple: true },
+        before: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
       },
     })
@@ -111,6 +129,8 @@ async function main(): Promise<number | undefined> {
       return report(await start("record", values.engine ?? ["vanilla"], count(values.runs, MINIMUM_RECORDINGS)))
     case "explore":
       return explore([...new Set(values.engine ?? ["papercut"])])
+    case "bench":
+      return measure()
     case "replay": {
       const { replay } = await import("./live/replay.ts")
       return replay(resolve(oneTarget("a run file")), values.engine ?? ["papercut"])
@@ -120,12 +140,18 @@ async function main(): Promise<number | undefined> {
       return 0
     case "view":
       return (await import("./open-viewer.ts")).view(targets[0])
+    case "flint": {
+      const { flint } = await import("../flint/main.ts")
+      return flint(targets, values.engine ?? ["papercut"], count(values.runs, MINIMUM_RECORDINGS))
+    }
     case "engines":
       for (const engine of loadEngines().values()) {
         const missing = lacking(engine)
         console.log(`${engine.name}${engine.reference ? " (reference)" : ""}: ${missing ? `${place(missing)} is missing` : "ready to start"}`)
       }
       return 0
+    case "site":
+      return site()
     case "driver": {
       const { checkDriver } = await import("./driver-check.ts")
       let isGood = true
@@ -140,6 +166,24 @@ async function main(): Promise<number | undefined> {
     default:
       throw new Failure("error", `unknown command "${command}", see mpt --help`)
   }
+}
+
+async function measure(): Promise<number> {
+  if (values.continue && (targets.length || values.name !== undefined || values.engine || values.full || values.rounds !== undefined)) {
+    throw new Failure("error", "--continue takes all settings from the stopped run, so the only other option allowed is --dir")
+  }
+  const { path, text, isWhole } = values.continue
+    ? await continueBench(values.dir)
+    : await runBench({
+        engines: values.engine ?? ["vanilla", "papercut"],
+        files: targets,
+        name: values.name,
+        full: values.full,
+        rounds: values.rounds === undefined ? undefined : count(values.rounds, 1),
+        from: values.dir,
+      })
+  console.log(`${text}\n\nresult file ${place(path)}`)
+  return isWhole ? 0 : 1
 }
 
 function report(reporter: TextReporter): number {
@@ -215,6 +259,25 @@ async function startEarly(engine: string, from: string, files: string[]): Promis
   const pool = new WarmPool(workers)
   pool.startEarly(findEngine(engine))
   return { pool, workers }
+}
+
+interface SiteModule {
+  buildSite(options: { out: string; runs: string[]; before: string[]; tests: Runner }): Promise<{ tests: number; servers: string[]; outdated: number; broken: string[] }>
+}
+
+async function site(): Promise<number> {
+  const [action, out, ...rest] = targets
+  if (action !== "build" || !out || rest.length > 0) throw new Failure("error", "usage: mpt site build <folder> [--from <runs folder>]... [--before <runs folder>]...")
+  const { Runner } = await import("./runner.ts")
+  const { buildSite } = (await import(pathToFileURL(join(PACKAGE, "site/build.ts")).href)) as SiteModule
+  const runs = values.from?.map((folder) => resolve(folder)) ?? [join(projectOf(process.cwd()), ".mpt/runs")]
+  const before = (values.before ?? []).map((folder) => resolve(folder))
+  const tests = new Runner(...(values.dir === undefined ? [] : [resolve(values.dir)]))
+  const built = await buildSite({ out: resolve(out), runs, before, tests })
+  console.log(`${built.tests} tests on ${built.servers.join(", ")}: ${place(join(resolve(out), "index.html"))}`)
+  if (built.outdated > 0) console.log(`left out ${built.outdated} runs of tests that are not in the suite`)
+  for (const problem of built.broken) console.error(`cannot read ${problem}`)
+  return built.broken.length > 0 ? 1 : 0
 }
 
 function oneTarget(what: string): string {

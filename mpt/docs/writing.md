@@ -54,7 +54,7 @@ lowest corner comes to `at`. After that it is like `scene.place`, and both can b
 - Blocks stay as they were saved, also those from an older Minecraft. A name that Minecraft does not know any more stops
   the test.
 - A scene goes from `-49 -128 -49` to `62 255 62`, because the player sees no further, and has at most 100000 blocks,
-  everything that is loaded and placed together.
+  everything that is loaded and placed together. On servers without a driver it goes from `-33 -14 -33` to `30 17 30`.
 - A machine that is longer or flies away: see [A machine that flies](#a-machine-that-flies).
 - Only commit a machine that you built yourself or that its author lets you share. `just guard`
   refuses every `.nbt`: save such a machine as `.schem` or `.litematic`.
