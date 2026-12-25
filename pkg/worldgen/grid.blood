@@ -1,0 +1,96 @@
+namespace worldgen
+
+/// Equally spaced coordinates.
+@derive(Copy, Eq, Show)
+pub struct Line { pub from: i32, pub count: u64, pub step: i32 }
+
+/// The blocks for which a function is asked. Values lie with y fastest, then z, then x.
+@derive(Copy, Eq, Show)
+pub struct Grid { pub x: Line, pub y: Line, pub z: Line }
+
+/// Stands for an axis on which a function does not depend.
+const ORIGIN: Line = Line { from: 0, count: 1, step: 1 }
+
+@inline
+@overflow(wrap)
+fn Line.at(line: Line, i: u64) -> i32 { line.from + i.to_i32() * line.step }
+
+/// The line must not be empty.
+fn Line.last(line: Line) -> i32 { line.at(line.count - 1) }
+
+fn Grid.columns(grid: Grid) -> u64 { grid.x.count * grid.z.count }
+
+pub fn Grid.len(grid: Grid) -> u64 { grid.columns() * grid.y.count }
+
+/// The part of the grid that a function with these axes can tell apart.
+fn Grid.only(grid: Grid, axes: Axes) -> Grid {
+    Grid { x: if axes.x { grid.x } else { ORIGIN }, y: if axes.y { grid.y } else { ORIGIN }, z: if axes.z { grid.z } else { ORIGIN } }
+}
+
+/// Rows `low` to `high` - 1 of a column.
+@derive(Copy, Eq, Show)
+struct Span { low: u32, high: u32 }
+
+const NO_ROWS: Span = Span { low: 0, high: 0 }
+
+@inline
+fn Span.is_empty(s: Span) -> bool { s.low >= s.high }
+
+fn Span.with(a: Span, b: Span) -> Span {
+    if a.is_empty() { b } else if b.is_empty() { a } else { Span { low: std.num.min(a.low, b.low), high: std.num.max(a.high, b.high) } }
+}
+
+/// How an upscaled function gets its values along one axis of a grid.
+struct Mixing {
+    /// Where the input is asked.
+    samples: Line,
+    /// For each coordinate the first of its samples. Empty if the samples are the values themselves.
+    first: Vec<u32>,
+    /// How many samples a value mixes, and how much of each.
+    reach: u64,
+    weights: Vec<[f32; 4]>,
+    /// The steps from the sample below, and how much one of them counts.
+    steps: Vec<f32>,
+    per_step: f32,
+    /// Coordinates in a row with the same first sample.
+    runs: Vec<SampleRun>,
+}
+
+@derive(Copy)
+struct SampleRun { start: u32, end: u32, sample: u32 }
+
+fn Mixing.is_exact(m: Mixing) -> bool { m.first.is_empty() }
+
+fn fits_corners(cell: Cell, line: Line) -> bool { std.i64.rem_floor(line.from.to_i64(), cell.size.to_i64()) == 0 }
+
+/// Whether the cells and the line fit each other, so that vanilla does not need to compute every block between.
+fn Cell.fits(cell: Cell, line: Line) -> bool {
+    line.count == 1 || fits_corners(cell, line) && (line.step % cell.size == 0 || cell.size % line.step == 0)
+}
+
+fn Cell.of(cell: Cell, coordinate: i32) -> i32 { std.i64.div_floor(coordinate.to_i64(), cell.size.to_i64()).to_i32() }
+
+@overflow(wrap)
+fn Mixing.of(cell: Cell, line: Line, by_block: bool) -> Mixing {
+    let exact = cell.blending != .BSpline && fits_corners(cell, line) && (line.count == 1 || !by_block && line.step % cell.size == 0)
+    if exact || cell.size == 1 && cell.blending != .BSpline {
+        return Mixing { samples: line, first: [], reach: 1, weights: [], steps: [], per_step: 1.0, runs: [] }
+    }
+    let unit = if by_block || line.count == 1 || cell.size % line.step != 0 { 1 } else { line.step }
+    let (before, reach) = cell.blending.reach()
+    let low = cell.of(line.from)
+    let high = cell.of(line.last())
+    let samples = Line { from: (low - before) * cell.size, count: (high - low).to_u64() + reach, step: cell.size }
+    let mixing = Mixing { samples, first: [], reach, weights: [], steps: [], per_step: 1.0 / (cell.size / unit).to_f32(), runs: [] }
+    for i in 0..line.count {
+        let own = cell.of(line.at(i))
+        let step = (line.at(i) - own * cell.size) / unit
+        let sample = (own - low).to_u32()
+        if i == 0 || mixing.first[i - 1] != sample { mixing.runs.push(SampleRun { start: i.to_u32(), end: 0, sample }) }
+        mixing.runs[mixing.runs.len() - 1].end = i.to_u32() + 1
+        mixing.first.push(sample)
+        mixing.weights.push(cell.blending.weights(step.to_f32() / (cell.size / unit).to_f32()))
+        mixing.steps.push(step.to_f32())
+    }
+    mixing
+}

@@ -1,0 +1,512 @@
+namespace worldgen
+
+/// The values of a function on a grid.
+@derive(Copy)
+enum Value {
+    One { value: f32 },
+    /// A buffer of the evaluator. Along an axis that is not in `axes` it has one entry, which counts for all.
+    Many { buffer: u32, axes: Axes },
+}
+
+/// A function that has been evaluated, and the rows that count. No spans mean all rows.
+struct Known { value: Value, spans: Vec<Span> }
+
+/// The values on one grid. `whole` is the grid that `grid` is a slice of along x: the cells of upscaled functions are
+/// evaluated once for all slices.
+struct Frame { grid: Grid, whole: Grid, known: Vec<Option<Known>> }
+
+/// Evaluates density functions for whole volumes, bit for bit as vanilla does. Keeps its memory from call to call.
+pub struct Evaluator {
+    priv buffers: Vec<Vec<f32>> = [],
+    priv free: Vec<u32> = [],
+    priv frames: Vec<Frame> = [],
+    priv places: Places3 = Places3 {},
+    priv points: Vec<NoisePoint> = [],
+    priv islands: IslandCache = IslandCache {},
+}
+
+/// The first buffer stays empty. It is what a single value has in place of cells.
+pub fn Evaluator.new() -> Evaluator { Evaluator { buffers: [[]] } }
+
+/// Forgets all values, but keeps the memory.
+pub fn Evaluator.reset(mut w: Evaluator) {
+    w.frames.clear()
+    w.free.clear()
+    for i in 1..w.buffers.len() { w.free.push(i.to_u32()) }
+}
+
+/// The values of a function on a grid, all of them.
+pub fn Evaluator.volume(mut w: Evaluator, field: Field, d: Density, grid: Grid, mut out: Vec<f32>) {
+    let frame = w.frame(field, grid, grid)
+    let value = w.eval(field, frame, d, [])
+    out.clear()
+    w.append(value, grid, mut out)
+}
+
+/// The same as `volume`, in slices of 4 blocks along x, because their values stay in the fast memory of a core.
+fn Evaluator.volume_in_slices(mut w: Evaluator, field: Field, d: Density, grid: Grid, mut out: Vec<f32>) {
+    out.clear()
+    out.reserve(grid.len())
+    let from: u64 = 0
+    while from < grid.x.count {
+        let count = std.num.min(SLICE, grid.x.count - from)
+        let slice = Grid { x: Line { from: grid.x.at(from), count, step: grid.x.step }, ..grid }
+        let frame = w.frame(field, slice, grid)
+        let value = w.eval(field, frame, d, [])
+        w.append(value, slice, mut out)
+        w.release_frame(field, frame)
+        from += count
+    }
+}
+
+const SLICE: u64 = 4
+
+/// Makes the memory of the values on one grid free for the next. A slice of a function only points to values elsewhere.
+fn Evaluator.release_frame(mut w: Evaluator, field: Field, frame: u64) {
+    for i in 0..w.frames[frame].known.len() {
+        if field.graph.nodes[i] is .Slice { .. } { continue }
+        let known = w.frames[frame].known[i].take()
+        if known is .Some(old) { w.release(old.value) }
+    }
+}
+
+fn Evaluator.append(w: Evaluator, value: Value, grid: Grid, mut out: Vec<f32>) {
+    if value is .Many { axes, .. } && axes == ALL_AXES {
+        for cell in w.cells(value)[0..grid.len()] { out.push(cell) }
+        return
+    }
+    let ny = grid.y.count
+    for column in 0..grid.columns() {
+        for row in 0..ny { out.push(w.read(value, grid, column, row)) }
+    }
+}
+
+fn Evaluator.frame(mut w: Evaluator, field: Field, grid: Grid, whole: Grid) -> u64 {
+    let found = w.frames.find_index { frame => frame.grid == grid && frame.whole == whole } ?? w.frames.len()
+    if found == w.frames.len() {
+        let known: Vec<Option<Known>> = Vec.with_capacity(field.graph.nodes.len())
+        for _ in 0..field.graph.nodes.len() { known.push(.None) }
+        w.frames.push(Frame { grid, whole, known })
+    }
+    found
+}
+
+/// A buffer with room for `len` values, which hold anything.
+fn Evaluator.take(mut w: Evaluator, len: u64) -> (u32, Vec<f32>) {
+    let index = w.free.pop() ?? {
+        w.buffers.push([])
+        (w.buffers.len() - 1).to_u32()
+    }
+    let buffer = std.mem.take(mut w.buffers[index.to_u64()])
+    if buffer.len() < len { buffer = Vec.filled(len, 0.0) }
+    (index, buffer)
+}
+
+fn Evaluator.keep(mut w: Evaluator, index: u32, move buffer: Vec<f32>) -> Value {
+    w.buffers[index.to_u64()] = buffer
+    .Many { buffer: index, axes: ALL_AXES }
+}
+
+fn Evaluator.give_back(mut w: Evaluator, index: u32, move buffer: Vec<f32>) {
+    w.buffers[index.to_u64()] = buffer
+    w.free.push(index)
+}
+
+fn Evaluator.release(mut w: Evaluator, value: Value) { if value is .Many { buffer, .. } { w.free.push(buffer) } }
+
+/// Where the values of a column begin in a buffer with these axes.
+@inline
+fn Axes.start(axes: Axes, grid: Grid, column: u64) -> u64 {
+    let (x, z) = (column / grid.z.count, column % grid.z.count)
+    let place = if axes.x { if axes.z { column } else { x } } else if axes.z { z } else { 0 }
+    if axes.y { place * grid.y.count } else { place }
+}
+
+@inline
+fn Evaluator.read(w: Evaluator, value: Value, grid: Grid, column: u64, row: u64) -> f32 {
+    match value {
+        .One { value: one } => one,
+        .Many { buffer, axes } => w.buffers[buffer.to_u64()][axes.start(grid, column) + if axes.y { row } else { 0 }],
+    }
+}
+
+/// Evaluates a function on the grid of a frame. Rows outside of `spans` may hold anything, or be right by chance.
+fn Evaluator.eval(mut w: Evaluator, field: Field, frame: u64, d: Density, spans: Vec<Span>) -> Value {
+    let axes = field.graph.axes(d)
+    let Frame { grid, whole, .. } = w.frames[frame]
+    let only = grid.only(axes)
+    if only != grid {
+        let smaller = w.frame(field, only, whole.only(axes))
+        return match w.eval(field, smaller, d, []) {
+            .One { value } => .One { value },
+            .Many { buffer, axes: inner } => .Many { buffer, axes: inner.both(axes) },
+        }
+    }
+    let wanted = spans.clone()
+    if w.frames[frame].known[d.index.to_u64()] is .Some(known) {
+        if known.spans.is_empty() || !spans.is_empty() && covers_all(known.spans, spans) { return known.value }
+        for i in 0..wanted.len() { wanted[i] = wanted[i].with(known.spans[i]) }
+    }
+    let value = w.compute(field, frame, d, wanted)
+    w.frames[frame].known[d.index.to_u64()] = .Some(Known { value, spans: wanted })
+    value
+}
+
+fn covers_all(known: Vec<Span>, wanted: Vec<Span>) -> bool {
+    for i in 0..wanted.len() {
+        if !wanted[i].is_empty() && (wanted[i].low < known[i].low || wanted[i].high > known[i].high) { return false }
+    }
+    true
+}
+
+fn Evaluator.compute(mut w: Evaluator, field: Field, frame: u64, d: Density, spans: Vec<Span>) -> Value {
+    let grid = w.frames[frame].grid
+    let node = field.graph.node(d)
+    match node {
+        .Constant { value } => .One { value: value.value() },
+        .Beard => .One { value: 0.0 },
+        .Unary { op, input } => {
+            let a = w.eval(field, frame, input, spans)
+            w.map(grid, spans, a, .Apply { op })
+        },
+        .Binary { op, left, right } => {
+            let a = w.eval(field, frame, left, spans)
+            let b = w.eval(field, frame, right, spans)
+            w.map_2(grid, spans, a, b, op)
+        },
+        .Clamp { input, min, max } => {
+            let (low, high) = (min.value(), max.value())
+            let a = w.eval(field, frame, input, spans)
+            w.map(grid, spans, a, .Clamp { low, high })
+        },
+        .Lerp { alpha, first, second } => {
+            let a = w.eval(field, frame, alpha, spans)
+            let b = w.eval_where(field, frame, first, spans, a, .Not { value: 1.0 })
+            let c = w.eval_where(field, frame, second, spans, a, .Not { value: 0.0 })
+            w.map_3(grid, spans, a, b, c, .Lerp)
+        },
+        .Range { input, from, to, inside, outside } => {
+            let (low, high) = (from.value(), to.value())
+            let a = w.eval(field, frame, input, spans)
+            let b = w.eval_where(field, frame, inside, spans, a, .Between { low, high, wanted: true })
+            let c = w.eval_where(field, frame, outside, spans, a, .Between { low, high, wanted: false })
+            w.map_3(grid, spans, a, b, c, .Range { low, high })
+        },
+        .Interval { input, choices } => {
+            let a = w.eval(field, frame, input, spans)
+            let Choices { thresholds, functions } = field.graph.choices[choices.to_u64()]
+            let values: Vec<Value> = []
+            for i in 0..functions.len() {
+                // The choice whose number is i: from the threshold before it to its own.
+                let low = if i == 0 { std.f32.NEG_INFINITY } else { thresholds[i - 1] }
+                let high = if i == thresholds.len() { std.f32.NAN } else { thresholds[i] }
+                values.push(w.eval_where(field, frame, functions[i], spans, a, .Choice { low, high }))
+            }
+            let (index, out) = w.take(grid.len())
+            each(grid, spans, mut out) { column, row => w.read(values[choose(thresholds, w.read(a, grid, column, row))], grid, column, row) }
+            w.keep(index, move out)
+        },
+        .Noise { noise, xz_scale, y_scale, shift } => w.noise(field, frame, noise, xz_scale.value(), y_scale.value(), shift, spans),
+        .Blended { shape } => w.blended(field.blended[shape.to_u64()], grid, spans),
+        .Spline { spline } => {
+            let coordinates: Vec<Density> = []
+            field.graph.spline_inputs(spline, mut coordinates)
+            let values: Vec<Value> = []
+            for input in coordinates { values.push(w.eval(field, frame, input, spans)) }
+            let (index, out) = w.take(grid.len())
+            each(grid, spans, mut out) { column, row =>
+                field.graph.spline_value(spline) { input => w.read(values[place_of(coordinates, input)], grid, column, row) }
+            }
+            w.keep(index, move out)
+        },
+        .Slice { input, axis, coordinate } => {
+            let line = Line { from: coordinate, count: 1, step: 1 }
+            let whole = w.frames[frame].whole
+            let (own, all) = match axis {
+                .X => (Grid { x: line, ..grid }, Grid { x: line, ..whole }),
+                .Y => (Grid { y: line, ..grid }, Grid { y: line, ..whole }),
+                .Z => (Grid { z: line, ..grid }, Grid { z: line, ..whole }),
+            }
+            let inner = w.frame(field, own, all)
+            match w.eval(field, inner, input, []) {
+                .One { value } => .One { value },
+                .Many { buffer, axes } => .Many { buffer, axes: axes.without(axis) },
+            }
+        },
+        .TopSurface { density, upper, lower, step } => w.top_surface(field, frame, density, upper, lower, step),
+        .Upscale { input, x, y, z } => w.upscale(field, frame, input, x, y, z),
+        .EndIslands => {
+            let (index, out) = w.take(grid.len())
+            for column in 0..grid.columns() {
+                let density = w.islands.density(field, grid.x.at(column / grid.z.count), grid.z.at(column % grid.z.count))
+                for row in 0..grid.y.count { out[column * grid.y.count + row] = density }
+            }
+            w.keep(index, move out)
+        },
+        .Warp { .. } | .Shift { .. } | .Gradient { .. } | .Distance { .. } => {
+            let (index, out) = w.take(grid.len())
+            each(grid, spans, mut out) { column, row =>
+                field.node_at(node, grid.x.at(column / grid.z.count), grid.y.at(row), grid.z.at(column % grid.z.count))
+            }
+            w.keep(index, move out)
+        },
+    }
+}
+
+@inline
+fn choose(thresholds: Vec<f32>, value: f32) -> u64 {
+    let i: u64 = 0
+    while i < thresholds.len() && !(value < thresholds[i]) { i += 1 }
+    i
+}
+
+/// Evaluates a function only for the rows, from the first to the last in each column, in which `by` is as `wanted`.
+fn Evaluator.eval_where(mut w: Evaluator, field: Field, frame: u64, d: Density, spans: Vec<Span>, by: Value, wanted: Wanted) -> Value {
+    if field.graph.value(d) is .Some(value) { return .One { value } }
+    let rows = w.spans_where(w.frames[frame].grid, spans, by, wanted)
+    if !std.slice.any(rows, { span => !span.is_empty() }) { return .One { value: 0.0 } }
+    w.eval(field, frame, d, rows)
+}
+
+/// Values that a branch is for.
+@derive(Copy)
+enum Wanted {
+    Not { value: f32 },
+    Between { low: f32, high: f32, wanted: bool },
+    /// Not below `low` and below `high`. A NaN as `high` means no end, and a NaN as value belongs to the last choice.
+    Choice { low: f32, high: f32 },
+}
+
+@inline
+fn Wanted.fits(w: Wanted, v: f32) -> bool {
+    match w {
+        .Not { value } => v != value,
+        .Between { low, high, wanted } => (v >= low && v < high) == wanted,
+        .Choice { low, high } => if high.is_nan() { !(v < low) } else { v >= low && v < high },
+    }
+}
+
+/// In each column the rows from the first to the last one with a wanted value.
+fn Evaluator.spans_where(w: Evaluator, grid: Grid, spans: Vec<Span>, by: Value, wanted: Wanted) -> Vec<Span> {
+    let found: Vec<Span> = Vec.with_capacity(grid.columns())
+    let axes = match by { .One { .. } => NO_AXES, .Many { axes, .. } => axes }
+    for column in 0..grid.columns() {
+        let span = span_of(spans, grid, column)
+        let is_repeated = column > 0 && !axes.x && !axes.z && span == span_of(spans, grid, column - 1)
+        found.push(if is_repeated { found[column - 1] } else if axes.y {
+            let start = axes.start(grid, column)
+            narrowed(w.cells(by)[start..start + grid.y.count], span, wanted)
+        } else if !span.is_empty() && wanted.fits(w.read(by, grid, column, 0)) { span } else { NO_ROWS })
+    }
+    found
+}
+
+fn narrowed(values: [f32], span: Span, wanted: Wanted) -> Span {
+    let Span { low, high } = span
+    while low < high && !wanted.fits(values[low.to_u64()]) { low += 1 }
+    while high > low && !wanted.fits(values[(high - 1).to_u64()]) { high -= 1 }
+    if low < high { Span { low, high } } else { NO_ROWS }
+}
+
+@inline
+fn span_of(spans: Vec<Span>, grid: Grid, column: u64) -> Span {
+    if spans.is_empty() { Span { low: 0, high: grid.y.count.to_u32() } } else { spans[column] }
+}
+
+/// Computes each value on its own. The closure gets the column and the row.
+@inline
+fn each(grid: Grid, spans: Vec<Span>, mut out: Vec<f32>, f: (u64, u64) -> f32) {
+    for column in 0..grid.columns() {
+        let span = span_of(spans, grid, column)
+        for row in span.low.to_u64()..span.high.to_u64() { out[column * grid.y.count + row] = f(column, row) }
+    }
+}
+
+fn place_of(list: Vec<Density>, d: Density) -> u64 { list.find_index { known => known == d } ?? 0 }
+
+fn Graph.spline_inputs(g: Graph, spline: u32, mut found: Vec<Density>) {
+    let at = spline.to_u64()
+    let coordinate = g.splines[at].coordinate
+    if !found.contains(coordinate) { found.push(coordinate) }
+    for point in g.splines[at].points {
+        if point.value is .Spline { spline: inner } { g.spline_inputs(inner, mut found) }
+    }
+}
+
+/// The numbers of a buffer, none for a single value.
+fn Evaluator.cells(w: Evaluator, value: Value) -> [f32] from { w } {
+    w.buffers[(match value { .One { .. } => 0, .Many { buffer, .. } => buffer }).to_u64()]
+}
+
+/// Fits in one run if every input has one value for each value of the result.
+fn is_even(value: Value) -> bool { value is .One { .. } || value is .Many { axes, .. } && axes == ALL_AXES }
+
+/// What happens to each value. These are no closures, because the compiler would call one for every single value.
+@derive(Copy)
+enum Change { Apply { op: Unary }, Clamp { low: f32, high: f32 } }
+
+fn Change.run(change: Change, from: [f32], mut to: [f32]) {
+    match change {
+        .Clamp { low, high } => { for i in 0..to.len() { to[i] = clamp_float(from[i], low, high) } },
+        .Apply { op: .Abs } => { for i in 0..to.len() { to[i] = from[i].abs() } },
+        .Apply { op: .Negate } => { for i in 0..to.len() { to[i] = Unary.Negate.apply(from[i]) } },
+        .Apply { op: .Square } => { for i in 0..to.len() { to[i] = from[i] * from[i] } },
+        .Apply { op: .Cube } => { for i in 0..to.len() { to[i] = from[i] * from[i] * from[i] } },
+        .Apply { op: .HalfNegative } => { for i in 0..to.len() { to[i] = Unary.HalfNegative.apply(from[i]) } },
+        .Apply { op: .QuarterNegative } => { for i in 0..to.len() { to[i] = Unary.QuarterNegative.apply(from[i]) } },
+        .Apply { op: .Squeeze } => { for i in 0..to.len() { to[i] = Unary.Squeeze.apply(from[i]) } },
+        .Apply { op } => { for i in 0..to.len() { to[i] = op.apply(from[i]) } },
+    }
+}
+
+fn Binary.run(op: Binary, left: [f32], right: [f32], mut to: [f32]) {
+    match op {
+        .Add => { for i in 0..to.len() { to[i] = left[i] + right[i] } },
+        .Sub => { for i in 0..to.len() { to[i] = left[i] - right[i] } },
+        .Mul => { for i in 0..to.len() { to[i] = left[i] * right[i] } },
+        .Min => { for i in 0..to.len() { to[i] = std.f32.minimum(left[i], right[i]) } },
+        .Max => { for i in 0..to.len() { to[i] = std.f32.maximum(left[i], right[i]) } },
+        _ => { for i in 0..to.len() { to[i] = op.apply(left[i], right[i]) } },
+    }
+}
+
+/// Which of two values counts, or how much of each.
+@derive(Copy)
+enum Choice { Lerp, Range { low: f32, high: f32 } }
+
+fn Choice.run(choice: Choice, by: [f32], first: [f32], second: [f32], mut to: [f32]) {
+    match choice {
+        .Lerp => { for i in 0..to.len() { to[i] = lerp_exact(by[i], first[i], second[i]) } },
+        .Range { low, high } => {
+            for i in 0..to.len() {
+                let (v, u) = (first[i], second[i])
+                to[i] = if by[i] >= low && by[i] < high { v } else { u }
+            }
+        },
+    }
+}
+
+/// The input in some rows of one column, taken from its buffer or spread out in `spare`.
+@inline
+fn run_of(cells: [f32], value: Value, grid: Grid, column: u64, span: Span, mut spare: Vec<f32>) -> [f32] from { cells, spare } {
+    let (low, count) = (span.low.to_u64(), (span.high - span.low).to_u64())
+    let one = match value {
+        // `new_spare` has done it.
+        .One { .. } => return spare[0..count],
+        .Many { axes, .. } => {
+            let start = axes.start(grid, column)
+            if axes.y { return cells[start + low..start + low + count] }
+            cells[start]
+        },
+    }
+    for i in 0..count { spare[i] = one }
+    spare[0..count]
+}
+
+/// Room for one column of an input. A single value is written there once for all columns.
+fn Evaluator.new_spare(mut w: Evaluator, value: Value, count: u64) -> (u32, Vec<f32>) {
+    let (index, spare) = w.take(count)
+    if value is .One { value: one } { for i in 0..count { spare[i] = one } }
+    (index, spare)
+}
+
+/// All values as one column, when no input has to be spread out.
+fn one_column(grid: Grid) -> Grid { Grid { x: ORIGIN, z: ORIGIN, y: Line { from: 0, count: grid.len(), step: 1 } } }
+
+fn Evaluator.map(mut w: Evaluator, grid: Grid, spans: Vec<Span>, a: Value, change: Change) -> Value {
+    let shape = if spans.is_empty() && is_even(a) { one_column(grid) } else { grid }
+    let ny = shape.y.count
+    let (index, out) = w.take(grid.len())
+    let (spare_index, spare) = w.new_spare(a, ny)
+    for column in 0..shape.columns() {
+        let span = span_of(spans, shape, column)
+        if span.is_empty() { continue }
+        let from = run_of(w.cells(a), a, shape, column, span, mut spare)
+        let to = out.slice_mut(column * ny + span.low.to_u64(), column * ny + span.high.to_u64())
+        change.run(from, mut to)
+    }
+    w.give_back(spare_index, move spare)
+    w.keep(index, move out)
+}
+
+fn Evaluator.map_2(mut w: Evaluator, grid: Grid, spans: Vec<Span>, a: Value, b: Value, op: Binary) -> Value {
+    let shape = if spans.is_empty() && is_even(a) && is_even(b) { one_column(grid) } else { grid }
+    let ny = shape.y.count
+    let (index, out) = w.take(grid.len())
+    let (spare_index, spare) = w.new_spare(a, ny)
+    let (other_index, other) = w.new_spare(b, ny)
+    for column in 0..shape.columns() {
+        let span = span_of(spans, shape, column)
+        if span.is_empty() { continue }
+        let left = run_of(w.cells(a), a, shape, column, span, mut spare)
+        let right = run_of(w.cells(b), b, shape, column, span, mut other)
+        let to = out.slice_mut(column * ny + span.low.to_u64(), column * ny + span.high.to_u64())
+        op.run(left, right, mut to)
+    }
+    w.give_back(spare_index, move spare)
+    w.give_back(other_index, move other)
+    w.keep(index, move out)
+}
+
+fn Evaluator.map_3(mut w: Evaluator, grid: Grid, spans: Vec<Span>, a: Value, b: Value, c: Value, choice: Choice) -> Value {
+    let shape = if spans.is_empty() && is_even(a) && is_even(b) && is_even(c) { one_column(grid) } else { grid }
+    let ny = shape.y.count
+    let (index, out) = w.take(grid.len())
+    let (first_index, first) = w.new_spare(a, ny)
+    let (second_index, second) = w.new_spare(b, ny)
+    let (third_index, third) = w.new_spare(c, ny)
+    for column in 0..shape.columns() {
+        let span = span_of(spans, shape, column)
+        if span.is_empty() { continue }
+        let x = run_of(w.cells(a), a, shape, column, span, mut first)
+        let y = run_of(w.cells(b), b, shape, column, span, mut second)
+        let z = run_of(w.cells(c), c, shape, column, span, mut third)
+        let to = out.slice_mut(column * ny + span.low.to_u64(), column * ny + span.high.to_u64())
+        choice.run(x, y, z, mut to)
+    }
+    w.give_back(first_index, move first)
+    w.give_back(second_index, move second)
+    w.give_back(third_index, move third)
+    w.keep(index, move out)
+}
+
+/// Rows that a search for the surface computes at once. A world needs at most 8126.
+const MOST_ROWS: u32 = 10000
+
+/// The same block by block, for a search from so far up that its rows do not fit in memory.
+fn Evaluator.probe_surface(mut w: Evaluator, field: Field, grid: Grid, node: Node) -> Value {
+    let (index, out) = w.take(grid.len())
+    for column in 0..grid.columns() {
+        let height = field.node_at(node, grid.x.at(column / grid.z.count), 0, grid.z.at(column % grid.z.count))
+        for row in 0..grid.y.count { out[column * grid.y.count + row] = height }
+    }
+    w.keep(index, move out)
+}
+
+/// The surface below `upper`, asked at whole steps from there down.
+fn Evaluator.top_surface(mut w: Evaluator, field: Field, frame: u64, density: Density, upper: Density, lower: i32, step: i32) -> Value {
+    let Frame { grid, whole, .. } = w.frames[frame]
+    let limit = w.eval(field, frame, upper, [])
+    let lowest = 0 - std.i64.div_floor(0 - lower.to_i64(), step.to_i64()).to_i32() * step
+    let spans: Vec<Span> = []
+    let count: u32 = 0
+    for column in 0..grid.columns() {
+        let top = top_cell(w.read(limit, grid, column, 0), step)
+        let span = if top <= lower { NO_ROWS } else { Span { low: 0, high: ((top.to_i64() - lowest.to_i64()) / step.to_i64() + 1).to_u32() } }
+        spans.push(span)
+        count = std.num.max(count, span.high)
+    }
+    if count == 0 { return .One { value: lower.to_f32() } }
+    if count > MOST_ROWS { return w.probe_surface(field, grid, .TopSurface { density, upper, lower, step }) }
+    let rows = Line { from: lowest, count: count.to_u64(), step }
+    let below = w.frame(field, Grid { y: rows, ..grid }, Grid { y: rows, ..whole })
+    let values = w.eval(field, below, density, spans)
+    let probes = w.frames[below].grid
+    let (index, out) = w.take(grid.len())
+    each(grid, [], mut out) { column, _row =>
+        let row = spans[column].high
+        while row > 0 && !(w.read(values, probes, column, (row - 1).to_u64()) > 0.0) { row -= 1 }
+        if row == 0 { lower.to_f32() } else { rows.at((row - 1).to_u64()).to_f32() }
+    }
+    w.keep(index, move out)
+}

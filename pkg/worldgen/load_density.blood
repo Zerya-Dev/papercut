@@ -1,0 +1,443 @@
+namespace worldgen
+
+/// The heights that anchors in the files refer to.
+@derive(Copy, Eq, Show)
+pub struct Heights {
+    pub lowest: i32,
+    pub highest: i32,
+    pub sea_level: i32,
+    /// The top from which anchors count. It can lie above the highest block.
+    pub anchor_top: i32,
+}
+
+const DENSITY_FOLDER: str = "worldgen/density_function"
+const NOISE_FOLDER: str = "worldgen/noise"
+/// Where a search for the surface can end.
+const LOWEST_SEARCH: i32 = -4064
+const HIGHEST_SEARCH: i32 = 4062
+
+const LARGEST_CONSTANT: f32 = 1000000.0
+
+/// Turns the files of one dimension into a graph. Every file is read when something first names it.
+struct Loader {
+    packs: view pack.Packs,
+    heights: Heights,
+    graph: Graph = Graph {},
+    /// One for each of `graph.noises`.
+    shapes: Vec<NoiseShape> = [],
+    noises: Map<str, u32> = Map.new(),
+    files: Map<str, Density> = Map.new(),
+    /// The files that are being read, to notice a function that contains itself.
+    open: Vec<str> = [],
+    /// How many functions are being read inside of each other.
+    depth: u32 = 0,
+}
+
+/// Functions, rules or conditions inside of each other. Vanilla manages 1000, and many more end the stack.
+const MOST_NESTED: u32 = 1024
+
+/// How many functions the value of a single block may need. Volumes compute shared ones only once and have no such limit.
+const MOST_WORK: u64 = 1000000
+
+fn check_nesting(json: Json, depth: u32) fails { pack.BadPack } {
+    if depth > MOST_NESTED { fail json.bad("more than $MOST_NESTED of these lie inside of each other") }
+}
+
+/// Reads a function that is asked for single blocks.
+fn Loader.block_input(mut l: Loader, json: Json, name: str) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let density = l.input(json, name)?
+    let work = l.graph.size(density).work
+    if work > MOST_WORK { fail json.bad("$name needs $work functions for a single block, and the most is $MOST_WORK") }
+    density
+}
+
+/// A function from a file of the registry.
+fn Loader.file(mut l: Loader, id: str, from: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    if l.files.get_cloned(id) is .Some(known) { return known }
+    if l.open.contains(id) { fail from.bad("$id contains itself") }
+    let file = try { l.packs.read(DENSITY_FOLDER, id)? } catch { bad => fail from.bad(bad.text()) }
+    let doc = file.json()?
+    l.open.push(id.clone())
+    let density = l.density(Json.of(file, doc))?
+    l.open.truncate(l.open.len() - 1)
+    l.files.insert(id.clone(), density)
+    density
+}
+
+/// A number, the id of a file, or an object with a type.
+fn Loader.density(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() { return l.file(json.id()?, json)? }
+    l.depth += 1
+    check_nesting(json, l.depth)?
+    let density = l.new_density(json)?
+    check_nesting(json, l.graph.size(density).depth)?
+    l.depth -= 1
+    density
+}
+
+/// Functions lie deep inside of each other, so each level has to be small on the stack: what does more than one step has a
+/// function of its own.
+fn Loader.new_density(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_number() { return l.constant(json)? }
+    let type = json.get("type")?.id()?
+    match type {
+        "minecraft:constant" => l.constant(json.get("value")?)?,
+        "minecraft:cache" | "minecraft:blend_density" => l.input(json, "input")?,
+        // They join new chunks to those of old versions, and we never have such chunks.
+        "minecraft:blend_alpha" => l.graph.constant(1.0),
+        "minecraft:blend_offset" => l.graph.constant(0.0),
+        "minecraft:beardifier" => l.graph.add(.Beard),
+        "minecraft:end_outer_islands" => l.graph.add(.EndIslands),
+        "minecraft:abs" => l.unary(.Abs, json)?,
+        "minecraft:negate" => l.unary(.Negate, json)?,
+        "minecraft:sign" => l.unary(.Sign, json)?,
+        "minecraft:square" => l.unary(.Square, json)?,
+        "minecraft:cube" => l.unary(.Cube, json)?,
+        "minecraft:sqrt" => l.unary(.Sqrt, json)?,
+        "minecraft:log" => l.unary(.Log, json)?,
+        "minecraft:reciprocal" => l.unary(.Reciprocal, json)?,
+        "minecraft:half_negative" => l.unary(.HalfNegative, json)?,
+        "minecraft:quarter_negative" => l.unary(.QuarterNegative, json)?,
+        "minecraft:squeeze" => l.unary(.Squeeze, json)?,
+        "minecraft:floor" => l.rounding(.Floor, .FloorTo, json)?,
+        "minecraft:ceil" => l.rounding(.Ceil, .CeilTo, json)?,
+        "minecraft:truncate" => l.rounding(.Truncate, .TruncateTo, json)?,
+        "minecraft:round" => l.rounding(.Round, .RoundTo, json)?,
+        "minecraft:add" => l.binary(.Add, json)?,
+        "minecraft:sub" => l.binary(.Sub, json)?,
+        "minecraft:mul" => l.binary(.Mul, json)?,
+        "minecraft:div" => l.binary(.Div, json)?,
+        "minecraft:min" => l.binary(.Min, json)?,
+        "minecraft:max" => l.binary(.Max, json)?,
+        "minecraft:pow" => l.power(json)?,
+        "minecraft:clamp" => l.clamp(json)?,
+        "minecraft:lerp" => l.lerp(json)?,
+        "minecraft:range_choice" => l.range(json)?,
+        "minecraft:interval_select" => l.interval(json)?,
+        "minecraft:noise" => l.noise_function(json)?,
+        "minecraft:shift" => l.shift(.All, json)?,
+        "minecraft:shift_a" => l.shift(.A, json)?,
+        "minecraft:shift_b" => l.shift(.B, json)?,
+        "minecraft:old_blended_noise" => l.blended_noise(json)?,
+        "minecraft:gradient" => l.gradient(json)?,
+        "minecraft:distance_to_point" => l.distance(json)?,
+        "minecraft:slice" => l.slice(json)?,
+        "minecraft:domain_warp" => l.warp(json)?,
+        "minecraft:spline" => l.spline_function(json)?,
+        "minecraft:find_top_surface" => l.top_surface(json)?,
+        "minecraft:upscale" => l.upscale(json)?,
+        _ => fail json.bad("we do not know the density function $type"),
+    }
+}
+
+fn Loader.power(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let base = l.input(json, "base")?
+    l.graph.power(base, l.input(json, "exponent")?)
+}
+
+fn Loader.clamp(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    let (min, max) = (json.get("min")?.constant()?, json.get("max")?.constant()?)
+    if min > max { fail json.bad("min is above max") }
+    l.graph.add(.Clamp { input, min: Float.of(min), max: Float.of(max) })
+}
+
+fn Loader.lerp(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let alpha = l.input(json, "alpha")?
+    let first = l.input(json, "first")?
+    l.graph.lerp(alpha, first, l.input(json, "second")?)
+}
+
+fn Loader.range(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    let (from, to) = (json.get("min_inclusive")?.constant()?, json.get("max_exclusive")?.constant()?)
+    let inside = l.input(json, "when_in_range")?
+    let outside = l.input(json, "when_out_of_range")?
+    l.graph.add(.Range { input, from: Float.of(from), to: Float.of(to), inside, outside })
+}
+
+fn Loader.noise_function(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let noise = l.noise(json.get("noise")?)?
+    let (xz_scale, y_scale) = (json.get("xz_scale")?.double()?, json.get("y_scale")?.double()?)
+    let shift = (l.input_or(json, "shift_x", 0.0)?, l.input_or(json, "shift_y", 0.0)?, l.input_or(json, "shift_z", 0.0)?)
+    l.graph.add(.Noise { noise, xz_scale: Double.of(xz_scale), y_scale: Double.of(y_scale), shift })
+}
+
+fn Loader.blended_noise(mut l: Loader, json: Json) -> Density fails { pack.BadPack } {
+    let shape = BlendedShape {
+        xz_scale: json.get("xz_scale")?.double_between(0.001, 1000.0)?, y_scale: json.get("y_scale")?.double_between(0.001, 1000.0)?,
+        xz_factor: json.get("xz_factor")?.double_between(0.001, 1000.0)?, y_factor: json.get("y_factor")?.double_between(0.001, 1000.0)?,
+        smear: json.get("smear_scale_multiplier")?.double_between(1.0, 8.0)?,
+    }
+    l.graph.blended(shape)
+}
+
+fn Loader.distance(mut l: Loader, json: Json) -> Density fails { pack.BadPack } {
+    let place = json.get("point")?
+    if place.count()? != 3 { fail place.bad("a point has three numbers") }
+    l.graph.add(.Distance { point: (place.at(0)?.int()?, place.at(1)?.int()?, place.at(2)?.int()?), metric: read_metric(json.get("metric")?)? })
+}
+
+fn Loader.slice(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    l.graph.add(.Slice { input, axis: read_axis(json.get("axis")?)?, coordinate: json.get("coordinate")?.int()? })
+}
+
+fn Loader.warp(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.block_input(json, "input")?
+    let x = l.input_or(json, "offset_x", 0.0)?
+    let y = l.input_or(json, "offset_y", 0.0)?
+    l.graph.add(.Warp { input, x, y, z: l.input_or(json, "offset_z", 0.0)? })
+}
+
+fn Loader.spline_function(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let spline = json.get("spline")?
+    if spline.node.is_number() { l.constant(spline)? } else { l.graph.add(.Spline { spline: l.spline(spline)? }) }
+}
+
+fn Loader.top_surface(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let density = l.input(json, "density")?
+    let upper = l.input(json, "upper_bound")?
+    let step = json.get("cell_height")?.int_between(1, std.i32.MAX)?
+    l.graph.add(.TopSurface { density, upper, lower: json.get("lower_bound")?.int_between(LOWEST_SEARCH, HIGHEST_SEARCH)?, step })
+}
+
+fn Loader.upscale(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    let (x, y, z) = (read_cell(json.get("x")?)?, read_cell(json.get("y")?)?, read_cell(json.get("z")?)?)
+    l.graph.add(.Upscale { input, x, y, z })
+}
+
+fn Loader.input(mut l: Loader, json: Json, name: str) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    l.density(json.get(name)?)?
+}
+
+fn Loader.input_or(mut l: Loader, json: Json, name: str, default: f32) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.find(name) is .Some(given) { l.density(given)? } else { l.graph.constant(default) }
+}
+
+fn Loader.constant(mut l: Loader, json: Json) -> Density fails { pack.BadPack } {
+    l.graph.constant(json.constant()?)
+}
+
+fn Json.constant(json: Json) -> f32 fails { pack.BadPack } { json.float_between(0.0 - LARGEST_CONSTANT, LARGEST_CONSTANT)? }
+
+fn Loader.unary(mut l: Loader, op: Unary, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    l.graph.unary(op, input)
+}
+
+fn Loader.binary(mut l: Loader, op: Binary, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let left = l.input(json, "left")?
+    let right = l.input(json, "right")?
+    l.graph.binary(op, left, right)
+}
+
+fn Loader.rounding(mut l: Loader, whole: Unary, multiple: Binary, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    let step = l.input_or(json, "multiple", 1.0)?
+    if l.graph.value(step) == .Some(1.0) { l.graph.unary(whole, input) } else { l.graph.binary(multiple, input, step) }
+}
+
+fn Loader.interval(mut l: Loader, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let input = l.input(json, "input")?
+    let thresholds: Vec<f32> = []
+    let limits = json.get("thresholds")?
+    for i in 0..limits.count()? {
+        let value = limits.at(i)?.constant()?
+        if i > 0 && value <= thresholds[i - 1] { fail limits.bad("the thresholds do not rise") }
+        thresholds.push(value)
+    }
+    let functions: Vec<Density> = []
+    let list = json.get("functions")?
+    for i in 0..list.count()? { functions.push(l.density(list.at(i)?)?) }
+    if functions.len() < 2 { fail list.bad("there must be two functions or more") }
+    if functions.len() != thresholds.len() + 1 { fail json.bad("there must be one function more than thresholds") }
+    let choices = Choices { thresholds, functions }
+    let index = l.graph.choices.find_index { known => known == choices } ?? l.graph.choices.len()
+    if index == l.graph.choices.len() { l.graph.choices.push(choices) }
+    l.graph.add(.Interval { input, choices: index.to_u32() })
+}
+
+fn Loader.shift(mut l: Loader, kind: ShiftKind, json: Json) -> Density needs { std.sys.Fs } fails { pack.BadPack } {
+    let noise = l.noise(json.get("noise")?)?
+    l.graph.add(.Shift { noise, kind })
+}
+
+@overflow(wrap)
+fn Loader.gradient(mut l: Loader, json: Json) -> Density fails { pack.BadPack } {
+    let axis = read_axis(json.get("axis")?)?
+    let from = l.coordinate(json.get("from_coordinate")?, axis)?
+    let to = l.coordinate(json.get("to_coordinate")?, axis)?
+    if json.get("from_coordinate")?.node.is_number() && json.get("to_coordinate")?.node.is_number() && from == to {
+        fail json.bad("both ends are at $from")
+    }
+    if from == to { to = from + 1 }
+    let (start, end) = (json.get("from_value")?.constant()?, json.get("to_value")?.constant()?)
+    let tiling: Tiling = if json.find("tiling") is .Some(given) { read_tiling(given)? } else { .Clamp }
+    let slope = (end - start) / (to - from).to_f32()
+    l.graph.add(.Gradient { axis, tiling, from, to, start: Float.of(start), slope: Float.of(slope) })
+}
+
+fn Loader.coordinate(l: Loader, json: Json, axis: Axis) -> i32 fails { pack.BadPack } {
+    if json.node.is_number() { return json.int()? }
+    if axis != .Y { fail json.bad("only heights can have an anchor") }
+    l.heights.anchor(json)?
+}
+
+/// The lowest and the highest block that any dimension can have.
+const WORLD_BOTTOM: i32 = -2032
+const WORLD_TOP: i32 = 2031
+
+/// A height in blocks from an object with one field.
+@overflow(wrap)
+fn Heights.anchor(heights: Heights, json: Json) -> i32 fails { pack.BadPack } {
+    let found: Option<i32> = .None
+    for kind in ["absolute", "above_bottom", "below_top", "relative_to_sea_level"] {
+        let given = json.find(kind) ?? continue
+        if found.is_some() { fail json.bad("a height has only one field") }
+        let distance = given.int_between(WORLD_BOTTOM, WORLD_TOP)?
+        found = .Some(match kind {
+            "absolute" => distance,
+            "above_bottom" => heights.lowest + distance,
+            "below_top" => heights.anchor_top - distance,
+            _ => heights.sea_level + distance,
+        })
+    }
+    found ?? fail json.bad("this is no height")
+}
+
+fn Loader.spline(mut l: Loader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    let coordinate = l.input(json, "coordinate")?
+    let points: Vec<SplinePoint> = []
+    let list = json.get("points")?
+    for i in 0..list.count()? {
+        let entry = list.at(i)?
+        let value = entry.get("value")?
+        let point = SplinePoint {
+            location: entry.get("location")?.float()?, derivative: entry.get("derivative")?.float()?,
+            value: if value.node.is_number() { .Fixed { value: value.float()? } } else { .Spline { spline: l.spline(value)? } },
+        }
+        if i > 0 && point.location < points[i - 1].location { fail entry.bad("the locations do not rise") }
+        points.push(point)
+    }
+    if points.is_empty() { fail json.bad("a spline needs a point") }
+    l.graph.splines.push(Spline { coordinate, points })
+    (l.graph.splines.len() - 1).to_u32()
+}
+
+/// The number of a noise in the graph. Reads its file when it is new.
+fn Loader.noise(mut l: Loader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } { l.noise_named(json.id()?, json)? }
+
+fn Loader.noise_named(mut l: Loader, id: str, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if l.noises.get_cloned(id) is .Some(known) { return known }
+    let file = try { l.packs.read(NOISE_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+    let doc = file.json()?
+    let index = l.shapes.len().to_u32()
+    l.shapes.push(NoiseShape.read(Json.of(file, doc))?)
+    l.graph.noises.push(id.clone())
+    l.noises.insert(id.clone(), index)
+    index
+}
+
+fn NoiseShape.read(json: Json) -> NoiseShape fails { pack.BadPack } {
+    let count: i32 = if json.find("octave_count") is .Some(given) { given.int_between(1, 32)? } else { 1 }
+    let modifiers: Vec<f64> = []
+    if json.find("amplitude_modifiers") is .Some(given) {
+        for i in 0..given.count()? { modifiers.push(given.at(i)?.double_between(0.0, 1000000.0)?) }
+    }
+    if modifiers.is_empty() { modifiers = Vec.filled(count.to_u64(), 1.0) }
+    if modifiers.len() != count.to_u64() { fail json.bad("there must be one amplitude modifier for each octave") }
+    let scaling: NoiseScaling = match json.find("normalize") {
+        .Some(given) => if given.node.is_bool() {
+            if given.bool()? { .Normal } else { .None }
+        } else {
+            if given.text()? != "legacy" { fail given.bad("this is neither true, false nor legacy") }
+            .Legacy
+        },
+        .None => .Normal,
+    }
+    let base_amplitude: f64 = if json.find("base_amplitude") is .Some(given) { given.double_between(0.00001, 1000000.0)? } else { 1.0 }
+    NoiseShape { base_octave: json.get("base_octave")?.int_between(-32, 32)?, modifiers, base_amplitude, scaling }
+}
+
+fn read_axis(json: Json) -> Axis fails { pack.BadPack } {
+    match json.text()? {
+        "x" => .X,
+        "y" => .Y,
+        "z" => .Z,
+        other => fail json.bad("there is no axis $other"),
+    }
+}
+
+fn read_tiling(json: Json) -> Tiling fails { pack.BadPack } {
+    match json.text()? {
+        "clamp_to_edge" => .Clamp,
+        "repeat" => .Repeat,
+        "mirrored_repeat" => .Mirror,
+        other => fail json.bad("we do not know the tiling $other"),
+    }
+}
+
+fn read_metric(json: Json) -> Metric fails { pack.BadPack } {
+    match json.text()? {
+        "euclidean" => .Euclidean,
+        "euclidean_squared" => .EuclideanSquared,
+        "manhattan" => .Manhattan,
+        "chebyshev" => .Chebyshev,
+        other => fail json.bad("we do not know the metric $other"),
+    }
+}
+
+fn read_cell(json: Json) -> Cell fails { pack.BadPack } {
+    let mode = json.get("mode")?
+    let blending: Blending = match mode.text()? {
+        "nearest_neighbor" => .Nearest,
+        "interpolate_linear" => .Linear,
+        "interpolate_cosine" => .Cosine,
+        "interpolate_cubic" => .Cubic,
+        "b_spline_cubic" => .BSpline,
+        other => fail mode.bad("we do not know the mode $other"),
+    }
+    Cell { size: json.get("cell_size")?.int_between(1, 64)?, blending }
+}
+
+fn Graph.unary(mut g: Graph, op: Unary, input: Density) -> Density {
+    if g.value(input) is .Some(value) { return g.constant(op.apply(value)) }
+    g.add(.Unary { op, input })
+}
+
+/// A constant on the right turns some operations into others, as in vanilla, where that decides the last bit.
+fn Graph.binary(mut g: Graph, op: Binary, left: Density, right: Density) -> Density {
+    let constant = g.value(right)
+    match (op, constant) {
+        (.Div, .Some(value)) => { return g.binary(.Mul, left, g.constant(1.0 / value)) },
+        (.Sub, .Some(value)) => { return g.binary(.Add, left, g.constant(Unary.Negate.apply(value))) },
+        _ => {},
+    }
+    if g.value(left) is .Some(a) && constant is .Some(b) { return g.constant(op.apply(a, b)) }
+    g.add(.Binary { op, left, right })
+}
+
+fn Graph.power(mut g: Graph, base: Density, exponent: Density) -> Density {
+    let .Some(value) = g.value(exponent) else { return g.binary(.Pow, base, exponent) }
+    let size = value.abs()
+    let power = if size == 0.5 { g.unary(.Sqrt, base) } else if size == 1.0 { base } else if size == 2.0 {
+        g.unary(.Square, base)
+    } else if size == 3.0 { g.unary(.Cube, base) } else { return g.binary(.Pow, base, exponent) }
+    if value < 0.0 { g.unary(.Reciprocal, power) } else { power }
+}
+
+fn Graph.lerp(mut g: Graph, alpha: Density, first: Density, second: Density) -> Density {
+    match g.value(alpha) {
+        .Some(value) if value == 0.0 => first,
+        .Some(value) if value == 1.0 => second,
+        _ => g.add(.Lerp { alpha, first, second }),
+    }
+}
+
+fn Graph.blended(mut g: Graph, shape: BlendedShape) -> Density {
+    let index = g.blended.find_index { known => known == shape } ?? g.blended.len()
+    if index == g.blended.len() { g.blended.push(shape) }
+    g.add(.Blended { shape: index.to_u32() })
+}

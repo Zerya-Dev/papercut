@@ -1,0 +1,225 @@
+namespace worldgen
+
+/// The smallest and the largest value that a function can have somewhere.
+@derive(Copy)
+struct Extent { low: f32, high: f32 }
+
+const UNBOUNDED: Extent = Extent { low: std.f32.NEG_INFINITY, high: std.f32.INFINITY }
+
+/// Some operations give no number for infinities, which says nothing.
+fn Extent.of(low: f32, high: f32) -> Extent {
+    Extent { low: if low.is_nan() { UNBOUNDED.low } else { low }, high: if high.is_nan() { UNBOUNDED.high } else { high } }
+}
+
+fn Extent.around(size: f32) -> Extent { Extent { low: 0.0 - size, high: size } }
+
+fn Extent.with(a: Extent, b: Extent) -> Extent { Extent.of(std.f32.minimum(a.low, b.low), std.f32.maximum(a.high, b.high)) }
+
+/// The bounds of functions in flat boxes over a whole chunk, one above the other.
+struct Boxes {
+    rows: Line,
+    /// How many blocks a box is high.
+    height: i32,
+    /// The columns that count, if only some do. No columns mean all of them.
+    columns: Option<Grid>,
+    /// Whether functions are computed in these columns, and not only what they could be.
+    is_exact: bool,
+    known: Vec<Option<Vec<Extent>>>,
+}
+
+/// Perlin noise is a mean of eight slopes, whose weights allow no more than 1.0364. If the slope along y moves in steps,
+/// it is 1.5354. Both were found numerically, the rest is margin.
+const MOST_PERLIN: f32 = 1.1
+const MOST_SMEARED: f32 = 1.6
+
+/// Values nearer to 0 than this could change their sign by rounding.
+const SURE: f32 = 0.001
+
+/// The rows of a chunk between which a function can be above 0. Outside of them it is below 0 for sure.
+fn Evaluator.rows_above_zero(mut w: Evaluator, field: Field, d: Density, grid: Grid) -> Span {
+    w.rows_above_zero_by(field, d, grid, false)
+}
+
+/// `rows_above_zero` for a function that is needed on this grid if any row is left. What an upscaled function mixes is computed
+/// now, so the rows are fewer, and stays known for later.
+fn Evaluator.exact_rows_above_zero(mut w: Evaluator, field: Field, d: Density, grid: Grid) -> Span {
+    w.rows_above_zero_by(field, d, grid, true)
+}
+
+fn Evaluator.rows_above_zero_by(mut w: Evaluator, field: Field, d: Density, grid: Grid, is_exact: bool) -> Span {
+    let all = Span { low: 0, high: grid.y.count.to_u32() }
+    let (sx, sy, sz) = field.graph.size(d).cells ?? return all
+    if !grid.x.has_cells(sx) || !grid.y.has_cells(sy) || !grid.z.has_cells(sz) { return all }
+    let rows = grid.y.in_cells(sy)
+    let samples = Grid { x: grid.x.in_cells(sx).with_end(), y: rows.with_end(), z: grid.z.in_cells(sz).with_end() }
+    let known: Vec<Option<Vec<Extent>>> = Vec.with_capacity(field.graph.nodes.len())
+    let known_samples: Vec<Option<Vec<Extent>>> = Vec.with_capacity(field.graph.nodes.len())
+    for _ in 0..field.graph.nodes.len() {
+        known.push(.None)
+        known_samples.push(.None)
+    }
+    let levels: Vec<Boxes> = [
+        Boxes { rows, height: sy, columns: .None, is_exact: false, known },
+        Boxes { rows: samples.y, height: 1, columns: .Some(samples), is_exact, known: known_samples },
+    ]
+    w.find_extents(field, d, 0, mut levels)
+    let found = NO_ROWS
+    for row in 0..rows.count {
+        if extent(levels, 0, d, row).high < 0.0 - SURE { continue }
+        found = found.with(Span { low: row.to_u32() * sy.to_u32(), high: (row + 1).to_u32() * sy.to_u32() })
+    }
+    found
+}
+
+fn Line.has_cells(line: Line, size: i32) -> bool { line.step == 1 && line.from % size == 0 && line.count.to_i32() % size == 0 }
+
+fn Line.in_cells(line: Line, size: i32) -> Line { Line { from: line.from, count: line.count / size.to_u64(), step: size } }
+
+fn Line.with_end(line: Line) -> Line { Line { count: line.count + 1, ..line } }
+
+/// The bounds of a function in one box. A function that is the same everywhere has only one entry.
+fn extent(levels: Vec<Boxes>, level: u64, d: Density, row: u64) -> Extent {
+    let .Some(found) = levels[level].known[d.index.to_u64()] else { return UNBOUNDED }
+    if found.len() == 1 { found[0] } else { found[row] }
+}
+
+/// Every operation is done with the same floats as for the values themselves. Rounding never turns the order of two
+/// numbers around, so the bounds stay bounds.
+fn Evaluator.find_extents(mut w: Evaluator, field: Field, d: Density, level: u64, mut levels: Vec<Boxes>) {
+    if levels[level].known[d.index.to_u64()].is_some() { return }
+    let node = field.graph.node(d)
+    let (rows, height) = (levels[level].rows, levels[level].height)
+    let found: Vec<Extent> = []
+    if !field.graph.axes(d).y && levels[level].columns is .Some(grid) {
+        let frame = w.frame(field, grid, grid)
+        let value = w.eval(field, frame, d, [])
+        let all = Extent { low: w.read(value, grid, 0, 0), high: w.read(value, grid, 0, 0) }
+        for column in 0..grid.columns() { all = all.with(Extent { low: w.read(value, grid, column, 0), high: w.read(value, grid, column, 0) }) }
+        found.push(all)
+        levels[level].known[d.index.to_u64()] = .Some(found)
+        return
+    }
+    if levels[level].is_exact && levels[level].columns is .Some(grid) {
+        let frame = w.frame(field, grid, grid)
+        let value = w.eval(field, frame, d, [])
+        for row in 0..rows.count {
+            let all = Extent { low: w.read(value, grid, 0, row), high: w.read(value, grid, 0, row) }
+            for column in 1..grid.columns() { all = all.with(Extent { low: w.read(value, grid, column, row), high: w.read(value, grid, column, row) }) }
+            found.push(all)
+        }
+        levels[level].known[d.index.to_u64()] = .Some(found)
+        return
+    }
+    match node {
+        .Constant { value } => found.push(Extent.of(value.value(), value.value())),
+        .Beard => found.push(Extent.of(0.0, 0.0)),
+        .Noise { xz_scale, y_scale, .. } if !(xz_scale.value().is_finite() && y_scale.value().is_finite()) => found.push(UNBOUNDED),
+        .Noise { noise, .. } => {
+            let most: f32 = 0.0
+            for layer in field.noises[noise.to_u64()].layers { most += layer.amplitude.abs() * MOST_PERLIN }
+            found.push(Extent.around(most))
+        },
+        .Blended { shape } => {
+            let (low, high): (f32, f32) = (0.0, 0.0)
+            for layer in field.blended[shape.to_u64()].low { low += layer.amplitude * MOST_SMEARED }
+            for layer in field.blended[shape.to_u64()].high { high += layer.amplitude * MOST_SMEARED }
+            found.push(Extent.around(std.f32.max(low, high)))
+        },
+        .Gradient { axis: .Y, tiling: .Clamp, from, to, start, slope } => {
+            // A wider one wraps around somewhere.
+            let is_plain = (to.to_i64() - from.to_i64()).abs() <= std.i32.MAX.to_i64()
+            for row in 0..rows.count {
+                if !is_plain {
+                    found.push(UNBOUNDED)
+                    continue
+                }
+                let a = gradient_at(rows.at(row), .Clamp, from, to, start.value(), slope.value())
+                let b = gradient_at(rows.at(row) + height - 1, .Clamp, from, to, start.value(), slope.value())
+                found.push(Extent.of(a, a).with(Extent.of(b, b)))
+            }
+        },
+        .Unary { op, input } => {
+            w.find_extents(field, input, level, mut levels)
+            for row in 0..rows.count { found.push(extent(levels, level, input, row).after(op)) }
+        },
+        .Clamp { input, min, max } => {
+            w.find_extents(field, input, level, mut levels)
+            for row in 0..rows.count {
+                let a = extent(levels, level, input, row)
+                found.push(Extent.of(clamp_float(a.low, min.value(), max.value()), clamp_float(a.high, min.value(), max.value())))
+            }
+        },
+        .Binary { op, left, right } => {
+            w.find_extents(field, left, level, mut levels)
+            w.find_extents(field, right, level, mut levels)
+            for row in 0..rows.count { found.push(extent(levels, level, left, row).joined(op, extent(levels, level, right, row))) }
+        },
+        .Lerp { alpha, first, second } => {
+            for input in [alpha, first, second] { w.find_extents(field, input, level, mut levels) }
+            for row in 0..rows.count {
+                let (t, a, b) = (extent(levels, level, alpha, row), extent(levels, level, first, row), extent(levels, level, second, row))
+                let is_share = t.low == t.high && t.low >= 0.0 && t.low <= 1.0
+                found.push(if is_share { Extent.of(lerp_exact(t.low, a.low, b.low), lerp_exact(t.low, a.high, b.high)) } else { UNBOUNDED })
+            }
+        },
+        .Range { input, from, to, inside, outside } => {
+            for part in [input, inside, outside] { w.find_extents(field, part, level, mut levels) }
+            for row in 0..rows.count {
+                let (v, a, b) = (extent(levels, level, input, row), extent(levels, level, inside, row), extent(levels, level, outside, row))
+                let is_inside = v.low >= from.value() && v.high < to.value()
+                let is_outside = v.high < from.value() || v.low >= to.value()
+                found.push(if is_inside { a } else if is_outside { b } else { a.with(b) })
+            }
+        },
+        .Interval { choices, .. } => {
+            let functions = field.graph.choices[choices.to_u64()].functions.clone()
+            for function in functions { w.find_extents(field, function, level, mut levels) }
+            for row in 0..rows.count {
+                let all = extent(levels, level, functions[0], row)
+                for function in functions { all = all.with(extent(levels, level, function, row)) }
+                found.push(all)
+            }
+        },
+        .Upscale { input, x, y, z } => {
+            let fits = level == 0 && levels[1].columns is .Some(samples) && y.size == height
+                && x.size == samples.x.step && z.size == samples.z.step
+                && x.blending == .Linear && y.blending == .Linear && z.blending == .Linear
+            if fits {
+                w.find_extents(field, input, 1, mut levels)
+                for row in 0..rows.count { found.push(extent(levels, 1, input, row).with(extent(levels, 1, input, row + 1))) }
+            } else { found.push(UNBOUNDED) }
+        },
+        _ => found.push(UNBOUNDED),
+    }
+    levels[level].known[d.index.to_u64()] = .Some(found)
+}
+
+fn Extent.after(a: Extent, op: Unary) -> Extent {
+    match op {
+        .Cube | .HalfNegative | .QuarterNegative | .Squeeze => Extent.of(op.apply(a.low), op.apply(a.high)),
+        .Negate => Extent.of(op.apply(a.high), op.apply(a.low)),
+        .Abs | .Square => {
+            let (low, high) = (op.apply(a.low), op.apply(a.high))
+            Extent.of(if a.low <= 0.0 && a.high >= 0.0 { 0.0 } else { std.f32.minimum(low, high) }, std.f32.maximum(low, high))
+        },
+        _ => UNBOUNDED,
+    }
+}
+
+fn Extent.joined(a: Extent, op: Binary, b: Extent) -> Extent {
+    match op {
+        .Add => Extent.of(a.low + b.low, a.high + b.high),
+        .Sub => Extent.of(a.low - b.high, a.high - b.low),
+        .Mul => {
+            let products = [a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high]
+            let (low, high) = (products[0], products[0])
+            for product in products {
+                low = std.f32.minimum(low, product)
+                high = std.f32.maximum(high, product)
+            }
+            Extent.of(low, high)
+        },
+        .Min | .Max => Extent.of(op.apply(a.low, b.low), op.apply(a.high, b.high)),
+        _ => UNBOUNDED,
+    }
+}

@@ -1,0 +1,260 @@
+namespace worldgen
+
+/// Coordinates along y in the grid of one noise, as columns of numbers.
+struct Rows { cell: Vec<u16> = [], part: Vec<f32> = [], fade: Vec<f32> = [] }
+
+/// Places in the grid of one noise.
+struct Places3 { xs: Vec<Spot> = [], zs: Vec<Spot> = [], rows: Rows = Rows {}, gradients: Vec<u32> = [] }
+
+fn Places3.clear(mut p: Places3) {
+    p.xs.clear()
+    p.zs.clear()
+    p.rows.cell.clear()
+    p.rows.part.clear()
+    p.rows.fade.clear()
+}
+
+@inline
+fn Rows.push(mut rows: Rows, spot: Spot) {
+    rows.cell.push(spot.cell.to_u16())
+    rows.part.push(spot.part)
+    rows.fade.push(spot.fade)
+}
+
+fn Perlin.locate(noise: Perlin, grid: Grid, xz_scale: f64, y_scale: f64, smear: Option<f64>, mut to: Places3) {
+    to.clear()
+    for i in 0..grid.x.count { to.xs.push(Spot.of(wrap(grid.x.at(i).to_f64() * xz_scale) + noise.x)) }
+    for i in 0..grid.z.count { to.zs.push(Spot.of(wrap(grid.z.at(i).to_f64() * xz_scale) + noise.z)) }
+    for i in 0..grid.y.count {
+        let y = grid.y.at(i).to_f64() * y_scale
+        to.rows.push(if smear is .Some(step) { noise.smeared_spot(y, step) } else { Spot.of(wrap(y) + noise.y) })
+    }
+}
+
+/// Adds the noise times `amplitude` at some places, for the rows of each column in `spans`.
+fn Perlin.add(noise: Perlin, mut at: Places3, amplitude: f32, grid: Grid, spans: Vec<Span>, mut out: Vec<f32>) {
+    let ny = grid.y.count
+    if at.gradients.len() < ny { at.gradients = Vec.filled(ny, 0) }
+    let known = NO_ROWS
+    let known_cells: (u64, u64) = (0, 0)
+    for column in 0..grid.columns() {
+        let span = span_of(spans, grid, column)
+        if span.is_empty() { continue }
+        let (x, z) = (at.xs[column / grid.z.count], at.zs[column % grid.z.count])
+        if known_cells != (x.cell, z.cell) || span.low < known.low || span.high > known.high {
+            noise.find_gradients(x.cell, z.cell, at.rows.cell, span, mut at.gradients)
+            known = span
+            known_cells = (x.cell, z.cell)
+        }
+        let (low, high) = (span.low.to_u64(), span.high.to_u64())
+        let to = out.slice_mut(column * ny + low, column * ny + high)
+        add_column(x, z, at.rows.part[low..high], at.rows.fade[low..high], at.gradients[low..high], amplitude, mut to)
+    }
+}
+
+/// The gradients for the cell of each row.
+fn Perlin.find_gradients(noise: Perlin, x: u64, z: u64, cells: Vec<u16>, span: Span, mut to: Vec<u32>) {
+    let last = std.u64.MAX
+    let found: u32 = 0
+    for row in span.low.to_u64()..span.high.to_u64() {
+        let y = cells[row].to_u64()
+        if y != last {
+            last = y
+            found = noise.gradients_at(noise.corner_rows(x, y), z)
+        }
+        to[row] = found
+    }
+}
+
+/// Written so that the compiler can do several rows at once.
+fn add_column(x: Spot, z: Spot, parts: [f32], fades: [f32], gradients: [u32], amplitude: f32, mut to: [f32]) {
+    for i in 0..to.len() {
+        to[i] = to[i] + amplitude * mix_corners(gradients[i], x, Spot { cell: 0, part: parts[i], fade: fades[i] }, z)
+    }
+}
+
+/// The same along z.
+fn add_row(x: Spot, y: Spot, parts: [f32], fades: [f32], gradients: [u32], amplitude: f32, mut to: [f32]) {
+    for i in 0..to.len() {
+        to[i] = to[i] + amplitude * mix_corners(gradients[i], x, y, Spot { cell: 0, part: parts[i], fade: fades[i] })
+    }
+}
+
+/// The same steps as in `Perlin.corners`, without a branch.
+@inline(always)
+fn mix_corners(g: u32, x: Spot, y: Spot, z: Spot) -> f32 {
+    let (left, right, low, high, near, far) = (x.part, x.part - 1.0, y.part, y.part - 1.0, z.part, z.part - 1.0)
+    let low_near = mix_floats(x.fade, slope_of(g, 0, left, low, near), slope_of(g, 16, right, low, near))
+    let low_far = mix_floats(x.fade, slope_of(g, 4, left, low, far), slope_of(g, 20, right, low, far))
+    let high_near = mix_floats(x.fade, slope_of(g, 8, left, high, near), slope_of(g, 24, right, high, near))
+    let high_far = mix_floats(x.fade, slope_of(g, 12, left, high, far), slope_of(g, 28, right, high, far))
+    mix_floats(z.fade, mix_floats(y.fade, low_near, high_near), mix_floats(y.fade, low_far, high_far))
+}
+
+@derive(Copy)
+struct NoisePoint { at: u64, x: f64, y: f64, z: f64 }
+
+const POINTS_AT_ONCE: u64 = 16
+
+/// The noise at places without any order. `at` says where each value goes.
+fn Noise.fill_points(noise: Noise, points: Vec<NoisePoint>, mut out: Vec<f32>) {
+    let start: u64 = 0
+    while start < points.len() {
+        let count = std.num.min(points.len() - start, POINTS_AT_ONCE)
+        let sums: [f32; 16] = [0.0; 16]
+        for layer in noise.layers {
+            let (perlin, f) = (layer.noise, layer.frequency)
+            let gradients: [u32; 16] = [0; 16]
+            let parts: [[f32; 16]; 3] = [[0.0; 16]; 3]
+            for i in 0..count {
+                let point = points[start + i]
+                let x = coordinate_in(point.x * f, perlin.x)
+                let y = coordinate_in(point.y * f, perlin.y)
+                let z = coordinate_in(point.z * f, perlin.z)
+                gradients[i] = perlin.gradients_at(perlin.corner_rows(x.0, y.0), z.0)
+                parts[0][i] = x.1
+                parts[1][i] = y.1
+                parts[2][i] = z.1
+            }
+            add_points(parts[0], parts[1], parts[2], gradients, layer.amplitude, mut sums)
+        }
+        for i in 0..count { out[points[start + i].at] = sums[i] }
+        start += count
+    }
+}
+
+/// The cell of a coordinate and the place in it.
+@inline
+fn coordinate_in(scaled: f64, offset: f64) -> (u64, f32) {
+    let coordinate = wrap(scaled) + offset
+    let cell = std.f64.floor(coordinate)
+    ((cell.to_i64() & 255).to_u64(), (coordinate - cell).to_f32())
+}
+
+fn add_points(xs: [f32; 16], ys: [f32; 16], zs: [f32; 16], gradients: [u32; 16], amplitude: f32, mut to: [f32; 16]) {
+    for i in 0..POINTS_AT_ONCE {
+        let (x, y, z) = (xs[i], ys[i], zs[i])
+        let value = mix_corners(
+            gradients[i], Spot { cell: 0, part: x, fade: fade(x) }, Spot { cell: 0, part: y, fade: fade(y) }, Spot { cell: 0, part: z, fade: fade(z) },
+        )
+        to[i] = to[i] + amplitude * value
+    }
+}
+
+/// The noise at height 0 for the columns of a chunk, with z fastest.
+fn Noise.fill_plane(noise: Noise, chunk_x: i32, chunk_z: i32, mut out: Vec<f32>) {
+    out.clear()
+    for _ in 0..256u64 { out.push(0.0) }
+    let (parts, fades, gradients): ([f32; 16], [f32; 16], [u32; 16]) = ([0.0; 16], [0.0; 16], [0; 16])
+    let cells: [u64; 16] = [0; 16]
+    for layer in noise.layers {
+        let (perlin, f) = (layer.noise, layer.frequency)
+        for i in 0..16u64 {
+            let spot = Spot.of(wrap((chunk_z * 16 + i.to_i32()).to_f64() * f) + perlin.z)
+            cells[i] = spot.cell
+            parts[i] = spot.part
+            fades[i] = spot.fade
+        }
+        let y = Spot.of(perlin.y)
+        for i in 0..16u64 {
+            let x = Spot.of(wrap((chunk_x * 16 + i.to_i32()).to_f64() * f) + perlin.x)
+            let corners = perlin.corner_rows(x.cell, y.cell)
+            for k in 0..16u64 { gradients[k] = perlin.gradients_at(corners, cells[k]) }
+            let to = out.slice_mut(i * 16, i * 16 + 16)
+            add_row(x, y, parts[..], fades[..], gradients[..], layer.amplitude, mut to)
+        }
+    }
+}
+
+/// Where the four edges of a cell that go along z begin in the table.
+@inline
+fn Perlin.corner_rows(noise: Perlin, x: u64, y: u64) -> [u64; 4] {
+    let (left, right) = (noise.table[x].to_u64() + y, noise.table[x + 1].to_u64() + y)
+    [noise.table[left].to_u64(), noise.table[left + 1].to_u64(), noise.table[right].to_u64(), noise.table[right + 1].to_u64()]
+}
+
+/// The gradients at the eight corners of a cell, 4 bits for each.
+@inline
+fn Perlin.gradients_at(noise: Perlin, rows: [u64; 4], z: u64) -> u32 {
+    noise.gradients[rows[0] + z].to_u32() | (noise.gradients[rows[1] + z].to_u32() << 8)
+        | (noise.gradients[rows[2] + z].to_u32() << 16) | (noise.gradients[rows[3] + z].to_u32() << 24)
+}
+
+/// `slope` for the gradient number that begins at bit `at`. A zero may have the other sign, which no sum shows.
+@inline
+fn slope_of(gradients: u32, at: u32, x: f32, y: f32, z: f32) -> f32 {
+    let g = gradients >> at
+    let first = if g & 8 == 0 { x } else { y }
+    let second = if g & 4 == 0 { y } else { z }
+    std.f32.from_bits(first.to_bits() ^ ((g << 31) & SIGN)) + std.f32.from_bits(second.to_bits() ^ ((g << 30) & SIGN))
+}
+
+fn Evaluator.noise(
+    mut w: Evaluator, field: Field, frame: u64, number: u32, xz_scale: f64, y_scale: f64, shift: (Density, Density, Density), spans: Vec<Span>,
+) -> Value {
+    let grid = w.frames[frame].grid
+    let noise = field.noises[number.to_u64()]
+    let (x_shift, y_shift, z_shift) = shift
+    let dx = w.eval(field, frame, x_shift, spans)
+    let dy = w.eval(field, frame, y_shift, spans)
+    let dz = w.eval(field, frame, z_shift, spans)
+    if !(is_zero(dx) && is_zero(dy) && is_zero(dz)) {
+        let (index, out) = w.take(grid.len())
+        let points = std.mem.take(mut w.points)
+        points.clear()
+        for column in 0..grid.columns() {
+            let span = span_of(spans, grid, column)
+            for row in span.low.to_u64()..span.high.to_u64() {
+                points.push(NoisePoint {
+                    at: column * grid.y.count + row,
+                    x: grid.x.at(column / grid.z.count).to_f64() * xz_scale + w.read(dx, grid, column, row).to_f64(),
+                    y: grid.y.at(row).to_f64() * y_scale + w.read(dy, grid, column, row).to_f64(),
+                    z: grid.z.at(column % grid.z.count).to_f64() * xz_scale + w.read(dz, grid, column, row).to_f64(),
+                })
+            }
+        }
+        noise.fill_points(points, mut out)
+        w.points = points
+        return w.keep(index, move out)
+    }
+    let (index, out) = w.take(grid.len())
+    clear_spans(grid, spans, mut out)
+    for layer in noise.layers {
+        layer.noise.locate(grid, xz_scale * layer.frequency, y_scale * layer.frequency, .None, mut w.places)
+        layer.noise.add(mut w.places, layer.amplitude, grid, spans, mut out)
+    }
+    w.keep(index, move out)
+}
+
+fn is_zero(value: Value) -> bool { value is .One { value: one } && one == 0.0 }
+
+fn clear_spans(grid: Grid, spans: Vec<Span>, mut out: Vec<f32>) {
+    for column in 0..grid.columns() {
+        let span = span_of(spans, grid, column)
+        for row in span.low.to_u64()..span.high.to_u64() { out[column * grid.y.count + row] = 0.0 }
+    }
+}
+
+fn Evaluator.smeared(mut w: Evaluator, layers: Vec<SmearedLayer>, grid: Grid, spans: Vec<Span>) -> Value {
+    let (index, out) = w.take(grid.len())
+    clear_spans(grid, spans, mut out)
+    for layer in layers {
+        layer.noise.locate(grid, layer.xz_scale, layer.y_scale, .Some(layer.smear), mut w.places)
+        layer.noise.add(mut w.places, layer.amplitude, grid, spans, mut out)
+    }
+    w.keep(index, move out)
+}
+
+/// Asks the two large stacks only where they count. Mostly one of them is enough.
+fn Evaluator.blended(mut w: Evaluator, noise: BlendedNoise, grid: Grid, spans: Vec<Span>) -> Value {
+    let main = w.smeared(noise.main, grid, spans)
+    let moved = w.map_2(grid, spans, main, .One { value: 0.5 }, .Add)
+    let share = w.map(grid, spans, moved, .Clamp { low: 0.0, high: 1.0 })
+    let low_spans = w.spans_where(grid, spans, share, .Not { value: 1.0 })
+    let high_spans = w.spans_where(grid, spans, share, .Not { value: 0.0 })
+    let low = w.smeared(noise.low, grid, low_spans)
+    let high = w.smeared(noise.high, grid, high_spans)
+    let value = w.map_3(grid, spans, share, low, high, .Lerp)
+    for used in [main, moved, share, low, high] { w.release(used) }
+    value
+}
