@@ -116,6 +116,7 @@ Every item has one. The fields of blocks are only there if the item places one.
 | `wear_by_hit` | 0 | how much a hit wears it |
 | `worn_on` | | the slot for armor |
 | `food`, `consumable` | | how much it feeds, and how long one eats it, as in the game's components of these names. What `on_consume_effects` says is missing |
+| `resists` | | the tag with the kinds of damage that do nothing to it while it lies around |
 | `leaves` | | the item that stays after a meal, like a bowl |
 | `attack_damage`, `attack_speed` | 0 | what it adds to the player's own |
 | `places` | | the block |
