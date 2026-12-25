@@ -37,8 +37,20 @@ decoration comes from the positions alone, so players who come from another side
 Unfinished chunks take most of the memory, so those that wait long are packed. What is far from all players is thrown away.
 Whoever comes back to such a place begins a `Bed` of its own there, so the others go on with what they have.
 
+## Light
+
+The network thread keeps the light of all chunks that players see, and of those beside them: `Lights` in `pkg/light`. The
+world does not know it, so a tick never waits for light. `LitArea` says which chunks came, went and changed.
+
+Clients work out changes of light themselves, but not where they lack a chunk. There the server sends the new light.
+
+`Exact` in the same package does it in the plainest way, from nothing. Whatever makes `Lights` faster has to give the same.
+`just light-record` asks vanilla again for the scenes that both are tested with, and `mpt worldgen --layer light` compares
+whole chunks.
+
 ## Measure
 
 - `blood run --release measure.main streaming`: the ticks while players join, fly and jump, and the memory of a chunk.
+- `blood run --release measure.main light minecraft:overworld`: the light of new chunks and of changes.
 - `papercut memory` names the parts of a running server.
 - `just world-check`: chunks of vanilla have to come to a real client through a real server.

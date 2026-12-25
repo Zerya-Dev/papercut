@@ -60,6 +60,7 @@ const STRUCTURES = "vanilla:structures"
 
 const TIES = "vanilla:ties"
 const TRAITS = "vanilla:traits"
+const LIGHT = "vanilla:light"
 
 /** A program that makes chunks without a server, see "World generation" in docs/protocol.md. */
 export class Generator {
@@ -164,6 +165,12 @@ export class Generator {
   /** What is special about each chunk. */
   traits(chunks: Chunk[], threads: number): Promise<string[][]> {
     return this.#rpc.request(TRAITS, { chunks, threads })
+  }
+
+  /** The light in 3 x 3 chunks around 0 0 with only these blocks, given as `fill x y z x y z block`. */
+  async light(fills: string[]): Promise<LayerValues> {
+    const [found] = await this.#rpc.request<[LayerValues]>(LIGHT, { lines: [...fills, "check"], whole: true })
+    return found
   }
 
   async close(): Promise<void> {

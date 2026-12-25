@@ -71,6 +71,7 @@ import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundDisguisedChatPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
@@ -598,6 +599,7 @@ final class TestPlayer {
     private static boolean needsWorld(Packet<?> packet) {
         return packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundPlayerPositionPacket
             || packet instanceof ClientboundLevelChunkWithLightPacket || packet instanceof ClientboundForgetLevelChunkPacket
+            || packet instanceof ClientboundLightUpdatePacket
             || packet instanceof ClientboundBlockUpdatePacket || packet instanceof ClientboundSectionBlocksUpdatePacket;
     }
 
@@ -659,6 +661,7 @@ final class TestPlayer {
                     checkLoaded();
                 }
             }
+            case ClientboundLightUpdatePacket p -> chunks.relight(p);
             case ClientboundSetChunkCacheCenterPacket p -> chunks.center(p.getX(), p.getZ());
             case ClientboundBlockChangedAckPacket p -> clicks.acknowledged(p.sequence(), chunks);
             case ClientboundForgetLevelChunkPacket p -> chunks.forget(p.pos()).ifPresent(pos -> observations.losesSight(pos, true));
