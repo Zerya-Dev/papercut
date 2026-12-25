@@ -6,8 +6,10 @@ struct Past {
     bytes: Vec<u8>,
     replay: world.Replay,
     contents: Contents,
-    /// What the server started with, all in memory.
+    /// What the server started with.
     packs: pack.Packs,
+    /// Makes the chunks of a server that streamed them.
+    source: std.sync.Shared<terrain.Source>,
     /// Set when the server goes on without recording.
     end: Option<RecordingEnd>,
     is_warned: bool = false,
@@ -123,28 +125,38 @@ fn load_packs(folder: Option<str>, setup: Setup) -> pack.Packs needs { std.sys.F
             .Some(path) => pack.Packs.open_world(setup.home, path, mut notes)?,
             .None => pack.Packs.open_builtin(setup.home, mut notes)?,
         }
-        packs.keep(world.REGISTRIES)?
+        packs
     } catch {
         pack.BadPack { place, why } => fail Trouble { message: pack.BadPack { place, why }.text() },
         _ => ?,
     }
 }
 
-fn read_past(path: str, move bytes: Vec<u8>, move packs: pack.Packs) -> Past fails { Trouble } {
+fn read_past(path: str, move bytes: Vec<u8>, move packs: pack.Packs) -> Past needs { std.sys.Fs } fails { Trouble } {
     let notes: Vec<str> = []
-    let blocks = provide { std.sys.MemFs } {
-        try { world.Blocks.load(packs, mut notes)? } catch { bad => fail Trouble { message: bad.text() } }
-    }
-    let replay = try { world.Replay.new(move blocks, bytes)? } catch {
-        world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" }
-    }
-    replay.packs = .Some(packs.clone())
     let contents = read_contents(bytes)?
-    Past { path: path.clone(), bytes, replay, contents, packs, end: .None }
+    try {
+        let kept = packs.keep(world.REGISTRIES)?
+        let blocks = world.Blocks.load(kept, mut notes)?
+        let (kind, seed) = world.recorded_source(bytes)?
+        let source = std.sync.Shared.new(terrain.Source.open(kind, seed, blocks, packs, mut notes)?)
+        errdefer terrain.release(move source)
+        let replay = world.Replay.new(move blocks, bytes)?
+        replay.packs = .Some(move kept)
+        Past { path: path.clone(), bytes, replay, contents, packs, source, end: .None }
+    } catch {
+        world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" },
+        pack.BadPack { place, why } => fail Trouble { message: pack.BadPack { place, why }.text() },
+    }
+}
+
+fn Past.release(move past: Past) {
+    let Past { source, .. } = move past
+    terrain.release(move source)
 }
 
 fn Past.next(mut past: Past) -> Option<world.Replayed> fails { Trouble } {
-    provide { world.ChunkSource.Nothing } {
+    provide { world.ChunkSource.Opened(past.source) } {
         try { past.replay.next(past.bytes)? } catch { world.BadRecording { at, message } => fail broken(at, message) }
     }
 }
@@ -223,6 +235,7 @@ fn Call.list_inputs(call: Call, setup: Setup) -> str
 {
     call.expect_words(1, 2, "inputs FROM [TO]")?
     let past = call.open_past(setup)?
+    defer Past.release(move past)
     let run = past.contents.choose(call.run)?
     let (from, to) = call.range(0, run)?
     let lines = past.inputs_between(run, from, to)?
@@ -340,6 +353,7 @@ fn Call.list_changes(call: Call, setup: Setup) -> str
     let at = call.position(0)?
     let pos = world.BlockPos { x: at[0], y: at[1], z: at[2] }
     let past = call.open_past(setup)?
+    defer Past.release(move past)
     let run = past.contents.choose(call.run)?
     let (from, to) = call.range(3, run)?
     let lines = past.changes_of(run, pos, from, to)?
@@ -384,8 +398,10 @@ fn Call.compare(call: Call, setup: Setup) -> (str, u8)
 {
     call.expect_words(1, 2, "diff FILE [FILE]")?
     let first = open_recording(call.words[0], call.world, setup)?
+    defer Past.release(move first)
     let found = if call.words.len() == 2 {
         let second = open_recording(call.words[1], call.world, setup)?
+        defer Past.release(move second)
         compare_recordings(mut first, mut second)?
     } else {
         first.compare_with_code()?
