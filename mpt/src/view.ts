@@ -24,6 +24,8 @@ export interface OpenWindow {
   title: string
   /** By slot, empty ones left out. */
   items: Map<number, string>
+  /** What the window shows besides items, by number. */
+  values: Map<number, number>
 }
 
 const describe = (item: string | undefined, count = 1): string | undefined => item && `${item} ${count}`
@@ -56,9 +58,10 @@ export class View {
         this.gameMode = probe.mode
         return
       case "window":
-        if (probe.change === "open") this.window = { name: probe.window, type: probe.type, title: probe.title, items: new Map() }
+        if (probe.change === "open") this.window = { name: probe.window, type: probe.type, title: probe.title, items: new Map(), values: new Map() }
         else if (this.window?.name !== probe.window) return
         else if (probe.change === "close") this.window = undefined
+        else if (probe.change === "value") this.window.values.set(probe.index, probe.value)
         else put(this.window.items, probe.slot, describe(probe.item, probe.count))
     }
   }

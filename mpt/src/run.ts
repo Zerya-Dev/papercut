@@ -53,6 +53,12 @@ export interface Window {
   take(item: string, count?: number): Promise<void>
   /** A slot of the window by number, or one of the player such as `hotbar.0`. */
   click(slot: number | string, options?: { button?: number; input?: ClickInput }): Promise<void>
+  /** Presses a button of the window, such as the next page of a lectern. */
+  press(button: number): Promise<void>
+  /** Chooses what the next right click takes out of the bundle in this slot. */
+  choose(slot: number | string, index: number): Promise<void>
+  /** Numbers that the window shows, in their order, such as the page of a lectern or how far a furnace is. */
+  values(): number[]
   close(): Promise<void>
 }
 
@@ -785,6 +791,9 @@ export class Run {
           await move(from.slot, freeSlot(view(), CARRIED), from.held, count ?? from.held)
         }),
       click: (slot, { button, input } = {}) => this.#do(`a click in ${name}`, () => click(String(slot), button, input)),
+      press: (button) => this.act(player, { kind: "press", window: name, button }),
+      choose: (slot, index) => this.act(player, { kind: "choose", window: name, slot: String(slot), index }),
+      values: () => [...(view().window?.values ?? new Map<number, number>())].sort(([a], [b]) => a - b).map(([, value]) => value),
       close: () => this.act(player, { kind: "close", window: name }),
     }
   }
