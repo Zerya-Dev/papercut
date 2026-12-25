@@ -170,8 +170,11 @@ fn World.let_go(mut w: World, chunks: Vec<ChunkPos>) {
     }
     if gone.is_empty() { return }
     let kept: Map<ChunkPos, KeptChunk> = Map.new()
-    for tick in w.schedule.take(gone) {
-        let resting = RestingTick { pos: tick.pos, block: tick.block, rest: tick.tick.to_i64() - w.tick.to_i64(), priority: tick.priority }
+    let waiting = [(tick, false) for tick in w.schedule.take(gone)]
+    for tick in w.flows.take(gone) { waiting.push((tick, true)) }
+    waiting.sort_by { a, b => a.0.order.cmp(b.0.order) }
+    for (tick, is_flow) in waiting {
+        let resting = RestingTick { pos: tick.pos, block: tick.block, rest: tick.tick.to_i64() - w.tick.to_i64(), priority: tick.priority, is_flow }
         let _ = w.chunks.columns.modify(ChunkPos.of(tick.pos), { mut c =>
             c.resting.push(resting)
             c.is_changed = true
@@ -218,7 +221,7 @@ fn Chunks.take_outputs_of(mut chunks: Chunks, gone: Set<ChunkPos>, mut kept: Map
 fn KeptChunk.count(k: KeptChunk) -> u64 {
     let hash = mix2(k.whole, KEPT_SALT)
     for (key, strength) in k.business.outputs { hash = mix2(hash, mix2(key, strength.to_u64())) }
-    for t in k.business.resting { hash = mix2(hash, mix2(mix2(t.pos.pack(), t.block.to_u64()), t.rest.to_u64() << 8 | (t.priority + 8).to_u64())) }
+    for t in k.business.resting { hash = mix2(hash, mix2(mix2(t.pos.pack(), t.block.to_u64()), t.rest.to_u64() << 8 | (t.priority + 8).to_u64() | (if t.is_flow { 128 } else { 0 }))) }
     for m in k.business.moving { hash = mix2(hash, m.entry()) }
     for s in k.business.strokes { hash = mix2(hash, s.entry()) }
     hash
@@ -266,10 +269,9 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
     }
     let resting: Vec<RestingTick> = []
     for wakeup in chunk.wakeups {
-        // Fluids stand still so far.
-        if wakeup.is_flow { continue }
-        let block = blocks.block_of(BlockState { id: wakeup.state })
-        resting.push(RestingTick { pos: wakeup.pos, block, rest: wakeup.delay.to_i64(), priority: PRIORITY_NORMAL })
+        let state = BlockState { id: wakeup.state }
+        let block = if wakeup.is_flow { blocks.fluid_block(blocks.facts(state).flow().liquid) } else { blocks.block_of(state) }
+        resting.push(RestingTick { pos: wakeup.pos, block, rest: wakeup.delay.to_i64(), priority: PRIORITY_NORMAL, is_flow: wakeup.is_flow })
     }
     w.chunks.load(move chunk, hash)
     let _ = w.chunks.columns.modify(pos, { mut c => c.resting = std.mem.take(mut resting) })
@@ -311,6 +313,7 @@ fn World.announce_ready(mut w: World, pos: ChunkPos, runs: bool) {
 
 fn World.start_chunk(mut w: World, pos: ChunkPos) {
     w.schedule.wake(pos)
+    w.flows.wake(pos)
     if w.chunks.column(pos) is .Some(c) && (!c.resting.is_empty() || !c.marks.codes.is_empty()) { w.young.push(pos) }
 }
 
@@ -341,7 +344,7 @@ fn World.start_young(mut w: World, blocks: Blocks) {
         for i in 0..resting.len() {
             let t = resting[i]
             let time = std.num.max(w.tick.to_i64() + t.rest, 0).to_u64()
-            w.schedule.add(t.pos, t.block, time, t.priority, i)
+            if t.is_flow { w.flows.add(t.pos, t.block, time, t.priority, i) } else { w.schedule.add(t.pos, t.block, time, t.priority, i) }
         }
     }
     w.young.append_move(young[begun..].to_vec())
@@ -349,6 +352,13 @@ fn World.start_young(mut w: World, blocks: Blocks) {
 
 fn World.settle_mark(mut w: World, blocks: Blocks, pos: BlockPos) {
     let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let liquid = blocks.facts(state).flow().liquid
+    if liquid != .None { w.flow_tick(blocks, pos, liquid) }
+    if kind.behavior == .Fluid {
+        w.run_column(blocks, pos, w.chunks.get(pos))
+        return
+    }
     let next = w.fitted(blocks, pos, state)
     if next != state { w.replace(blocks, pos, next, true) }
 }
