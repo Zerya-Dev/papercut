@@ -1,0 +1,184 @@
+namespace worldgen
+
+/// Chooses a block state for a place, in the way that data packs say.
+enum Provider {
+    One { state: u16 },
+    Weighted { choices: Vec<StateChoice>, total: i32 },
+    Random { states: Vec<u16> },
+    Rotated { source: Vec<Provider>, side: Option<u64> },
+    Numbered { source: Vec<Provider>, property: str, values: IntSource },
+    Copied { source: Vec<Provider> },
+    Rules { rules: Vec<StateRule>, fallback: Vec<Provider> },
+    Noise { noise: u32, scale: f64, states: Vec<u16> },
+    Threshold { noise: u32, scale: f64, threshold: f32, high_chance: f32, default: u16, low: Vec<u16>, high: Vec<u16> },
+    TwoNoises { noise: u32, scale: f64, slow: u32, slow_scale: f32, least: i32, most: i32, states: Vec<u16> },
+}
+
+struct StateChoice { weight: i32, provider: Provider }
+
+struct StateRule { condition: Predicate, provider: Provider }
+
+fn Decorator.noise_at(d: Decorator, noise: u32, scale: f64, at: Pos) -> f32 {
+    d.noises[noise.to_u64()].at(at.x.to_f64() * scale, at.y.to_f64() * scale, at.z.to_f64() * scale)
+}
+
+/// Here the place is scaled with less precision.
+fn Decorator.slow_noise(d: Decorator, noise: u32, scale: f32, at: Pos) -> f32 {
+    d.noises[noise.to_u64()].at((at.x.to_f32() * scale).to_f64(), (at.y.to_f32() * scale).to_f64(), (at.z.to_f32() * scale).to_f64())
+}
+
+/// The entry for a noise value from -1 to 1.
+fn pick_state(states: Vec<u16>, value: f32) -> u16 {
+    let share = clamp_float((1.0 + value) / 2.0, 0.0, 0.9999)
+    states[(share * states.len().to_f32()).to_u64()]
+}
+
+/// Nothing if the place shall stay as it is.
+fn Decorator.provide(d: Decorator, mut a: Area, provider: Provider, at: Pos) -> Option<u16> {
+    match provider {
+        .One { state } => .Some(state),
+        .Weighted { choices, total } => {
+            let left = a.random.below(total)
+            for choice in choices {
+                if left < choice.weight { return d.provide(mut a, choice.provider, at) }
+                left -= choice.weight
+            }
+            .None
+        },
+        .Random { states } => .Some(states[a.random.below(states.len().to_i32()).to_u64()]),
+        .Rotated { source, side } => {
+            let chosen = side ?? a.random.below(6).to_u64()
+            let .Some(state) = d.provide(mut a, source[0], at) else { return .None }
+            let axis = d.states.with(state, "axis", AXIS_NAMES[chosen / 2])
+            .Some(d.states.with(axis, "facing", SIDE_NAMES[chosen]))
+        },
+        .Numbered { source, property, values } => {
+            let .Some(state) = d.provide(mut a, source[0], at) else { return .None }
+            .Some(d.states.with(state, property, "${values.draw(mut a.random)}"))
+        },
+        .Copied { source } => {
+            let .Some(state) = d.provide(mut a, source[0], at) else { return .None }
+            .Some(d.states.with_all_of(state, a.at(at)))
+        },
+        .Rules { rules, fallback } => {
+            for rule in rules {
+                if d.holds(mut a, rule.condition, at) && d.provide(mut a, rule.provider, at) is .Some(state) { return .Some(state) }
+            }
+            if fallback.is_empty() { .None } else { d.provide(mut a, fallback[0], at) }
+        },
+        .Noise { noise, scale, states } => .Some(pick_state(states, d.noise_at(noise, scale, at))),
+        .Threshold { noise, scale, threshold, high_chance, default, low, high } => {
+            if d.noise_at(noise, scale, at) < threshold { return .Some(low[a.random.below(low.len().to_i32()).to_u64()]) }
+            if a.random.float() < high_chance { return .Some(high[a.random.below(high.len().to_i32()).to_u64()]) }
+            .Some(default)
+        },
+        .TwoNoises { noise, scale, slow, slow_scale, least, most, states } => {
+            let share = clamp_double((d.slow_noise(slow, slow_scale, at).to_f64() + 1.0) / 2.0, 0.0, 1.0)
+            let count = (least.to_f64() + share * (most + 1 - least).to_f64()).to_i32()
+            let candidates = [pick_state(states, d.slow_noise(slow, slow_scale, at.plus(54545 * i, 0, 34234 * i))) for i in 0..count]
+            .Some(pick_state(candidates, d.noise_at(noise, scale, at)))
+        },
+    }
+}
+
+const AXIS_NAMES: [str; 3] = ["y", "z", "x"]
+
+const PROVIDER_FOLDER: str = "worldgen/block_state_provider"
+
+/// A name of a file, a state, or an object with a type.
+fn FeatureLoader.provider(mut l: FeatureLoader, json: Json) -> Provider needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        let id = json.id()?
+        if l.open.contains("$PROVIDER_FOLDER/$id") { fail json.bad("$id contains itself") }
+        l.open.push("$PROVIDER_FOLDER/$id")
+        let file = try { l.packs.read(PROVIDER_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+        let doc = file.json()?
+        let provider = l.provider(Json.of(file, doc))?
+        let depth = l.open.len() - 1
+        l.open.truncate(depth)
+        return provider
+    }
+    let .Some(kind) = json.find("type") else { return .One { state: l.blocks.state(json)? } }
+    match kind.id()? {
+        "minecraft:simple" => .One { state: l.blocks.state(json.get("state")?)? },
+        "minecraft:weighted" => {
+            let list = json.get("entries")?
+            let choices: Vec<StateChoice> = []
+            let total: i32 = 0
+            for i in 0..list.count()? {
+                let choice = list.at(i)?
+                let weight = choice.get("weight")?.int_between(0, 1000000)?
+                total += weight
+                choices.push(StateChoice { weight, provider: .One { state: l.blocks.state(choice.get("data")?)? } })
+            }
+            if total == 0 { fail list.bad("nothing has a weight") }
+            .Weighted { choices, total }
+        },
+        "minecraft:random_block" => .Random { states: l.block_list(json.get("blocks")?)? },
+        "minecraft:rotated" => .Rotated {
+            source: [l.provider(json.get("state")?)?],
+            side: match json.find("direction") { .None => .None, .Some(given) => .Some(read_side(given)?) },
+        },
+        "minecraft:randomized_int" => .Numbered {
+            source: [l.provider(json.get("source")?)?], property: json.get("property")?.text()?, values: IntSource.read(json.get("values")?)?,
+        },
+        "minecraft:copy_properties" => .Copied { source: [l.provider(json.get("source")?)?] },
+        "minecraft:rule_based" => {
+            let list = json.get("rules")?
+            let rules: Vec<StateRule> = []
+            for i in 0..list.count()? {
+                let rule = list.at(i)?
+                rules.push(StateRule { condition: l.predicate(rule.get("if_true")?)?, provider: l.provider(rule.get("then")?)? })
+            }
+            .Rules { rules, fallback: match json.find("fallback") { .None => [], .Some(given) => [l.provider(given)?] } }
+        },
+        "minecraft:noise" => .Noise {
+            noise: l.seeded_noise(json, "noise")?, scale: json.get("scale")?.float()?.to_f64(), states: l.state_list(json.get("states")?)?,
+        },
+        "minecraft:noise_threshold" => .Threshold {
+            noise: l.seeded_noise(json, "noise")?, scale: json.get("scale")?.float()?.to_f64(), threshold: json.get("threshold")?.float()?,
+            high_chance: json.get("high_chance")?.float()?, default: l.blocks.state(json.get("default_state")?)?,
+            low: l.state_list(json.get("low_states")?)?, high: l.state_list(json.get("high_states")?)?,
+        },
+        "minecraft:dual_noise" => {
+            let (least, most) = read_range(json.get("variety")?)?
+            .TwoNoises {
+                noise: l.seeded_noise(json, "noise")?, scale: json.get("scale")?.float()?.to_f64(), slow: l.seeded_noise(json, "slow_noise")?,
+                slow_scale: json.get("slow_scale")?.float()?, least, most, states: l.state_list(json.get("states")?)?,
+            }
+        },
+        other => fail kind.bad("we do not know the state provider $other"),
+    }
+}
+
+/// Two numbers in a list or an object.
+fn read_range(json: Json) -> (i32, i32) fails { pack.BadPack } {
+    if json.node.is_array() { (json.at(0)?.int()?, json.at(1)?.int()?) } else { (json.get("min_inclusive")?.int()?, json.get("max_inclusive")?.int()?) }
+}
+
+fn FeatureLoader.state_list(l: FeatureLoader, json: Json) -> Vec<u16> fails { pack.BadPack } {
+    let states: Vec<u16> = []
+    for i in 0..json.count()? { states.push(l.blocks.state(json.at(i)?)?) }
+    if states.is_empty() { fail json.bad("the list is empty") }
+    states
+}
+
+/// The default states of the blocks of a list or tag, in its order.
+fn FeatureLoader.block_list(l: FeatureLoader, json: Json) -> Vec<u16> fails { pack.BadPack } {
+    let states: Vec<u16> = []
+    if json.node.is_str() && json.text()?.starts_with("#") {
+        let text = json.text()?
+        for member in l.tags.get(pack.full_id(text.replace("#", ""))) ?? fail json.bad("there is no block tag $text") { states.push(member.to_u16()) }
+    } else {
+        for id in json.ids()? { states.push(l.blocks.defaults.get(id) ?? fail json.bad("there is no block $id")) }
+    }
+    if states.is_empty() { fail json.bad("the list is empty") }
+    states
+}
+
+/// These noises have a seed of their own and are the same in every world.
+fn FeatureLoader.seeded_noise(mut l: FeatureLoader, json: Json, name: str) -> u32 fails { pack.BadPack } {
+    let random = rng.Random.legacy(json.get("seed")?.node.as_i64() ?? fail json.bad("the seed is no number"))
+    l.noises.push(Noise.new(NoiseShape.read(json.get(name)?)?, mut random))
+    (l.noises.len() - 1).to_u32()
+}

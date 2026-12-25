@@ -1,0 +1,174 @@
+namespace worldgen
+
+/// A question about a place that data packs can ask. What depends only on one block is a set of states.
+enum Predicate {
+    Always,
+    Block { offset: Pos, set: u32 },
+    Survives { offset: Pos, state: u16 },
+    InWorld { offset: Pos },
+    InBiome { biomes: Vec<bool> },
+    Between { min: i32, max: i32 },
+    Below { kind: u64 },
+    Box { min: Pos, max: Pos, inner: Vec<Predicate> },
+    All { inner: Vec<Predicate> },
+    Any { inner: Vec<Predicate> },
+    Not { inner: Vec<Predicate> },
+}
+
+fn Decorator.has(d: Decorator, set: u32, state: u16) -> bool { d.sets[set.to_u64()][state.to_u64()] }
+
+fn Decorator.holds(d: Decorator, mut a: Area, predicate: Predicate, at: Pos) -> bool {
+    match predicate {
+        .Always => true,
+        .Block { offset, set } => d.has(set, a.at(at.plus(offset.x, offset.y, offset.z))),
+        .Survives { offset, state } => d.survives(mut a, state, at.plus(offset.x, offset.y, offset.z)),
+        .InWorld { offset } => a.has_height(at.y + offset.y),
+        .InBiome { biomes } => biomes[a.biome(at).to_u64()],
+        .Between { min, max } => at.y >= min && at.y <= max,
+        .Below { kind } => at.y < a.height_of(kind, at.x, at.z),
+        .Box { min, max, inner } => {
+            for x in min.x..max.x + 1 {
+                for y in min.y..max.y + 1 {
+                    for z in min.z..max.z + 1 { if !d.holds(mut a, inner[0], at.plus(x, y, z)) { return false } }
+                }
+            }
+            true
+        },
+        .All { inner } => {
+            for one in inner { if !d.holds(mut a, one, at) { return false } }
+            true
+        },
+        .Any { inner } => {
+            for one in inner { if d.holds(mut a, one, at) { return true } }
+            false
+        },
+        .Not { inner } => !d.holds(mut a, inner[0], at),
+    }
+}
+
+/// A place in a file, as a list of three numbers.
+fn read_pos(json: Json) -> Pos fails { pack.BadPack } { Pos { x: json.at(0)?.int()?, y: json.at(1)?.int()?, z: json.at(2)?.int()? } }
+
+fn read_side(json: Json) -> u64 fails { pack.BadPack } {
+    let name = json.text()?
+    for side in 0..6u64 { if SIDE_NAMES[side] == name { return side } }
+    fail json.bad("$name is no direction")
+}
+
+fn read_height_kind(json: Json) -> u64 fails { pack.BadPack } {
+    let name = json.text()?
+    for kind in 0..6u64 { if HEIGHT_NAMES[kind] == name { return kind } }
+    fail json.bad("we do not know the heightmap $name")
+}
+
+fn FeatureLoader.predicate(mut l: FeatureLoader, json: Json) -> Predicate fails { pack.BadPack } {
+    let offset = match json.find("offset") { .None => Pos { x: 0, y: 0, z: 0 }, .Some(given) => read_pos(given)? }
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:true" | "minecraft:unobstructed" => .Always,
+        "minecraft:matching_blocks" => .Block { offset, set: l.block_set(json.get("blocks")?)? },
+        "minecraft:matching_block_tag" => .Block { offset, set: l.tag_set(json.get("tag")?.id()?, json)? },
+        "minecraft:matching_fluids" => .Block { offset, set: l.fluid_set(json)? },
+        "minecraft:replaceable" => .Block { offset, set: l.fact_set("replaceable", { f => f.is_replaceable }) },
+        "minecraft:solid" => .Block { offset, set: l.fact_set("solid", { f => f.is_solid }) },
+        "minecraft:has_sturdy_face" => {
+            let side = read_side(json.get("direction")?)?
+            .Block { offset, set: l.fact_set("sturdy $side", { f => has_side(f.sturdy, side) }) }
+        },
+        "minecraft:would_survive" => .Survives { offset, state: l.blocks.state(json.get("state")?)? },
+        "minecraft:inside_world_bounds" => .InWorld { offset },
+        "minecraft:matching_biomes" => .InBiome { biomes: l.biome_set(json.get("biomes")?)? },
+        "minecraft:height_range" => .Between { min: l.heights.anchor(json.get("min_inclusive")?)?, max: l.heights.anchor(json.get("max_inclusive")?)? },
+        "minecraft:below_heightmap" => .Below { kind: read_height_kind(json.get("heightmap")?)? },
+        "minecraft:volume_match" =>
+            .Box { min: read_pos(json.get("min")?)?, max: read_pos(json.get("max")?)?, inner: [l.predicate(json.get("match")?)?] },
+        "minecraft:all_of" => .All { inner: l.predicates(json.get("predicates")?)? },
+        "minecraft:any_of" => .Any { inner: l.predicates(json.get("predicates")?)? },
+        "minecraft:not" => .Not { inner: [l.predicate(json.get("predicate")?)?] },
+        other => fail kind.bad("we do not know the predicate $other"),
+    }
+}
+
+fn FeatureLoader.predicates(mut l: FeatureLoader, json: Json) -> Vec<Predicate> fails { pack.BadPack } {
+    let list: Vec<Predicate> = []
+    for i in 0..json.count()? { list.push(l.predicate(json.at(i)?)?) }
+    list
+}
+
+fn FeatureLoader.predicate_or_always(mut l: FeatureLoader, json: Json, name: str) -> Predicate fails { pack.BadPack } {
+    match json.find(name) { .None => .Always, .Some(given) => l.predicate(given)? }
+}
+
+/// The number of a set of states. The name says what is in it, so that equal sets exist once.
+fn FeatureLoader.add_set(mut l: FeatureLoader, name: str, move members: Vec<bool>) -> u32 {
+    let number = l.sets.len().to_u32()
+    l.set_names.insert(name.clone(), number)
+    l.sets.push(move members)
+    number
+}
+
+fn FeatureLoader.fact_set(mut l: FeatureLoader, name: str, is_member: BlockFacts -> bool) -> u32 {
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    let members = [is_member(f) for f in l.facts]
+    l.add_set(name, members)
+}
+
+fn FeatureLoader.tag_set(mut l: FeatureLoader, tag: str, json: Json) -> u32 fails { pack.BadPack } {
+    let name = "#$tag"
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    if l.tags.get(tag).is_none() { fail json.bad("there is no block tag $tag") }
+    let members = l.blocks.marked(l.tags, tag)
+    for i in 0..members.len() { members[i] = members[l.blocks.default_of[i].to_u64()] }
+    l.add_set(name, members)
+}
+
+/// One block, a list of blocks, or a tag with `#`.
+fn FeatureLoader.block_set(mut l: FeatureLoader, json: Json) -> u32 fails { pack.BadPack } {
+    if json.node.is_str() {
+        let text = json.text()?
+        if text.starts_with("#") { return l.tag_set(pack.full_id(text.replace("#", "")), json)? }
+        return l.set_of([json.id()?], json)?
+    }
+    l.set_of(json.ids()?, json)?
+}
+
+fn FeatureLoader.set_of(mut l: FeatureLoader, ids: Vec<str>, json: Json) -> u32 fails { pack.BadPack } {
+    let name = std.text.join(ids, " ")
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    let defaults: Vec<u16> = []
+    for id in ids { defaults.push(l.blocks.defaults.get(id) ?? fail json.bad("there is no block $id")) }
+    let members = [defaults.contains(own) for own in l.blocks.default_of]
+    l.add_set(name, members)
+}
+
+fn FeatureLoader.block_set_of(mut l: FeatureLoader, name: str, json: Json) -> u32 fails { pack.BadPack } { l.set_of(["minecraft:$name"], json)? }
+
+fn FeatureLoader.default_state(l: FeatureLoader, name: str, json: Json) -> u16 fails { pack.BadPack } {
+    l.blocks.defaults.get("minecraft:$name") ?? fail json.bad("there is no block $name")
+}
+
+fn FeatureLoader.fluid_set(mut l: FeatureLoader, json: Json) -> u32 fails { pack.BadPack } {
+    let ids = json.get("fluids")?.ids()?
+    let needs_source = match json.find("state") {
+        .None => false,
+        .Some(state) => match state.get("source")?.text()? { "true" => true, _ => fail state.bad("we only know source=true") },
+    }
+    let (wants_none, wants_water, wants_lava) = (ids.contains("minecraft:empty"), ids.contains("minecraft:water"), ids.contains("minecraft:lava"))
+    l.fact_set("fluids ${std.text.join(ids, " ")} $needs_source") { f =>
+        let fits = wants_water && f.has_water || wants_lava && f.has_lava || wants_none && !f.has_water && !f.has_lava
+        fits && (f.is_source || !needs_source)
+    }
+}
+
+/// For each biome whether it is in the list or tag.
+fn FeatureLoader.biome_set(l: FeatureLoader, json: Json) -> Vec<bool> fails { pack.BadPack } {
+    let set = Vec.filled(l.biomes.ids.len(), false)
+    if json.node.is_str() && json.text()?.starts_with("#") {
+        let text = json.text()?
+        let tag = pack.full_id(text.replace("#", ""))
+        for member in l.biome_tags.get(tag) ?? fail json.bad("there is no biome tag $tag") { set[member.to_u64()] = true }
+        return set
+    }
+    for id in json.ids()? { set[(l.biomes.numbers.get(id) ?? fail json.bad("there is no biome $id")).to_u64()] = true }
+    set
+}

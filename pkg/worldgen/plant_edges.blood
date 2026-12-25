@@ -1,0 +1,196 @@
+namespace worldgen
+
+/// Plants, and what grows like them, that do more than vanish when a neighbour changes.
+@derive(Copy, Eq)
+enum Grown {
+    Bamboo,
+    BambooSapling,
+    ChorusPlant,
+    ChorusFlower,
+    Dripleaf,
+    DripleafStem,
+    /// Grows on at its tip. `kind` counts through `RUNNERS`.
+    Runner { kind: u64, is_tip: bool },
+    Scaffolding,
+    Coral { foot: u64 },
+    CoralBlock,
+    Pickle,
+    HangingRoots,
+    Fire,
+    MushroomCap,
+    BubbleColumn,
+    /// `kind` counts through `FRUITS`.
+    AttachedStem { kind: u64 },
+}
+
+/// Tip and stem, and whether they grow up.
+const RUNNERS: [(str, str, bool); 4] = [
+    ("kelp", "kelp_plant", true), ("twisting_vines", "twisting_vines_plant", true), ("weeping_vines", "weeping_vines_plant", false),
+    ("cave_vines", "cave_vines_plant", false),
+]
+const KELP: u64 = 0
+const FRUITS: [str; 2] = ["pumpkin", "melon"]
+
+struct GrownBlocks {
+    tips: Vec<u16>,
+    stems: Vec<u16>,
+    fruits: Vec<u16>,
+    fruit_stems: Vec<u16>,
+    dripleaf_stem: u16,
+    soul_fire: u16,
+    soul_ground: u32,
+}
+
+fn FeatureLoader.grown_blocks(mut l: FeatureLoader, json: Json) -> GrownBlocks fails { pack.BadPack } {
+    let blocks = GrownBlocks {
+        tips: [], stems: [], fruits: [], fruit_stems: [], dripleaf_stem: l.default_state("big_dripleaf_stem", json)?,
+        soul_fire: l.default_state("soul_fire", json)?, soul_ground: l.tag_set("minecraft:soul_fire_base_blocks", json)?,
+    }
+    for (tip, stem, _is_up) in RUNNERS {
+        blocks.tips.push(l.default_state(tip, json)?)
+        blocks.stems.push(l.default_state(stem, json)?)
+    }
+    for fruit in FRUITS {
+        blocks.fruits.push(l.default_state(fruit, json)?)
+        blocks.fruit_stems.push(l.states.with(l.default_state("${fruit}_stem", json)?, "age", "7"))
+    }
+    blocks
+}
+
+fn read_grown(id: view str, survival: Survival) -> Option<Grown> {
+    match id {
+        "minecraft:bamboo" => return .Some(.Bamboo),
+        "minecraft:bamboo_sapling" => return .Some(.BambooSapling),
+        "minecraft:chorus_plant" => return .Some(.ChorusPlant),
+        "minecraft:chorus_flower" => return .Some(.ChorusFlower),
+        "minecraft:big_dripleaf" => return .Some(.Dripleaf),
+        "minecraft:big_dripleaf_stem" => return .Some(.DripleafStem),
+        "minecraft:scaffolding" => return .Some(.Scaffolding),
+        "minecraft:sea_pickle" => return .Some(.Pickle),
+        "minecraft:hanging_roots" => return .Some(.HangingRoots),
+        "minecraft:fire" => return .Some(.Fire),
+        "minecraft:brown_mushroom_block" | "minecraft:red_mushroom_block" | "minecraft:mushroom_stem" => return .Some(.MushroomCap),
+        "minecraft:bubble_column" => return .Some(.BubbleColumn),
+        "minecraft:attached_pumpkin_stem" => return .Some(.AttachedStem { kind: 0 }),
+        "minecraft:attached_melon_stem" => return .Some(.AttachedStem { kind: 1 }),
+        _ => {},
+    }
+    for kind in 0..RUNNERS.len() {
+        if id == "minecraft:${RUNNERS[kind].0}" { return .Some(.Runner { kind, is_tip: true }) }
+        if id == "minecraft:${RUNNERS[kind].1}" { return .Some(.Runner { kind, is_tip: false }) }
+    }
+    if id.starts_with("minecraft:dead_") { return .None }
+    if id.ends_with("_coral_block") { return .Some(.CoralBlock) }
+    if id.ends_with("_coral") || id.ends_with("_coral_fan") { return .Some(.Coral { foot: DOWN }) }
+    if id.ends_with("_coral_wall_fan") { return .Some(.Coral { foot: match survival { .Beside { side, .. } => side, _ => DOWN } }) }
+    .None
+}
+
+/// These lose their water without a tick when they fall.
+fn Grown.dries_at_once(grown: Grown) -> bool { match grown { .Dripleaf | .Pickle | .HangingRoots | .Coral { .. } => true, _ => false } }
+
+fn Decorator.adapt_grown(d: Decorator, mut a: Area, grown: Grown, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let next = d.grow_on(mut a, grown, state, at, side, neighbour)
+    if grown.dries_at_once() && next != d.names.air && d.states.dry[state.to_u64()] != state { a.wake(at, 5, true) }
+    next
+}
+
+fn Decorator.grow_on(d: Decorator, mut a: Area, grown: Grown, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let stands = d.survives(mut a, state, at)
+    let is_same = d.states.is_same_block(state, neighbour)
+    match grown {
+        .Bamboo => {
+            if !stands { a.wake_as(state, at, 1, false) }
+            if side == UP && is_same && d.states.is(state, "age", "0") && d.states.is(neighbour, "age", "1") { d.states.with(state, "age", "1") } else { state }
+        },
+        .BambooSapling => if !stands { d.names.air } else if side == UP && d.states.is_same_block(neighbour, d.names.bamboo) { d.names.bamboo } else { state },
+        .ChorusPlant => {
+            if stands {
+                let is_joined = is_same || d.states.is_same_block(neighbour, d.names.chorus_flower) || side == DOWN && d.has(d.names.chorus_ground, neighbour)
+                return d.states.with_side(state, side, is_joined)
+            }
+            a.wake_as(state, at, 1, false)
+            state
+        },
+        .ChorusFlower => {
+            if side != UP && !stands { a.wake_as(state, at, 1, false) }
+            state
+        },
+        .Dripleaf => {
+            if side == DOWN && !stands { return d.names.air }
+            if side != UP || !is_same { return state }
+            d.states.with_all_of(d.grown.dripleaf_stem, state)
+        },
+        .DripleafStem => {
+            if (side == UP || side == DOWN) && !stands { a.wake_as(state, at, 1, false) }
+            state
+        },
+        .Runner { kind, is_tip } => d.run_on(mut a, kind, is_tip, stands, state, at, side, neighbour),
+        .Scaffolding => {
+            a.wake_as(state, at, 1, false)
+            state
+        },
+        .Coral { foot } => {
+            if side == foot && !stands { return d.names.air }
+            if !d.fact(state).has_water { d.dry_out(mut a, at) }
+            state
+        },
+        .CoralBlock => {
+            d.dry_out(mut a, at)
+            state
+        },
+        .Pickle => if stands { state } else { d.names.air },
+        .HangingRoots => if side == UP && !stands { d.names.air } else { state },
+        .Fire => if stands { d.spread_fire(mut a, state, at) } else { d.names.air },
+        .MushroomCap => if is_same { d.states.with_side(state, side, false) } else { state },
+        .BubbleColumn => {
+            a.wake(at, 5, true)
+            let above = d.fact(neighbour)
+            if !stands || side == DOWN || side == UP && above.has_water && above.is_source { a.wake_as(state, at, 5, false) }
+            state
+        },
+        .AttachedStem { kind } => {
+            if d.side_of(state) == .Some(side) && !d.states.is_same_block(neighbour, d.grown.fruits[kind]) { return d.grown.fruit_stems[kind] }
+            if stands { state } else { d.names.air }
+        },
+    }
+}
+
+/// Each time that this is asked takes a number, even if the block already waits.
+fn Decorator.dry_out(d: Decorator, mut a: Area, at: Pos) {
+    for side in 0..6u64 { if d.facts_at(mut a, at.to(side)).has_water { return } }
+    let delay = 60 + a.world_random.below(40)
+    a.wake(at, delay.to_u16(), false)
+}
+
+fn Decorator.run_on(d: Decorator, mut a: Area, kind: u64, is_tip: bool, stands: bool, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let (foot, ahead) = if RUNNERS[kind].2 { (DOWN, UP) } else { (UP, DOWN) }
+    let (tip, stem) = (d.grown.tips[kind], d.grown.stems[kind])
+    if side == foot && !stands {
+        a.wake_as(state, at, 1, false)
+    } else if side == ahead || side == foot && is_tip {
+        let next = if side == ahead { neighbour } else { a.at(at.to(ahead)) }
+        let goes_on = d.states.is_same_block(next, tip) || d.states.is_same_block(next, stem)
+        if is_tip && goes_on { return d.states.with_all_of(stem, state) }
+        if !is_tip && !goes_on {
+            let age = a.world_random.below(25)
+            return d.states.with(d.states.with_all_of(tip, state), "age", "$age")
+        }
+    }
+    if kind == KELP { a.wake(at, 5, true) }
+    state
+}
+
+fn Decorator.spread_fire(d: Decorator, mut a: Area, state: u16, at: Pos) -> u16 {
+    let ground = a.at(at.up(-1))
+    if d.has(d.grown.soul_ground, ground) { return d.grown.soul_fire }
+    let is_grounded = d.can_burn(ground) || has_side(d.fact(ground).sturdy, UP)
+    let next = state
+    for side in [UP, NORTH, EAST, SOUTH, WEST] {
+        let beside = a.at(at.to(side))
+        next = d.states.with_side(next, side, !is_grounded && d.can_burn(beside))
+    }
+    next
+}
+
+fn Decorator.can_burn(d: Decorator, state: u16) -> bool { d.fact(state).burns && !d.fact(state).has_water }

@@ -1,0 +1,292 @@
+namespace worldgen
+
+struct Lake { fluid: Provider, barrier: Provider, fits: Predicate, is_hollowable: Predicate, is_coverable: Predicate }
+
+const LAKE_SIDE: i32 = 16
+const LAKE_HEIGHT: i32 = 8
+/// The first layer of a lake that holds air.
+const LAKE_AIR: i32 = 4
+
+fn FeatureLoader.read_lake(mut l: FeatureLoader, json: Json) -> Lake needs { std.sys.Fs } fails { pack.BadPack } {
+    Lake {
+        fluid: l.provider(json.get("fluid")?)?, barrier: l.provider(json.get("barrier")?)?, fits: l.predicate(json.get("can_place_feature")?)?,
+        is_hollowable: l.predicate(json.get("can_replace_with_air_or_fluid")?)?, is_coverable: l.predicate(json.get("can_replace_with_barrier")?)?,
+    }
+}
+
+/// For each column of a lake the layers that belong to something, one bit each.
+fn no_layers() -> Vec<u32> { Vec.filled((LAKE_SIDE * LAKE_SIDE).to_u64(), 0) }
+
+fn lake_column(x: i32, z: i32) -> u64 { (x * LAKE_SIDE + z).to_u64() }
+
+/// The places of all bits, the columns by x and then by z, each from below.
+fn places_of(columns: Vec<u32>) -> Vec<Pos> {
+    let places: Vec<Pos> = []
+    for i in 0..LAKE_SIDE * LAKE_SIDE {
+        let layers = columns[i.to_u64()]
+        if layers == 0 { continue }
+        for y in 0..LAKE_HEIGHT { if layers >> y.to_u32() & 1 == 1 { places.push(Pos { x: i / LAKE_SIDE, y, z: i % LAKE_SIDE }) } }
+    }
+    places
+}
+
+fn draw_lake(mut random: StageRandom) -> Vec<u32> {
+    let hollow = no_layers()
+    for _ in 0..random.below(4) + 4 {
+        let sx = random.double() * 6.0 + 3.0
+        let sy = random.double() * 4.0 + 2.0
+        let sz = random.double() * 6.0 + 3.0
+        let cx = random.double() * (16.0 - sx - 2.0) + 1.0 + sx / 2.0
+        let cy = random.double() * (8.0 - sy - 4.0) + 2.0 + sy / 2.0
+        let cz = random.double() * (16.0 - sz - 2.0) + 1.0 + sz / 2.0
+        for x in 1..15i32 {
+            for z in 1..15i32 {
+                for y in 1..7i32 {
+                    let (dx, dy, dz) = ((x.to_f64() - cx) / (sx / 2.0), (y.to_f64() - cy) / (sy / 2.0), (z.to_f64() - cz) / (sz / 2.0))
+                    if dx * dx + dy * dy + dz * dz < 1.0 { hollow[lake_column(x, z)] |= 1u32 << y.to_u32() }
+                }
+            }
+        }
+    }
+    hollow
+}
+
+/// The layers beside hollow ones.
+fn lake_rim(hollow: Vec<u32>) -> Vec<u32> {
+    let rim = no_layers()
+    for x in 0..LAKE_SIDE {
+        for z in 0..LAKE_SIDE {
+            let own = hollow[lake_column(x, z)]
+            let near = own << 1 | own >> 1
+            if x > 0 { near |= hollow[lake_column(x - 1, z)] }
+            if x < LAKE_SIDE - 1 { near |= hollow[lake_column(x + 1, z)] }
+            if z > 0 { near |= hollow[lake_column(x, z - 1)] }
+            if z < LAKE_SIDE - 1 { near |= hollow[lake_column(x, z + 1)] }
+            rim[lake_column(x, z)] = near & (near ^ own) & 255
+        }
+    }
+    rim
+}
+
+fn Decorator.lake(d: Decorator, mut a: Area, lake: Lake, at: Pos) -> bool {
+    if at.y <= a.lowest + 4 { return false }
+    let corner = at.plus(-8, -4, -8)
+    let hollow = draw_lake(mut a.random)
+    let .Some(fluid) = d.provide(mut a, lake.fluid, corner) else { return false }
+    let rim = places_of(lake_rim(hollow))
+    for cell in rim {
+        let place = corner.plus(cell.x, cell.y, cell.z)
+        let own = a.at(place)
+        let is_tight = if cell.y >= LAKE_AIR { !d.fact(own).is_liquid } else { d.fact(own).is_solid || own == fluid }
+        if !is_tight || !d.holds(mut a, lake.fits, place) { return false }
+    }
+    for cell in places_of(hollow) {
+        let place = corner.plus(cell.x, cell.y, cell.z)
+        if !d.holds(mut a, lake.is_hollowable, place) { continue }
+        let _ = d.write(mut a, place, if cell.y < LAKE_AIR { fluid } else { d.names.cave_air })
+        if cell.y < LAKE_AIR { continue }
+        a.wake(place, 0, false)
+        d.mark_above(mut a, place)
+    }
+    let .Some(barrier) = d.provide(mut a, lake.barrier, corner) else { return true }
+    if !d.fact(barrier).is_air {
+        for cell in rim {
+            if cell.y >= LAKE_AIR && a.random.below(2) == 0 { continue }
+            let place = corner.plus(cell.x, cell.y, cell.z)
+            if !d.facts_at(mut a, place).is_solid || !d.holds(mut a, lake.is_coverable, place) { continue }
+            let _ = d.write(mut a, place, barrier)
+            d.mark_above(mut a, place)
+        }
+    }
+    if !d.fact(fluid).has_water { return true }
+    for i in 0..LAKE_SIDE * LAKE_SIDE {
+        let place = corner.plus(i / LAKE_SIDE, LAKE_AIR, i % LAKE_SIDE)
+        let own = d.facts_at(mut a, place)
+        if !own.is_liquid || !own.has_water || !own.is_source || !d.is_cold(a.biome(place), place) { continue }
+        if d.holds(mut a, lake.is_hollowable, place) { let _ = d.write(mut a, place, d.names.ice) }
+    }
+    true
+}
+
+/// The first place that fits, from here straight down to the height `lowest`.
+fn first_below(from: Pos, lowest: i32, fits: Pos -> bool) -> Option<Pos> {
+    for down in 0..from.y - lowest + 1 { if fits(from.up(0 - down)) { return .Some(from.up(0 - down)) } }
+    .None
+}
+
+fn Decorator.is_free_at(d: Decorator, mut a: Area, at: Pos, needs_air: bool) -> bool {
+    let own = a.at(at)
+    d.fact(own).is_air || !needs_air && d.is_water(own)
+}
+
+fn Decorator.free_run(d: Decorator, mut a: Area, from: Pos, side: u64, most: i32, needs_air: bool) -> i32 {
+    let count: i32 = 0
+    while count < most && d.is_free_at(mut a, from.steps(side, count), needs_air) { count += 1 }
+    count
+}
+
+/// Three balls of stone that lean on each other.
+fn Decorator.boulder(d: Decorator, mut a: Area, state: u16, ground: Predicate, from: Pos) -> bool {
+    let .Some(centre) = first_below(from, a.lowest + 4, { at => d.holds(mut a, ground, at.up(-1)) }) else { return false }
+    for _ in 0..3u64 {
+        let x_size = a.random.below(2)
+        let y_size = a.random.below(2)
+        let z_size = a.random.below(2)
+        let radius = (x_size + y_size + z_size).to_f32() * 0.333 + 0.5
+        for x in 0 - x_size..x_size + 1 {
+            for y in 0 - y_size..y_size + 1 {
+                for z in 0 - z_size..z_size + 1 {
+                    if (x * x + y * y + z * z).to_f32() <= radius * radius { let _ = d.write(mut a, centre.plus(x, y, z), state) }
+                }
+            }
+        }
+        let dx = a.random.below(2) - 1
+        let dy = 0 - a.random.below(2)
+        centre = centre.plus(dx, dy, a.random.below(2) - 1)
+    }
+    true
+}
+
+fn Decorator.pile(d: Decorator, mut a: Area, provider: Provider, at: Pos) -> bool {
+    if at.y < a.lowest + 5 { return false }
+    let wide = 2 + a.random.below(2)
+    let long = 2 + a.random.below(2)
+    for z in 0 - long..long + 1 {
+        for y in 0..2i32 {
+            for x in 0 - wide..wide + 1 {
+                let first = a.random.float() * 10.0
+                let is_inside = (x * x + z * z).to_f32() <= first - a.random.float() * 6.0
+                if !is_inside && a.random.float() >= 0.031 { continue }
+                let place = at.plus(x, y, z)
+                if !d.is_air_at(mut a, place) { continue }
+                let below = a.at(place.up(-1))
+                let holds = if d.has(d.names.path, below) { a.random.bool() } else { has_side(d.fact(below).sturdy, UP) }
+                if !holds { continue }
+                if d.provide(mut a, provider, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+            }
+        }
+    }
+    true
+}
+
+/// A spike of ice, with a mirrored part below the ground and a foot that goes on down.
+fn Decorator.spike(d: Decorator, mut a: Area, state: u16, ground: Predicate, open: Predicate, from: Pos) -> bool {
+    let at = first_below(from, a.lowest + 3, { place => !d.is_air_at(mut a, place) }) ?? from.at_height(std.num.min(from.y, a.lowest + 2))
+    if !d.holds(mut a, ground, at) { return false }
+    at = at.up(a.random.below(4))
+    let height = a.random.below(4) + 7
+    let wide = height / 4 + a.random.below(2)
+    if wide > 1 && a.random.below(60) == 0 { at = at.up(10 + a.random.below(30)) }
+    for y in 0..height {
+        let size = (1.0 - y.to_f32() / height.to_f32()) * wide.to_f32()
+        let n = std.f32.ceil(size).to_i32()
+        for x in 0 - n..n + 1 {
+            let dx = x.abs().to_f32() - 0.25
+            for z in 0 - n..n + 1 {
+                let dz = z.abs().to_f32() - 0.25
+                if (x != 0 || z != 0) && dx * dx + dz * dz > size * size { continue }
+                if (x.abs() == n || z.abs() == n) && a.random.float() > 0.75 { continue }
+                d.put_spike(mut a, state, open, at.plus(x, y, z))
+                if y > 0 && n > 1 { d.put_spike(mut a, state, open, at.plus(x, 0 - y, z)) }
+            }
+        }
+    }
+    let foot: i32 = if wide > 1 { 1 } else { 0 }
+    for x in 0 - foot..foot + 1 {
+        for z in 0 - foot..foot + 1 {
+            let run = if x.abs() == 1 && z.abs() == 1 { a.random.below(5) } else { 50 }
+            d.put_foot(mut a, state, open, at.plus(x, -1, z), run)
+        }
+    }
+    true
+}
+
+/// Goes down in runs with gaps between them, until something is in the way.
+fn Decorator.put_foot(d: Decorator, mut a: Area, state: u16, open: Predicate, from: Pos, first_run: i32) {
+    let (top, run) = (from, std.num.max(first_run, 1))
+    while true {
+        for down in 0..run {
+            let place = top.up(0 - down)
+            if place.y <= 50 { return }
+            let own = a.at(place)
+            if own != state && !d.fact(own).is_air && !d.holds(mut a, open, place) { return }
+            let _ = d.write(mut a, place, state)
+        }
+        top = top.up(0 - run - 1 - a.random.below(5))
+        run = std.num.max(a.random.below(5), 1)
+    }
+}
+
+fn Decorator.put_spike(d: Decorator, mut a: Area, state: u16, open: Predicate, at: Pos) {
+    if d.is_air_at(mut a, at) || d.holds(mut a, open, at) { let _ = d.write(mut a, at, state) }
+}
+
+fn Decorator.blue_ice(d: Decorator, mut a: Area, at: Pos) -> bool {
+    if at.y > d.sea_level - 1 { return false }
+    if !d.states.is_same_block(a.at(at), d.names.water) && !d.states.is_same_block(a.at(at.up(-1)), d.names.water) { return false }
+    if !std.slice.any([UP, NORTH, SOUTH, WEST, EAST], { side => a.at(at.to(side)) == d.names.packed_ice }) { return false }
+    let _ = d.write(mut a, at, d.names.blue_ice)
+    for _ in 0..200u64 {
+        let y = a.random.below(5)
+        y -= a.random.below(6)
+        let radius = 3 + if y < 2 { y / 2 } else { 0 }
+        if radius < 1 { continue }
+        let x = draw_spread(mut a.random, radius)
+        let place = at.plus(x, y, draw_spread(mut a.random, radius))
+        if !d.has(d.names.open_to_blue_ice, a.at(place)) { continue }
+        let touches = std.slice.any([DOWN, UP, NORTH, SOUTH, WEST, EAST], { side => a.at(place.to(side)) == d.names.blue_ice })
+        if touches { let _ = d.write(mut a, place, d.names.blue_ice) }
+    }
+    true
+}
+
+fn Decorator.coral_tree(d: Decorator, mut a: Area, grow: u32, from: Pos) -> bool {
+    let at = from
+    for _ in 0..a.random.below(3) + 1 {
+        if !d.place(mut a, grow, at) { return true }
+        at = at.up(1)
+    }
+    let count = a.random.below(3) + 2
+    let sides: Vec<u64> = [NORTH, EAST, SOUTH, WEST]
+    shuffle(mut sides, mut a.random)
+    for n in 0..count {
+        let side = sides[n.to_u64()]
+        let place = at.to(side)
+        let run: i32 = 0
+        for i in 0..a.random.below(5) + 2 {
+            if !d.place(mut a, grow, place) { break }
+            run += 1
+            place = place.up(1)
+            if i == 0 || run >= 2 && a.random.float() < 0.25 {
+                place = place.to(side)
+                run = 0
+            }
+        }
+    }
+    true
+}
+
+fn Decorator.coral_claw(d: Decorator, mut a: Area, grow: u32, at: Pos) -> bool {
+    if !d.place(mut a, grow, at) { return false }
+    let main = draw_side(mut a.random)
+    let count = a.random.below(2) + 2
+    let sides: Vec<u64> = [main, clockwise(main), opposite(clockwise(main))]
+    shuffle(mut sides, mut a.random)
+    for n in 0..count {
+        let side = sides[n.to_u64()]
+        let steps = a.random.below(2) + 1
+        let (first, towards, length) = if side == main { (at.to(side), main, a.random.below(3) + 2) } else {
+            let towards = if a.random.below(2) == 0 { side } else { UP }
+            (at.to(side).up(1), towards, a.random.below(3) + 3)
+        }
+        let grown: i32 = 0
+        while grown < steps && d.place(mut a, grow, first.steps(towards, grown)) { grown += 1 }
+        let place = first.steps(towards, grown - 1).up(1)
+        for _ in 0..length {
+            place = place.to(main)
+            if !d.place(mut a, grow, place) { break }
+            if a.random.float() < 0.25 { place = place.up(1) }
+        }
+    }
+    true
+}

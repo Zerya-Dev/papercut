@@ -1,0 +1,227 @@
+namespace worldgen
+
+/// A step from the place where a feature is asked for to the places where it is tried.
+enum Modifier {
+    Count { count: IntSource },
+    NoiseCount { ratio: i32, factor: f64, offset: f64 },
+    ThresholdCount { level: f64, below: i32, above: i32 },
+    EveryLayer { count: IntSource },
+    InSquare,
+    Offset { x: IntSource, y: IntSource, z: IntSource },
+    Height { height: HeightSource },
+    OnHeightmap { kind: u64 },
+    Cuboid { width: IntSource, height: IntSource, edges: bool, interior: bool },
+    Scan { side: u64, target: Predicate, allowed: Predicate, most: i32 },
+    OneOf { modifiers: Vec<Modifier> },
+    Fixed { places: Vec<Pos> },
+    InBiome,
+    Filter { predicate: Predicate },
+    Chance { chance: f32 },
+    NearHeightmap { kind: u64, min: i64, max: i64 },
+    WaterDepth { most: i32 },
+}
+
+/// A feature with the way to its places.
+struct Placed { feature: u32, modifiers: Vec<Modifier> }
+
+/// Tries a placed feature. True if it wrote something at one of its places.
+fn Decorator.place(d: Decorator, mut a: Area, placed: u32, at: Pos) -> bool { d.walk(mut a, placed, 0, at) }
+
+/// Goes on with the modifiers from `step`. Each place runs to its end before the next one draws.
+fn Decorator.walk(d: Decorator, mut a: Area, placed: u32, step: u64, at: Pos) -> bool {
+    let own = d.placed[placed.to_u64()]
+    if step == own.modifiers.len() { return d.run(mut a, own.feature, at) }
+    d.modify(mut a, own.modifiers[step], placed, step + 1, at)
+}
+
+fn Decorator.repeat(d: Decorator, mut a: Area, count: i32, placed: u32, step: u64, at: Pos) -> bool {
+    let worked = false
+    for _ in 0..count { if d.walk(mut a, placed, step, at) { worked = true } }
+    worked
+}
+
+fn Decorator.modify(d: Decorator, mut a: Area, modifier: Modifier, placed: u32, step: u64, at: Pos) -> bool {
+    match modifier {
+        .Count { count } => {
+            let times = count.draw(mut a.random)
+            d.repeat(mut a, times, placed, step, at)
+        },
+        .NoiseCount { ratio, factor, offset } => {
+            let noise = d.temperatures.spots.at_2d(at.x.to_f64() / factor, at.z.to_f64() / factor).to_f64()
+            d.repeat(mut a, std.f64.ceil((noise + offset) * ratio.to_f64()).to_i32(), placed, step, at)
+        },
+        .ThresholdCount { level, below, above } => {
+            let noise = d.temperatures.spots.at_2d(at.x.to_f64() / 200.0, at.z.to_f64() / 200.0).to_f64()
+            d.repeat(mut a, if noise < level { below } else { above }, placed, step, at)
+        },
+        .EveryLayer { count } => {
+            let places: Vec<Pos> = []
+            let layer: i32 = 0
+            loop {
+                let before = places.len()
+                let i: i32 = 0
+                while i < count.draw(mut a.random) {
+                    let x = at.x + a.random.below(16)
+                    let z = at.z + a.random.below(16)
+                    if d.layer_at(mut a, x, z, layer) is .Some(y) { places.push(Pos { x, y, z }) }
+                    i += 1
+                }
+                layer += 1
+                if places.len() == before { break }
+                continue()
+            }
+            let worked = false
+            for place in places { if d.walk(mut a, placed, step, place) { worked = true } }
+            worked
+        },
+        .InSquare => {
+            let x = at.x + a.random.below(16)
+            let z = at.z + a.random.below(16)
+            d.walk(mut a, placed, step, Pos { x, y: at.y, z })
+        },
+        .Offset { x, y, z } => {
+            let dx = x.draw(mut a.random)
+            let dy = y.draw(mut a.random)
+            let dz = z.draw(mut a.random)
+            d.walk(mut a, placed, step, at.plus(dx, dy, dz))
+        },
+        .Height { height } => {
+            let y = height.draw(mut a.random)
+            d.walk(mut a, placed, step, Pos { x: at.x, y, z: at.z })
+        },
+        .OnHeightmap { kind } => {
+            let y = a.height_of(kind, at.x, at.z)
+            y > a.lowest && d.walk(mut a, placed, step, Pos { x: at.x, y, z: at.z })
+        },
+        .Cuboid { width, height, edges, interior } => {
+            let tall = height.draw(mut a.random)
+            let wide = width.draw(mut a.random)
+            let long = width.draw(mut a.random)
+            let worked = false
+            for x in 0..wide {
+                for y in 0..tall {
+                    for z in 0..long {
+                        let count: i32 = 0
+                        for is_face in [x == 0 || x == wide - 1, y == 0 || y == tall - 1, z == 0 || z == long - 1] { if is_face { count += 1 } }
+                        if !edges && count >= 2 || !interior && count == 0 { continue }
+                        if d.walk(mut a, placed, step, at.plus(x, y, z)) { worked = true }
+                    }
+                }
+            }
+            worked
+        },
+        .Scan { side, target, allowed, most } => match d.scan(mut a, side, target, allowed, most, at) {
+            .None => false,
+            .Some(found) => d.walk(mut a, placed, step, found),
+        },
+        .OneOf { modifiers } => {
+            let chosen = a.random.below(modifiers.len().to_i32()).to_u64()
+            d.modify(mut a, modifiers[chosen], placed, step, at)
+        },
+        .Fixed { places } => {
+            let worked = false
+            for place in places {
+                if place.x >> 4 == at.x >> 4 && place.z >> 4 == at.z >> 4 && d.walk(mut a, placed, step, place) { worked = true }
+            }
+            worked
+        },
+        .InBiome => d.biome_features[a.biome(at).to_u64()][a.outer.to_u64()] && d.walk(mut a, placed, step, at),
+        .Filter { predicate } => d.holds(mut a, predicate, at) && d.walk(mut a, placed, step, at),
+        .Chance { chance } => a.random.float() < chance && d.walk(mut a, placed, step, at),
+        .NearHeightmap { kind, min, max } => {
+            let height = a.height_of(kind, at.x, at.z).to_i64()
+            at.y.to_i64() >= height + min && at.y.to_i64() <= height + max && d.walk(mut a, placed, step, at)
+        },
+        .WaterDepth { most } =>
+            a.height_of(WORLD_SURFACE, at.x, at.z) - a.height_of(OCEAN_FLOOR, at.x, at.z) <= most && d.walk(mut a, placed, step, at),
+    }
+}
+
+/// Looks along a line for a place that fits.
+fn Decorator.scan(d: Decorator, mut a: Area, side: u64, target: Predicate, allowed: Predicate, most: i32, from: Pos) -> Option<Pos> {
+    if !d.holds(mut a, allowed, from) { return .None }
+    for i in 0..=most {
+        let at = from.steps(side, i)
+        if i > 0 && !a.has_height(at.y) { break }
+        if d.holds(mut a, target, at) { return .Some(at) }
+        if i > 0 && !d.holds(mut a, allowed, at) { break }
+    }
+    .None
+}
+
+/// The free block above the floor of a layer, counted from the top.
+fn Decorator.layer_at(d: Decorator, mut a: Area, x: i32, z: i32, layer: i32) -> Option<i32> {
+    let floors = d.floors(mut a, x, z, layer + 1)
+    if layer.to_u64() < floors.len() { .Some(floors[layer.to_u64()]) } else { .None }
+}
+
+/// The free blocks above the highest floors of a column, from the top, at most `count`.
+fn Decorator.floors(d: Decorator, mut a: Area, x: i32, z: i32, count: i32) -> Vec<i32> {
+    let floors: Vec<i32> = []
+    let top = a.height_of(MOTION_BLOCKING, x, z)
+    let is_open = d.is_empty(a.at(Pos { x, y: top, z }))
+    for down in 1..top - a.lowest + 1 {
+        if floors.len().to_i32() >= count { break }
+        let ground = a.at(Pos { x, y: top - down, z })
+        let is_free = d.is_empty(ground)
+        if is_open && !is_free && !d.has(d.names.bedrock, ground) { floors.push(top - down + 1) }
+        is_open = is_free
+    }
+    floors
+}
+
+fn Decorator.is_empty(d: Decorator, state: u16) -> bool { d.fact(state).is_air || d.fact(state).is_liquid }
+
+fn FeatureLoader.modifier(mut l: FeatureLoader, json: Json) -> Modifier fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:count" => .Count { count: IntSource.read(json.get("count")?)? },
+        "minecraft:noise_based_count" => .NoiseCount {
+            ratio: json.get("noise_to_count_ratio")?.int()?, factor: json.get("noise_factor")?.double()?,
+            offset: match json.find("noise_offset") { .None => 0.0, .Some(given) => given.double()? },
+        },
+        "minecraft:noise_threshold_count" => .ThresholdCount {
+            level: json.get("noise_level")?.double()?, below: json.get("below_noise")?.int()?, above: json.get("above_noise")?.int()?,
+        },
+        "minecraft:count_on_every_layer" => .EveryLayer { count: IntSource.read(json.get("count")?)? },
+        "minecraft:in_square" => .InSquare,
+        "minecraft:offset" => .Offset { x: read_int_or(json, "x", 0)?, y: read_int_or(json, "y", 0)?, z: read_int_or(json, "z", 0)? },
+        "minecraft:height_range" => .Height { height: HeightSource.read(json.get("height")?, l.heights)? },
+        "minecraft:heightmap" => .OnHeightmap { kind: read_height_kind(json.get("heightmap")?)? },
+        "minecraft:cuboid" => .Cuboid {
+            width: IntSource.read(json.get("xz_size")?)?, height: IntSource.read(json.get("y_size")?)?,
+            edges: json.bool_or("include_edges", true)?, interior: json.bool_or("include_interior", true)?,
+        },
+        "minecraft:environment_scan" => .Scan {
+            side: read_side(json.get("direction_of_search")?)?, target: l.predicate(json.get("target_condition")?)?,
+            allowed: l.predicate_or_always(json, "allowed_search_condition")?, most: json.get("max_steps")?.int()?,
+        },
+        "minecraft:randomly_selected" => .OneOf { modifiers: l.modifiers(json.get("placements")?)? },
+        "minecraft:fixed_placement" => {
+            let list = json.get("positions")?
+            let places: Vec<Pos> = []
+            for i in 0..list.count()? { places.push(read_pos(list.at(i)?)?) }
+            .Fixed { places }
+        },
+        "minecraft:biome" => .InBiome,
+        "minecraft:block_predicate_filter" => .Filter { predicate: l.predicate(json.get("predicate")?)? },
+        "minecraft:rarity_filter" => .Chance { chance: 1.0 / json.get("chance")?.int_between(1, std.i32.MAX)?.to_f32() },
+        "minecraft:random_chance" => .Chance { chance: json.get("chance")?.float()? },
+        "minecraft:surface_relative_threshold_filter" => .NearHeightmap {
+            kind: read_height_kind(json.get("heightmap")?)?, min: json.int_or("min_inclusive", std.i32.MIN)?.to_i64(),
+            max: json.int_or("max_inclusive", std.i32.MAX)?.to_i64(),
+        },
+        "minecraft:surface_water_depth_filter" => .WaterDepth { most: json.get("max_water_depth")?.int()? },
+        other => fail kind.bad("we do not know the placement modifier $other"),
+    }
+}
+
+fn FeatureLoader.modifiers(mut l: FeatureLoader, json: Json) -> Vec<Modifier> fails { pack.BadPack } {
+    let list: Vec<Modifier> = []
+    for i in 0..json.count()? { list.push(l.modifier(json.at(i)?)?) }
+    list
+}
+
+fn read_int_or(json: Json, name: str, default: i32) -> IntSource fails { pack.BadPack } {
+    match json.find(name) { .None => .One { value: default }, .Some(given) => IntSource.read(given)? }
+}

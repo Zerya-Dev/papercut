@@ -2,10 +2,10 @@ namespace generator
 
 /// What a chunk is made of, in the order in which it is made.
 @derive(Copy, Eq)
-enum Layer { Starts, References, NoiseBiomes, Biomes, Density, Substances, Mask, Terrain, Updates, Heightmaps }
+enum Layer { Starts, References, NoiseBiomes, Biomes, Density, Substances, Mask, Terrain, Updates, Heightmaps, Features, Waiting }
 
-const LAYERS: [str; 10] = ["starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps"]
-const ORDER: [Layer; 10] = [.Starts, .References, .NoiseBiomes, .Biomes, .Density, .Substances, .Mask, .Terrain, .Updates, .Heightmaps]
+const LAYERS: [str; 12] = ["starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps", "features", "updates"]
+const ORDER: [Layer; 12] = [.Starts, .References, .NoiseBiomes, .Biomes, .Density, .Substances, .Mask, .Terrain, .Updates, .Heightmaps, .Features, .Waiting]
 
 fn Layer.of(name: str) -> Layer fails { Refused } {
     for i in 0..LAYERS.len() { if LAYERS[i] == name { return ORDER[i] } }
@@ -46,6 +46,7 @@ fn Made.add(mut m: Made, g: worldgen.Generator, mut w: worldgen.Worker, layer: L
             m.add(g, mut w, .Terrain, x, z)
             w.fill_heightmaps(g)
         },
+        .Features | .Waiting => {},
     }
 }
 
@@ -54,9 +55,14 @@ fn Made.add(mut m: Made, g: worldgen.Generator, mut w: worldgen.Worker, layer: L
 fn World.chunk_hashes(world: World, block_hashes: Vec<u64>, layers: Vec<Layer>, mut w: worldgen.Worker, x: i32, z: i32) -> Vec<u64> {
     let hashes: Vec<u64> = Vec.filled(layers.len(), 0)
     let made = Made {}
+    let around: Option<Around> = .None
     for layer in ORDER {
         for i in 0..layers.len() {
-            if layers[i] == layer {
+            if layers[i] == layer && (layer == .Features || layer == .Waiting) {
+                let done = around ?? world.decorate_around(mut w, x, z, std.u64.MAX)
+                hashes[i] = if layer == .Features { done.hash(block_hashes) } else { hash_lines(done.waiting_lines(world.block_names)) }
+                around = .Some(done)
+            } else if layers[i] == layer {
                 made.add(world.generator, mut w, layer, x, z)
                 hashes[i] = if layer.has_lines() { hash_lines(world.lines(mut w, layer, x, z)) } else { world.hash(block_hashes, w, layer) }
             }
@@ -65,10 +71,14 @@ fn World.chunk_hashes(world: World, block_hashes: Vec<u64>, layers: Vec<Layer>, 
     hashes
 }
 
-fn Layer.has_lines(layer: Layer) -> bool { layer == .Starts || layer == .References }
+fn Layer.has_lines(layer: Layer) -> bool { layer == .Starts || layer == .References || layer == .Waiting }
 
 fn World.lines(world: World, mut w: worldgen.Worker, layer: Layer, x: i32, z: i32) -> Vec<str> {
-    if layer == .Starts { w.start_lines(world.generator, x, z) } else { w.reference_lines(world.generator, x, z) }
+    match layer {
+        .Starts => w.start_lines(world.generator, x, z),
+        .References => w.reference_lines(world.generator, x, z),
+        _ => world.decorate_around(mut w, x, z, std.u64.MAX).waiting_lines(world.block_names),
+    }
 }
 
 fn hash_lines(lines: Vec<str>) -> u64 { std.hash.fnv1a(std.bytes.of_str(std.text.join(["$line\n" for line in lines], ""))) }
@@ -87,7 +97,7 @@ fn hashes_of(names: Vec<str>) -> Vec<u64> { [std.hash.fnv1a(std.bytes.of_str(nam
 fn World.hash(world: World, block_hashes: Vec<u64>, w: worldgen.Worker, layer: Layer) -> u64 {
     let hash = Hash {}
     match layer {
-        .Starts | .References => {},
+        .Starts | .References | .Waiting => {},
         .NoiseBiomes => { for biome in w.cells { hash.add(world.biome_hashes[biome.to_u64()], 8) } },
         .Biomes => { for biome in w.biomes { hash.add(world.biome_hashes[biome.to_u64()], 8) } },
         .Terrain => { for state in w.blocks { hash.add(block_hashes[state.to_u64()], 8) } },
@@ -95,6 +105,7 @@ fn World.hash(world: World, block_hashes: Vec<u64>, w: worldgen.Worker, layer: L
         .Substances => { for value in w.substances { hash.add(value.to_u64(), 1) } },
         .Mask | .Updates => { for value in world.block_numbers(w, layer) { hash.add(value.to_u64(), 1) } },
         .Heightmaps => { for column in w.heightmaps { for height in column { hash.add(height.to_u32().to_u64(), 4) } } },
+        .Features => {},
     }
     hash.value
 }
@@ -131,7 +142,7 @@ fn World.look_text(world: World, blocks: worldgen.Blocks, w: worldgen.Worker, la
         _ => (d.room.lowest, (16, height, 16), 1),
     }
     let values: Vec<str> = match layer {
-        .Starts | .References => [],
+        .Starts | .References | .Waiting => [],
         .NoiseBiomes => ["\"${d.biomes.ids[biome.to_u64()]}\"" for biome in w.cells],
         .Biomes => ["\"${d.biomes.ids[biome.to_u64()]}\"" for biome in w.biomes],
         .Terrain => ["\"${blocks.states[state.to_u64()]}\"" for state in w.blocks],
@@ -139,7 +150,13 @@ fn World.look_text(world: World, blocks: worldgen.Blocks, w: worldgen.Worker, la
         .Substances => ["$value" for value in w.substances],
         .Mask | .Updates => ["$value" for value in world.block_numbers(w, layer)],
         .Heightmaps => ["${w.heightmaps[i / 4][i % 4]}" for i in 0..1024u64],
+        .Features => [],
     }
+    let (width, tall, depth) = size
+    "{\"from\":[${x * 16},$from_y,${z * 16}],\"size\":[$width,$tall,$depth],\"step\":$step,\"runs\":[${runs_text(values)}]}"
+}
+
+fn runs_text(values: Vec<str>) -> str {
     let runs: Vec<str> = []
     let start: u64 = 0
     for i in 1..values.len() + 1 {
@@ -148,8 +165,7 @@ fn World.look_text(world: World, blocks: worldgen.Blocks, w: worldgen.Worker, la
             start = i
         }
     }
-    let (width, tall, depth) = size
-    "{\"from\":[${x * 16},$from_y,${z * 16}],\"size\":[$width,$tall,$depth],\"step\":$step,\"runs\":[${std.text.join(runs, ",")}]}"
+    std.text.join(runs, ",")
 }
 
 fn hex_of(value: u64) -> str {

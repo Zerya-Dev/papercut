@@ -1,0 +1,235 @@
+namespace worldgen
+
+/// How a block changes when one of its neighbours does.
+@derive(Copy, Eq)
+enum Shape {
+    Nothing,
+    Leaves,
+    SnowyGround,
+    Plant,
+    DoublePlant,
+    WakesWithoutGround,
+    Vine,
+    HangingMoss,
+    Carpet,
+    Lichen,
+    Cocoa,
+    ShelfMushroom,
+    CreakingHeart,
+    Seagrass,
+    Propagule,
+    /// It falls as soon as the side that holds it does not any more.
+    Held { side: u64 },
+    Stairs,
+    Fence,
+    Pane,
+    Wall,
+    Chest,
+    Bed,
+    Door,
+    /// Falls back to dirt under a block.
+    Trodden,
+    Fluid,
+    Falling,
+    Pointed,
+    Geyser,
+    Grown { grown: Grown },
+}
+
+fn read_shape(id: view str, state: view str, survival: Survival, facts: BlockFacts) -> Shape {
+    if read_grown(id, survival) is .Some(grown) { return .Grown { grown } }
+    if facts.is_liquid { return .Fluid }
+    match id {
+        "minecraft:grass_block" | "minecraft:podzol" | "minecraft:mycelium" => .SnowyGround,
+        "minecraft:cactus" | "minecraft:sugar_cane" => .WakesWithoutGround,
+        "minecraft:vine" => .Vine,
+        "minecraft:pale_hanging_moss" => .HangingMoss,
+        "minecraft:pale_moss_carpet" => .Carpet,
+        "minecraft:glow_lichen" | "minecraft:sculk_vein" | "minecraft:resin_clump" => .Lichen,
+        "minecraft:cocoa" => .Cocoa,
+        "minecraft:shelf_mushroom" => .ShelfMushroom,
+        "minecraft:creaking_heart" => .CreakingHeart,
+        "minecraft:spore_blossom" => .Held { side: UP },
+        "minecraft:seagrass" => .Seagrass,
+        "minecraft:mangrove_propagule" => .Propagule,
+        "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel" | "minecraft:suspicious_sand" | "minecraft:suspicious_gravel"
+            | "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil" | "minecraft:dragon_egg" => .Falling,
+        // TODO: it hardens at once beside water. No template of Minecraft holds any.
+        _ if id.ends_with("_concrete_powder") => .Falling,
+        "minecraft:pointed_dripstone" | "minecraft:icicle" | "minecraft:sulfur_spike" => .Pointed,
+        "minecraft:potent_sulfur" => .Geyser,
+        _ if state.contains("distance=") && state.contains("persistent=") => .Leaves,
+        "minecraft:farmland" | "minecraft:dirt_path" => .Trodden,
+        "minecraft:chest" | "minecraft:trapped_chest" => .Chest,
+        _ if id.ends_with("_stairs") => .Stairs,
+        _ if id.ends_with("_fence") => .Fence,
+        _ if id.ends_with("_bars") || id.ends_with("glass_pane") => .Pane,
+        _ if id.ends_with("_wall") => .Wall,
+        _ if id.ends_with("_bed") => .Bed,
+        _ if id.ends_with("_door") => .Door,
+        _ if is_built(id) => match survival { .Beside { side, .. } => .Held { side }, _ => .Nothing },
+        _ => if survival == .Always { .Nothing } else if state.contains("half=") { .DoublePlant } else { .Plant },
+    }
+}
+
+fn is_built(id: view str) -> bool {
+    for ending in ["torch", "ladder", "_sign", "_banner", "lantern", "_button", "lever", "_pressure_plate", "_carpet", "cake", "_coral", "_fan", "amethyst_cluster", "amethyst_bud", "ice_crystal"] { if id.ends_with(ending) { return true } }
+    // These do not look at their neighbours in this way, or their rules are still missing.
+    for ending in ["rail", "repeater", "comparator", "redstone_wire", "piston_head", "bell", "tripwire_hook"] {
+        if id.ends_with(ending) { return true }
+    }
+    false
+}
+
+fn Decorator.adapt_at(d: Decorator, mut a: Area, at: Pos, side: u64, neighbour: u16) {
+    let now = a.at(at)
+    let state = d.adapt(mut a, now, at, side, neighbour)
+    if state != now { let _ = d.write(mut a, at, state) }
+}
+
+/// The state that a block takes when its neighbour at `side` is this one.
+fn Decorator.adapt(d: Decorator, mut a: Area, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let own = d.fact(state)
+    let shape = d.shapes[state.to_u64()]
+    let is_silent = match shape { .Grown { grown } => grown.dries_at_once(), _ => false }
+    if !is_silent && d.states.dry[state.to_u64()] != state { a.wake(at, 5, true) }
+    match shape {
+        .Nothing => state,
+        .Leaves => {
+            let beside = d.states.distance[neighbour.to_u64()]
+            let far: u8 = if d.has(d.names.keeps_leaves, neighbour) { 0 } else if beside > 0 { beside } else { 7 }
+            if d.states.distance[state.to_u64()] != far + 1 { a.wake(at, 1, false) }
+            state
+        },
+        .SnowyGround => if side == UP { d.states.with(state, "snowy", if d.has(d.names.any_snow, neighbour) { "true" } else { "false" }) } else { state },
+        .Plant => if d.survives(mut a, state, at) { state } else { d.names.air },
+        .DoublePlant => {
+            if !d.states.is(state, "half", "lower") {
+                let below = a.at(at.up(-1))
+                return if d.states.is_same_block(state, below) && d.states.is(below, "half", "lower") { state } else { d.names.air }
+            }
+            let is_cut = side == UP && !(d.states.is_same_block(state, neighbour) && d.states.is(neighbour, "half", "upper"))
+            if is_cut || !d.survives(mut a, state, at) { d.names.air } else { state }
+        },
+        .WakesWithoutGround => {
+            if !d.survives(mut a, state, at) { a.wake(at, 1, false) }
+            state
+        },
+        .Vine => if side == DOWN { state } else { d.adapt_vine(mut a, state, at) },
+        .HangingMoss => {
+            if !d.states.is_same_block(a.at(at.up(1)), state) && !d.attaches(mut a, at, UP) { a.wake(at, 1, false) }
+            d.states.with(state, "tip", if d.states.is_same_block(a.at(at.up(-1)), state) { "false" } else { "true" })
+        },
+        .Carpet => {
+            let is_base = d.states.is(state, "bottom", "true")
+            let below = a.at(at.up(-1))
+            let stands = if is_base { !d.fact(below).is_air } else { d.states.is_same_block(below, state) && d.states.is(below, "bottom", "true") }
+            if !stands { return d.names.air }
+            let above = a.at(at.up(1))
+            let next = d.carpet_sides(mut a, state, at, false, below, above)
+            if is_base || d.has_carpet_side(next) { next } else { d.names.air }
+        },
+        .Lichen => {
+            if d.attaches(mut a, at, side) { return state }
+            let next = d.states.with_side(state, side, false)
+            for other in 0..6u64 { if d.states.has_side(next, other) { return next } }
+            d.names.air
+        },
+        .Cocoa => if d.side_of(state) == .Some(side) && !d.has(d.names.cocoa_logs, neighbour) { d.names.air } else { state },
+        .ShelfMushroom => if d.side_of(state) == .Some(opposite(side)) && !has_side(d.fact(neighbour).sturdy, opposite(side)) { d.names.air } else { state },
+        .CreakingHeart => {
+            a.wake(at, 1, false)
+            state
+        },
+        .Seagrass => {
+            if !d.survives(mut a, state, at) { return d.names.air }
+            a.wake(at, 5, true)
+            state
+        },
+        .Stairs => if side == UP || side == DOWN { state } else { d.adapt_stairs(mut a, state, at) },
+        .Fence => if side == UP || side == DOWN { state } else { d.states.with_side(state, side, d.joins_fence(state, neighbour, side)) },
+        .Pane => if side == UP || side == DOWN { state } else { d.states.with_side(state, side, d.joins_pane(neighbour, side)) },
+        .Wall => if side == DOWN { state } else { d.adapt_wall(mut a, state, at, side, neighbour) },
+        .Chest => if side == UP || side == DOWN { state } else { d.adapt_chest(state, side, neighbour) },
+        .Bed => d.adapt_bed(state, side, neighbour),
+        .Door => d.adapt_door(mut a, state, at, side, neighbour),
+        .Trodden => {
+            if side == UP && !d.survives(mut a, state, at) { a.wake(at, 1, false) }
+            state
+        },
+        .Held { side: held } => if side == held && !d.survives(mut a, state, at) { d.names.air } else { state },
+        .Propagule => if (side == UP || !d.states.is(state, "hanging", "true")) && !d.survives(mut a, state, at) { d.names.air } else { state },
+        .Fluid => {
+            if own.is_source || d.fact(neighbour).is_source { a.wake(at, if own.has_water { 5 } else { d.lava_delay }, true) }
+            let is_pushed = d.has(d.names.pushes_down, neighbour) || d.has(d.names.pushes_up, neighbour)
+            if side == DOWN && own.has_water && own.is_source && is_pushed { a.wake(at, 20, false) }
+            state
+        },
+        .Falling => {
+            a.wake(at, 2, false)
+            state
+        },
+        .Pointed => if side == UP || side == DOWN { d.adapt_pointed(mut a, state, at, side) } else { state },
+        .Geyser => d.adapt_geyser(mut a, state, at),
+        .Grown { grown } => d.adapt_grown(mut a, grown, state, at, side, neighbour),
+    }
+}
+
+fn Decorator.adapt_vine(d: Decorator, mut a: Area, state: u16, at: Pos) -> u16 {
+    let (next, holds) = (state, false)
+    let above = a.at(at.up(1))
+    if d.states.is(state, "up", "true") { if d.holds_vine_below(above) { holds = true } else { next = d.states.with(next, "up", "false") } }
+    for side in AROUND {
+        let name = SIDE_NAMES[side]
+        if !d.states.is(state, name, "true") { continue }
+        let hangs = d.states.is_same_block(above, state) && d.states.is(above, name, "true")
+        if hangs || d.attaches(mut a, at, side) { holds = true } else { next = d.states.with(next, name, "false") }
+    }
+    if holds { next } else { d.names.air }
+}
+
+fn Decorator.adapt_geyser(d: Decorator, mut a: Area, state: u16, at: Pos) -> u16 {
+    let above = d.facts_at(mut a, at.up(1))
+    let ground = a.at(at.up(-1))
+    let below = d.fact(ground)
+    let is_still = below.is_source || !below.has_water && !below.has_lava
+    let next = "wet"
+    if !above.has_water || !above.is_source { next = "dry" } else if is_still && d.has(d.names.always_erupting, ground) { next = "continuous" } else if is_still && d.has(d.names.erupting, ground) {
+        next = if d.states.is(state, "potent_sulfur_state", "erupting") { "erupting" } else { "dormant" }
+    }
+    d.states.with(state, "potent_sulfur_state", next)
+}
+
+/// Whether `other` is the same kind of pointed block and points to this side.
+fn Decorator.points_to(d: Decorator, state: u16, other: u16, side: u64) -> bool {
+    d.states.is_same_block(state, other) && d.states.is(other, "vertical_direction", SIDE_NAMES[side])
+}
+
+fn Decorator.adapt_pointed(d: Decorator, mut a: Area, state: u16, at: Pos, side: u64) -> u16 {
+    let tip = if d.states.is(state, "vertical_direction", "down") { DOWN } else { UP }
+    if tip == DOWN && a.is_waking(at) { return state }
+    let root = a.at(at.to(opposite(tip)))
+    if side == opposite(tip) && !d.points_to(state, root, tip) && !has_side(d.fact(root).sturdy, tip) {
+        a.wake(at, if tip == DOWN { 2 } else { 1 }, false)
+        return state
+    }
+    let ahead = d.ahead_of(state, a.at(at.to(tip)), tip)
+    let thickness = match (ahead, d.points_to(state, root, tip)) {
+        (.Other, _) => "tip",
+        (.Meeting, _) => if d.states.is(state, "thickness", "tip_merge") { "tip_merge" } else { "tip" },
+        (.LastOne, _) => "frustum",
+        (.More, true) => "middle",
+        (.More, false) => "base",
+    }
+    d.states.with(state, "thickness", thickness)
+}
+
+/// What a pointed block has in front of it: one that points back, the end of its own row, more of the row, or something else.
+@derive(Copy)
+enum Ahead { Meeting, LastOne, More, Other }
+
+fn Decorator.ahead_of(d: Decorator, state: u16, next: u16, tip: u64) -> Ahead {
+    if d.points_to(state, next, opposite(tip)) { return .Meeting }
+    if !d.points_to(state, next, tip) { return .Other }
+    if d.states.is(next, "thickness", "tip") || d.states.is(next, "thickness", "tip_merge") { .LastOne } else { .More }
+}

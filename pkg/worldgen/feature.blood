@@ -1,0 +1,378 @@
+namespace worldgen
+
+/// What a file in `worldgen/feature` can put into the world.
+enum Feature {
+    /// A type that is still missing. It leaves the world as it is.
+    Unknown,
+    Nothing,
+    Ore { ore: Ore },
+    ScatteredOre { ore: Ore },
+    Simple { provider: Provider, wakes: bool },
+    First { choices: Vec<FeatureChance>, default: u32 },
+    OneOf { features: Vec<u32> },
+    Weighted { features: Vec<(i32, u32)>, total: i32 },
+    Coin { heads: u32, tails: u32 },
+    Sequence { features: Vec<u32> },
+    Disk { provider: Provider, target: Predicate, radius: IntSource, half_height: i32 },
+    Spring { state: u16, needs_floor: bool, rocks: i32, holes: i32, valid: u32 },
+    Column { layers: Vec<ColumnLayer>, side: u64, allowed: Predicate, keeps_tip: bool },
+    Freeze,
+    Magma { range: i32, radius: i32, chance: f32 },
+    Lichen { lichen: Lichen },
+    Mushroom { mushroom: Mushroom },
+    Patch { patch: Patch },
+    Bamboo { chance: f32 },
+    Vines,
+    Lake { lake: Lake },
+    Boulder { state: u16, ground: Predicate },
+    Pile { provider: Provider },
+    Spike { state: u16, ground: Predicate, open: Predicate },
+    BlueIce,
+    Overlay { features: Vec<u32> },
+    CoralTree { grow: u32 },
+    CoralClaw { grow: u32 },
+    /// One layer of a flat world.
+    FillLayer { height: i32, state: u16 },
+    ReplaceBlock { targets: Vec<OreTarget> },
+}
+
+@derive(Copy)
+struct FeatureChance { chance: f32, placed: u32 }
+
+struct ColumnLayer { height: IntSource, provider: Provider }
+
+/// The states that features know by name.
+@derive(Copy)
+struct FeatureNames {
+    air: u16, water: u16, ice: u16, snow: u16, magma: u16, vine: u16, cocoa: u16, bee_nest: u16, shelf_mushroom: u16, creaking_heart: u16,
+    hanging_moss: u16, carpet: u16, cave_air: u16, podzol: u16, bamboo: u16, packed_ice: u16, blue_ice: u16,
+    snow_block: u16, sculk: u16, sculk_vein: u16, sensor: u16, shrieker: u16, chest: u16, spawner: u16, cobblestone: u16, mossy_cobblestone: u16,
+    nether_wart_block: u16, weeping_vines: u16, weeping_vines_plant: u16, end_stone: u16, obsidian: u16, chorus_plant: u16, chorus_flower: u16,
+    end_gateway: u16, end_portal: u16, bedrock_block: u16, torch: u16, wall_torch: u16, iron_bars: u16, fire_block: u16, stone: u16,
+    bedrock: u32, leaves: u32, logs: u32, open: u32, any_snow: u32, snowy_ground: u32, keeps_leaves: u32, cocoa_logs: u32,
+    open_to_mushrooms: u32, open_to_blue_ice: u32, bamboo_ground: u32, bamboo_podzol: u32, no_vein: u32, fire: u32, path: u32,
+    base_stone: u32, protected: u32, sculk_growths: u32, sculk_ground: u32, sculk_ground_early: u32, iceberg_ice: u32, open_to_iceberg: u32,
+    lava: u16, structure_void: u32, containers: u32, kept_by_deltas: u32, chorus_ground: u32, pushes_down: u32, pushes_up: u32, always_erupting: u32, erupting: u32,
+}
+
+/// Everything about features that does not depend on the seed. All threads share it.
+pub struct Decorator {
+    /// Types of features that are not there yet.
+    pub skipped: Vec<str>,
+    /// What is missing in the packs.
+    pub notes: Vec<str>,
+    names: FeatureNames,
+    states: States,
+    facts: Vec<BlockFacts>,
+    survival: Vec<Survival>,
+    shapes: Vec<Shape>,
+    marks: Vec<Mark>,
+    sets: Vec<Vec<bool>>,
+    joined_rules: Vec<JoinedRule>,
+    noises: Vec<Noise>,
+    features: Vec<Feature>,
+    placed: Vec<Placed>,
+    variants: Variants,
+    buildings: BuildingSets,
+    grown: GrownBlocks,
+    /// The features that were loaded by their name.
+    named: Map<str, u32>,
+    /// The placed features that have a file.
+    placed_named: Map<str, u32>,
+    /// For each step the placed features in the order of all biomes together. The place in it gives the seed.
+    order: Vec<Vec<u32>>,
+    /// For each biome and step its places in `order`.
+    lists: Vec<Vec<Vec<u32>>>,
+    /// For each biome whether it has a placed feature.
+    biome_features: Vec<Vec<bool>>,
+    biomes: Vec<Biome>,
+    has_rain: Vec<bool>,
+    temperatures: Temperatures,
+    sines: Sines,
+    sea_level: i32,
+    lava_delay: u16,
+    /// How many blocks the noise fills along y.
+    noise_height: i32,
+}
+
+/// Which block has to adapt to its neighbours when this one is written.
+@derive(Copy, Eq)
+enum Mark { None, Itself, Above }
+
+/// Writes a block as most features do. False outside of the chunks.
+fn Decorator.write(d: Decorator, mut a: Area, at: Pos, state: u16) -> bool {
+    if !a.set(d.facts, at, state) { return false }
+    match d.marks[state.to_u64()] {
+        .None => {},
+        .Itself => a.mark(at),
+        .Above => a.mark(at.up(1)),
+    }
+    true
+}
+
+/// Marks up to two blocks above a changed one, as far as there is something.
+fn Decorator.mark_above(d: Decorator, mut a: Area, at: Pos) {
+    for up in 1..3i32 {
+        if d.facts_at(mut a, at.up(up)).is_air { return }
+        a.mark(at.up(up))
+    }
+}
+
+fn Decorator.run(d: Decorator, mut a: Area, feature: u32, at: Pos) -> bool {
+    match d.features[feature.to_u64()] {
+        .Unknown => false,
+        .Nothing => true,
+        .Ore { ore } => d.ore(mut a, ore, at),
+        .ScatteredOre { ore } => d.scattered_ore(mut a, ore, at),
+        .Simple { provider, wakes } => d.simple_block(mut a, provider, wakes, at),
+        .First { choices, default } => {
+            for choice in choices { if a.random.float() < choice.chance { return d.place(mut a, choice.placed, at) } }
+            d.place(mut a, default, at)
+        },
+        .OneOf { features } => {
+            let chosen = a.random.below(features.len().to_i32()).to_u64()
+            d.place(mut a, features[chosen], at)
+        },
+        .Weighted { features, total } => {
+            let left = a.random.below(total)
+            for (weight, placed) in features {
+                if left < weight { return d.place(mut a, placed, at) }
+                left -= weight
+            }
+            false
+        },
+        .Coin { heads, tails } => {
+            let chosen = if a.random.bool() { heads } else { tails }
+            d.place(mut a, chosen, at)
+        },
+        .Sequence { features } => {
+            for placed in features { if !d.place(mut a, placed, at) { return false } }
+            true
+        },
+        .Disk { provider, target, radius, half_height } => {
+            let drawn = radius.draw(mut a.random)
+            d.disk(mut a, provider, target, drawn, half_height, at)
+        },
+        .Spring { state, needs_floor, rocks, holes, valid } => {
+            let above = a.at(at.up(1))
+            let below = a.at(at.up(-1))
+            let own = a.at(at)
+            if !d.has(valid, above) || needs_floor && !d.has(valid, below) || !d.fact(own).is_air && !d.has(valid, own) { return false }
+            let (rock, hole) = (0i32, 0i32)
+            for side in [WEST, EAST, NORTH, SOUTH, DOWN] {
+                let beside = a.at(at.to(side))
+                if d.has(valid, beside) { rock += 1 }
+                if d.fact(beside).is_air { hole += 1 }
+            }
+            if rock != rocks || hole != holes { return false }
+            let _ = d.write(mut a, at, state)
+            a.wake(at, 0, true)
+            true
+        },
+        .Column { layers, side, allowed, keeps_tip } => d.column(mut a, layers, side, allowed, keeps_tip, at),
+        .Freeze => d.freeze(mut a, at),
+        .Magma { range, radius, chance } => d.magma(mut a, range, radius, chance, at),
+        .Lichen { lichen } => d.lichen(mut a, lichen, at),
+        .Mushroom { mushroom } => d.mushroom(mut a, mushroom, at),
+        .Patch { patch } => d.patch(mut a, patch, at),
+        .Bamboo { chance } => d.bamboo(mut a, chance, at),
+        .Vines => d.vines(mut a, at),
+        .Lake { lake } => d.lake(mut a, lake, at),
+        .Boulder { state, ground } => d.boulder(mut a, state, ground, at),
+        .Pile { provider } => d.pile(mut a, provider, at),
+        .Spike { state, ground, open } => d.spike(mut a, state, ground, open, at),
+        .BlueIce => d.blue_ice(mut a, at),
+        .Overlay { features } => {
+            let worked = false
+            for placed in features { if d.place(mut a, placed, at) { worked = true } }
+            worked
+        },
+        .CoralTree { grow } => d.coral_tree(mut a, grow, at),
+        .CoralClaw { grow } => d.coral_claw(mut a, grow, at),
+        .FillLayer { height, state } => d.fill_layer(mut a, Pos { x: at.x, y: a.lowest + height, z: at.z }, state),
+        .ReplaceBlock { targets } => d.replace_block(mut a, at, targets),
+    }
+}
+
+/// Whether every feature behind a placed one is there.
+fn Decorator.is_complete(d: Decorator, placed: u32) -> bool { d.has_type(d.placed[placed.to_u64()].feature) }
+
+fn Decorator.has_type(d: Decorator, feature: u32) -> bool {
+    match d.features[feature.to_u64()] {
+        .Unknown => false,
+        .First { choices, default } => d.is_complete(default) && std.slice.all(choices, { c => d.is_complete(c.placed) }),
+        .OneOf { features } | .Sequence { features } | .Overlay { features } => std.slice.all(features, { f => d.is_complete(f) }),
+        .Weighted { features, .. } => std.slice.all(features, { f => d.is_complete(f.1) }),
+        .Coin { heads, tails } => d.is_complete(heads) && d.is_complete(tails),
+        .Patch { patch } => d.is_complete(patch.plants),
+        .CoralTree { grow } | .CoralClaw { grow } => d.is_complete(grow),
+        _ => true,
+    }
+}
+
+const FEATURE_FOLDER: str = "worldgen/feature"
+const PLACED_FOLDER: str = "worldgen/placed_feature"
+
+struct FeatureLoader {
+    packs: view pack.Packs,
+    blocks: view Blocks,
+    biomes: view Biomes,
+    heights: Heights,
+    tags: pack.Tags,
+    fluid_tags: pack.Tags,
+    biome_tags: pack.Tags,
+    states: States,
+    facts: Vec<BlockFacts>,
+    has_skylight: bool,
+    sets: Vec<Vec<bool>> = [],
+    set_names: Map<str, u32> = Map.new(),
+    joined_rules: Vec<JoinedRule> = [],
+    noises: Vec<Noise> = [],
+    features: Vec<Feature> = [],
+    placed: Vec<Placed> = [],
+    variants: Variants = Variants {},
+    feature_files: Map<str, u32> = Map.new(),
+    placed_files: Map<str, u32> = Map.new(),
+    /// The files that are being read, to notice one that contains itself.
+    open: Vec<str> = [],
+    skipped: Vec<str> = [],
+    notes: Vec<str> = [],
+}
+
+/// Reads a file once, or an object in its place.
+fn FeatureLoader.feature(mut l: FeatureLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        return l.feature_file(json.id()?, json)?
+    }
+    let feature = l.read_feature(json)?
+    l.features.push(move feature)
+    (l.features.len() - 1).to_u32()
+}
+
+fn FeatureLoader.feature_file(mut l: FeatureLoader, id: str, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if l.feature_files.get_cloned(id) is .Some(known) { return known }
+    let name = "$FEATURE_FOLDER/$id"
+    if l.open.contains(name) { fail json.bad("$id contains itself") }
+    l.open.push(name)
+    let file = try { l.packs.read(FEATURE_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+    let doc = file.json()?
+    let number = l.feature(Json.of(file, doc))?
+    let depth = l.open.len() - 1
+    l.open.truncate(depth)
+    l.feature_files.insert(id.clone(), number)
+    number
+}
+
+fn FeatureLoader.placed_feature(mut l: FeatureLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        let id = json.id()?
+        if l.placed_files.get_cloned(id) is .Some(known) { return known }
+        let file = try { l.packs.read(PLACED_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+        let doc = file.json()?
+        let number = l.placed_feature(Json.of(file, doc))?
+        l.placed_files.insert(id, number)
+        return number
+    }
+    let feature = l.feature(json.get("feature")?)?
+    let modifiers = l.modifiers(json.get("placement")?)?
+    l.placed.push(Placed { feature, modifiers })
+    (l.placed.len() - 1).to_u32()
+}
+
+fn FeatureLoader.placed_list(mut l: FeatureLoader, json: Json) -> Vec<u32> needs { std.sys.Fs } fails { pack.BadPack } {
+    if !json.node.is_array() { return [l.placed_feature(json)?] }
+    let list: Vec<u32> = []
+    for i in 0..json.count()? { list.push(l.placed_feature(json.at(i)?)?) }
+    if list.is_empty() { fail json.bad("the list is empty") }
+    list
+}
+
+fn FeatureLoader.read_feature(mut l: FeatureLoader, json: Json) -> Feature needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:no_op" => .Nothing,
+        "minecraft:ore" => .Ore { ore: l.read_ore(json)? },
+        "minecraft:scattered_ore" => .ScatteredOre { ore: l.read_ore(json)? },
+        "minecraft:simple_block" => .Simple { provider: l.provider(json.get("to_place")?)?, wakes: json.bool_or("schedule_tick", false)? },
+        "minecraft:random_selector" => {
+            let list = json.get("features")?
+            let choices: Vec<FeatureChance> = []
+            for i in 0..list.count()? {
+                let choice = list.at(i)?
+                choices.push(FeatureChance { chance: choice.get("chance")?.float()?, placed: l.placed_feature(choice.get("feature")?)? })
+            }
+            .First { choices, default: l.placed_feature(json.get("default")?)? }
+        },
+        "minecraft:simple_random_selector" => .OneOf { features: l.placed_list(json.get("features")?)? },
+        "minecraft:weighted_random_selector" => {
+            let list = json.get("features")?
+            let features: Vec<(i32, u32)> = []
+            let total: i32 = 0
+            for i in 0..list.count()? {
+                let choice = list.at(i)?
+                let weight = choice.get("weight")?.int_between(0, 1000000)?
+                total += weight
+                features.push((weight, l.placed_feature(choice.get("data")?)?))
+            }
+            if total == 0 { fail list.bad("nothing has a weight") }
+            .Weighted { features, total }
+        },
+        "minecraft:random_boolean_selector" =>
+            .Coin { heads: l.placed_feature(json.get("feature_true")?)?, tails: l.placed_feature(json.get("feature_false")?)? },
+        "minecraft:sequence" => .Sequence { features: l.placed_list(json.get("features")?)? },
+        "minecraft:disk" => .Disk {
+            provider: l.provider(json.get("state_provider")?)?, target: l.predicate(json.get("target")?)?, radius: IntSource.read(json.get("radius")?)?,
+            half_height: json.get("half_height")?.int()?,
+        },
+        "minecraft:spring_feature" => {
+            let fluid = json.get("state")?
+            .Spring {
+                state: l.blocks.defaults.get(fluid.get("id")?.id()?) ?? fail fluid.bad("there is no such fluid"),
+                needs_floor: json.bool_or("requires_block_below", true)?,
+                rocks: json.int_or("rock_count", 4)?, holes: json.int_or("hole_count", 1)?, valid: l.block_set(json.get("valid_blocks")?)?,
+            }
+        },
+        "minecraft:block_column" => {
+            let list = json.get("layers")?
+            let layers: Vec<ColumnLayer> = []
+            for i in 0..list.count()? {
+                let layer = list.at(i)?
+                layers.push(ColumnLayer { height: IntSource.read(layer.get("height")?)?, provider: l.provider(layer.get("provider")?)? })
+            }
+            .Column {
+                layers, side: read_side(json.get("direction")?)?, allowed: l.predicate(json.get("allowed_placement")?)?,
+                keeps_tip: json.get("prioritize_tip")?.bool()?,
+            }
+        },
+        "minecraft:freeze_top_layer" => .Freeze,
+        "minecraft:underwater_magma" => .Magma {
+            range: json.get("floor_search_range")?.int()?, radius: json.get("placement_radius_around_floor")?.int()?,
+            chance: json.get("placement_probability_per_valid_position")?.float()?,
+        },
+        "minecraft:multiface_growth" => .Lichen { lichen: l.read_lichen(json)? },
+        "minecraft:huge_red_mushroom" => .Mushroom { mushroom: l.read_mushroom(json, true)? },
+        "minecraft:huge_brown_mushroom" => .Mushroom { mushroom: l.read_mushroom(json, false)? },
+        "minecraft:vegetation_patch" => .Patch { patch: l.read_patch(json, false)? },
+        "minecraft:waterlogged_vegetation_patch" => .Patch { patch: l.read_patch(json, true)? },
+        "minecraft:bamboo" => .Bamboo { chance: json.get("probability")?.float()? },
+        "minecraft:vines" => .Vines,
+        "minecraft:lake" => .Lake { lake: l.read_lake(json)? },
+        "minecraft:block_blob" => .Boulder { state: l.blocks.state(json.get("state")?)?, ground: l.predicate(json.get("can_place_on")?)? },
+        "minecraft:block_pile" => .Pile { provider: l.provider(json.get("state_provider")?)? },
+        "minecraft:spike" => .Spike {
+            state: l.blocks.state(json.get("state")?)?, ground: l.predicate(json.get("can_place_on")?)?, open: l.predicate(json.get("can_replace")?)?,
+        },
+        "minecraft:blue_ice" => .BlueIce,
+        "minecraft:overlay" => .Overlay { features: l.placed_list(json.get("features")?)? },
+        "minecraft:coral_tree" => .CoralTree { grow: l.placed_feature(json.get("feature")?)? },
+        "minecraft:coral_claw" => .CoralClaw { grow: l.placed_feature(json.get("feature")?)? },
+        "minecraft:fill_layer" => .FillLayer { height: json.get("height")?.int_between(0, 4064)?, state: l.blocks.state(json.get("state")?)? },
+        "minecraft:replace_single_block" => .ReplaceBlock { targets: l.read_targets(json)? },
+        other => {
+            l.skip_type(other)
+            .Unknown
+        },
+    }
+}
+
+fn FeatureLoader.skip_type(mut l: FeatureLoader, name: str) { if !l.skipped.contains(name) { l.skipped.push(name.clone()) } }
