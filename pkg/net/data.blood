@@ -1,0 +1,409 @@
+namespace net
+
+/// What a client must know before it can enter, read from the output of Mojang's data generator.
+pub struct GameData {
+    pub packets: Codecs,
+    pub version: str,
+    pub protocol: i32,
+    pub overworld_type: i32,
+    pub overworld_clock: i32,
+    pub plains: i32,
+    pub player_type: i32,
+    pub blocks: BlockTable,
+    pub sounds: Sounds,
+    /// Framed registry and tag packets, the same for every client.
+    pub registries: std.bytes.Bytes,
+    /// The framed command tree.
+    pub commands: std.bytes.Bytes,
+    /// Ids of the attributes for reaching blocks and entities.
+    pub reach: (i32, i32),
+    priv block_of_item: Vec<u16>,
+    priv default_states: Map<str, u16>,
+}
+
+/// Facts about each block state that clients need.
+pub struct BlockTable {
+    priv kinds: Vec<BlockKind>,
+    /// Which heightmaps count the state, see `is_sort`.
+    priv sorts: Vec<u8>,
+    /// The light it gives in the high half and the light it takes in the low half.
+    priv light: Vec<u8>,
+    /// One bit for each face that lets no light through although the block itself does.
+    priv closed: Vec<u8>,
+    priv sounds: Vec<u8>,
+    pub direct_bits: u32,
+}
+
+priv const ANY_BLOCK: u8 = 1
+priv const STOPS_MOVEMENT: u8 = 2
+priv const STOPS_MOVEMENT_NOT_LEAVES: u8 = 4
+
+/// What placing a block sounds like. `event` is an id in the sound registry.
+@derive(Copy)
+pub struct PlaceSound { pub event: i32, pub volume: f32 = 1.0, pub pitch: f32 = 1.0, pub records: bool = false }
+
+pub struct Sounds {
+    priv placing: Vec<Option<PlaceSound>>,
+    /// By block state, for the blocks that sound when they work.
+    priv voices: Map<u16, Voice>,
+}
+
+@derive(Copy, Eq)
+pub enum BlockKind { Air, Solid, Fluid }
+
+pub struct DataError { pub what: str }
+
+pub fn BlockTable.kind(t: BlockTable, id: u16) -> BlockKind {
+    if id.to_u64() < t.kinds.len() { t.kinds[id.to_u64()] } else { .Air }
+}
+
+pub fn BlockTable.is_sort(t: BlockTable, id: u16, sort: u8) -> bool { t.sorts[known_state(t, id).to_u64()] & sort != 0 }
+
+pub fn BlockTable.emission(t: BlockTable, id: u16) -> u8 { t.light[known_state(t, id).to_u64()] >> 4 }
+
+pub fn BlockTable.dampening(t: BlockTable, id: u16) -> u8 { t.light[known_state(t, id).to_u64()] & 15 }
+
+pub fn BlockTable.is_closed(t: BlockTable, id: u16, side: u32) -> bool {
+    (t.closed[known_state(t, id).to_u64()] >> side.to_u8()) & 1 == 1
+}
+
+pub fn GameData.place_sound(d: GameData, state: world.BlockState) -> Option<PlaceSound> {
+    d.sounds.placing[d.blocks.sounds[known_state(d.blocks, state.id).to_u64()].to_u64()]
+}
+
+pub fn BlockTable.len(t: BlockTable) -> u64 { t.kinds.len() }
+
+/// The state an item places by default, or air when it is not a block.
+pub fn GameData.held_state(d: GameData, item: i32) -> world.BlockState {
+    if item < 0 || item.to_u64() >= d.block_of_item.len() { return world.BlockState { id: 0 } }
+    world.BlockState { id: d.block_of_item[item.to_u64()] }
+}
+
+/// The default state of a block, named without `minecraft:`.
+pub fn GameData.block(d: GameData, name: str) -> Option<world.BlockState> {
+    if d.default_states.get_cloned_str(name) is .Some(id) { .Some(world.BlockState { id }) } else { .None }
+}
+
+/// `mc` is the folder that `just setup` fills, usually `.mc`, and `facts` the one that `pkg/extractor` fills.
+pub fn GameData.load(mc: str, facts: str) -> GameData needs { std.sys.Fs } fails { DataError } {
+    let packets = Codecs.load(read_file("$mc/generated/reports/packets.json")?)?
+    let static_ids = load_static_registries(read_file("$mc/generated/reports/registries.json")?)?
+    let (version, protocol) = load_version(read_file("$mc/src/version.json")?)?
+    let (blocks, sound_sets) = load_states(read_facts("$facts/block_states.json", version)?)?
+    let stopping: Vec<str> = []
+    list_tag("$mc/generated/data/minecraft/tags/block", "blocks_motion_in_heightmap", mut stopping)?
+    let leaves: Vec<str> = []
+    list_tag("$mc/generated/data/minecraft/tags/block", "leaves", mut leaves)?
+    let (default_states, speakers) = load_blocks(read_file("$mc/generated/reports/blocks.json")?, stopping, leaves, mut blocks)?
+    let synced_names = load_names(read_facts("$facts/synced_registries.json", version)?)?
+    let synced: Map<str, Map<str, i32>> = Map.new()
+    let registries = std.bytes.Bytes.new()
+    for name in synced_names {
+        let entries = list_json("$mc/generated/data/minecraft/$name", "")?
+        entries.sort()
+        put_registry(mut registries, packets, name, entries)
+        synced.insert(name.clone(), number(entries))
+    }
+    let tagged: Vec<TaggedRegistry> = []
+    for name in synced_names {
+        let .Some(known) = synced.get_view_str(name) else { continue }
+        read_tags(mc, name, known, mut tagged)?
+    }
+    for i in 0..static_ids.len() { read_tags(mc, static_ids.keys_view()[i], static_ids.values_view()[i], mut tagged)? }
+    packets.configuration_out.put(mut registries, .UpdateTags { registries: tagged })
+    let commands = std.bytes.Bytes.new()
+    let nodes = command_tree(static_ids.get_cloned_str("command_argument_type") ?? Map.new())?
+    packets.play_out.put(mut commands, .Commands { nodes, root: VarInt(0) })
+
+    GameData {
+        overworld_type: id_in(synced, "dimension_type", "overworld")?,
+        overworld_clock: id_in(synced, "world_clock", "overworld")?,
+        plains: id_in(synced, "worldgen/biome", "plains")?,
+        player_type: id_in(static_ids, "entity_type", "player")?,
+        reach: (id_in(static_ids, "attribute", "block_interaction_range")?, id_in(static_ids, "attribute", "entity_interaction_range")?),
+        sounds: load_sounds(mc, sound_sets, speakers, static_ids)?,
+        block_of_item: held_states(read_facts("$facts/placing_items.json", version)?, static_ids, default_states)?,
+        packets, version, protocol, blocks, registries, commands, default_states,
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { DataError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { fail DataError { what: "cannot read $path; run `just setup`" } },
+    }
+}
+
+priv fn load_version(text: Vec<u8>) -> (str, i32) fails { DataError } {
+    try {
+        let root = std.json.Cursor.new(text)
+        (root.field("id")?.as_str()?, root.field("protocol_version")?.as_i64()?.to_i32())
+    } catch { std.json.Bad { .. } => { fail DataError { what: "version.json has another shape" } } }
+}
+
+/// What `pkg/extractor` wrote about this version of the game.
+priv fn read_facts(path: str, version: str) -> Vec<u8> needs { std.sys.Fs } fails { DataError } {
+    let text = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { fail DataError { what: "cannot read $path; run `just build`" } },
+    }
+    try {
+        let root = std.json.Cursor.new(text)
+        let from = root.field("extracted_from_minecraft")?.as_str()?
+        if from != version { fail DataError { what: "$path is from Minecraft $from and not from $version; run `just build`" } }
+        root.field("data")?.raw()?.to_vec()
+    } catch {
+        std.json.Bad { .. } => { fail DataError { what: "$path has another shape; run `just build`" } },
+        _ => ?,
+    }
+}
+
+/// Every `.json` below `dir`, as a path without the extension.
+priv fn list_json(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { DataError } {
+    let found: Vec<str> = []
+    if !(std.sys.Fs.exists(dir) ?? false) { return found }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail DataError { what: "cannot list $dir" } },
+    }
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            found.push("$prefix${entry.name[..entry.name.len() - 5]}")
+        } else if entry.kind == .Dir {
+            found.append_move(list_json("$dir/${entry.name}", "$prefix${entry.name}/")?)
+        }
+    }
+    found
+}
+
+priv fn number(names: Vec<str>) -> Map<str, i32> {
+    let ids: Map<str, i32> = Map.with_capacity(names.len())
+    for i in 0..names.len() { ids.insert(names[i].clone(), i.to_i32()) }
+    ids
+}
+
+priv fn id_in(all: Map<str, Map<str, i32>>, registry: str, name: str) -> i32 fails { DataError } {
+    let .Some(entries) = all.get_view_str(registry) else { fail DataError { what: "no registry $registry" } }
+    let .Some(id) = entries.get_cloned_str(name) else { fail DataError { what: "no $name in $registry" } }
+    id
+}
+
+priv fn find_id(all: Map<str, Map<str, i32>>, registry: str, name: str) -> Option<i32> {
+    if all.get_view_str(registry) is .Some(entries) { entries.get_cloned_str(name) } else { .None }
+}
+
+priv fn put_registry(mut out: std.bytes.Bytes, packets: Codecs, name: str, names: Vec<str>) {
+    let entries = [RegistryEntry { id: "minecraft:$entry", has_data: false } for entry in names]
+    packets.configuration_out.put(mut out, .RegistryData { registry: "minecraft:$name", entries })
+}
+
+/// Adds the tags of a registry, if it has any.
+priv fn read_tags(mc: str, registry: str, ids: Map<str, i32>, mut tagged: Vec<TaggedRegistry>) needs { std.sys.Fs } fails { DataError } {
+    let dir = "$mc/generated/data/minecraft/tags/$registry"
+    let raw: Map<str, Vec<str>> = Map.new()
+    for name in list_json(dir, "")? {
+        raw.insert(name.clone(), tag_values(read_file("$dir/$name.json")?, name)?)
+    }
+    if raw.is_empty() { return }
+    let tags: Vec<Tag> = []
+    for name in raw.keys_view() {
+        let members: Vec<i32> = []
+        collect_tag(raw, ids, name, 0, mut members)?
+        tags.push(Tag { name: "minecraft:$name", members: [VarInt(id) for id in members] })
+    }
+    tagged.push(TaggedRegistry { registry: "minecraft:$registry", tags })
+}
+
+priv fn tag_values(text: Vec<u8>, name: str) -> Vec<str> fails { DataError } {
+    try {
+        let values: Vec<str> = []
+        let list = std.json.Cursor.new(text).field("values")?
+        while list.next_elem()? is .Some(value) {
+            values.push(if value.kind()? == .Str { value.as_str()? } else { value.field("id")?.as_str()? })
+        }
+        values
+    } catch { std.json.Bad { .. } => { fail DataError { what: "tag $name has another shape" } } }
+}
+
+priv fn collect_tag(raw: Map<str, Vec<str>>, ids: Map<str, i32>, name: str, depth: u64, mut members: Vec<i32>) fails { DataError } {
+    let .Some(values) = raw.get_view_str(name) else { fail DataError { what: "no tag $name" } }
+    if depth > 32 { fail DataError { what: "tag $name contains itself" } }
+    for i in 0..values.len() {
+        let value: view str = values[i]
+        if value.starts_with("#") {
+            collect_tag(raw, ids, bare(value[1..]), depth + 1, mut members)?
+        } else {
+            let .Some(id) = ids.get_cloned_str(bare(value)) else { fail DataError { what: "tag $name has an unknown $value" } }
+            if !members.contains(id) { members.push(id) }
+        }
+    }
+}
+
+priv fn bare(name: view str) -> view str {
+    if name.starts_with("minecraft:") { name[10..] } else { name }
+}
+
+priv fn load_static_registries(text: Vec<u8>) -> Map<str, Map<str, i32>> fails { DataError } {
+    try {
+        let all: Map<str, Map<str, i32>> = Map.new()
+        let root = std.json.Cursor.new(text)
+        while root.next_field()? is .Some(registry) {
+            let ids: Map<str, i32> = Map.new()
+            let entries = registry.value.field("entries")?
+            while entries.next_field()? is .Some(entry) {
+                ids.insert(bare(entry.key_str()?).to_owned(), entry.value.field("protocol_id")?.as_i64()?.to_i32())
+            }
+            all.insert(bare(registry.key_str()?).to_owned(), move ids)
+        }
+        all
+    } catch { std.json.Bad { .. } => { fail DataError { what: "registries.json has another shape" } } }
+}
+
+/// The names in a tag and in the tags it names.
+priv fn list_tag(dir: str, name: str, mut found: Vec<str>) needs { std.sys.Fs } fails { DataError } {
+    for value in tag_values(read_file("$dir/$name.json")?, name)? {
+        if value.starts_with("#") { list_tag(dir, bare(value[1..]).to_owned(), mut found)? } else { found.push(bare(value).to_owned()) }
+    }
+}
+
+priv fn load_names(text: Vec<u8>) -> Vec<str> fails { DataError } {
+    try {
+        let names: Vec<str> = []
+        let list = std.json.Cursor.new(text)
+        while list.next_elem()? is .Some(name) { names.push(bare(name.as_str()?).to_owned()) }
+        names
+    } catch { std.json.Bad { .. } => { fail DataError { what: "synced_registries.json has another shape" } } }
+}
+
+/// The facts about each block state, and the names of the sound sets that they point to.
+priv fn load_states(text: Vec<u8>) -> (BlockTable, Vec<str>) fails { DataError } {
+    try {
+        let root = std.json.Cursor.new(text)
+        let air = load_numbers(root, "air")?
+        let fluid = load_numbers(root, "fluid")?
+        let emission = load_numbers(root, "light_emission")?
+        let dampening = load_numbers(root, "light_dampening")?
+        let closed = load_numbers(root, "closed_faces")?
+        let sound_sets: Vec<str> = []
+        let sounds: Vec<u8> = []
+        let list = root.field("sound_set")?
+        while list.next_elem()? is .Some(name) {
+            let set = bare(name.as_str()?).to_owned()
+            if !sound_sets.contains(set) { sound_sets.push(set.clone()) }
+            sounds.push((sound_sets.find_index { known => known == set } ?? 0).to_u8())
+        }
+        let count = air.len()
+        if sound_sets.len() > 256 { fail DataError { what: "there are more than 256 sound sets" } }
+        for length in [fluid.len(), emission.len(), dampening.len(), closed.len(), sounds.len()] {
+            if length != count { fail DataError { what: "the lists in block_states.json differ in length" } }
+        }
+        let kinds: Vec<BlockKind> = []
+        let light: Vec<u8> = []
+        for i in 0..count {
+            kinds.push(if air[i] == 1 { .Air } else if fluid[i] == 1 { .Fluid } else { .Solid })
+            light.push(emission[i] << 4 | dampening[i])
+        }
+        let bits: u32 = 1
+        while (1u64 << bits) < count { bits = bits + 1 }
+        (BlockTable { kinds, sorts: Vec.filled(count, 0u8), light, closed, sounds, direct_bits: bits }, sound_sets)
+    } catch {
+        std.json.Bad { .. } => { fail DataError { what: "block_states.json has another shape" } },
+        _ => ?,
+    }
+}
+
+priv fn load_numbers(root: std.json.Cursor, fact: str) -> Vec<u8> fails { std.json.Bad } {
+    let numbers: Vec<u8> = []
+    let list = root.field(fact)?
+    while list.next_elem()? is .Some(number) { numbers.push(number.as_u64()?.to_u8()) }
+    numbers
+}
+
+priv fn load_sounds(mc: str, sets: Vec<str>, speakers: [Speaker], registries: Map<str, Map<str, i32>>) -> Sounds needs { std.sys.Fs } fails { DataError } {
+    let placing: Vec<Option<PlaceSound>> = []
+    for set in sets {
+        if set.is_empty() {
+            placing.push(.None)
+            continue
+        }
+        let text = read_file("$mc/generated/data/minecraft/block_sound_set/$set.json")?
+        let (name, volume, pitch) = try {
+            let root = std.json.Cursor.new(text)
+            let volume = if root.get_field("volume")? is .Some(v) { v.as_f64()? } else { 1.0 }
+            let pitch = if root.get_field("pitch")? is .Some(v) { v.as_f64()? } else { 1.0 }
+            (root.str_or("place_sound", "")?, volume, pitch)
+        } catch { std.json.Bad { .. } => { fail DataError { what: "sound set $set has another shape" } } }
+        if name.is_empty() {
+            placing.push(.None)
+            continue
+        }
+        let event = id_in(registries, "sound_event", bare(name).to_owned())?
+        // As in vanilla, placing is a little quieter and lower than the sound itself.
+        placing.push(.Some(PlaceSound { event, volume: ((volume + 1.0) / 2.0).to_f32(), pitch: (pitch * 0.8).to_f32() }))
+    }
+    Sounds { placing, voices: load_voices(speakers, registries)? }
+}
+
+/// Sorts each state for the heightmaps. Returns the default state of each block, and the states that work with a sound.
+priv fn load_blocks(text: Vec<u8>, stopping: Vec<str>, leaves: Vec<str>, mut table: BlockTable) -> (Map<str, u16>, Vec<Speaker>) fails { DataError } {
+    try {
+        let defaults: Map<str, u16> = Map.new()
+        let speakers: Vec<Speaker> = []
+        let known: u64 = 0
+        let root = std.json.Cursor.new(text)
+        while root.next_field()? is .Some(block) {
+            let name = bare(block.key_str()?).to_owned()
+            let stops = is_one_of(stopping, name)
+            let is_leaves = is_one_of(leaves, name)
+            let speaks = has_voice(name)
+            let states = block.value.field("states")?
+            while states.next_elem()? is .Some(state) {
+                let id = state.field("id")?.as_u64()?
+                if id > 65535 { fail DataError { what: "a block state id is above 65535" } }
+                if id >= table.len() { fail other_states() }
+                known += 1
+                let kind = table.kinds[id]
+                let is_high = stops || kind == .Fluid
+                table.sorts[id] = (if kind == .Air { 0 } else { ANY_BLOCK }) | (if is_high { STOPS_MOVEMENT } else { 0 })
+                    | (if is_high && !is_leaves { STOPS_MOVEMENT_NOT_LEAVES } else { 0 })
+                if speaks {
+                    let instrument = if state.get_field("properties")? is .Some(p) { p.str_or("instrument", "")? } else { "" }
+                    speakers.push(Speaker { state: id.to_u16(), block: name.clone(), instrument })
+                }
+                if state.bool_or("default", false)? { defaults.insert(name.clone(), id.to_u16()) }
+            }
+        }
+        if known != table.len() { fail other_states() }
+        (defaults, speakers)
+    } catch {
+        std.json.Bad { .. } => { fail DataError { what: "blocks.json has another shape" } },
+        _ => ?,
+    }
+}
+
+priv fn other_states() -> DataError {
+    DataError { what: "block_states.json and blocks.json do not have the same states; run `just build`" }
+}
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for candidate in names { if candidate == name { return true } }
+    false
+}
+
+/// The state that each item places, by the id of the item.
+priv fn held_states(text: Vec<u8>, registries: Map<str, Map<str, i32>>, defaults: Map<str, u16>) -> Vec<u16> fails { DataError } {
+    let .Some(items) = registries.get_view_str("item") else { fail DataError { what: "no registry item" } }
+    let states: Vec<u16> = Vec.filled(items.len(), 0u16)
+    try {
+        let root = std.json.Cursor.new(text)
+        while root.next_field()? is .Some(placing) {
+            let item = bare(placing.key_str()?).to_owned()
+            let block = bare(placing.value.as_str()?).to_owned()
+            let (.Some(id), .Some(state)) = (items.get_cloned_str(item), defaults.get_cloned_str(block)) else {
+                fail DataError { what: "the item $item or its block $block is from another version" }
+            }
+            states[id.to_u64()] = state
+        }
+        states
+    } catch {
+        std.json.Bad { .. } => { fail DataError { what: "placing_items.json has another shape" } },
+        _ => ?,
+    }
+}

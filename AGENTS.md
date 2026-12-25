@@ -2,7 +2,8 @@
 
 A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
 
-- `app`: the program. `pkg/world`: state, tick, recording.
+- `app`: the program. `pkg/world`: state, tick, recording. `pkg/net`: packets and connections. They meet only through
+  the types in `pkg/world/contract.blood`.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 
@@ -17,6 +18,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 
 - A packet's codec: `rg -A8 'STREAM_CODEC =' .mc/src/net/minecraft/network/protocol/game/ServerboundUseItemOnPacket.java`.
   Its id: `jq '.play.serverbound["minecraft:use_item_on"]' .mc/generated/reports/packets.json`.
+  The packets that we use are described in `pkg/net/packets.blood`.
 - A block's behaviour: `rg -A6 'Block LEVER =' .mc/src/net/minecraft/world/level/block/Blocks.java` names the class,
   here `LeverBlock.java` in the same folder. Its states: `jq '."minecraft:lever"' .mc/generated/reports/blocks.json`.
 - A registry: `jq '."minecraft:block_entity_type".entries' .mc/generated/reports/registries.json`.

@@ -1,0 +1,97 @@
+namespace net
+
+/// Vanilla draws the pitch of some sounds between `low` and `high`.
+@derive(Copy)
+struct Pitch { low: f32, high: f32 }
+
+@derive(Copy)
+struct Tone { records: bool = false, volume: f32, on: Pitch, off: Pitch }
+
+/// How a block sounds when it works. `on` and `off` are ids in the sound registry, `block` in that of blocks.
+@derive(Copy)
+struct Voice { block: i32, on: Option<i32>, off: Option<i32>, tone: Tone }
+
+/// A block state that works with a sound, as `blocks.json` describes it.
+struct Speaker { state: u16, block: str, instrument: str }
+
+priv const LEVER: Tone = Tone { volume: 0.3, on: Pitch { low: 0.6, high: 0.6 }, off: Pitch { low: 0.5, high: 0.5 } }
+priv const COMPARATOR: Tone = Tone { volume: 0.3, on: Pitch { low: 0.55, high: 0.55 }, off: Pitch { low: 0.5, high: 0.5 } }
+priv const BUTTON: Tone = Tone { volume: 1.0, on: Pitch { low: 1.0, high: 1.0 }, off: Pitch { low: 1.0, high: 1.0 } }
+priv const DOOR: Tone = Tone { volume: 1.0, on: Pitch { low: 0.9, high: 1.0 }, off: Pitch { low: 0.9, high: 1.0 } }
+priv const PISTON: Tone = Tone { volume: 0.5, on: Pitch { low: 0.6, high: 0.85 }, off: Pitch { low: 0.6, high: 0.75 } }
+priv const NOTE: Tone = Tone { records: true, volume: 3.0, on: Pitch { low: 1.0, high: 1.0 }, off: Pitch { low: 1.0, high: 1.0 } }
+
+/// The end of a block's name, its tone, and the ends of the names of its two sounds.
+priv const OPENABLE: [(str, Tone, str, str); 4] = [
+    ("_trapdoor", DOOR, "open", "close"), ("_door", DOOR, "open", "close"), ("_fence_gate", DOOR, "open", "close"),
+    ("_button", BUTTON, "click_on", "click_off"),
+]
+
+/// Words in names of blocks that do not sound like plain wood.
+priv const MATERIALS: [(str, str); 7] = [
+    ("bamboo", "bamboo_wood"), ("cherry", "cherry_wood"), ("crimson", "nether_wood"), ("warped", "nether_wood"),
+    ("copper", "copper"), ("iron", "iron"), ("stone", "stone"),
+]
+
+priv fn has_voice(block: str) -> bool {
+    if is_one_of(["lever", "comparator", "note_block", "piston", "sticky_piston"], block) { return true }
+    for kind in OPENABLE { if block.ends_with(kind.0) { return true } }
+    false
+}
+
+priv fn load_voices(speakers: [Speaker], registries: Map<str, Map<str, i32>>) -> Map<u16, Voice> fails { DataError } {
+    let voices: Map<u16, Voice> = Map.new()
+    for s in speakers { voices.insert(s.state, voice_of(s, registries)?) }
+    voices
+}
+
+priv fn voice_of(s: Speaker, registries: Map<str, Map<str, i32>>) -> Voice fails { DataError } {
+    let block = id_in(registries, "block", s.block)?
+    let (tone, on, off) = match s.block {
+        "lever" => (LEVER, "lever.click", "lever.click"),
+        "comparator" => (COMPARATOR, "comparator.click", "comparator.click"),
+        "piston" | "sticky_piston" => (PISTON, "piston.extend", "piston.contract"),
+        "note_block" => {
+            // Heads have other names for their sounds, and the world does not know heads yet.
+            let sound = find_id(registries, "sound_event", "block.note_block.${s.instrument}")
+            return Voice { block, on: sound, off: sound, tone: NOTE }
+        },
+        _ => {
+            for (end, tone, on, off) in OPENABLE {
+                if !s.block.ends_with(end) { continue }
+                let family = "${material_of(s.block)}$end"
+                if family == "wooden_fence_gate" { family = "fence_gate" }
+                return Voice {
+                    block, tone, on: .Some(id_in(registries, "sound_event", "block.$family.$on")?),
+                    off: .Some(id_in(registries, "sound_event", "block.$family.$off")?),
+                }
+            }
+            fail DataError { what: "${s.block} has no sound" }
+        },
+    }
+    Voice { block, tone, on: .Some(id_in(registries, "sound_event", "block.$on")?), off: .Some(id_in(registries, "sound_event", "block.$off")?) }
+}
+
+priv fn material_of(block: str) -> str {
+    for (word, material) in MATERIALS { if block.contains(word) { return material.clone() } }
+    "wooden"
+}
+
+/// None for a block that is silent.
+fn Voice.say(v: Voice, sound: world.Sound, pos: world.BlockPos, tick: i64) -> Option<PlaceSound> {
+    let (event, pitch) = match sound {
+        .On => (v.on, v.tone.on.at(pos, tick)),
+        .Off => (v.off, v.tone.off.at(pos, tick)),
+        .Note { note } => (v.on, std.f64.pow(2.0, (note.to_f64() - 12.0) / 12.0).to_f32()),
+    }
+    if event is .Some(event) { .Some(PlaceSound { event, volume: v.tone.volume, pitch, records: v.tone.records }) } else { .None }
+}
+
+/// The same in every run, so that a replay sounds the same.
+fn Pitch.at(p: Pitch, pos: world.BlockPos, tick: i64) -> f32 {
+    let share = world.scramble(pos, tick) % 1024
+    p.low + (p.high - p.low) * (share.to_f32() / 1024.0)
+}
+
+/// How far a sound of this volume is heard, in blocks.
+priv fn hearing_range(volume: f32) -> f64 { if volume > 1.0 { 16.0 * volume.to_f64() } else { 16.0 } }
