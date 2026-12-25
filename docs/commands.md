@@ -68,6 +68,7 @@ vanilla has and Papercut does not: whole usages for a struct, what follows its o
 | `Entities`, `OneEntity`, `Players`, `OnePlayer` | a name, a UUID, `@e[...]` | `.found(mut w, source)` fails if there is nobody |
 | `GivenItem`, `AtLeastOne` | `stone`, `64` | |
 | `Ticks`, `Mode`, `Anchor`, `GivenFunction`, `EntityKind` | `5s`, `creative`, `eyes`, `#tick`, `cow` | |
+| `GivenAttribute` | `armor` | |
 
 An own type implements `Syntax`: `grow` names the argument for the client (`Argument` in `tree.blood`, and its options in
 `pkg/net/commands.blood`), and `read` takes it from the `Line`. `fail Confusion { key, words, at }` marks the place. For an

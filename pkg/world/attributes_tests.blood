@@ -1,0 +1,178 @@
+namespace world
+
+fn value_of(e: Engine, a: entity.Attribute) -> f64 { e.world.players[0].value(a) }
+
+/// What the players hear of attributes.
+fn told(mut e: Engine, command: str) -> str needs { Journal } fails { std.sys.IoError } {
+    e.tick([.Command { player: CLICKER, text: command.clone() }])?
+    written_news(e.take_outputs())
+}
+
+fn written_news(outputs: [Output]) -> str {
+    let lines: Vec<str> = []
+    for output in outputs {
+        match output {
+            .PlayerTuned { tuned, .. } => for t in tuned {
+                lines.push("${entity.ATTRIBUTES[t.place.to_u64()].0} ${t.base}${std.text.join([" ${m.id} ${m.amount}" for m in t.modifiers], "")}")
+            },
+            .HealthChanged { health, .. } => lines.push("health $health"),
+            _ => (),
+        }
+    }
+    std.text.join(lines, "; ")
+}
+
+test "modifiers add up in the order of vanilla, and only the result is limited" {
+    let tuning = entity.Tuning {}
+    let place = entity.Attribute.MaxHealth.place()
+    let parts: [(str, f64, entity.Operation); 5] = [
+        ("a", 4.0, .AddValue), ("b", 0.5, .AddMultipliedBase), ("c", 0.5, .AddMultipliedTotal), ("d", 0.25, .AddMultipliedBase), ("e", 1.0, .AddMultipliedTotal),
+    ]
+    for (id, amount, operation) in parts { assert tuning.add_modifier(place, 20.0, entity.Modifier { id: id.clone(), amount, operation }) == .Done }
+    assert tuning.value(.MaxHealth, 20.0) == 24.0 * 1.75 * 1.5 * 2.0
+    assert tuning.add_modifier(place, 20.0, entity.Modifier { id: "a", amount: 1.0 }) == .Known
+    tuning.set_base(place, 20.0, 5000.0)
+    assert tuning.get(place, 20.0).base == 5000.0
+    assert tuning.value(.MaxHealth, 20.0) == 1024.0
+    tuning.set_base(place, 20.0, std.f64.INFINITY)
+    assert tuning.add_modifier(place, 20.0, entity.Modifier { id: "f", amount: -1.0, operation: .AddMultipliedTotal }) == .Done
+    assert tuning.value(.MaxHealth, 20.0) == 1.0
+}
+
+test "an attribute is told once in a tick, and only if it changed" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        assert told(mut e, "gamemode survival")? == "block_interaction_range 4.5; entity_interaction_range 3.0"
+        assert told(mut e, "attribute @s block_break_speed base set 7")? == "block_break_speed 7.0"
+        assert told(mut e, "attribute @s block_break_speed base set 7")? == ""
+        assert told(mut e, "attribute @s attack_damage base set 7")? == ""
+        assert told(mut e, "attribute @s armor base reset")? == ""
+        assert told(mut e, "attribute @s block_break_speed modifier add a:b 1.5 add_value")? == "block_break_speed 7.0 a:b 1.5"
+        assert value_of(e, .BreakSpeed) == 8.5
+        assert told(mut e, "attribute @s max_health base set 8")? == "max_health 8.0; health 8.0"
+        assert told(mut e, "attribute @s max_health base reset")? == "max_health 20.0"
+    }
+}
+
+test "a replay notices other attributes" {
+    provide { Journal.Off } {
+        let hashes: Set<u64> = Set.new()
+        for change in [
+            "say", "attribute @s luck base set 1", "attribute @s luck modifier add a:b 1 add_value", "attribute @s luck modifier add a:b 1 add_multiplied_base",
+        ] {
+            let e = scene([])?
+            let _ = after(mut e, change)?
+            let _ = hashes.insert(e.world.players_hash)
+        }
+        assert hashes.len() == 4
+    }
+}
+
+test "/attribute answers with numbers and refuses what an entity does not have" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        let _ = after(mut e, "gamemode survival")?
+        assert after(mut e, "attribute @s minecraft:movement_speed get 1000")? ==
+            "commands.attribute.value.get.success <attribute.name.movement_speed>,Clicker,0.10000000149011612"
+        assert after(mut e, "attribute @s follow_range base get")? == "failed commands.attribute.failed.no_attribute Clicker,<attribute.name.follow_range>"
+        assert after(mut e, "attribute @s armor modifier remove a:b")? == "failed commands.attribute.failed.no_modifier <attribute.name.armor>,Clicker,a:b"
+        assert after(mut e, "attribute @s nothing get")? == "argument.resource.not_found minecraft:nothing,minecraft:attribute at ' get'"
+        assert after(mut e, "attribute @s armor base set 1e300")? == "command.expected.separator  at 'e300'"
+        assert after(mut e, "attribute @s armor modifier add a:b 1 wrong")? == "command.unknown.argument  at 'wrong'"
+        assert after(mut e, "attribute @s scale base set 2")? == "Papercut has no use for the attribute scale of this entity yet"
+        for n in 0..entity.MOST_MODIFIERS { let _ = after(mut e, "attribute @s luck modifier add a:$n 1 add_value")? }
+        assert after(mut e, "attribute @s luck modifier add a:more 1 add_value")? == "Papercut has no more than 100 modifiers of one attribute yet"
+        assert after(mut e, "attribute @s luck modifier add a:1 1 add_value")? ==
+            "failed commands.attribute.failed.modifier_already_present a:1,<attribute.name.luck>,Clicker"
+    }
+}
+
+@tag("minecraft")
+test "a longer arm and a faster hand count for the server too" {
+    provide { std.sys.Host, Journal.Off } {
+        let far = at(20, 64, 0)
+        let e = beside("air")?
+        e.place([(far, e.blocks.parse("stone")?)])?
+        e.tick([.BreakBlock { player: CLICKER, pos: far, face: .Up, sequence: 1 }])?
+        assert !e.world.players[0].dig.is_going()
+        let _ = after(mut e, "attribute @s block_interaction_range base set 64")?
+        for (command, breaks) in [("say", false), ("attribute @s block_break_speed base set 1024", true)] {
+            let _ = after(mut e, command)?
+            e.tick([.BreakBlock { player: CLICKER, pos: far, face: .Up, sequence: 2 }])?
+            assert (e.block(far) == BlockState.AIR) == breaks
+        }
+        let _ = after(mut e, "attribute @s block_interaction_range base reset")?
+        assert !e.world.players[0].can_reach(far)
+    }
+}
+
+/// The ticks that vanilla takes, less the one until the client hears of it.
+@tag("minecraft")
+test "breaking a block with the eyes in water has its own speed" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: [(str, i32); 3] = [("0.2", 74), ("1", 14), ("2", 7)]
+        for (speed, ticks) in cases {
+            let e = beside("dirt")?
+            let water = e.blocks.parse("water")?
+            e.place([(at(0, 64, 0), water), (at(0, 65, 0), water)])?
+            let _ = after(mut e, "attribute @s submerged_mining_speed base set $speed")?
+            e.tick([start(THING)])?
+            e.tick([stop(THING)])?
+            let passed: i32 = 2
+            for _ in 0..100 { if e.block(THING) != BlockState.AIR {
+                e.tick([])?
+                passed += 1
+            } }
+            assert passed == ticks
+        }
+    }
+}
+
+test "death takes modifiers, but no base, and a reset takes everything" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        let _ = after(mut e, "gamemode survival")?
+        let _ = after(mut e, "attribute @s max_health base set 30")?
+        let _ = after(mut e, "attribute @s max_health modifier add a:b 4 add_value")?
+        let _ = after(mut e, "kill @s")?
+        e.tick([.Respawn { player: CLICKER }])?
+        assert e.world.players[0].health == 30.0
+        assert written_news(e.take_outputs()).contains("max_health 30.0")
+        e.reset(1)?
+        e.tick([])?
+        assert written_news(e.take_outputs()).contains("max_health 20.0")
+        assert value_of(e, .BlockRange) == 5.0
+        assert e.world.players[0].tuning.digest({ place => entity.usual_of_player(place) }) == 0
+    }
+}
+
+/// How far east a standing cow is thrown in the first tick, and whether the player still runs.
+fn throw(knockback: str, is_running: bool, is_weak: bool) -> str needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = meadow()?
+    e.spawn(Spawn { kind: "cow", x: 2.5, y: 64.0, z: 0.5 })?
+    let cow = cow_ids(e)[0]
+    e.tick([
+        .Command { player: CLICKER, text: "attribute @e[type=cow,limit=1] movement_speed base set 0" },
+        .Command { player: CLICKER, text: "attribute @s attack_knockback base set $knockback" },
+        .Move { player: CLICKER, x: 0.5, y: 64.0, z: 0.5, yaw: -90.0, pitch: 0.0, on_ground: true, flying: false },
+        .Stand { player: CLICKER, sneaking: false, sprinting: is_running },
+    ])?
+    for _ in 0..19 { e.tick([])? }
+    let swing: Vec<Input> = if is_weak { [.Swing { player: CLICKER }] } else { [] }
+    e.tick(swing)?
+    let before = e.world.herd.bodies[0].at.x
+    e.tick([.Attack { player: CLICKER, entity: cow }])?
+    "${((e.world.herd.bodies[0].at.x - before) * 10.0).round()} ${e.world.players[0].sprinting}"
+}
+
+@tag("minecraft")
+test "attack_knockback pushes along the look and stops a run" {
+    provide { std.sys.Host, Journal.Off } {
+        assert throw("0", false, false)? == "4.0 false"
+        assert throw("1", false, false)? == "7.0 false"
+        assert throw("1", false, true)? == "7.0 false"
+        assert throw("1", true, false)? == "12.0 false"
+        assert throw("4", false, false)? == "22.0 false"
+        assert throw("0", true, true)? == "4.0 true"
+    }
+}
