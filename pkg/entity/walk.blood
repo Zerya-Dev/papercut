@@ -1,0 +1,138 @@
+namespace entity
+
+/// Of the usual ground. Slippery blocks have more.
+const USUAL_FRICTION: f32 = 0.6
+const USUAL_FRICTION_CUBE: f32 = 0.21600002
+const AIR_PUSH: f32 = 0.02
+const AIR_DRAG: f32 = 0.91
+const AIR_DRAG_DOWN: f32 = 0.98
+const WATER_DRAG: f32 = 0.8
+const LAVA_DRAG: f32 = 0.5
+/// Slower than this along an axis is standing still.
+const STILL: f64 = 0.003
+const SWIM_UP: f64 = 0.03999999910593033
+const CLIMB_OUT: f64 = 0.30000001192092896
+const JUMP_PAUSE: i32 = 10
+const STEP_SOUND_WAY: f32 = 0.6
+
+/// `value` with an attribute that scales its distance to 1.
+fn scaled(value: f32, by: f64) -> f32 { std.num.clamp(1.0 - (1.0 - value) * by.to_f32(), 0.0, 1.0) }
+
+fn Body.settle(mut b: Body) {
+    let v = b.velocity
+    b.velocity = Spot {
+        x: if v.x.abs() < STILL { 0.0 } else { v.x },
+        y: if v.y.abs() < STILL { 0.0 } else { v.y },
+        z: if v.z.abs() < STILL { 0.0 } else { v.z },
+    }
+}
+
+/// Pushes the body forwards, along its yaw.
+fn Body.push_ahead(mut b: Body, circle: Circle, forward: f32, amount: f32) {
+    let square = forward.to_f64() * forward.to_f64()
+    if square < HAIR { return }
+    let push = (if square > 1.0 { 1.0f64 } else { forward.to_f64() }) * amount.to_f64()
+    let turn = b.yaw * RADIANS
+    b.velocity.x -= push * circle.sin(turn).to_f64()
+    b.velocity.z += push * circle.cos(turn).to_f64()
+}
+
+/// Jumps, or swims up.
+fn Scene.jump<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, jumps: bool, around: Surroundings) {
+    if !jumps {
+        l.jump_pause = 0
+        return
+    }
+    let depth = if around.lava > 0.0 { around.lava } else { around.water }
+    if depth > 0.0 && (!body.on_ground || depth > FLOAT_DEPTH) {
+        body.velocity.y += SWIM_UP
+    } else if body.on_ground && l.jump_pause == 0 {
+        let power = l.value(.JumpStrength).to_f32() * s.jump_factor(body)
+        body.velocity.y = std.num.max(body.velocity.y, power.to_f64())
+        body.is_marked = true
+        l.jump_pause = JUMP_PAUSE
+    }
+}
+
+/// Moves by the velocity, then gravity and drag. The velocity after a tick is therefore not the way of that tick.
+fn Scene.travel<T: Terrain>(
+    s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, speed: f32, forward: f32, jumps: bool, around: Surroundings, mut scratch: Vec<Box>,
+    mut events: Vec<Event>,
+) {
+    let gravity = l.value(.Gravity)
+    if s.is_resting(body) && forward == 0.0 {
+        body.velocity.y = -gravity * scaled(AIR_DRAG_DOWN, l.value(.AirDragModifier)).to_f64()
+        return
+    }
+    if around.water > 0.0 || around.lava > 0.0 {
+        s.swim(mut l, mut body, kind, forward, jumps, around, gravity, mut scratch, mut events)
+        return
+    }
+    let friction = if body.on_ground { scaled(s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.friction, l.value(.FrictionModifier)) } else { 1.0 }
+    let amount = if !body.on_ground { AIR_PUSH } else if friction.to_f64() > 0.6 { speed * (USUAL_FRICTION_CUBE / (friction * friction * friction)) } else { speed }
+    body.push_ahead(s.rules.circle, forward, amount)
+    s.go(mut l, mut body, kind, gravity, !around.is_smothered, mut scratch, mut events)
+    let drag = l.value(.AirDragModifier)
+    let side = (friction * scaled(AIR_DRAG, drag)).to_f64()
+    let v = body.velocity
+    body.velocity = Spot { x: v.x * side, y: (v.y - gravity) * scaled(AIR_DRAG_DOWN, drag).to_f64(), z: v.z * side }
+}
+
+fn Scene.swim<T: Terrain>(
+    s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, forward: f32, jumps: bool, around: Surroundings, gravity: f64, mut scratch: Vec<Box>,
+    mut events: Vec<Event>,
+) {
+    let was_at = body.at.y
+    let is_falling = body.velocity.y <= 0.0
+    body.push_ahead(s.rules.circle, forward, AIR_PUSH)
+    s.go(mut l, mut body, kind, gravity, false, mut scratch, mut events)
+    let v = body.velocity
+    if around.water > 0.0 {
+        let drag = WATER_DRAG.to_f64()
+        let y = v.y * drag
+        let sunk = y - gravity / 16.0
+        if is_falling && (y - 0.005).abs() >= STILL && sunk.abs() < STILL { sunk = -STILL }
+        body.velocity = Spot { x: v.x * drag, y: sunk, z: v.z * drag }
+        body.fall = 0.0
+    } else {
+        let drag = LAVA_DRAG.to_f64()
+        let y = if around.lava <= FLOAT_DEPTH { v.y * WATER_DRAG.to_f64() } else { v.y * drag }
+        body.velocity = Spot { x: v.x * drag, y: y - gravity / 4.0, z: v.z * drag }
+        body.fall *= 0.5
+    }
+    if !body.hit_side || !jumps { return }
+    let out = Spot { x: body.velocity.x, y: body.velocity.y + 0.6 - body.at.y + was_at, z: body.velocity.z }
+    let there = body.box().moved(out)
+    if s.is_free(there, mut scratch) && !s.has_fluid(there) { body.velocity.y = CLIMB_OUT }
+}
+
+fn Scene.has_fluid<T: Terrain>(s: Scene<T>, area: Box) -> bool {
+    let (low, high) = (area.low.cell(), area.high.cell())
+    for y in low.y..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let facts = s.facts_at(Cell { x, y, z })
+                if facts.water > 0 || facts.lava > 0 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// One move with everything that follows from it: landing, and the sound of steps.
+fn Scene.go<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, gravity: f64, is_dry: bool, mut scratch: Vec<Box>, mut events: Vec<Event>) {
+    let (at, velocity, was_still) = (body.at, body.velocity, body.on_ground && body.fall == 0.0)
+    let landing = s.move_body(mut body, gravity, mut scratch)
+    if landing.landed_from is .Some(height) { s.land(mut l, mut body, kind, height, mut events) }
+    body.walked += (landing.found.flat_square().sqrt() * STEP_SOUND_WAY.to_f64()).to_f32()
+    if body.walked > body.next_step {
+        let below = s.cell_below(body, SAME_WAY)
+        if s.state(below.x, below.y, below.z) != 0 {
+            body.next_step = body.walked.floor() + 1.0
+            if l.is_wet { l.splutter(SWIM, SWIM_LOUDNESS, body, mut events) }
+            else if !l.is_silent { events.push(.Sound { sound: kind.voice.step, by_player: false, at: body.at, volume: kind.voice.step_volume, pitch: 1.0 }) }
+        }
+    }
+    let is_unchanged = was_still && body.on_ground && body.at == at && body.velocity == Spot {}
+    body.rest = if is_unchanged && is_dry { Rest { version: s.version, at, velocity } } else { Rest {} }
+}

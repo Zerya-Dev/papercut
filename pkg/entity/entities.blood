@@ -1,0 +1,413 @@
+namespace entity
+
+/// Pushing: how far apart two that overlap must be, and how strongly they push.
+const LEAST_PUSH: f64 = 0.009999999776482582
+const PUSH: f64 = 0.05000000074505806
+/// So many others around one squeeze it to death.
+const CRAMMED: u64 = 24
+const CRAMMING_DAMAGE: f32 = 6.0
+const LONELY_TICKS: i32 = 600
+const NEAR_PLAYER: f64 = 32.0
+
+/// All entities of a world but its players. They act in the order in which they came, which is also the order of their
+/// numbers.
+pub struct Entities {
+    /// The number that the next one gets.
+    pub next_id: i32 = 1,
+    pub bodies: Vec<Body> = [],
+    pub lives: Vec<Life> = [],
+    pub minds: Vec<Mind> = [],
+    pub events: Vec<Event> = [],
+    /// Blocks that got another shape since the last tick.
+    priv changed: Vec<Cell> = [],
+    /// How the players were pushed in this tick, by their places in `Scene.people`.
+    priv shoves: Vec<Spot> = [],
+    priv sections: Sections = Sections {},
+    priv has_gone: bool = false,
+    priv finder: Finder = Finder {},
+    priv solids: Vec<Box> = [],
+    priv near: Vec<u32> = [],
+}
+
+/// A mob as somebody wants it. The world decides its number.
+pub struct Birth {
+    pub kind: u16,
+    pub at: Spot,
+    /// Everything about this mob follows from it.
+    pub seed: i64,
+    /// The state of its random source after it was made, for tests that compare with vanilla.
+    pub first_draw: Option<i64> = .None,
+    pub velocity: Spot = Spot {},
+    pub yaw: f32 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub health: Option<f32> = .None,
+    pub has_ai: bool = true,
+    pub is_silent: bool = false,
+    /// Values that differ from those of its kind.
+    pub values: Vec<(Attribute, f64)> = [],
+}
+
+pub fn Entities.new(first_id: i32) -> Entities { Entities { next_id: first_id } }
+
+pub fn Entities.len(e: Entities) -> u64 { e.lives.len() }
+
+pub fn Entities.is_empty(e: Entities) -> bool { e.lives.is_empty() }
+
+/// Where it is in the lists, if it still exists.
+pub fn Entities.find(e: Entities, id: i32) -> Option<u64> {
+    let (low, high) = (0u64, e.lives.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if e.lives[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < e.lives.len() && e.lives[low].id == id && !e.lives[low].is_out { .Some(low) } else { .None }
+}
+
+/// Goes on with other rules that number the kinds alike. A mob whose goals are others now begins to think anew, and all
+/// keep the size and the values that they were born with.
+pub fn Entities.change_rules(mut e: Entities, old: Rules, new: Rules) {
+    for i in 0..e.lives.len() {
+        let kind = e.lives[i].kind.to_u64()
+        if !old.kinds[kind].has_goals_of(new.kinds[kind]) { e.minds[i].forget() }
+    }
+}
+
+/// Adds a mob, which acts for the first time in the next tick, and returns its number.
+pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
+    let kind = rules.kinds[birth.kind.to_u64()]
+    let id = e.next_id
+    e.next_id += 1
+    let random = Random.new(birth.seed)
+    let uuid = as_uuid(random.long(), random.long())
+    // Vanilla draws a yaw here, and then the data that the mob is made from sets another one.
+    let _ = random.float()
+    if birth.first_draw is .Some(seed) { random = Random.new(seed) }
+    let values = kind.base
+    for (attribute, value) in birth.values { values[attribute.index()] = value }
+    let most = values[Attribute.MaxHealth.index()].to_f32()
+    let health = std.num.min(birth.health ?? most, most)
+    e.bodies.push(Body {
+        at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, half: kind.half, height: kind.height,
+        step: values[Attribute.StepHeight.index()],
+    })
+    e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, uuid, values, random })
+    e.minds.push(Mind { head: birth.yaw, body: birth.yaw })
+    e.sections.add((e.lives.len() - 1).to_u32(), birth.at)
+    e.sections.widen(kind.half, kind.height)
+    e.events.push(.Appeared { birth: Newborn {
+        id, kind: birth.kind, uuid, at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, health, has_ai: birth.has_ai,
+        is_silent: birth.is_silent, values: [(v.0.index().to_u8(), v.1) for v in birth.values],
+    } })
+    id
+}
+
+/// A random UUID, marked as such.
+fn as_uuid(high: i64, low: i64) -> (u64, u64) {
+    ((high.to_u64() & 0xffffffffffff0fff) | 0x4000, (low.to_u64() & 0x3fffffffffffffff) | 0x8000000000000000)
+}
+
+/// Takes everything away. Numbers go on from `next_id`.
+pub fn Entities.clear(mut e: Entities) {
+    for l in e.lives { e.events.push(.Gone { id: l.id }) }
+    e.bodies.clear()
+    e.lives.clear()
+    e.minds.clear()
+    e.sections = Sections {}
+    e.changed.clear()
+}
+
+pub fn Entities.hurt(mut e: Entities, rules: Rules, i: u64, hit: Hit) -> bool {
+    e.lives[i].hurt(mut e.bodies[i], hit, rules.kinds[e.lives[i].kind.to_u64()], mut e.events)
+}
+
+/// Throws a mob the way that somebody with this yaw looks.
+pub fn Entities.knock_back(mut e: Entities, rules: Rules, i: u64, strength: f64, yaw: f32) {
+    let turn = yaw * RADIANS
+    e.lives[i].knock_back(mut e.bodies[i], strength, rules.circle.sin(turn).to_f64(), -rules.circle.cos(turn).to_f64())
+}
+
+/// A block changed its shape: in the next tick, whoever may have to go around it looks for a new way.
+pub fn Entities.tell_change(mut e: Entities, changed: Cell) { if !e.is_empty() { e.changed.push(changed) } }
+
+fn Entities.mind_changes(mut e: Entities) {
+    if e.changed.is_empty() { return }
+    for i in 0..e.minds.len() {
+        if !e.minds[i].is_walking() || e.minds[i].pace.is_outdated { continue }
+        e.minds[i].pace.is_outdated = std.slice.any(e.changed, { c => e.minds[i].minds_change(e.bodies[i], c) })
+    }
+    e.changed.clear()
+}
+
+/// Adds what happened to somebody between two ticks.
+pub fn Entities.note(mut e: Entities, move event: Event) { e.events.push(event) }
+
+/// Forgets what players were told about in the last tick.
+pub fn Entities.begin_tick(mut e: Entities) {
+    for i in 0..e.bodies.len() {
+        e.bodies[i].is_marked = e.bodies[i].is_marked_next
+        e.bodies[i].is_marked_next = false
+        e.lives[i].is_thrown = false
+    }
+}
+
+/// Lets every entity act once.
+pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
+    e.mind_changes()
+    e.shoves = Vec.filled(s.everybody().len(), Spot {})
+    for i in 0..e.lives.len() {
+        let at = e.bodies[i].at
+        if e.lives[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
+        let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+        s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, mut e.finder, mut e.solids, mut e.events)
+        if e.bodies[i].at != at { e.sections.moved(i.to_u32(), at, e.bodies[i].at) }
+        e.push_others(s.everybody(), kind, i)
+        e.minds[i].turn_body(e.bodies[i], at)
+        if e.lives[i].is_out {
+            e.has_gone = true
+            e.events.push(.Gone { id: e.lives[i].id })
+        }
+    }
+    if e.has_gone { e.remove_gone() }
+}
+
+fn Scene.let_act<T: Terrain>(
+    s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, mut finder: Finder, mut solids: Vec<Box>, mut events: Vec<Event>,
+) {
+    s.count_idle(mut l, body)
+    l.age += 1
+    let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, kind.eye_height) }
+    let is_wet = around.water > 0.0
+    if is_wet && !l.is_wet && l.age > 1 { l.splash(body, mut events) }
+    l.is_wet = is_wet
+    s.live(mut l, mut body, kind, around, mut events)
+    if l.is_out { return }
+    if l.is_alive() {
+        let silence = l.silence
+        l.silence += 1
+        if l.random.below(1000) < silence {
+            l.silence = -kind.ambient_interval
+            l.cry(kind.voice.ambient, body, kind, mut events)
+        }
+    }
+    if l.jump_pause > 0 { l.jump_pause -= 1 }
+    body.settle()
+    if !l.is_alive() {
+        m.forward = 0.0
+        m.jumps = false
+    } else if l.has_ai {
+        s.think(mut m, mut l, mut body, Thinker { kind, id: l.id, water: around.water, lava: around.lava }, mut finder)
+    }
+    s.jump(mut l, mut body, m.jumps, around)
+    if l.has_ai { s.travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut events) }
+}
+
+/// Animals never disappear, however far away players are, but the draw for it is there.
+fn Scene.count_idle<T>(s: Scene<T>, mut l: Life, body: Body) {
+    let nearest: Option<f64> = .None
+    for p in s.everybody() {
+        if p.is_spectator { continue }
+        let square = p.at.minus(body.at).square()
+        nearest = .Some(if nearest is .Some(known) { std.num.min(known, square) } else { square })
+    }
+    let .Some(square) = nearest else { return }
+    if l.idle > LONELY_TICKS { let _ = l.random.below(800) }
+    if square < NEAR_PLAYER * NEAR_PLAYER { l.idle = 0 }
+}
+
+/// Pushes everybody who overlaps with `i`, and is pushed back.
+fn Entities.push_others(mut e: Entities, people: [Person], kind: Kind, i: u64) {
+    let box = e.bodies[i].box()
+    let (middle, reach) = (e.bodies[i].at, e.bodies[i].half + e.sections.half + HAIR)
+    e.near.clear()
+    e.sections.gather(box, mut e.near)
+    let count: u64 = 0
+    for k in 0..e.near.len() {
+        let other = e.near[k].to_u64()
+        // Most of a section is far away, and their boxes would cost more than all the rest.
+        let there = e.bodies[other].at
+        if (there.x - middle.x).abs() > reach || (there.z - middle.z).abs() > reach { continue }
+        if other == i || !e.bodies[other].box().touches(box) || !e.lives[other].is_alive() { continue }
+        e.near[count] = other.to_u32()
+        count += 1
+    }
+    e.near.truncate(count)
+    let crowd = count
+    for p in people { if p.is_solid_in(box) { crowd += 1 } }
+    if crowd == 0 { return }
+    if crowd >= CRAMMED && e.lives[i].random.below(4) == 0 {
+        let _ = e.lives[i].hurt(mut e.bodies[i], Hit { harm: .Cramming, amount: CRAMMING_DAMAGE }, kind, mut e.events)
+    }
+    for other in e.near {
+        let .Some(push) = push_between(e.bodies[i].at, e.bodies[other.to_u64()].at) else { continue }
+        e.bodies[other.to_u64()].shove(push, true)
+        e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true)
+    }
+    for k in 0..people.len() {
+        if !people[k].is_solid_in(box) { continue }
+        if push_between(e.bodies[i].at, people[k].at) is .Some(push) {
+            e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true)
+            e.shoves[k] = e.shoves[k].plus(push)
+        }
+    }
+}
+
+/// The turn of the player `k`, after the entities acted: he pushes everybody whom he touches, and they move in the next
+/// tick. `drift` is his velocity here. Only his client decides where he is, but in vanilla he is where it leads him for
+/// as long as he pushes, and goes back.
+pub fn Entities.push_from<T: Terrain>(mut e: Entities, s: Scene<T>, k: u64, mut drift: Spot, on_ground: bool) {
+    let p = s.everybody()[k]
+    if k < e.shoves.len() {
+        drift = drift.plus(e.shoves[k])
+        e.shoves[k] = Spot {}
+    }
+    if p.is_spectator {
+        drift = Spot {}
+        return
+    }
+    let body = Body { at: p.at, velocity: drift, half: PERSON_HALF, height: p.height, step: PERSON_STEP, on_ground }
+    body.settle()
+    if body.velocity.square() != 0.0 {
+        if on_ground { body.velocity.y = -PERSON_WEIGHT }
+        let friction = if on_ground { s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.friction } else { 1.0 }
+        let _ = s.move_body(mut body, PERSON_WEIGHT, mut e.solids)
+        let drag = (friction * AIR_DRAG).to_f64()
+        drift = Spot { x: body.velocity.x * drag, z: body.velocity.z * drag }
+    } else { drift = Spot {} }
+    let box = body.box()
+    e.near.clear()
+    e.sections.gather(box, mut e.near)
+    for other in e.near {
+        let i = other.to_u64()
+        if !e.bodies[i].box().touches(box) || !e.lives[i].is_alive() { continue }
+        if push_between(body.at, e.bodies[i].at) is .Some(push) {
+            e.bodies[i].shove(push, false)
+            drift = Spot { x: drift.x - push.x, z: drift.z - push.z }
+            e.bodies[i].is_marked_next = true
+        }
+    }
+}
+
+const PERSON_HALF: f64 = 0.30000001192092896
+const PERSON_STEP: f64 = 0.6000000238418579
+const PERSON_WEIGHT: f64 = 0.08
+
+fn Person.box(p: Person) -> Box { Box.around(p.at, PERSON_HALF, p.height) }
+
+fn Person.is_solid_in(p: Person, area: Box) -> bool { !p.is_spectator && p.box().touches(area) }
+
+/// How one at `from` pushes another one at `to`, or nothing if they stand too exactly in each other.
+fn push_between(from: Spot, to: Spot) -> Option<Spot> {
+    let (x, z) = (to.x - from.x, to.z - from.z)
+    let most = std.num.max(x.abs(), z.abs())
+    if most < LEAST_PUSH { return .None }
+    let root = most.sqrt()
+    let strength = std.num.min(1.0 / root, 1.0f64)
+    .Some(Spot { x: x / root * strength * PUSH, z: z / root * strength * PUSH })
+}
+
+fn Body.shove(mut b: Body, push: Spot, is_now: bool) {
+    b.velocity.x += push.x
+    b.velocity.z += push.z
+    if is_now { b.is_marked = true }
+}
+
+fn Entities.remove_gone(mut e: Entities) {
+    e.has_gone = false
+    let places: Vec<Option<u32>> = []
+    let left: u32 = 0
+    for l in e.lives {
+        if l.is_out { places.push(.None) } else {
+            places.push(.Some(left))
+            left += 1
+        }
+    }
+    e.sections.compact(places)
+    for i in 0..places.len() {
+        let .Some(new) = places[i] else { continue }
+        if new.to_u64() == i { continue }
+        e.bodies.swap(new.to_u64(), i)
+        e.lives.swap(new.to_u64(), i)
+        e.minds.swap(new.to_u64(), i)
+    }
+    e.bodies.truncate(left.to_u64())
+    e.lives.truncate(left.to_u64())
+    e.minds.truncate(left.to_u64())
+}
+
+/// What decides how all of them go on, as one number.
+pub fn Entities.hash(e: Entities) -> u64 {
+    let d = Digest { sum: e.next_id.to_u64() }
+    for i in 0..e.lives.len() {
+        e.lives[i].digest(mut d)
+        e.bodies[i].digest(mut d)
+        e.minds[i].digest(mut d)
+    }
+    d.sum
+}
+
+@derive(Copy)
+struct Digest { sum: u64 }
+
+@inline
+@overflow(wrap)
+fn Digest.add(mut d: Digest, value: u64) {
+    let x = (d.sum ^ value) * 0x9e3779b97f4a7c15
+    d.sum = x ^ (x >> 32)
+}
+
+fn Digest.add_two(mut d: Digest, a: i32, b: i32) { d.add(a.to_u32().to_u64() << 32 | b.to_u32().to_u64()) }
+
+fn Digest.add_floats(mut d: Digest, a: f32, b: f32) { d.add(a.to_bits().to_u64() << 32 | b.to_bits().to_u64()) }
+
+fn Digest.add_spot(mut d: Digest, s: Spot) {
+    d.add(s.x.to_bits())
+    d.add(s.y.to_bits())
+    d.add(s.z.to_bits())
+}
+
+fn flag(is_set: bool, place: u64) -> u64 { if is_set { 1u64 << place } else { 0 } }
+
+fn Life.digest(l: Life, mut d: Digest) {
+    d.add_two(l.id, l.age)
+    d.add(l.kind.to_u64() << 32 | l.health.to_bits().to_u64())
+    d.add_two(l.hurt_time, l.cooldown)
+    d.add_two(l.death_time, l.air)
+    d.add_two(l.idle, l.silence)
+    d.add_two(l.fear, l.grudge)
+    d.add(l.jump_pause.to_u64() << 32 | l.last_damage.to_bits().to_u64())
+    d.add(l.random.state << 3 | flag(l.has_ai, 0) | flag(l.is_silent, 1) | flag(l.random.has_spare, 2))
+    d.add(flag(l.is_wet, 0))
+    if l.random.has_spare { d.add(l.random.spare.to_bits()) }
+    d.add(l.uuid.0)
+    for value in l.values { d.add(value.to_bits()) }
+}
+
+fn Body.digest(b: Body, mut d: Digest) {
+    d.add_spot(b.at)
+    d.add_spot(b.velocity)
+    d.add_floats(b.yaw, b.pitch)
+    d.add_floats(b.walked, b.next_step)
+    d.add(b.fall.to_bits())
+    d.add(flag(b.on_ground, 0) | flag(b.hit_side, 1))
+    if b.web.holds() { d.add_floats(b.web.side, b.web.up) }
+}
+
+fn Mind.digest(m: Mind, mut d: Digest) {
+    d.add_floats(m.head, m.body)
+    d.add_floats(m.steady_head, m.speed)
+    d.add_two(m.steady_ticks, m.running.to_i32())
+    for memo in m.memos {
+        d.add_two(memo.timer, memo.who)
+        d.add(memo.place.x.to_bits() ^ memo.place.z.to_bits() >> 1)
+    }
+    if m.path is .Some(path) {
+        d.add(path.next << 32 | path.nodes.len())
+        for c in path.nodes {
+            d.add_two(c.x, c.z)
+            d.add(c.y.to_u64())
+        }
+    }
+    d.add((m.pace.seen - m.pace.leg.since).to_u64())
+    d.add((m.pace.leg.last_tick ?? -1).to_u64())
+    d.add(m.pace.checked.to_u64())
+}

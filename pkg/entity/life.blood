@@ -1,0 +1,340 @@
+namespace entity
+
+/// Ticks for which a hit protects from the next, and how many of them are left when it stops.
+const COOLDOWN: i32 = 20
+const PROTECTED: i32 = 10
+const HURT_TIME: i32 = 10
+const DEATH_TIME: i32 = 20
+const FULL_AIR: i32 = 300
+const DROWNING_AIR: i32 = -20
+const DROWNING_DAMAGE: f32 = 2.0
+/// How long a mob panics about a hit, and remembers the player who hit it. Both go down before it thinks.
+const PANIC_TIME: i32 = 41
+const GRUDGE_TIME: i32 = 100
+const KNOCKBACK: f64 = 0.4000000059604645
+const VOID_DEPTH: f64 = 64.0
+const VOID_DAMAGE: f32 = 4.0
+const SPLASH_FREE: f32 = 0.8
+
+/// Entity events that clients know.
+const DIES: u8 = 3
+const DISAPPEARS: u8 = 60
+const SPLASHES_HONEY: u8 = 54
+const DROWNS: u8 = 67
+
+/// Kinds of damage. What sets them apart are vanilla's tags of `damage_type`, a test in pkg/net compares them.
+@derive(Copy, Eq, Show)
+pub enum Harm { Fall, InWall, Drown, OutOfWorld, Kill, Cramming, Player }
+
+pub const HARMS: [Harm; 7] = [.Fall, .InWall, .Drown, .OutOfWorld, .Kill, .Cramming, .Player]
+
+pub fn Harm.index(h: Harm) -> u8 {
+    match h { .Fall => 0, .InWall => 1, .Drown => 2, .OutOfWorld => 3, .Kill => 4, .Cramming => 5, .Player => 6 }
+}
+
+pub fn Harm.name(h: Harm) -> str {
+    match h {
+        .Fall => "fall", .InWall => "in_wall", .Drown => "drown", .OutOfWorld => "out_of_world", .Kill => "generic_kill",
+        .Cramming => "cramming", .Player => "player_attack",
+    }
+}
+
+pub fn Harm.ignores_armor(h: Harm) -> bool { h != .Player }
+
+pub fn Harm.knocks_back(h: Harm) -> bool { h == .Player }
+
+pub fn Harm.pushes(h: Harm) -> bool { h != .Drown }
+
+pub fn Harm.causes_panic(h: Harm) -> bool { h == .Player }
+
+pub fn Harm.ignores_cooldown(h: Harm) -> bool { h == .Kill }
+
+@derive(Copy)
+pub struct Hit {
+    pub harm: Harm,
+    pub amount: f32,
+    /// Where it came from.
+    pub from: Option<Spot> = .None,
+    /// The entity that is to blame.
+    pub by: Option<i32> = .None,
+}
+
+/// What players learn about entities at once. What changes slowly they are told by `pkg/net` every few ticks.
+@derive(Eq, Show)
+pub enum Event {
+    Appeared { birth: Newborn }
+    Gone { id: i32 }
+    Hurt { id: i32, harm: Harm, by: Option<i32> }
+    /// Clients act these out on their own.
+    Status { id: i32, code: u8 }
+    /// `sound` is a place in `Rules.sounds`. Clients have a volume of its own for what players do.
+    /// The sound of a block after a fall that hurts.
+    HardLanding { state: u16, at: Spot }
+    Sound { sound: u16, by_player: bool, at: Spot, volume: f32, pitch: f32 }
+}
+
+/// A mob before it acts for the first time.
+@derive(Eq, Show)
+pub struct Newborn {
+    pub id: i32, pub kind: u16, pub uuid: (u64, u64), pub at: Spot, pub velocity: Spot, pub yaw: f32, pub pitch: f32, pub health: f32,
+    pub has_ai: bool, pub is_silent: bool,
+    /// Attributes that somebody asked for, by `Attribute.index`.
+    pub values: Vec<(u8, f64)>,
+}
+
+/// Health and time of a living entity.
+pub struct Life {
+    pub id: i32,
+    pub kind: u16,
+    /// Ticks since it appeared.
+    pub age: i32 = 0,
+    pub health: f32,
+    pub hurt_time: i32 = 0,
+    pub cooldown: i32 = 0,
+    pub death_time: i32 = 0,
+    pub air: i32 = 300,
+    /// Ticks without a player near it and without being hurt.
+    pub idle: i32 = 0,
+    pub has_ai: bool = true,
+    pub is_silent: bool = false,
+    /// Tell players the velocity once more: they have to see how it was thrown.
+    pub is_thrown: bool = false,
+    pub uuid: (u64, u64),
+    pub values: [f64; 14],
+    pub random: Random,
+    priv last_damage: f32 = 0.0,
+    /// Ticks for which it is still afraid, and for which it still knows the player that hit it.
+    priv fear: i32 = 0,
+    priv grudge: i32 = 0,
+    /// Grows up to the next ambient sound.
+    priv silence: i32 = 0,
+    priv jump_pause: i32 = 0,
+    priv is_wet: bool = false,
+    /// It has disappeared, and is still here only until the tick ends.
+    priv is_out: bool = false,
+}
+
+pub fn Life.is_alive(l: Life) -> bool { l.health > 0.0 && !l.is_out }
+
+@inline
+pub fn Life.value(l: Life, a: Attribute) -> f64 { l.values[a.index()] }
+
+/// Takes a hit. False if it did nothing at all.
+fn Life.hurt(mut l: Life, mut body: Body, hit: Hit, kind: Kind, mut events: Vec<Event>) -> bool {
+    if !l.is_alive() { return false }
+    l.idle = 0
+    let damage = std.num.max(hit.amount, 0.0)
+    let is_full = l.cooldown <= PROTECTED || hit.harm.ignores_cooldown()
+    let counted = if is_full { 0.0f32 } else { l.last_damage }
+    if !is_full && damage <= counted { return false }
+    l.lose(damage - counted, hit.harm)
+    l.last_damage = damage
+    if hit.harm == .Player { l.grudge = GRUDGE_TIME }
+    if hit.harm.causes_panic() { l.fear = PANIC_TIME }
+    let is_dead = l.health <= 0.0
+    if is_full {
+        l.cooldown = COOLDOWN
+        l.hurt_time = HURT_TIME
+        events.push(.Hurt { id: l.id, harm: hit.harm, by: hit.by })
+        if hit.harm.pushes() { l.is_thrown = true }
+        if hit.harm.knocks_back() {
+            let (x, z) = if hit.from is .Some(from) { (from.x - body.at.x, from.z - body.at.z) } else { (0.0f64, 0.0f64) }
+            l.knock_back(mut body, KNOCKBACK, x, z)
+        }
+        if !is_dead { l.silence = -kind.ambient_interval }
+        l.cry(if is_dead { kind.voice.death } else { kind.voice.hurt }, body, kind, mut events)
+    }
+    if is_dead { l.die(kind, mut events) }
+    true
+}
+
+fn Life.lose(mut l: Life, damage: f32, harm: Harm) {
+    let left = damage
+    if !harm.ignores_armor() {
+        let armor = l.value(.Armor).to_f32()
+        let soft = 2.0f32 + l.value(.ArmorToughness).to_f32() / 4.0
+        let stopped = std.num.clamp(armor - damage / soft, armor * 0.2, 20.0)
+        left = damage * (1.0 - stopped / 25.0)
+    }
+    l.health = std.num.clamp(l.health - left, 0.0, l.value(.MaxHealth).to_f32())
+}
+
+/// Throws it away from (x, z), which is counted from where it stands.
+fn Life.knock_back(mut l: Life, mut body: Body, strength: f64, x: f64, z: f64) {
+    let power = strength * (1.0 - l.value(.KnockbackResistance))
+    if power <= 0.0 { return }
+    let (dx, dz) = (x, z)
+    while dx * dx + dz * dz < 0.00001 {
+        dx = (l.random.double() - l.random.double()) * 0.01
+        dz = (l.random.double() - l.random.double()) * 0.01
+    }
+    let length = (dx * dx + dz * dz).sqrt()
+    let v = body.velocity
+    body.velocity = Spot {
+        x: v.x / 2.0 - dx / length * power,
+        y: if body.on_ground { std.num.min(0.4, v.y / 2.0 + power) } else { v.y },
+        z: v.z / 2.0 - dz / length * power,
+    }
+    body.is_marked = true
+}
+
+/// Drops and experience are missing until there are items that lie around. They come first here, see
+/// `Kind.experience`: one draw if a player hurt it in the last 100 ticks.
+fn Life.die(mut l: Life, kind: Kind, mut events: Vec<Event>) {
+    if l.grudge > 0 { let _ = l.random.below(kind.experience.1 - kind.experience.0 + 1) }
+    events.push(.Status { id: l.id, code: DIES })
+}
+
+/// A sound at its feet with a pitch that differs each time.
+fn Life.cry(mut l: Life, sound: u16, body: Body, kind: Kind, mut events: Vec<Event>) {
+    let pitch = (l.random.float() - l.random.float()) * 0.2 + 1.0
+    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume: kind.voice.volume, pitch }) }
+}
+
+/// Air, counters and dying, before anything moves.
+fn Scene.live<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, around: Surroundings, mut events: Vec<Event>) {
+    let (lowest, _) = s.heights()
+    if body.at.y < lowest.to_f64() - VOID_DEPTH {
+        let _ = l.hurt(mut body, Hit { harm: .OutOfWorld, amount: VOID_DAMAGE }, kind, mut events)
+    }
+    if l.is_alive() {
+        if around.is_smothered { let _ = l.hurt(mut body, Hit { harm: .InWall, amount: 1.0 }, kind, mut events) }
+        if around.eyes_in_water {
+            l.air -= 1
+            if l.air <= DROWNING_AIR {
+                l.air = 0
+                events.push(.Status { id: l.id, code: DROWNS })
+                let _ = l.hurt(mut body, Hit { harm: .Drown, amount: DROWNING_DAMAGE }, kind, mut events)
+            }
+        } else if l.air < FULL_AIR {
+            l.air = std.num.min(l.air + 4, FULL_AIR)
+        }
+    }
+    if l.hurt_time > 0 { l.hurt_time -= 1 }
+    if l.cooldown > 0 { l.cooldown -= 1 }
+    if l.health <= 0.0 {
+        l.death_time += 1
+        if l.death_time >= DEATH_TIME {
+            events.push(.Status { id: l.id, code: DISAPPEARS })
+            l.is_out = true
+        }
+    }
+    if l.grudge > 0 { l.grudge -= 1 }
+    if l.fear > 0 { l.fear -= 1 }
+}
+
+/// What landing after a fall of `height` blocks does.
+fn Scene.land<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, height: f64, mut events: Vec<Event>) {
+    let below = s.cell_below(body, LANDING_DEPTH)
+    let matter = s.facts_at(below).matter
+    if matter.is_sticky {
+        if !l.is_silent { events.push(.Sound { sound: HONEY, by_player: false, at: body.at, volume: 1.0, pitch: 1.0 }) }
+        events.push(.Status { id: l.id, code: SPLASHES_HONEY })
+    }
+    let deep = height * matter.fall_height.to_f64() + SUPPORT_LAYER - l.value(.SafeFall)
+    let damage = (deep * matter.fall_damage.to_f64() * l.value(.FallDamage)).floor()
+    if damage <= 0.0 || !l.is_alive() { return }
+    let sound = if damage > 4.0 { BIG_FALL } else { SMALL_FALL }
+    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume: 1.0, pitch: 1.0 }) }
+    // Not the block that carries it: a fence is silent.
+    let under = Spot { y: body.at.y - LANDING_DEPTH, ..body.at }.cell()
+    let heard = s.state(under.x, under.y, under.z)
+    l.sound_landing(body, heard, mut events)
+    let _ = l.hurt(mut body, Hit { harm: .Fall, amount: damage.to_f32() }, kind, mut events)
+    if matter.is_sticky { l.sound_landing(body, heard, mut events) }
+}
+
+fn Life.sound_landing(l: Life, body: Body, state: u16, mut events: Vec<Event>) {
+    if state != 0 && !l.is_silent { events.push(.HardLanding { state, at: body.at }) }
+}
+
+/// What the blocks around a body do to it.
+@derive(Copy, Eq)
+struct Surroundings {
+    /// How high the surface is above the feet.
+    water: f64 = 0.0,
+    lava: f64 = 0.0,
+    eyes_in_water: bool = false,
+    is_smothered: bool = false,
+}
+
+/// The bubbles and drops of a splash are drawn here too, with this many for each block of width and one more.
+const DROPS: f32 = 20.0
+const SPLASH_LOUDNESS: f32 = 0.2
+const SWIM_LOUDNESS: f32 = 0.35
+
+/// Whether water stands higher than the bottom of this box.
+fn Scene.touches_water<T: Terrain>(s: Scene<T>, box: Box) -> bool {
+    let (low, high) = (box.low.cell(), box.high.cell())
+    for y in low.y..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let water = s.facts_at(Cell { x, y, z }).water
+                if water == 0 { continue }
+                let is_full = s.facts_at(Cell { x, y: y + 1, z }).water > 0
+                if y.to_f64() + (if is_full { 1.0f32 } else { water.to_f32() * NINTH }).to_f64() > box.low.y { return true }
+            }
+        }
+    }
+    false
+}
+
+/// A sound of water, the louder the faster the body is.
+fn Life.splutter(mut l: Life, sound: u16, loudness: f32, body: Body, mut events: Vec<Event>) {
+    let v = body.velocity
+    let volume = std.num.min(1.0, (v.x * v.x * 0.2 + v.y * v.y + v.z * v.z * 0.2).sqrt().to_f32() * loudness)
+    let pitch = 1.0f32 + (l.random.float() - l.random.float()) * 0.4
+    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume, pitch }) }
+}
+
+fn Life.splash(mut l: Life, body: Body, mut events: Vec<Event>) {
+    l.splutter(SPLASH, SPLASH_LOUDNESS, body, mut events)
+    let drops = 1.0f32 + (body.half * 2.0).to_f32() * DROPS
+    let i: f32 = 0.0
+    while i < drops {
+        for _ in 0..5u8 { let _ = l.random.double() }
+        i += 1.0
+    }
+}
+
+const NINTH: f32 = 0.11111111
+
+fn Scene.surroundings<T: Terrain>(s: Scene<T>, body: Body, eye_height: f64) -> Surroundings {
+    let found = Surroundings {}
+    let eyes = Spot { y: body.at.y + eye_height, ..body.at }
+    let box = body.box()
+    let (low, high) = (Spot { x: box.low.x + 0.001, y: box.low.y + 0.001, z: box.low.z + 0.001 }.cell(), Spot { x: box.high.x - 0.001, y: box.high.y - 0.001, z: box.high.z - 0.001 }.cell())
+    let head = body.half * SPLASH_FREE.to_f64()
+    let face = Box {
+        low: Spot { x: eyes.x - head, y: eyes.y - 0.0000005, z: eyes.z - head },
+        high: Spot { x: eyes.x + head, y: eyes.y + 0.0000005, z: eyes.z + head },
+    }
+    for y in low.y..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let state = s.state(x, y, z)
+                if state == 0 { continue }
+                let facts = s.rules.ground.facts(state)
+                if facts.smothers && !found.is_smothered {
+                    let corner = Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+                    for part in s.rules.ground.solid(state) {
+                        if part.moved(corner).touches(face) { found.is_smothered = true }
+                    }
+                }
+                if facts.water == 0 && facts.lava == 0 { continue }
+                let c = Cell { x, y, z }
+                let over = s.facts_at(c.plus(0, 1, 0))
+                if facts.water > 0 {
+                    let top = y.to_f64() + (if over.water > 0 { 1.0f32 } else { facts.water.to_f32() * NINTH }).to_f64()
+                    if top > found.water + body.at.y { found.water = top - body.at.y }
+                    if c == eyes.cell() && top > eyes.y { found.eyes_in_water = true }
+                }
+                if facts.lava > 0 {
+                    let top = y.to_f64() + (if over.lava > 0 { 1.0f32 } else { facts.lava.to_f32() * NINTH }).to_f64()
+                    if top > found.lava + body.at.y { found.lava = top - body.at.y }
+                }
+            }
+        }
+    }
+    found
+}

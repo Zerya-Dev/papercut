@@ -1,0 +1,355 @@
+namespace entity
+
+/// Shapes that are closer than this do not touch, and shorter ways are none.
+const HAIR: f64 = 0.0000001
+/// So much smaller is a box that asks which blocks it is in.
+const SKIN: f64 = 0.00001
+/// A wanted and a found way that differ by less are the same.
+const SAME_WAY: f64 = 0.00001
+const SUPPORT_LAYER: f64 = 0.000001
+/// How far below the feet the block lies that brakes.
+const BRAKING_DEPTH: f64 = 0.500001
+/// And the one on which feet land and step.
+const LANDING_DEPTH: f64 = 0.2
+const SLIME_LETS_GO: f64 = 0.1
+
+/// The part of an entity that has a place and moves.
+pub struct Body {
+    /// The middle of the bottom of its box.
+    pub at: Spot,
+    /// Blocks per tick.
+    pub velocity: Spot = Spot {},
+    pub yaw: f32 = 0.0,
+    pub pitch: f32 = 0.0,
+    pub on_ground: bool = false,
+    pub hit_side: bool = false,
+    /// How far it has fallen since it last stood.
+    pub fall: f64 = 0.0,
+    pub half: f64,
+    pub height: f64,
+    pub step: f64 = 0.0,
+    /// The last move threw it back up, so its way has a corner here.
+    pub has_bounced: bool = false,
+    /// The block that it got caught in.
+    priv web: Web = Web {},
+    /// The block that carries it.
+    priv support: Option<Cell> = .None,
+    /// The way that counts for the sounds of steps, and at which length the next one is due.
+    priv walked: f32 = 0.0,
+    priv next_step: f32 = 1.0,
+    /// Pushed, hit or jumped, so that players learn about it in this tick.
+    pub is_marked: bool = false,
+    /// The same, after the entity acted: they learn it in the next tick.
+    priv is_marked_next: bool = false,
+    priv rest: Rest = Rest {},
+}
+
+/// An entity that stands still falls a little and lands again in every tick. As long as no block changed its shape
+/// since `version` and the entity is as it was then, the outcome is known. Only a shortcut, so no hash has it.
+@derive(Copy)
+struct Rest { version: u64 = 0, at: Spot = Spot {}, velocity: Spot = Spot {} }
+
+fn Scene.is_resting<T>(s: Scene<T>, b: Body) -> bool { b.rest.version == s.version && b.rest.at == b.at && b.rest.velocity == b.velocity }
+
+/// What one move ran into.
+@derive(Copy)
+struct Landing { found: Spot, landed_from: Option<f64> }
+
+pub fn Body.box(b: Body) -> Box { Box.around(b.at, b.half, b.height) }
+
+/// Everything that an entity can look at while it acts, and nothing that it changes.
+@derive(Copy)
+pub struct Scene<T> {
+    pub terrain: view T,
+    pub rules: view Rules,
+    pub people: view Vec<Person>,
+    pub tick: i64,
+    /// Not 0, and another one whenever a block may have changed its shape.
+    pub version: u64,
+}
+
+fn Scene.state<T: Terrain>(s: Scene<T>, x: i32, y: i32, z: i32) -> u16 { T.state(s.terrain, x, y, z) }
+
+fn Scene.heights<T: Terrain>(s: Scene<T>) -> (i32, i32) { T.heights(s.terrain) }
+
+fn Scene.is_active<T: Terrain>(s: Scene<T>, x: i32, z: i32) -> bool { T.is_active(s.terrain, x, z) }
+
+fn Scene.light<T: Terrain>(s: Scene<T>, x: i32, y: i32, z: i32) -> u8 { T.light(s.terrain, x, y, z) }
+
+fn Scene.everybody<T>(s: Scene<T>) -> [Person] { s.people.view_of() }
+
+fn Scene.facts_at<T: Terrain>(s: Scene<T>, c: Cell) -> Facts { s.rules.ground.facts(s.state(c.x, c.y, c.z)) }
+
+/// Adds the boxes of all blocks that `area` touches.
+fn Scene.gather<T: Terrain>(s: Scene<T>, area: Box, mut into: Vec<Box>) {
+    let ground = s.rules.ground
+    let side: i32 = if ground.is_wide { 1 } else { 0 }
+    let (low, high) = (area.low.cell(), area.high.cell())
+    // Fences and walls reach into the cell above them.
+    for y in low.y - 1..=high.y + side {
+        for z in low.z - side..=high.z + side {
+            for x in low.x - side..=high.x + side {
+                let state = s.state(x, y, z)
+                if state == 0 { continue }
+                let corner = Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+                for part in ground.solid(state) {
+                    let solid = part.moved(corner)
+                    if solid.touches(area) { into.push(solid) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether no block is in the way of this box.
+fn Scene.is_free<T: Terrain>(s: Scene<T>, area: Box, mut scratch: Vec<Box>) -> bool {
+    scratch.clear()
+    s.gather(area, mut scratch)
+    scratch.is_empty()
+}
+
+/// How far a box gets along one axis. The pairs are its low and high ends on that axis, and on the two others.
+@inline
+fn slide(way: f64, own: (f64, f64), other: (f64, f64)) -> f64 {
+    if way > 0.0 {
+        let gap = other.0 - own.1
+        if gap >= -HAIR && gap < way { gap } else { way }
+    } else {
+        let gap = other.1 - own.0
+        if gap <= HAIR && gap > way { gap } else { way }
+    }
+}
+
+@inline
+fn overlaps(a: (f64, f64), b: (f64, f64)) -> bool { a.0 + HAIR < b.1 && a.1 - HAIR > b.0 }
+
+fn slide_x(b: Box, way: f64, solids: [Box]) -> f64 {
+    let left = way
+    for s in solids {
+        if left.abs() < HAIR { return 0.0 }
+        if overlaps((b.low.y, b.high.y), (s.low.y, s.high.y)) && overlaps((b.low.z, b.high.z), (s.low.z, s.high.z)) {
+            left = slide(left, (b.low.x, b.high.x), (s.low.x, s.high.x))
+        }
+    }
+    if left.abs() < HAIR { 0.0 } else { left }
+}
+
+fn slide_y(b: Box, way: f64, solids: [Box]) -> f64 {
+    let left = way
+    for s in solids {
+        if left.abs() < HAIR { return 0.0 }
+        if overlaps((b.low.x, b.high.x), (s.low.x, s.high.x)) && overlaps((b.low.z, b.high.z), (s.low.z, s.high.z)) {
+            left = slide(left, (b.low.y, b.high.y), (s.low.y, s.high.y))
+        }
+    }
+    if left.abs() < HAIR { 0.0 } else { left }
+}
+
+fn slide_z(b: Box, way: f64, solids: [Box]) -> f64 {
+    let left = way
+    for s in solids {
+        if left.abs() < HAIR { return 0.0 }
+        if overlaps((b.low.x, b.high.x), (s.low.x, s.high.x)) && overlaps((b.low.y, b.high.y), (s.low.y, s.high.y)) {
+            left = slide(left, (b.low.z, b.high.z), (s.low.z, s.high.z))
+        }
+    }
+    if left.abs() < HAIR { 0.0 } else { left }
+}
+
+/// The part of the way that is free: first the height, then the longer of the two sides.
+fn solve(start: Box, way: Spot, solids: [Box]) -> Spot {
+    if solids.is_empty() { return way }
+    let found = Spot {}
+    let b = start
+    if way.y != 0.0 {
+        found.y = slide_y(b, way.y, solids)
+        b = b.moved(Spot { y: found.y })
+    }
+    let x_first = way.x.abs() >= way.z.abs()
+    if x_first && way.x != 0.0 {
+        found.x = slide_x(b, way.x, solids)
+        b = b.moved(Spot { x: found.x })
+    }
+    if way.z != 0.0 {
+        found.z = slide_z(b, way.z, solids)
+        b = b.moved(Spot { z: found.z })
+    }
+    if !x_first && way.x != 0.0 { found.x = slide_x(b, way.x, solids) }
+    found
+}
+
+/// The way that the body can go, with a step up where that leads further.
+fn Scene.find_way<T: Terrain>(s: Scene<T>, body: Body, way: Spot, mut solids: Vec<Box>) -> Spot {
+    let start = body.box()
+    solids.clear()
+    s.gather(start.stretched(way), mut solids)
+    let plain = solve(start, way, solids)
+    let is_stopped = plain.x != way.x || plain.z != way.z
+    let lands = way.y < 0.0 && plain.y != way.y
+    if body.step <= 0.0 || !is_stopped || !(body.on_ground || lands) { return plain }
+    let base = if lands { start.moved(Spot { y: plain.y }) } else { start }
+    solids.clear()
+    s.gather(base.stretched(Spot { x: way.x, y: body.step, z: way.z }), mut solids)
+    let step = body.step.to_f32()
+    let known = plain.y.to_f32()
+    let heights: Vec<f32> = []
+    for solid in solids {
+        for edge in [solid.low.y, solid.high.y] {
+            let height = (edge - base.low.y).to_f32()
+            if height >= 0.0 && height <= step && height != known && !heights.contains(height) { heights.push(height) }
+        }
+    }
+    heights.sort_by_key { height => (height * 65536.0).to_i64() }
+    for height in heights {
+        let found = solve(base, Spot { x: way.x, y: height.to_f64(), z: way.z }, solids)
+        if found.flat_square() > plain.flat_square() {
+            return Spot { x: found.x, y: found.y - (start.low.y - base.low.y), z: found.z }
+        }
+    }
+    plain
+}
+
+/// The block that carries the body: of all in a thin layer below it the one whose middle is nearest.
+fn Scene.support_below<T: Terrain>(s: Scene<T>, at: Spot, body: Body) -> Option<Cell> {
+    let b = Box.around(at, body.half, body.height)
+    let layer = Box { low: Spot { y: b.low.y - SUPPORT_LAYER, ..b.low }, high: Spot { y: b.low.y, ..b.high } }
+    let (low, high) = (layer.low.cell(), layer.high.cell())
+    let best: Option<Cell> = .None
+    let nearest: f64 = 0.0
+    // Upwards on every axis, so of two that are equally near the later one wins: y counts first, then z, then x.
+    for y in low.y - 1..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let state = s.state(x, y, z)
+                if state == 0 { continue }
+                let c = Cell { x, y, z }
+                let corner = Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+                let carries = false
+                for part in s.rules.ground.solid(state) { carries = carries || part.moved(corner).touches(layer) }
+                if !carries { continue }
+                let distance = c.middle().minus(body.at).square()
+                if best.is_none() || distance <= nearest {
+                    best = .Some(c)
+                    nearest = distance
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The block at this depth below the feet, which on an edge is not always the one under the middle.
+fn Scene.cell_below<T: Terrain>(s: Scene<T>, body: Body, depth: f64) -> Cell {
+    let .Some(support) = body.support else { return Spot { y: body.at.y - depth, ..body.at }.cell() }
+    if depth <= SAME_WAY { return support }
+    let post = s.facts_at(support).post
+    if post == .WallOrGate || post == .Fence && depth <= 0.5 { return support }
+    Cell { y: whole(body.at.y - depth), ..support }
+}
+
+/// Moves the body by its velocity, as far as blocks let it, and changes the velocity where it ran into one.
+fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut scratch: Vec<Box>) -> Landing {
+    let way = body.velocity
+    if body.web.holds() {
+        way = Spot { x: way.x * body.web.side.to_f64(), y: way.y * body.web.up.to_f64(), z: way.z * body.web.side.to_f64() }
+        body.velocity = Spot {}
+    }
+    let found = s.find_way(body, way, mut scratch)
+    let (from, start) = (body.at.y, body.box())
+    if found.square() > HAIR || way.square() - found.square() < HAIR { body.at = body.at.plus(found) }
+    let passed = s.hold_up(start, found)
+    body.web = passed.web
+    if passed.catches { body.fall = 0.0 }
+    let stops_x = (way.x - found.x).abs() >= SAME_WAY
+    let stops_z = (way.z - found.z).abs() >= SAME_WAY
+    let stops_y = way.y != found.y
+    body.hit_side = stops_x || stops_z
+    body.on_ground = stops_y && way.y < 0.0
+    if body.on_ground {
+        body.support = s.support_below(body.at, body)
+        if body.support.is_none() { body.support = s.support_below(Spot { x: body.at.x - found.x, y: body.at.y, z: body.at.z - found.z }, body) }
+    } else {
+        body.support = .None
+    }
+    if found.y < 0.0 {
+        body.fall += from - body.at.y
+        if s.touches_water(body.box()) { body.fall = 0.0 }
+    }
+    let landed_from: Option<f64> = .None
+    if body.on_ground {
+        if body.fall > 0.0 { landed_from = .Some(body.fall) }
+        body.fall = 0.0
+    }
+    if stops_x { body.velocity.x = 0.0 }
+    if stops_z { body.velocity.z = 0.0 }
+    if stops_y { body.velocity.y = s.rebound(body, way.y, found.y, gravity) }
+    body.has_bounced = stops_y && body.velocity.y > 0.0
+    if body.on_ground { s.stand_on(mut body) }
+    let factor = s.speed_factor(body).to_f64()
+    body.velocity.x *= factor
+    body.velocity.z *= factor
+    Landing { found, landed_from }
+}
+
+/// Slime holds on to whoever does not jump on it. Sneaking mobs do not exist yet.
+fn Scene.stand_on<T: Terrain>(s: Scene<T>, mut body: Body) {
+    let up = body.velocity.y.abs()
+    if up >= SLIME_LETS_GO || !s.facts_at(s.cell_below(body, LANDING_DEPTH)).matter.is_slimy { return }
+    let share = 0.4 + up * 0.2
+    body.velocity.x *= share
+    body.velocity.z *= share
+}
+
+/// What the blocks along a way do to who goes it. The way has a corner after each axis, as `solve` found it.
+fn Scene.hold_up<T: Terrain>(s: Scene<T>, start: Box, way: Spot) -> Matter {
+    let held = Matter {}
+    let b = Box {
+        low: start.low.plus(Spot { x: SKIN, y: SKIN, z: SKIN }), high: start.high.minus(Spot { x: SKIN, y: SKIN, z: SKIN }),
+    }
+    let (x, z) = (Spot { x: way.x }, Spot { z: way.z })
+    let (longer, shorter) = if way.x.abs() >= way.z.abs() { (x, z) } else { (z, x) }
+    for leg in [Spot { y: way.y }, longer, shorter] {
+        if leg.square() == 0.0 { continue }
+        s.touch(b.stretched(leg), mut held)
+        b = b.moved(leg)
+    }
+    if way.square() == 0.0 { s.touch(b, mut held) }
+    held
+}
+
+fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, mut held: Matter) {
+    let (low, high) = (area.low.cell(), area.high.cell())
+    for y in low.y..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let state = s.state(x, y, z)
+                if state == 0 { continue }
+                let matter = s.rules.ground.facts(state).matter
+                if matter.web.holds() { held.web = matter.web }
+                held.catches = held.catches || matter.catches
+            }
+        }
+    }
+}
+
+/// The height of the velocity after hitting something above or below.
+fn Scene.rebound<T: Terrain>(s: Scene<T>, body: Body, wanted: f64, found: f64, gravity: f64) -> f64 {
+    if wanted >= -gravity { return 0.0 }
+    let bounce = s.facts_at(s.cell_below(body, LANDING_DEPTH)).matter.bounce.to_f64()
+    if bounce == 0.0 { return 0.0 }
+    let share = found / wanted
+    let drag = 1.0 + share * (AIR_DRAG_DOWN.to_f64() - 1.0)
+    (share * gravity - wanted) * drag * bounce
+}
+
+fn Scene.speed_factor<T: Terrain>(s: Scene<T>, body: Body) -> f32 {
+    let here = s.facts_at(body.at.cell())
+    if here.matter.speed != 1.0 || here.water > 0 { return here.matter.speed }
+    s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.speed
+}
+
+fn Scene.jump_factor<T: Terrain>(s: Scene<T>, body: Body) -> f32 {
+    let here = s.facts_at(body.at.cell()).matter.jump
+    if here != 1.0 { return here }
+    s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.jump
+}
