@@ -12,14 +12,40 @@ pub struct Orders {
     pub centers: Vec<(PlayerId, Option<ChunkPos>)> = [],
 }
 
-/// What a source gave for a seed, with its hash, so that this is not worked out in a tick.
-pub struct Delivery { pub seed: i64, pub chunk: Chunk, pub hash: u64 }
+/// What a source gave for a seed, with all that would take too long in a tick.
+pub struct Delivery {
+    pub seed: i64,
+    pub chunk: Chunk,
+    pub hash: u64,
+    /// The whole chunk for the recording if the source cannot give it again.
+    priv packed: Vec<u8> = [],
+}
 
 pub fn Delivery.new(seed: i64, move chunk: Chunk) -> Delivery {
     let hash = chunk.hash()
-    Delivery { seed, chunk, hash }
+    let packed: Vec<u8> = []
+    if chunk.is_saved {
+        let bytes: Vec<u8> = []
+        chunk.pack(mut bytes.items)
+        packed = std.compress.deflate.deflate_zlib(bytes)
+    }
+    Delivery { seed, chunk, hash, packed }
 }
 
+fn Delivery.unpack(seed: i64, packed: [u8]) -> Option<Delivery> {
+    let .Ok(bytes) = try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: LARGEST_CHUNK }) else { return .None }
+    let read: Option<Chunk> = try {
+        let r = bind.reader(bytes)?
+        let chunk = Chunk.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        chunk
+    }
+    let .Some(chunk) = move read else { return .None }
+    let hash = chunk.hash()
+    .Some(Delivery { seed, chunk, hash, packed: [] })
+}
+
+const LARGEST_CHUNK: u64 = 268435456
 /// Letting go of a changed chunk costs about as much as loading one.
 const MAX_DEPARTURES: u64 = 128
 /// So many marks and ticks of new chunks begin in a tick, each about a microsecond of work, and at least one chunk. A dark
@@ -184,6 +210,10 @@ fn World.let_go(mut w: World, chunks: Vec<ChunkPos>) {
         let pos = ChunkPos.of(s.pos)
         if gone.contains(pos) { let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = true }) }
     }
+    for m in w.pistons.moving {
+        let pos = ChunkPos.of(m.pos)
+        if gone.contains(pos) { let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = true }) }
+    }
     for pos in gone.items_view() {
         let .Some(column) = w.chunks.columns.remove(pos) else { continue }
         w.loading.passages.push(Passage { pos, came: false })
@@ -219,17 +249,12 @@ fn Chunks.take_outputs_of(mut chunks: Chunks, gone: Set<ChunkPos>, mut kept: Map
 
 /// The hash of everything that is kept of the chunk.
 fn KeptChunk.count(k: KeptChunk) -> u64 {
-    let hash = mix2(k.whole, KEPT_SALT)
-    for (key, strength) in k.business.outputs { hash = mix2(hash, mix2(key, strength.to_u64())) }
-    for t in k.business.resting { hash = mix2(hash, mix2(mix2(t.pos.pack(), t.block.to_u64()), t.rest.to_u64() << 8 | (t.priority + 8).to_u64() | (if t.is_flow { 128 } else { 0 }))) }
-    for m in k.business.moving { hash = mix2(hash, m.entry()) }
-    for s in k.business.strokes { hash = mix2(hash, s.entry()) }
-    hash
+    k.business.count(mix2(k.whole, KEPT_SALT))
 }
 
 /// `chunk` is what the source gives for it.
 fn World.bring_back(mut w: World, move kept: KeptChunk, move chunk: Chunk) {
-    let KeptChunk { sections, whole, is_settled, business, hash } = move kept
+    let KeptChunk { sections, whole, is_settled, business, hash, .. } = move kept
     let pos = chunk.pos
     let changed: Vec<u16> = []
     for (number, blocks) in move sections {
@@ -273,8 +298,13 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
         let block = if wakeup.is_flow { blocks.fluid_block(blocks.facts(state).flow().liquid) } else { blocks.block_of(state) }
         resting.push(RestingTick { pos: wakeup.pos, block, rest: wakeup.delay.to_i64(), priority: PRIORITY_NORMAL, is_flow: wakeup.is_flow })
     }
+    let business = std.mem.take(mut chunk.business)
+    resting.append_move(std.mem.take(mut business.resting))
+    business.resting = resting
     w.chunks.load(move chunk, hash)
-    let _ = w.chunks.columns.modify(pos, { mut c => c.resting = std.mem.take(mut resting) })
+    w.take_over(pos, move business)
+    // It is still what the source gave.
+    let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = false })
     w.count_neighbour(pos, true)
 }
 

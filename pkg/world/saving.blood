@@ -1,0 +1,61 @@
+/// What a server has to see of the world to save it. Nothing here changes the game.
+namespace world
+
+/// From now on changed chunks that nobody is near keep everything that a file needs, until `Engine.release`.
+pub fn Engine.be_saved(mut e: Engine) { e.world.chunks.is_saved = true }
+
+/// These chunks are on the disk as they are now. Those that rest in memory leave it, and the source has to give them as
+/// they were.
+pub fn Engine.release(mut e: Engine, chunks: [ChunkPos]) needs { Journal } fails { std.sys.IoError } {
+    let resting = [pos for pos in chunks if e.world.is_resting(pos)]
+    if resting.is_empty() { return }
+    e.record(.Released { chunks: resting.clone() })
+    e.write_log()?
+    e.world.release(resting)
+}
+
+/// Changed, with nobody near. A chunk that somebody waits for stays, because it may be on its way from an older file.
+pub fn World.is_resting(w: World, pos: ChunkPos) -> bool { w.loading.kept.contains(pos) && w.chunks.column(pos).is_none() }
+
+fn World.release(mut w: World, chunks: [ChunkPos]) {
+    for pos in chunks {
+        if w.loading.kept.remove(pos) is .Some(kept) { w.chunks.hash = replaced(w.chunks.hash, kept.hash, 0) }
+    }
+}
+
+/// The blocks and biomes of a chunk for another thread, or nothing if it is as the source gave it.
+pub fn World.copy_to_save(w: World, pos: ChunkPos) -> Option<ChunkCopy> {
+    if w.chunks.is_loaded(pos) { return .Some(w.chunks.copy_chunk(pos, true)) }
+    let .Some(kept) = w.loading.kept.get_view(pos) else { return .None }
+    .Some(ChunkCopy { pos, sections: [.Packed { cells: cells.clone() } for (_, cells) in kept.sections], biomes: kept.biomes.clone() })
+}
+
+/// What waits in a chunk for the moment in which it runs.
+pub fn World.at_rest(w: World, pos: ChunkPos) -> (Marks, Business) {
+    if w.chunks.column(pos) is .Some(c) && c.is_loaded { return (c.marks.clone(), Business { resting: c.resting.clone() }) }
+    if w.loading.kept.get_view(pos) is .Some(kept) { return (kept.marks.clone(), kept.business.clone()) }
+    (Marks {}, Business {})
+}
+
+/// What waits in the chunks that run: ticks in the order in which they were asked for, moving blocks and comparators.
+pub fn World.business(w: World) -> Map<ChunkPos, Business> {
+    let found: Map<ChunkPos, Business> = Map.new()
+    let ticks = [(tick, false) for tick in w.schedule.list()]
+    for tick in w.flows.list() { ticks.push((tick, true)) }
+    ticks.sort_by { a, b => a.0.order.cmp(b.0.order) }
+    for (t, is_flow) in ticks {
+        let resting = RestingTick { pos: t.pos, block: t.block, rest: t.tick.to_i64() - w.tick.to_i64(), priority: t.priority, is_flow }
+        change_business(mut found, t.pos, { mut b => b.resting.push(resting) })
+    }
+    for m in w.pistons.moving { change_business(mut found, m.pos, { mut b => b.moving.push(m) }) }
+    for (key, strength) in w.chunks.outputs.entries() { change_business(mut found, BlockPos.unpack(key), { mut b => b.outputs.push((key, strength)) }) }
+    found
+}
+
+fn change_business(mut found: Map<ChunkPos, Business>, pos: BlockPos, change: (mut Business) -> ()) {
+    let chunk = ChunkPos.of(pos)
+    if found.modify(chunk, change) { return }
+    let business = Business {}
+    change(mut business)
+    found.insert(chunk, business)
+}
