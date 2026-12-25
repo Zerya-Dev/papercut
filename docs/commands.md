@@ -69,6 +69,8 @@ vanilla has and Papercut does not: whole usages for a struct, what follows its o
 | `GivenItem`, `AtLeastOne` | `stone`, `64` | |
 | `Ticks`, `Mode`, `Anchor`, `GivenFunction`, `EntityKind` | `5s`, `creative`, `eyes`, `#tick`, `cow` | |
 | `GivenAttribute`, `GivenEffect` | `armor`, `haste` | |
+| `DataPlace`, `DataPath` | `block 1 2 3`, `Items[0].id` | `.found(mut w, source)`, `.path` |
+| `GivenCompound`, `GivenValue` | `{a:1b}`, `[1,2]` | `.data`, `.value` |
 
 An own type implements `Syntax`: `grow` names the argument for the client (`Argument` in `tree.blood`, and its options in
 `pkg/net/commands.blood`), and `read` takes it from the `Line`. `fail Confusion { key, words, at }` marks the place. For an
