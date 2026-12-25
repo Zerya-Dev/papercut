@@ -23,10 +23,10 @@ enum Reloaded {
 }
 
 const OTHER_BIOMES: str = "These packs have other biomes, and the chunks of the world contain the numbers of the old ones. Restart the server to use them"
-const OLD_TERRAIN: str = "New chunks still come from the data packs of the start. The new ones count after a restart, in a new world"
+const OLD_TERRAIN: str = "New chunks still come from the data packs of the start. The new ones count after a restart, for chunks that nobody has been near yet"
 
 /// Everything that comes from the packs.
-struct Game { blocks: world.Blocks, functions: world.Functions, data: net.GameData, notes: Vec<str> }
+struct Game { blocks: world.Blocks, functions: world.Functions, data: net.GameData, notes: Vec<str>, biomes: Vec<str> }
 
 fn Exchange.new() -> Exchange { Exchange { asked: std.sync.Channel.new(1), done: std.sync.Channel.new(1) } }
 
@@ -73,7 +73,7 @@ fn read_again(folder: str, compression: Option<u64>, numbering: world.Numbering,
 fn Game.start(move game: Game, move change: pack.Change, mut engine: world.Engine, network: net.Network)
     needs { std.sys.Stdio, world.Journal } fails { std.sys.IoError }
 {
-    let Game { blocks, functions, data, notes } = move game
+    let Game { blocks, functions, data, notes, .. } = move game
     for note in notes { std.sys.Stdio.eprintln(note) }
     let looks_anew = !blocks.look_like(engine.blocks)
     engine.reload(blocks, functions, change)?
@@ -81,7 +81,7 @@ fn Game.start(move game: Game, move change: pack.Change, mut engine: world.Engin
 }
 
 /// For a server under test: a reload is over when the tick with the command is. `marks` as in `read_again`.
-layer driver.Reloader.AtOnce(network: view net.Network, folder: str, marks: view Mutex<pack.Marks>): driver.Reloader
+layer driver.Reloader.AtOnce(network: view net.Network, folder: str, marks: view Mutex<pack.Marks>, keeping: view Mutex<Keeping>): driver.Reloader
     needs { std.sys.Fs, std.sys.Stdio, world.Journal }
 {
     fn reload(mut engine: world.Engine, who: world.Answers) fails { std.sys.IoError } {
@@ -92,6 +92,7 @@ layer driver.Reloader.AtOnce(network: view net.Network, folder: str, marks: view
             .Fresh { game, change, left_out, .. } => {
                 for pack in left_out { std.sys.Stdio.eprintln("Left out: $pack") }
                 game.start(change, mut engine, network)?
+                keeping.with { mut k => k.use_blocks(engine.blocks) }
             }
             .Broken { why } => {
                 std.sys.Stdio.eprintln("Nothing is reloaded: $why")
@@ -109,21 +110,27 @@ fn Game.load(packs: pack.Packs, compression: Option<u64>, numbering: world.Numbe
     let blocks = world.Blocks.load_after(numbering, kept, mut notes)?
     let data = net.GameData.load(".mc", FACTS, packs, blocks, mut notes)?
     if compression is .Some(threshold) { data.compress(threshold)? }
-    (Game { functions: world.Functions.of(blocks), blocks, data, notes }, kept)
+    (Game { functions: world.Functions.of(blocks), blocks, data, notes, biomes: packs.list("worldgen/biome") }, kept)
 }
 
-/// Between two ticks: starts a reload that somebody asked for, and takes over what is ready.
-fn Reloads.follow(mut r: Reloads, x: Exchange, mut engine: world.Engine, network: net.Network)
+/// Between two ticks: starts a reload that somebody asked for, and takes over what is ready. Whether there are other packs
+/// now.
+fn Reloads.follow(mut r: Reloads, x: Exchange, mut engine: world.Engine, network: net.Network) -> bool
     needs { std.sys.Stdio, world.Journal } fails { std.sys.IoError }
 {
     let wishes = engine.take_reload_wishes()
     for who in wishes { engine.answer(who, "commands.reload.success", false) }
     r.late.append_move(move wishes)
-    if x.done.try_recv() is .Ok(answer) { r.take_over(move answer, mut engine, network)? }
+    let has_new = false
+    if x.done.try_recv() is .Ok(answer) {
+        has_new = answer is .Fresh { .. }
+        r.take_over(move answer, mut engine, network)?
+    }
     if r.waiting.is_empty() && !r.late.is_empty() {
         r.waiting = std.mem.take(mut r.late)
         let _ = x.asked.send(engine.blocks.numbering())
     }
+    has_new
 }
 
 fn Reloads.take_over(mut r: Reloads, move answer: Reloaded, mut engine: world.Engine, network: net.Network)

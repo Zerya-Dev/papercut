@@ -15,9 +15,14 @@ pub struct Driver {
     pub minecraft: str,
     /// When the next tick is due, while the clock decides.
     pub next_tick: Option<u64> = .None,
+    /// The worlds of this server are on the disk, so tests may stop it and start another one on them.
+    pub saves: bool = false,
+    /// The world has more ground than its chunks on the disk, and nothing here makes it.
+    pub lacks_ground: bool = false,
+    is_over: bool = false,
 }
 
-pub fn Driver.answer(mut d: Driver, line: [u8]) -> str needs { Players, Reloader, world.Journal } fails { std.sys.IoError } {
+pub fn Driver.answer(mut d: Driver, line: [u8]) -> str needs { Players, Reloader, Keeper, world.Journal } fails { std.sys.IoError } {
     let request = std.json.Cursor.new(line)
     let result: Result<str, Refusal> = try { .Ok(d.handle(request)?) } catch {
         Refusal { code, message } => .Err(Refusal { code, message }),
@@ -28,12 +33,12 @@ pub fn Driver.answer(mut d: Driver, line: [u8]) -> str needs { Players, Reloader
 }
 
 fn Driver.handle(mut d: Driver, request: std.json.Cursor) -> str
-    needs { Players, Reloader, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+    needs { Players, Reloader, Keeper, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
 {
     let method = request.field("method")?.as_str()?
     let params = request.field("params")?
     match method {
-        "hello" => hello(params, d.engine_version, d.minecraft, CAPABILITIES.to_vec(), QUESTIONS.to_vec())?,
+        "hello" => hello(params, d.engine_version, d.minecraft, d.capabilities(), QUESTIONS.to_vec())?,
         "reset" => d.reset(params)?,
         "scene" => {
             place(mut d.engine, params)?
@@ -49,36 +54,52 @@ fn Driver.handle(mut d: Driver, request: std.json.Cursor) -> str
         }
         "step" => d.step(params)?,
         "run" => d.run(),
+        "stop" => {
+            if !Keeper.stop(mut d.engine)? { fail Refusal { code: .Timeout, message: "the disk does not take the world" } }
+            d.is_over = true
+            "{}"
+        }
         _ => question(d.engine, method, params)? ?? { fail unknown_method(method) },
     }
 }
 
+fn Driver.capabilities(d: Driver) -> Vec<str> {
+    let all = CAPABILITIES.to_vec()
+    if d.saves { all.push("saves-world") }
+    all
+}
+
 fn Driver.reset(mut d: Driver, params: std.json.Cursor) -> str
-    needs { Players, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+    needs { Players, Keeper, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
 {
     let text = params.field("seed")?.as_str()?
     let seed = std.num.parse_i64(text) ?? {
         fail Refusal { code: .Invalid, message: "seed is not a signed 64-bit integer: $text" }
     }
     d.next_tick = .None
+    d.lacks_ground = false
     d.engine.reset(seed)?
+    Keeper.start_over(mut d.engine)?
     let outputs = d.engine.take_outputs()
     Players.restart(d.engine, outputs)
     "{}"
 }
 
 fn Driver.step(mut d: Driver, params: std.json.Cursor) -> str
-    needs { Players, Reloader, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+    needs { Players, Reloader, Keeper, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
 {
     let ticks = params.field("ticks")?.as_u64()?
     d.next_tick = .None
+    if d.lacks_ground { fail Refusal { code: .Unsupported, message: "the test server makes no terrain" } }
     if ticks == 0 { fail Refusal { code: .Invalid, message: "a step needs at least one tick" } }
     let received = read_received(params.field("received")?)?
     let .Some(inputs) = Players.take_inputs(received, RECEIVE_TIMEOUT_NS) else { fail packets_missing() }
     for i in 0..ticks {
         if i > 0 { inputs = Players.take_inputs([], 0) ?? [] }
+        Keeper.recall(mut inputs)
         d.engine.tick(inputs)?
         d.reload_if_asked()?
+        Keeper.after_tick(mut d.engine)?
         let outputs = d.engine.take_outputs()
         let is_unlike = hits_armor(d.engine, outputs)
         let _ = Players.deliver(d.engine, outputs)

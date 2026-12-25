@@ -10,8 +10,9 @@ source is loaded everywhere, and that is what most tests and MPT use.
 3. `Engine.bring` hands over what is ready between two ticks, so a tick never waits. It goes into the recording with a hash.
 4. When all neighbours are there, too, the chunk is ready. The network thread packs it once for all who see it, and each
    client gets as many as it says it can take.
-5. When nobody is near, the world forgets it. Of a chunk that is not as it came, it keeps the changed sections and what waits
-   in it. The rest comes from the source again. Many chunks change without a player, because leaves decay.
+5. When nobody is near, the world forgets it. One that is not as it came rests in memory until `pkg/save` has it on the disk.
+   Without a folder, only its changed sections and what waits in it stay, and the rest comes from the source again. Many
+   chunks change without a player, because leaves decay.
 
 Until a chunk is there, its blocks read as air and cannot change. That happens only in the outermost ring, which no player
 sees. `papercut status` counts the changes that got lost there.
@@ -23,10 +24,11 @@ sees. `papercut status` counts the changes that got lost there.
 | `Nothing` | `pkg/world/source.blood`    | worlds that are loaded everywhere                  |
 | `Flat`    | the same                    | `--dimension flat`                                 |
 | `Opened`  | `pkg/terrain/source.blood`  | terrain of `pkg/worldgen`, and the tools           |
+| `Kept`    | `pkg/save/store.blood`      | what the disk has, and for the rest another source |
 
 A new one implements the service. The same seed and place always have to give the same chunk, whatever anybody asked before.
 `SourceKind` goes into the recording, and a replay opens the source again and compares the hashes. So it needs the same data
-packs, and nothing else.
+packs, and nothing else. Chunks from the disk are in the recording themselves.
 
 ## Terrain on many threads
 

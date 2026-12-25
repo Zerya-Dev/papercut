@@ -30,7 +30,8 @@ hears from a neighbour, so sand that hangs in the air of a generated world stays
 
 ## Players
 
-Players are not saved yet: whoever leaves loses what they carry, and comes back as somebody new.
+Mobs and items are saved with their chunk, and players in files of their own, see `pkg/save`. A mob that comes back has a new
+number and begins to think anew, as in vanilla.
 
 ## Recordings of vanilla
 

@@ -1,0 +1,99 @@
+/// How the server uses the world on the disk.
+namespace papercut
+
+/// The world of a normal server under a name that is free: what vanilla's folder calls its dimensions.
+fn dimension_id(name: str) -> str { if name == FLAT { "minecraft:$OVERWORLD" } else { "minecraft:$name" } }
+
+/// The dimensions of a normal new world of vanilla, as world_gen_settings.dat has them.
+fn normal_dimensions(packs: pack.Packs) -> nbt.Compound needs { std.sys.Fs } fails { pack.BadPack } {
+    let file = packs.read("worldgen/world_preset", "minecraft:normal")?
+    let json = std.json.Value.parse_bytes(file.text) ?? fail file.bad("it is not JSON")
+    let bytes = std.bytes.Bytes.new()
+    nbt.begin_file(mut bytes)
+    if json is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == "dimensions" { nbt.put_json(mut bytes, "dimensions", values[i]) } }
+    }
+    nbt.end_compound(mut bytes)
+    let root = nbt.read_file(bytes.view_of(), 16777216) ?? fail file.bad("it is no NBT")
+    let .Some(all) = root.fields.compound("dimensions") else { fail file.bad("it has no dimensions") }
+    all.to_owned()
+}
+
+fn names_of(blocks: world.Blocks, biomes: [str]) -> save.Names { save.Names.new(blocks, biomes) }
+
+/// A world on the disk while a server uses it. Only the thread of the game has it.
+struct Keeping { store: std.sync.Shared<save.Store>, cutter: save.Cutter, biomes: Vec<str> }
+
+fn Keeping.release(move k: Keeping) {
+    let Keeping { store, .. } = move k
+    std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+}
+
+fn Keeping.after_tick(mut k: Keeping, mut engine: world.Engine) needs { world.Journal, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let clock_ms = clock_ms()
+    let store = std.sync.Shared.share(k.store)
+    defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+    if store.with({ s => k.cutter.try_after_tick(mut engine, s, clock_ms) }) is .Err(e) { fail e }
+}
+
+/// False if the disk refuses.
+fn Keeping.save_now(mut k: Keeping, mut engine: world.Engine) -> bool needs { world.Journal, std.sys.Clock } fails { std.sys.IoError } {
+    let clock_ms = clock_ms()
+    let store = std.sync.Shared.share(k.store)
+    defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+    match store.with({ s => k.cutter.try_save_now(mut engine, s, clock_ms) }) {
+        .Ok(is_saved) => is_saved,
+        .Err(e) => fail e,
+    }
+}
+
+fn Keeping.start_over(mut k: Keeping, level: save.Level) {
+    let store = std.sync.Shared.share(k.store)
+    defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+    store.with { s => k.cutter.start_over(s, level) }
+}
+
+/// Other packs may have more blocks.
+fn Keeping.use_blocks(k: Keeping, blocks: world.Blocks) { k.store.with { s => s.use_names(names_of(blocks, k.biomes)) } }
+
+fn clock_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// For a server under test.
+layer driver.Keeper.Disk(keeping: view Mutex<Keeping>): driver.Keeper needs { world.Journal, std.sys.Clock, std.sys.Stdio } {
+    fn recall(mut inputs: Vec<world.Input>) { keeping.with { mut k => k.cutter.recall(mut inputs) } }
+    fn after_tick(mut engine: world.Engine) fails { std.sys.IoError } { keeping.with { mut k => k.after_tick(mut engine)? } }
+    fn start_over(mut engine: world.Engine) fails { std.sys.IoError } {
+        let level = test_level(engine.world.seed, engine.world.game_state())
+        keeping.with { mut k => k.start_over(level) }
+    }
+    fn stop(mut engine: world.Engine) -> bool fails { std.sys.IoError } { keeping.with { mut k => k.save_now(mut engine)? } }
+}
+
+/// By chance and not from the world, so that it is another one also after a crash and for a copy of the world.
+fn new_identity() -> entity.Identity needs { std.sys.Random } fails { Refused } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch { bad => fail Refused { message: "the system has no random numbers: $bad" } }
+    let words: Vec<u64> = [0, 0]
+    for i in 0..16u64 { words[i / 8] = words[i / 8] << 8 | bytes[i].to_u64() }
+    entity.Identity { high: words[0], low: words[1] }
+}
+
+/// What a test expects after a reset: an empty world in which nothing happens by itself.
+fn test_level(seed: i64, state: world.GameState) -> save.Level {
+    let off: nbt.Value = .Byte(0)
+    let rules: Vec<(str, nbt.Value)> = [
+        ("minecraft:advance_time", off.clone()), ("minecraft:advance_weather", off.clone()), ("minecraft:spawn_mobs", off.clone()),
+        ("minecraft:show_advancement_messages", off), ("minecraft:random_tick_speed", .Int(0)),
+    ]
+    save.Level.new("test", seed, dimension_id(OVERWORLD), save.flat_overworld([], "minecraft:plains"), false, rules, state)
+}
+
+/// The network reads the files of players from here.
+layer net.Memories.OnDisk(store: std.sync.Shared<save.Store>): net.Memories needs { std.sys.Fs, std.sys.Stdio } {
+    fn of_player(uuid: net.Uuid) -> net.Memory {
+        match store.with({ s => s.player((uuid.high, uuid.low)) }) {
+            .New => .Belongings(.None),
+            .Known(b) => .Belongings(.Some(b)),
+            .Refused(why) => .Refused(why),
+        }
+    }
+}
