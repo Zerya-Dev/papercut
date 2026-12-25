@@ -1,0 +1,154 @@
+namespace net
+
+priv const NO_LIMIT: u64 = 100000000
+
+/// A frame's inside as a client sends it: the size it claims, then `body` packed.
+priv fn packed_as(claims: i32, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, claims)
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(body, 9, mut packed)
+    out.push_bytes(packed)
+    out.into_vec()
+}
+
+/// What the server makes of it, or why it refuses.
+priv fn unpacked(frame: [u8], threshold: u64) -> Result<Vec<u8>, str> {
+    let unpacker = Unpacker.new()
+    let left = NO_LIMIT
+    try { .Ok(Unpacker.packet(mut unpacker, frame, threshold, mut left)?.to_vec()) } catch { BadPacket { why } => .Err(why) }
+}
+
+priv fn refusal(frame: [u8]) -> str {
+    match unpacked(frame, COMPRESSION_THRESHOLD) { .Ok(_) => "accepted", .Err(why) => why }
+}
+
+priv fn text_of(size: u64) -> Vec<u8> { [(i * i % 251).to_u8() for i in 0..size] }
+
+test "packets from the threshold on are packed and come back the same" {
+    let data = fake_data()?
+    data.compress(COMPRESSION_THRESHOLD)?
+    for size in [0u64, 200, 224, 225, 226, 300, 30000] {
+        let packet = PlayOut.CustomPayload { channel: "minecraft:brand", data: Rest { bytes: text_of(size) } }
+        let plain = std.bytes.Bytes.new()
+        fake_data()?.packets.play_out.put(mut plain, packet)
+        let .Packet { from, to } = next_frame(plain, 0)? else { fail BadPacket { why: "no frame" } }
+        let body = plain.view_range(from, to).to_vec()
+
+        let out = std.bytes.Bytes.new()
+        data.packets.play_out.put(mut out, packet)
+        assert out.view_of() == pack_frames(plain, COMPRESSION_THRESHOLD)?.view_of()
+        let .Packet { from: start, to: end } = next_frame(out, 0)? else { fail BadPacket { why: "no frame" } }
+        assert end == out.len()
+        assert (out.view_of()[start] != 0) == (body.len() >= COMPRESSION_THRESHOLD)
+        assert unpacked(out.view_range(start, end), COMPRESSION_THRESHOLD) is .Ok(same) && same == body
+    }
+}
+
+test "packets before the end of the login stay plain" {
+    let data = fake_data()?
+    data.compress(0)?
+    let out = std.bytes.Bytes.new()
+    data.packets.login_out.put(mut out, .SetupCompression { threshold: VarInt(0) })
+    assert out.len() == 3
+}
+
+test "a wrong size is refused" {
+    let body = text_of(1000)
+    assert unpacked(packed_as(1000, body), COMPRESSION_THRESHOLD) is .Ok(same) && same == body
+    assert refusal(packed_as(999, body)) == "packet unpacks to more than it says"
+    assert refusal(packed_as(1001, body)) == "packet unpacks to less than it says"
+    assert refusal(packed_as(255, text_of(255))) == "a packet this short must not be packed"
+    assert refusal(packed_as(-1, body)) == "a packet this short must not be packed"
+    assert refusal(packed_as(2097152, body)) == "packet is too large"
+    assert refusal(packed_as(2147483647, body)) == "packet is too large"
+}
+
+test "a plain packet longer than the threshold is accepted" {
+    let frame: Vec<u8> = [0]
+    frame.append_move(text_of(1000))
+    assert unpacked(frame, COMPRESSION_THRESHOLD) is .Ok(same) && same == text_of(1000)
+    assert unpacked([0], COMPRESSION_THRESHOLD) is .Ok(none) && none.is_empty()
+    assert refusal([]) == "packet is cut short"
+}
+
+test "a bomb is stopped at the size it claims" {
+    let bomb = packed_as(300, Vec.filled(50000000u64, 0u8))
+    assert bomb.len() < 60000
+    let before = std.perf.heap_bytes()
+    assert refusal(bomb) == "packet unpacks to more than it says"
+    let honest = packed_as(2097151, text_of(300))
+    assert refusal(honest) == "packet unpacks to less than it says"
+    assert std.perf.heap_bytes() - before < 300000
+}
+
+test "a client that unpacks too much in a second is refused" {
+    let frame = packed_as(2000000, Vec.filled(2000000u64, 0u8))
+    let unpacker = Unpacker.new()
+    let left = MAX_UNPACKED_A_SECOND
+    for _ in 0..4u8 { assert Unpacker.packet(mut unpacker, frame, 256, mut left)?.len() == 2000000 }
+    let refused: str = try { if Unpacker.packet(mut unpacker, frame, 256, mut left)?.is_empty() { "" } else { "accepted" } } catch {
+        BadPacket { why } => why,
+    }
+    assert refused == "too much packed data"
+}
+
+/// A stream of `count` empty blocks and then `body`, all without compression.
+priv fn hollow(count: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, body.len().to_i32())
+    out.push_bytes([120, 156])
+    for _ in 0..count { out.push_bytes([0, 0, 0, 255, 255]) }
+    let size = body.len().to_u16()
+    out.push_byte(1)
+    for part in [size, size ^ 65535] {
+        out.push_byte((part & 255).to_u8())
+        out.push_byte((part >> 8).to_u8())
+    }
+    out.push_bytes(body)
+    let (low, high) = (1u32, 0u32)
+    for byte in body {
+        low = (low + byte.to_u32()) % 65521
+        high = (high + low) % 65521
+    }
+    out.push_u32_be((high << 16) | low)
+    out.into_vec()
+}
+
+test "empty blocks are refused, and what they take counts" {
+    let body = text_of(300)
+    assert unpacked(hollow(5, body), COMPRESSION_THRESHOLD) is .Ok(same) && same == body
+    assert refusal(hollow(400000, body)) == "packet cannot be unpacked"
+
+    let unpacker = Unpacker.new()
+    let left: u64 = 1000
+    let frame = hollow(5, body)
+    assert Unpacker.packet(mut unpacker, frame, 256, mut left)?.len() == 300
+    assert left == 1000 - frame.len()
+}
+
+test "damaged streams are refused" (seed: u64) {
+    let body = text_of(3000)
+    let whole = packed_as(3000, body)
+    for length in 0..whole.len() { assert unpacked(whole[0..length], COMPRESSION_THRESHOLD) is .Err(_) }
+    let longer = whole.clone()
+    longer.push(0)
+    assert unpacked(longer, COMPRESSION_THRESHOLD) is .Err(_)
+
+    let state = 0x9E3779B97F4A7C15 ^ seed
+    for round in 0u64..3000 {
+        let frame = whole.clone()
+        for _ in 0..1 + round % 3 {
+            state = scramble(state)
+            frame[(state >> 8) % frame.len()] = (state >> 56).to_u8()
+        }
+        if round % 3 == 0 { for i in 2..frame.len() {
+            state = scramble(state)
+            frame[i] = (state >> 56).to_u8()
+        } }
+        match unpacked(frame, COMPRESSION_THRESHOLD) {
+            .Ok(same) => { assert same == body || frame[0] == 0 },
+            .Err(_) => (),
+        }
+    }
+}

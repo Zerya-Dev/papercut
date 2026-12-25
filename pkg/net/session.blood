@@ -39,6 +39,13 @@ priv enum Phase {
     Closing
 }
 
+priv fn Phase.is_after_login(p: Phase) -> bool {
+    match p {
+        .KnownPacks | .ConfigEnding | .Entering | .Play => true,
+        .Handshake | .Status | .Login | .LoginEnding | .Closing => false,
+    }
+}
+
 priv struct Session {
     fd: i32,
     phase: Phase,
@@ -52,6 +59,8 @@ priv struct Session {
     settings: Settings,
     chunks: Set<ChunkPos>,
     awaits_keep_alive: bool,
+    /// How many bytes the client may still unpack here in this second.
+    unpacks: u64 = MAX_UNPACKED_A_SECOND,
     bytes_in: u64 = 0,
     bytes_out: u64 = 0,
 }
@@ -140,6 +149,7 @@ pub fn Network.run(n: Network, data: GameData) needs { std.sys.Net, std.sys.Poll
         poll, sessions: Map.new(), next_id: 1, listed: Map.new(), writer: ChunkWriter.new(data.blocks),
         received: std.bytes.Bytes.new(), load: NetworkLoad {},
     }
+    let unpacker = Unpacker.new()
     let ready: Vec<std.sys.PollEvent> = []
     let data_room = data.room()
     let stopping = false
@@ -160,7 +170,7 @@ pub fn Network.run(n: Network, data: GameData) needs { std.sys.Net, std.sys.Poll
             if event.token.raw == LISTENER {
                 io.accept_all(n.listener, now)
             } else if event.token.raw >= FIRST_SESSION {
-                io.serve(n, data, (event.token.raw - FIRST_SESSION).to_u32(), event, now)
+                io.serve(n, data, mut unpacker, (event.token.raw - FIRST_SESSION).to_u32(), event, now)
             }
         }
         while n.frames.try_recv() is .Ok(frame) {
@@ -244,7 +254,9 @@ priv fn Io.accept_all(mut io: Io, listener: i32, now: u64) needs { std.sys.Net, 
 }
 
 /// Reads and writes whatever one connection is ready for.
-priv fn Io.serve(mut io: Io, n: Network, data: GameData, id: u32, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Io.serve(
+    mut io: Io, n: Network, data: GameData, mut unpacker: Unpacker, id: u32, event: std.sys.PollEvent, now: u64,
+) needs { std.sys.Net, std.sys.Poll } {
     let .Some(s) = io.sessions.remove(id) else { return }
     if event.readable || event.hangup || event.error {
         // With the start of a packet the session reads on in its own buffer: copying it back and forth for every byte
@@ -252,25 +264,30 @@ priv fn Io.serve(mut io: Io, n: Network, data: GameData, id: u32, event: std.sys
         let is_lent = s.inbox.is_empty()
         if is_lent { std.mem.swap(mut s.inbox, mut io.received) }
         s.receive()
+        let inbox = std.mem.replace(mut s.inbox, std.bytes.Bytes.new())
         let letters: Vec<Letter> = []
         let count: u64 = 0
         let at: u64 = 0
         let problem: Option<str> = try {
             while !s.dead && s.phase != .Closing {
-                match next_frame(s.inbox, at)? {
+                match next_frame(inbox, at)? {
                     .Incomplete => break,
                     .Packet { from, to } => {
                         at = to
+                        let frame = inbox.view_range(from, to)
+                        let body = if data.packets.threshold is .Some(threshold) && s.phase.is_after_login() {
+                            Unpacker.packet(mut unpacker, frame, threshold, mut s.unpacks)?
+                        } else { frame }
                         if s.phase == .Entering || s.phase == .Play {
                             count = count + 1
-                            let request = read_request(data, s.inbox.view_range(from, to))?
+                            let request = read_request(data, body)?
                             match request {
                                 .Skipped => (),
                                 .KeepAlive { .. } => { s.awaits_keep_alive = false },
-                                _ => letters.push(Letter { number: count, request, bytes: to - from }),
+                                _ => letters.push(Letter { number: count, request, bytes: body.len() }),
                             }
                         } else {
-                            io.before_play(n, data, id, mut s, from, to, now)?
+                            io.before_play(n, data, id, mut s, body, now)?
                         }
                     },
                 }
@@ -278,6 +295,7 @@ priv fn Io.serve(mut io: Io, n: Network, data: GameData, id: u32, event: std.sys
             .None
         } catch { BadPacket { why } => .Some(why) }
         io.load.packets += count
+        s.inbox = inbox
         if s.phase == .Closing { s.inbox.clear() } else { s.inbox.consume(at) }
         if is_lent {
             let rest = std.bytes.Bytes.new()
@@ -334,8 +352,7 @@ priv fn merged(first: Request, second: Request) -> Option<Request> {
 }
 
 /// Handles one packet of a client that is not in the game yet.
-priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, from: u64, to: u64, now: u64) fails { BadPacket } {
-    let body = s.inbox.view_range(from, to)
+priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) fails { BadPacket } {
     match s.phase {
         .Handshake => {
             let .Some(.Intention { protocol, next, .. }) = data.packets.handshake_in.read(body)? else {
@@ -358,7 +375,11 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
         .Login => {
             let .Some(.Hello { name, .. }) = data.packets.login_in.read(body)? else { fail BadPacket { why: "expected the login start" } }
             s.profile = Profile.offline(checked_name(name)?)
-            data.packets.login_out.put(mut s.outbox, LoginOut.finished(s.profile))
+            let options: u8 = if data.packets.threshold is .Some(threshold) {
+                data.packets.login_out.put(mut s.outbox, .SetupCompression { threshold: varint(threshold) })
+                USES_COMPRESSION
+            } else { 0 }
+            data.packets.login_out.put(mut s.outbox, LoginOut.finished(s.profile, options))
             s.phase = .LoginEnding
         },
         .LoginEnding => {
@@ -637,6 +658,7 @@ priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, 
 priv fn Io.check_clocks(mut io: Io, data: GameData, kick_silent: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let sessions = std.mem.replace(mut io.sessions, Map.new())
     sessions.for_each_mut { id, mut s =>
+        s.unpacks = MAX_UNPACKED_A_SECOND
         if now >= s.deadline {
             match s.phase {
                 .Closing => { s.dead = true },
@@ -700,6 +722,8 @@ priv fn Session.receive(mut s: Session) needs { std.sys.Net } {
 /// Tells the client why it has to go and closes the connection once that has been sent.
 priv fn Session.goodbye(mut s: Session, data: GameData, reason: str, now: u64) {
     match s.phase {
+        // The client already reads the packets of the next state, which start only with its answer.
+        .LoginEnding if data.packets.threshold.is_some() => (),
         .Login | .LoginEnding => data.packets.login_out.put(mut s.outbox, .LoginDisconnect { json: std.json.encode(reason) }),
         .KnownPacks | .ConfigEnding => data.packets.configuration_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
         .Entering | .Play => data.packets.play_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),

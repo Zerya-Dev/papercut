@@ -1,0 +1,89 @@
+/// After the login every frame holds the size of its body before packing and then the body as a zlib stream, or a 0 and
+/// the plain body if that is shorter than the threshold.
+namespace net
+
+/// What vanilla uses.
+pub const COMPRESSION_THRESHOLD: u64 = 256
+
+/// No packet is longer, so a higher threshold means nothing.
+pub const MAX_COMPRESSION_THRESHOLD: i64 = 2097151
+
+/// One of the options that the end of the login announces.
+priv const USES_COMPRESSION: u8 = 2
+/// Vanilla's. Higher levels take longer and save less than 1 %.
+priv const LEVEL: u8 = 6
+/// Vanilla allows 8 MiB, but no client may send more than this without compression either.
+priv const MAX_UNPACKED: u64 = MAX_FRAME
+/// A few bytes unpack to a thousand times as many, so a client could keep the network thread busy with little effort.
+priv const MAX_UNPACKED_A_SECOND: u64 = 8388608
+/// Real compressors start a new block after thousands of bytes. Many empty ones cost much time and give nothing.
+priv const LEAST_IN_BLOCK: u64 = 512
+priv const MORE_BLOCKS: u64 = 8
+
+/// Finishes a frame that `begin_frame` started. Its body starts with a byte that is kept free for the size.
+fn end_packed_frame(mut out: std.bytes.Bytes, mark: u64, threshold: u64) {
+    let from = mark + 2
+    let size = out.len() - from
+    if size >= threshold {
+        let packed: Vec<u8> = []
+        let _ = std.compress.deflate.deflate_zlib_level_into(out.view_range(from, out.len()), LEVEL, mut packed)
+        out.truncate(mark + 1)
+        put_varint(mut out, size.to_i32())
+        out.push_bytes(packed)
+    }
+    end_frame(mut out, mark)
+}
+
+/// Packs frames that were written without compression.
+fn pack_frames(plain: [u8], threshold: u64) -> std.bytes.Bytes fails { BadPacket } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while next_frame(plain, at)? is .Packet { from, to } {
+        let mark = begin_frame(mut out)
+        out.push_byte(0)
+        out.push_bytes(plain[from..to])
+        end_packed_frame(mut out, mark, threshold)
+        at = to
+    }
+    out
+}
+
+/// Packs every packet after the login if it has at least `threshold` bytes. Call it before the network runs.
+pub fn GameData.compress(mut data: GameData, threshold: u64) fails { DataError } {
+    try {
+        data.registries = pack_frames(data.registries, threshold)?
+        data.commands = pack_frames(data.commands, threshold)?
+    } catch { BadPacket { why } => { fail DataError { what: why } } }
+    data.packets.configuration_out.threshold = .Some(threshold)
+    data.packets.play_out.threshold = .Some(threshold)
+    data.packets.threshold = .Some(threshold)
+}
+
+/// Unpacks what clients send.
+priv struct Unpacker { scratch: std.compress.deflate.InflateScratch, unpacked: Vec<u8> }
+
+fn Unpacker.new() -> Unpacker { Unpacker { scratch: std.compress.deflate.InflateScratch.new(), unpacked: [] } }
+
+/// The packet in a frame. `left` is how much the client may still send.
+fn Unpacker.packet(mut u: Unpacker, frame: [u8], threshold: u64, mut left: u64) -> [u8] from { u, frame } fails { BadPacket } {
+    let at: u64 = 0
+    let size = read_varint(frame, mut at)?
+    if size == 0 { return frame[at..] }
+    if size < 0 || size.to_u64() < threshold { fail BadPacket { why: "a packet this short must not be packed" } }
+    let expected = size.to_u64()
+    if expected > MAX_UNPACKED { fail BadPacket { why: "packet is too large" } }
+    let work = std.num.max(expected, frame.len())
+    if work > left { fail BadPacket { why: "too much packed data" } }
+    left -= work
+    u.unpacked.clear()
+    // It grows only with what really comes out, whatever the client announced.
+    let options = std.compress.deflate.Options { max_out: expected, max_blocks: MORE_BLOCKS + expected / LEAST_IN_BLOCK }
+    let written = try {
+        std.compress.deflate.inflate_zlib_with_scratch_into(frame[at..], options, mut u.scratch, mut u.unpacked)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => { fail BadPacket { why: "packet unpacks to more than it says" } },
+        _ => { fail BadPacket { why: "packet cannot be unpacked" } },
+    }
+    if written != expected { fail BadPacket { why: "packet unpacks to less than it says" } }
+    u.unpacked
+}

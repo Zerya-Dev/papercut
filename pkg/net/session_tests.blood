@@ -1,10 +1,10 @@
 namespace net
 
 /// A client that knows just enough of the protocol to see the order of what arrives.
-priv struct Client { fd: std.os.Fd, inbox: std.bytes.Bytes }
+priv struct Client { fd: std.os.Fd, inbox: std.bytes.Bytes, unpacker: Unpacker, threshold: Option<u64> = .None }
 
 priv fn Client.open(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
-    Client { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, inbox: std.bytes.Bytes.new() }
+    Client { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, inbox: std.bytes.Bytes.new(), unpacker: Unpacker.new() }
 }
 
 priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
@@ -13,11 +13,32 @@ priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.N
     p.handshake_in.put(mut out, .Intention { protocol: VarInt(data.protocol), host: "localhost", port: 25565, next: NextState(VarInt(2)) })
     p.login_in.put(mut out, .Hello { name: name.clone(), uuid: Uuid { high: 0, low: 0 } })
     p.login_in.put(mut out, .LoginAcknowledged)
+    std.sys.Net.send(c.fd, out)?
+    let compressed = false
+    loop {
+        match p.login_out.read(c.next()?)? {
+            .Some(.SetupCompression { .. }) => { compressed = true },
+            .Some(.LoginFinished { options, .. }) => {
+                assert options == if compressed { USES_COMPRESSION } else { 0 }
+                break
+            },
+            .Some(.LoginDisconnect { .. }) | .None => { fail BadPacket { why: "expected the end of the login" } },
+        }
+        continue
+    }
+    assert compressed == p.threshold.is_some()
+    c.threshold = p.threshold
+    out.clear()
     p.configuration_in.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
     p.configuration_in.put(mut out, .FinishConfiguration)
-    std.sys.Net.send(c.fd, out)?
-    // Login finished, then brand, features and packs, then the end of the configuration.
-    for _ in 0..5 { let _ = c.next()? }
+    c.send(out)?
+    // Brand, features and packs, then the end of the configuration.
+    for _ in 0..4 { let _ = p.configuration_out.read(c.next()?)? }
+}
+
+/// Sends whole frames, compressed if the server asked for it.
+priv fn Client.send(c: Client, frames: [u8]) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    if c.threshold is .Some(threshold) { std.sys.Net.send(c.fd, pack_frames(frames, threshold)?)? } else { std.sys.Net.send(c.fd, frames)? }
 }
 
 /// Waits for a frame and gives what is inside.
@@ -25,7 +46,11 @@ priv fn Client.next(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net } fail
     loop {
         if next_frame(c.inbox.view_range(0, c.inbox.len()), 0)? is .Packet { from, to } {
             let body = std.bytes.Bytes.new()
-            body.push_bytes(c.inbox.view_range(from, to))
+            let frame = c.inbox.view_range(from, to)
+            if c.threshold is .Some(threshold) {
+                let left = NO_LIMIT
+                body.push_bytes(Unpacker.packet(mut c.unpacker, frame, threshold, mut left)?)
+            } else { body.push_bytes(frame) }
             c.inbox.consume(to)
             return body
         }
@@ -84,84 +109,95 @@ priv fn counts(alice: u64, bob: u64) -> Option<Map<str, u64>> {
 priv const PATIENCE_NS: u64 = 10000000000
 
 test "steps take exactly the packets they name, and a restart drops the rest" {
-    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
-        let data = fake_data()?
-        let play = data.packets.play_in
-        let options = Options { view: 1, kick_silent: false }
-        let network = Network.open(std.sys.SocketAddr.localhost(0), options)?
-        defer Network.close(move network)
-        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
-        let lever = engine.blocks.parse("lever[face=floor]")?
-        scope {
-            let io = fork { network.run(data) ?? () }
-            defer std.tasks.Task.join_ok(move io)
-            defer network.stop()
-            let alice = Client.open(network.port)?
-            defer std.sys.Net.close_quiet(move alice.fd)
-            alice.enter(data, "Alice")?
-            wait_for_players(network, 1)
-            let bob = Client.open(network.port)?
-            defer std.sys.Net.close_quiet(move bob.fd)
-            bob.enter(data, "Bob")?
-            wait_for_players(network, 2)
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } { check_steps(.None)? }
+}
 
-            engine.tick(network.take_inputs(counts(0, 0)))?
-            network.publish(engine, engine.take_outputs())
-            let (_, first) = alice.tick(data)?
-            assert first == 1
-            assert bob.tick(data)?.1 == 1
+test "clients play the same with compression" {
+    // So low that clicks are packed too, but the shortest packets are not.
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } { check_steps(.Some(16))? }
+}
 
-            engine.place([(world.BlockPos { x: 1, y: 66, z: 0 }, lever)])?
-            let out = std.bytes.Bytes.new()
-            play.put(mut out, confirm(1))
-            out.push_bytes(SWING)
-            play.put(mut out, click_lever(1))
-            play.put(mut out, .ChatCommand { command: "help" })
-            play.put(mut out, click_lever(2))
-            std.sys.Net.send(alice.fd, out)?
-            std.sys.Net.send(bob.fd, out)?
-            assert network.wait_received(counts(5, 5) ?? Map.new(), PATIENCE_NS)
-            assert !network.wait_received(counts(6, 5) ?? Map.new(), 1000000)
+priv fn check_steps(threshold: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, world.Journal }
+    fails { DataError, BadPacket, std.sys.IoError, world.LoadError, world.BadState }
+{
+    let data = fake_data()?
+    if threshold is .Some(size) { data.compress(size)? }
+    let play = data.packets.play_in
+    let options = Options { view: 1, kick_silent: false }
+    let network = Network.open(std.sys.SocketAddr.localhost(0), options)?
+    defer Network.close(move network)
+    let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+    let lever = engine.blocks.parse("lever[face=floor]")?
+    scope {
+        let io = fork { network.run(data) ?? () }
+        defer std.tasks.Task.join_ok(move io)
+        defer network.stop()
+        let alice = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move alice.fd)
+        alice.enter(data, "Alice")?
+        wait_for_players(network, 1)
+        let bob = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move bob.fd)
+        bob.enter(data, "Bob")?
+        wait_for_players(network, 2)
 
-            let inputs = network.take_inputs(counts(3, 4))
-            let order: Vec<str> = []
-            for input in inputs {
-                match input {
-                    .Command { player, .. } => order.push("command ${player.raw}"),
-                    .UseBlock { player, sequence, .. } => order.push("click ${player.raw} $sequence"),
-                    .Move { player, .. } => order.push("move ${player.raw}"),
-                    _ => order.push("other"),
-                }
+        engine.tick(network.take_inputs(counts(0, 0)))?
+        network.publish(engine, engine.take_outputs())
+        let (_, first) = alice.tick(data)?
+        assert first == 1
+        assert bob.tick(data)?.1 == 1
+
+        engine.place([(world.BlockPos { x: 1, y: 66, z: 0 }, lever)])?
+        let out = std.bytes.Bytes.new()
+        play.put(mut out, confirm(1))
+        out.push_bytes(SWING)
+        play.put(mut out, click_lever(1))
+        play.put(mut out, .ChatCommand { command: "help" })
+        play.put(mut out, click_lever(2))
+        alice.send(out)?
+        bob.send(out)?
+        assert network.wait_received(counts(5, 5) ?? Map.new(), PATIENCE_NS)
+        assert !network.wait_received(counts(6, 5) ?? Map.new(), 1000000)
+
+        let inputs = network.take_inputs(counts(3, 4))
+        let order: Vec<str> = []
+        for input in inputs {
+            match input {
+                .Command { player, .. } => order.push("command ${player.raw}"),
+                .UseBlock { player, sequence, .. } => order.push("click ${player.raw} $sequence"),
+                .Move { player, .. } => order.push("move ${player.raw}"),
+                _ => order.push("other"),
             }
-            assert std.text.join(order, ", ") == "command 2, move 1, click 1 1, move 2, click 2 1"
-            engine.tick(inputs)?
-            network.publish(engine, engine.take_outputs())
-            let (seen, second) = alice.tick(data)?
-            assert second == 2
-            assert seen[seen.len() - 1] is .BlockChangedAck { .. }
-            // The changed lever for everybody, then the clicked block and the one beside it for who clicked.
-            assert count_changes(seen) == 3
-            assert !seen.any({ p => p is .SystemChat { .. } })
-            let (seen, _) = bob.tick(data)?
-            assert seen.any({ p => p is .SystemChat { .. } })
-
-            engine.reset(0)?
-            network.drop_inputs()
-            network.publish(engine, engine.take_outputs())
-            let (seen, zero) = alice.tick(data)?
-            assert zero == 0
-            assert seen.any({ p => p is .PlayerPosition { .. } }) && count_changes(seen) > 0
-            assert bob.tick(data)?.1 == 0
-
-            out.clear()
-            play.put(mut out, click_lever(3))
-            play.put(mut out, confirm(2))
-            std.sys.Net.send(alice.fd, out)?
-            assert network.wait_received(counts(7, 5) ?? Map.new(), PATIENCE_NS)
-            let inputs = network.take_inputs(counts(7, 5))
-            assert inputs.len() == 1
-            assert inputs[0] is .Move { .. }
         }
+        assert std.text.join(order, ", ") == "command 2, move 1, click 1 1, move 2, click 2 1"
+        engine.tick(inputs)?
+        network.publish(engine, engine.take_outputs())
+        let (seen, second) = alice.tick(data)?
+        assert second == 2
+        assert seen[seen.len() - 1] is .BlockChangedAck { .. }
+        // The changed lever for everybody, then the clicked block and the one beside it for who clicked.
+        assert count_changes(seen) == 3
+        assert !seen.any({ p => p is .SystemChat { .. } })
+        let (seen, _) = bob.tick(data)?
+        assert seen.any({ p => p is .SystemChat { .. } })
+
+        engine.reset(0)?
+        network.drop_inputs()
+        network.publish(engine, engine.take_outputs())
+        let (seen, zero) = alice.tick(data)?
+        assert zero == 0
+        assert seen.any({ p => p is .PlayerPosition { .. } }) && count_changes(seen) > 0
+        assert bob.tick(data)?.1 == 0
+
+        out.clear()
+        play.put(mut out, click_lever(3))
+        play.put(mut out, confirm(2))
+        alice.send(out)?
+        assert network.wait_received(counts(7, 5) ?? Map.new(), PATIENCE_NS)
+        let inputs = network.take_inputs(counts(7, 5))
+        assert inputs.len() == 1
+        assert inputs[0] is .Move { .. }
     }
 }
 
