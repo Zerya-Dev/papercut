@@ -4,7 +4,7 @@ import { comparePos, formatPos, parsePos } from "./blocks.ts"
 import type { Sample } from "./distribution.ts"
 import { Failure } from "./failure.ts"
 import { writeWhole } from "./files.ts"
-import { type Change, type Result, resultOf } from "./result.ts"
+import { type Change, hashOf, isTable, type Result, resultOf } from "./result.ts"
 
 const HEADER = `# Recorded by "mpt record". Do not edit by hand.`
 const DRAFT_HEADER = `# Drafts from a single run: not confirmed, not for git. To confirm them: mpt record --confirm`
@@ -31,11 +31,16 @@ export function writeDrafts(testFile: string, drafts: Map<string, Expected>): vo
   else rmSync(draftPath(testFile), { force: true })
 }
 
+/** A larger scene of a test with checks or samples is kept as a hash: nobody reads it, and its test names every block anyway. */
+const MOST_BLOCKS_KEPT = 100
+
 export function toExpected(engine: Hello, result: Result): Expected {
+  const isHashed = (result.checks.length > 0 || result.samples !== undefined) && result.scene.length > MOST_BLOCKS_KEPT
   return {
     source: `${engine.engine} ${engine.engineVersion}`,
     minecraft: engine.minecraft,
-    scene: result.scene.toSorted((a, b) => comparePos(a.pos, b.pos)),
+    scene: isHashed ? [] : result.scene.toSorted((a, b) => comparePos(a.pos, b.pos)),
+    ...(isHashed && { sceneHash: hashOf(result.scene) }),
     changes: result.checks.length ? {} : result.changes,
     checks: result.checks,
     ...(result.samples && { samples: result.samples }),
@@ -52,14 +57,22 @@ export function writeExpected(path: string, expected: Map<string, Expected>): vo
 
 export function formatExpected(tests: Map<string, Expected>, header = HEADER): string {
   const lines = [header]
-  for (const [name, { source, minecraft, scene, changes, checks, samples }] of tests) {
-    lines.push("", `test ${name}`, `from ${source}, minecraft ${minecraft}`, "scene")
+  for (const [name, { source, minecraft, scene, sceneHash, changes, checks, samples }] of tests) {
+    lines.push("", `test ${name}`, `from ${source}, minecraft ${minecraft}`, sceneHash === undefined ? "scene" : `scene ${sceneHash}`)
     lines.push(...scene.map(({ pos, state }) => `  ${formatPos(pos)}  ${state}`))
     for (const [players, body] of groupPlayers(changes)) lines.push(`seen by ${players.join(", ")}`, ...body)
-    if (checks.length) lines.push("checks", ...checks.map(({ name, value }) => `  ${JSON.stringify(name)}  ${JSON.stringify(value)}`))
+    if (checks.length) lines.push("checks", ...checks.flatMap(({ name, value }) => formatCheck(name, value)))
     if (samples) lines.push("samples", ...samples.map(({ name, values }) => `  ${JSON.stringify(name)}  ${values.join(" ")}`))
   }
   return `${lines.join("\n")}\n`
+}
+
+/** A table has a line for each text, with the names that have it. */
+function formatCheck(name: string, value: unknown): string[] {
+  if (!isTable(value) || Object.keys(value).some((key) => !key || /\s/.test(key))) return [`  ${JSON.stringify(name)}  ${JSON.stringify(value)}`]
+  const byText = Map.groupBy(Object.entries(value), ([, text]) => text)
+  const rows = [...byText].map(([text, entries]) => `    ${JSON.stringify(text)}  ${entries.map(([key]) => key).toSorted().join(" ")}`)
+  return [`  ${JSON.stringify(name)}`, ...rows.toSorted()]
 }
 
 function groupPlayers(changes: Record<string, Change[]>): [string[], string[]][] {
@@ -94,6 +107,9 @@ export function parseExpected(text: string, path = "expected"): Map<string, Expe
       if (!from) throw bad()
       current.source = from[1]!
       current.minecraft = from[2]!
+    } else if (word === "scene" && rest) {
+      current.sceneHash = rest
+      take = undefined
     } else if (word === "scene") {
       take = (line) => {
         const [, pos, state] = /^ {2}(\S+ \S+ \S+) {2}(\S+)$/.exec(line) ?? []
@@ -112,9 +128,19 @@ export function parseExpected(text: string, path = "expected"): Map<string, Expe
         return true
       }
     } else if (word === "checks") {
+      let table: Record<string, string> = {}
       take = (line) => {
-        const [, name, value] = /^ {2}("(?:[^"\\]|\\.)*") {2}(.+)$/.exec(line) ?? []
-        if (!name || !value) return false
+        const [, text, keys] = /^ {4}("(?:[^"\\]|\\.)*") {2}(.+)$/.exec(line) ?? []
+        if (text && keys) {
+          for (const key of keys.split(" ")) table[key] = JSON.parse(text) as string
+          return true
+        }
+        const [, name, value] = /^ {2}("(?:[^"\\]|\\.)*")(?: {2}(.+))?$/.exec(line) ?? []
+        if (!name) return false
+        if (!value) {
+          current.checks.push({ name: JSON.parse(name) as string, value: (table = {}) })
+          return true
+        }
         current.checks.push({ name: JSON.parse(name) as string, value: JSON.parse(value) })
         return true
       }

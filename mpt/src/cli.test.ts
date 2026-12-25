@@ -98,6 +98,10 @@ test.concurrent("recording refuses what changes between runs", async () => {
   expect(code).toBe(1)
   expect(text).toMatch(/flaky: a lever turns.*\n {2}not recorded, two runs differ: tick \d+, 1 0 0/)
   expect(existsSync(join(project.folder, "tests/redstone.expected"))).toBe(false)
+  project.write("checked.test.ts", `test("only the lever counts", async ({ scene, player, step, check }) => {
+    await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]", "1 0 0": "redstone_lamp" }); await player.use("0 1 0"); await step(5)
+    check("lever", player.block("0 1 0")) })`)
+  expect((await project.mpt("record", "checked", "-e", "unstable")).text).toContain("1 recorded on unstable")
 })
 
 // So that a server whose behaviour depends on the real clock, or on its earlier runs, gives different runs.

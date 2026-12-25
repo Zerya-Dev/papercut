@@ -126,7 +126,7 @@ export async function record(testCases: TestCase[], engineName: string, settings
       firstRuns.set(testCase, file)
       return undefined
     }
-    const difference = firstDifference(first, file)
+    const difference = firstDifference(counted(first), counted(file))
     if (!difference) {
       // Every recording of a repeated test adds to the values that others are compared with.
       if (first.repeat !== undefined) {
@@ -137,6 +137,9 @@ export async function record(testCases: TestCase[], engineName: string, settings
     return Object.assign(file, { outcome: "flaky", reason: `not recorded, two runs differ: ${describeDifference(difference)}` })
   }
 }
+
+/** What a recorded result keeps of a run. Block changes do not count beside checks, and some of them are random. */
+const counted = (file: RunFile): RunFile => (file.checks.length ? { ...file, observed: {} } : file)
 
 const PROGRESS_INTERVAL = 5_000
 
