@@ -35,13 +35,15 @@ priv enum Phase {
     /// Waits until the world lets the player in.
     Entering
     Play
+    /// Has to confirm that it goes back to the configuration.
+    Leaving
     /// The goodbye is on its way; everything the client still sends is ignored.
     Closing
 }
 
 priv fn Phase.is_after_login(p: Phase) -> bool {
     match p {
-        .KnownPacks | .ConfigEnding | .Entering | .Play => true,
+        .KnownPacks | .ConfigEnding | .Entering | .Play | .Leaving => true,
         .Handshake | .Status | .Login | .LoginEnding | .Closing => false,
     }
 }
@@ -59,6 +61,8 @@ priv struct Session {
     settings: Settings,
     chunks: Set<ChunkPos>,
     awaits_keep_alive: bool,
+    /// Is in the world already and only gets other registries.
+    returns: bool = false,
     /// How many bytes the client may still unpack here in this second.
     unpacks: u64 = MAX_UNPACKED_A_SECOND,
     bytes_in: u64 = 0,
@@ -136,8 +140,9 @@ priv fn Io.take_load(mut io: Io, woke: Option<Woke>) -> NetworkLoad {
     load
 }
 
-/// Serves the connections until `stop`. Give it a thread of its own.
-pub fn Network.run(n: Network, data: GameData) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+/// Serves the connections until `stop`, and starts with the first `load`. Give it a thread of its own.
+pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let .Data { data } = n.parcels.recv() ?? { return } else { return }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, n.listener, token(LISTENER), std.sys.Interest.of(.Readable))?
     let waker = std.sys.Poller.waker(mut poll, token(WAKER))?
@@ -173,10 +178,19 @@ pub fn Network.run(n: Network, data: GameData) needs { std.sys.Net, std.sys.Poll
                 io.serve(n, data, mut unpacker, (event.token.raw - FIRST_SESSION).to_u32(), event, now)
             }
         }
-        while n.frames.try_recv() is .Ok(frame) {
-            let copies = room_of_frame(frame)
-            io.deliver(data, n.options, frame, now)
-            if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.sub(copies) } }
+        while n.parcels.try_recv() is .Ok(parcel) {
+            match move parcel {
+                .Tick { frame } => {
+                    let copies = room_of_frame(frame)
+                    io.deliver(data, n.options, frame, now)
+                    if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.sub(copies) } }
+                }
+                .Data { data: next } => {
+                    io.renew(data, next, now)
+                    data = next
+                    data_room = data.room()
+                }
+            }
         }
         if now >= next_check {
             next_check = now + SECOND
@@ -209,7 +223,7 @@ pub fn Network.run(n: Network, data: GameData) needs { std.sys.Net, std.sys.Poll
 priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
 
 priv fn Io.shut_down(mut io: Io, n: Network) needs { std.sys.Net, std.sys.Poll } {
-    std.sync.Channel.close(n.frames)
+    std.sync.Channel.close(n.parcels)
     io.sessions.for_each_mut { _, mut s => s.dead = true }
     io.sweep(n)
     std.sys.Poll.close(mut io.poll) ?? ()
@@ -408,9 +422,15 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
                 .Some(.FinishConfiguration) => (),
                 .Some(.SelectKnownPacks { .. }) | .None => return,
             }
+            if s.returns {
+                s.phase = .Entering
+                s.deadline = now + KEEP_ALIVE_EVERY
+                n.inbox.with { mut inbox => for m in mut inbox.mailboxes { if m.player.raw == id { m.returned = true } } }
+                return
+            }
             let present: u64 = 0
             io.sessions.for_each_mut { _, mut o =>
-                if o.phase == .Entering || o.phase == .Play {
+                if o.phase == .Entering || o.phase == .Play || o.returns {
                     if o.profile.uuid == s.profile.uuid {
                         o.goodbye(data, "You logged in from another location", now)
                     } else {
@@ -428,6 +448,10 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
                 player: world.PlayerId { raw: id }, profile: s.profile.clone(), settings: s.settings,
                 received: 0, letters: [], bytes: 0, announced: false, gone: false,
             }) }
+        },
+        .Leaving => if data.packets.play_in.read(body)? == .Some(.ConfigurationAcknowledged) {
+            put_known_packs(mut s.outbox, data)
+            s.phase = .KnownPacks
         },
         .Entering | .Play | .Closing => (),
     }
@@ -467,6 +491,8 @@ priv fn place_of(frame: Frame, player: world.PlayerId) -> Place {
     for p in frame.places { if p.0 == player { return p.1 } }
     JOINING_PLACE
 }
+
+priv fn return_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.returned.find_index({ r => r.0 == player }) }
 
 /// Sends one finished tick to every player.
 priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -572,11 +598,16 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
     let sessions = std.mem.replace(mut io.sessions, Map.new())
     sessions.for_each_mut { id, mut s =>
         let player = world.PlayerId { raw: id }
-        let entering = s.phase == .Entering && joined.contains(id)
+        let returned = return_in(frame, player)
+        let entering = s.phase == .Entering && (if s.returns { returned.is_some() } else { joined.contains(id) })
         if entering {
             s.phase = .Play
             put_enter(mut s.outbox, data, player, frame.tick, frame.day_time, options.view, options.motd)
             for who in io.listed.values_view() { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
+            if returned is .Some(at) {
+                if io.listed.get_view(id) is .Some(own) { put_return(mut s.outbox, data, player, own.mode, frame.returned[at].1) }
+            }
+            s.returns = false
         }
         if s.phase == .Play && !io.listed.contains(id) { s.goodbye(data, "You left the world", now) }
         if s.phase == .Play {
@@ -601,6 +632,31 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
             }
             for ack in frame.acks { if ack.0 == player { packets.put(mut s.outbox, .BlockChangedAck { sequence: VarInt(ack.1) }) } }
             s.outbox.push_bytes(marker)
+        }
+        s.flush(mut io.poll, id)
+    }
+    io.sessions = sessions
+}
+
+/// Brings everybody from the old data to the new. Tags can change while a client plays, but for other registries it
+/// goes back to the configuration, which shows a loading screen.
+priv fn Io.renew(mut io: Io, old: GameData, new: GameData, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    io.writer = ChunkWriter.new(new.blocks)
+    let is_configured = old.entries == new.entries
+    if is_configured && old.tags.view_of() == new.tags.view_of() { return }
+    let sessions = std.mem.replace(mut io.sessions, Map.new())
+    sessions.for_each_mut { id, mut s =>
+        match s.phase {
+            .Play => if is_configured { s.outbox.push_bytes(new.tags) } else {
+                new.packets.play_out.put(mut s.outbox, .StartConfiguration)
+                s.phase = .Leaving
+                s.returns = true
+                s.awaits_keep_alive = false
+                s.deadline = now + LOGIN_TIME
+                s.chunks = Set.new()
+            },
+            .ConfigEnding | .Entering => if !is_configured { s.goodbye(new, "The data packs have changed, please join again", now) },
+            _ => (),
         }
         s.flush(mut io.poll, id)
     }
@@ -727,7 +783,7 @@ priv fn Session.goodbye(mut s: Session, data: GameData, reason: str, now: u64) {
         .Login | .LoginEnding => data.packets.login_out.put(mut s.outbox, .LoginDisconnect { json: std.json.encode(reason) }),
         .KnownPacks | .ConfigEnding => data.packets.configuration_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
         .Entering | .Play => data.packets.play_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
-        .Handshake | .Status | .Closing => (),
+        .Handshake | .Status | .Leaving | .Closing => (),
     }
     if s.phase != .Closing { s.deadline = now + GOODBYE_TIME }
     s.phase = .Closing

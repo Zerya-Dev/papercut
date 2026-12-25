@@ -143,3 +143,77 @@ test "sides are full where the boxes together cover them" {
     assert shapes.full_sides(shapes.add([box_of([-4.0, 0.0, 0.0, 20.0, 16.0, 16.0])])) == ALL_SIDES
     assert shapes.add([box_of(lower), box_of(back)]) == stairs
 }
+
+test "after a reload the blocks keep their numbers" {
+    let marble = r#"{"family":"plain","looks_like":"stone","properties":{"cut":["yes","no"]},"default_state":{"cut":"no"}}"#
+    let slate = r#"{"looks_like":"stone"}"#
+    let amber = r#"{"family":"plain","looks_like":"glass"}"#
+    let first = Blocks.sample_with([("block/marble", marble.clone()), ("block/slate", slate.clone())])?
+    let (second, notes) = Blocks.after_sample(first.numbering(), [("block/slate", slate.clone()), ("block/amber", amber.clone())])?
+    let old = first.parse("marble")?
+    assert second.parse("marble")? == old
+    assert second.parse("slate")? == first.parse("slate")?
+    assert second.parse("amber")?.id.to_u64() == first.len()
+    assert !second.is_supported(old)
+    assert second.shown_as(old) == second.parse("stone")?
+    assert notes == ["minecraft:marble is in no pack any more and stays where it is as an unknown block"]
+
+    let (third, _) = Blocks.after_sample(second.numbering(), [("block/marble", marble.clone())])?
+    assert third.is_supported(old)
+    assert third.parse("amber")? == second.parse("amber")?
+
+    let fault = try {
+        let _ = Blocks.after_sample(second.numbering(), [("block/marble", amber.clone())])?
+        ""
+    } catch { pack.BadPack { why, .. } => why }
+    assert fault == "properties: they cannot change while the server runs"
+}
+
+test "a block whose pack is gone holds nothing, and later blocks still can" {
+    let flower = r#"{"behavior":"plain","blocks":["poppy"],"support":{"below":["minecraft:slate"]}}"#
+    let poppy = r#"{"looks_like":"stone","shape":"air"}"#
+    let other = r#"{"family":"plain","looks_like":"stone"}"#
+    let before = Blocks.sample_with([
+        ("block/marble", other.clone()), ("block/slate", other.clone()), ("block/tuff", other.clone()), ("block/poppy", poppy.clone()),
+        ("block_family/flower", flower.clone()),
+    ])?
+    let (after, _) = Blocks.after_sample(before.numbering(), [
+        ("block/slate", other.clone()), ("block/poppy", poppy.clone()), ("block_family/flower", flower.clone()),
+    ])?
+    provide { Journal.Off } {
+        let e = Engine.new(move before, 0)?
+        e.place([(at(0, 64, 0), e.blocks.parse("tuff")?), (at(2, 64, 0), e.blocks.parse("slate")?)])?
+        e.use_blocks(after)
+        let plant = e.blocks.parse("poppy")?
+        assert !e.world.is_held(e.blocks, at(0, 65, 0), plant)
+        assert e.world.is_held(e.blocks, at(2, 65, 0), plant)
+    }
+}
+
+test "a reload replaces the blocks between two ticks and is repeated from the recording" {
+    let bright = [("block/stone", r#"{"family":"redstone_block","gives_signal":true,"conductor":false}"#)]
+    let before = sample_packs([])?
+    let recording = provide { Journal.Memory } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        e.place([(at(0, 64, 0), e.blocks.parse("stone")?), (at(1, 64, 0), e.blocks.parse("redstone_lamp")?)])?
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" }])?
+        let (blocks, _) = Blocks.after_sample(e.blocks.numbering(), bright)?
+        e.reload(blocks, sample_packs(bright)?.change_since(before.marks()))?
+        e.tick([.Command { player: CLICKER, text: "setblock 2 64 0 stone" }])?
+        assert e.block(at(1, 64, 0)) == e.blocks.parse("redstone_lamp[lit=true]")?
+        e.flush()?
+        JournalMemory.recorded()
+    }
+    let replay = Replay.new(Blocks.sample()?, recording)?
+    replay.packs = .Some(before)
+    assert replay.finish(recording)? is .None
+    assert replay.ticks == 2
+    assert replay.engine.block(at(1, 64, 0)) == replay.engine.blocks.parse("redstone_lamp[lit=true]")?
+
+    let blind = Replay.new(Blocks.sample()?, recording)?
+    let fault = try {
+        let _ = blind.finish(recording)?
+        ""
+    } catch { BadRecording { message, .. } => message }
+    assert fault == "the data packs were reloaded here, and this replay does not have the packs from before"
+}

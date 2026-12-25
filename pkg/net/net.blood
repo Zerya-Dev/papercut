@@ -1,4 +1,4 @@
-/// The network layer: `Network.open`, then `Network.run` on its own thread, and on the thread that owns the
+/// The network layer: `Network.open` and `Network.load`, then `Network.run` on its own thread, and on the thread that owns the
 /// world `take_inputs` before a tick and `publish` after it. The rest of the package is codecs.
 namespace net
 
@@ -26,7 +26,7 @@ pub struct Network {
     priv listener: i32,
     priv inbox: Mutex<Inbox>,
     priv seats: Mutex<Vec<Seat>>,
-    priv frames: std.sync.Channel<Frame>,
+    priv parcels: std.sync.Channel<Parcel>,
     priv waker: Mutex<Option<std.sys.Waker>>,
 }
 
@@ -50,10 +50,15 @@ priv struct Mailbox {
     letters: Vec<Letter>,
     bytes: u64,
     announced: bool,
+    /// The client has new registries and starts anew in the same world.
+    returned: bool = false,
     gone: bool,
 }
 
 priv struct Letter { number: u64, request: Request, bytes: u64 }
+
+/// What goes to the network thread, in this order.
+priv enum Parcel { Tick { frame: Frame }, Data { data: GameData } }
 
 /// One finished tick on its way to the network thread.
 priv struct Frame {
@@ -67,6 +72,7 @@ priv struct Frame {
     /// Neighbours of `chunks`, whose light reaches into them.
     around: Vec<ChunkBlocks>,
     people: People,
+    returned: Vec<(world.PlayerId, Hotbar)>,
     /// Where everybody stands after the tick.
     places: Vec<(world.PlayerId, Place)>,
 }
@@ -89,7 +95,7 @@ pub fn Network.open(address: std.sys.SocketAddr, options: Options) -> Network ne
             listener: std.os.into_raw(move listener),
             inbox: Mutex.new(Inbox { mailboxes: [] }),
             seats: Mutex.new([]),
-            frames: std.sync.Channel.new(FRAMES_IN_FLIGHT),
+            parcels: std.sync.Channel.new(FRAMES_IN_FLIGHT),
             waker: Mutex.new(.None),
         },
     }
@@ -124,6 +130,7 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
     let inputs: Vec<world.Input> = []
     let taken: Vec<(world.PlayerId, Settings, Vec<Request>)> = []
     let left: Vec<world.PlayerId> = []
+    let returned: Vec<world.PlayerId> = []
     n.inbox.with { mut inbox =>
         for m in mut inbox.mailboxes {
             if !m.announced {
@@ -146,6 +153,7 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
             }
             m.letters = later
             m.bytes = waiting
+            if std.mem.replace(mut m.returned, false) { returned.push(m.player) }
             taken.push((m.player, m.settings, now))
             if m.gone { left.push(m.player) }
         }
@@ -157,6 +165,7 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
             let (player, settings, requests) = move turn
             let at = seats.find_index { s => s.player == player } ?? seats.len()
             if at == seats.len() { seats.push(Seat.new(player, settings)) }
+            if returned.contains(player) { seats[at].start_anew() }
             for request in move requests { seats[at].handle(move request, mut inputs, mut rest) }
         }
         seats.retain { s => !left.contains(s.player) }
@@ -184,7 +193,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
     let copied: Set<ChunkPos> = Set.new()
     let frame = Frame {
         tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, outputs: outputs.to_vec(), teleports: [], acks: [],
-        views: [], chunks: [], around: [], people: People { present: [], gone: [] }, places: [],
+        views: [], chunks: [], around: [], people: People { present: [], gone: [] }, returned: [], places: [],
     }
     n.seats.with { mut seats =>
         let gone: Vec<(world.PlayerId, world.PlayerId)> = []
@@ -218,6 +227,10 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
         }
         for s in mut seats {
             if !s.in_world { continue }
+            if std.mem.replace(mut s.returns, false) {
+                frame.returned.push((s.player, s.hotbar()))
+                frame.teleports.push((s.player, s.follow(engine)))
+            }
             frame.places.push((s.player, s.place))
             if s.take_ack() is .Some(sequence) { frame.acks.push((s.player, sequence)) }
             let most = n.options.chunks_per_tick
@@ -239,9 +252,17 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
     }
     let copies = room_of_frame(frame)
     if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.add(copies) } }
-    let running = n.frames.send(move frame).is_ok()
+    let running = n.parcels.send(.Tick { frame: move frame }).is_ok()
     n.wake()
     running
+}
+
+/// What clients learn from the packs, for everything that follows. With `looks_anew` everybody gets the chunks again,
+/// because blocks look or shine differently now.
+pub fn Network.load(n: Network, move data: GameData, looks_anew: bool) {
+    if looks_anew { n.seats.with { mut seats => for s in mut seats { s.forget_chunks() } } }
+    let _ = n.parcels.send(.Data { data })
+    n.wake()
 }
 
 /// Starts to measure the network thread, from its next wake-up on.
@@ -270,11 +291,11 @@ pub fn Network.stop(n: Network) {
 }
 
 pub fn Network.close(move n: Network) needs { std.sys.Net } {
-    let Network { inbox, seats, frames, waker, listener, .. } = move n
+    let Network { inbox, seats, parcels, waker, listener, .. } = move n
     let _ = Mutex.into_inner(move inbox)
     let _ = Mutex.into_inner(move seats)
     if move Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }
-    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move parcels)
     std.sys.Net.close_quiet(std.os.from_raw(listener))
 }
 

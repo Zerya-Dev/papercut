@@ -82,20 +82,10 @@ fn compression_from(value: str) -> Option<u64> fails { Refused } {
     if threshold == UNCOMPRESSED { .None } else { .Some(threshold.to_u64()) }
 }
 
-fn serve_players(network: net.Network, data: net.GameData)
+fn serve_players(network: net.Network)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
 {
-    try { network.run(data)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("network: $path $kind") }
-}
-
-fn load_game(packs: pack.Packs, compression: Option<u64>, move notes: Vec<str>) -> (world.Blocks, net.GameData)
-    needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, net.DataError }
-{
-    let blocks = world.Blocks.load(packs, mut notes)?
-    let data = net.GameData.load(".mc", FACTS, packs, blocks, mut notes)?
-    if compression is .Some(threshold) { data.compress(threshold)? }
-    for note in notes { std.sys.Stdio.eprintln(note) }
-    (blocks, data)
+    try { network.run()? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("network: $path $kind") }
 }
 
 /// Runs only the ticks that the MPT driver asks for, until its connection closes.
@@ -105,24 +95,40 @@ fn drive(ready: str)
 {
     // Off unless MPT asks for it, because packets are then easier to look at.
     let compression: Option<u64> = if std.sys.Env.var("MPT_COMPRESSION") is .Some(value) { compression_from(value)? } else { .None }
-    let notes: Vec<str> = []
-    let packs = pack.Packs.open_builtin(".", mut notes)?
-    let (blocks, data) = load_game(packs, compression, notes)?
+    let folder = "$ready.world"
+    let (game, marks) = load_world(folder, compression)?
+    let Game { blocks, data, notes } = game
+    for note in notes { std.sys.Stdio.eprintln(note) }
     // Nothing here may depend on real time, so nobody is kicked for silence and all chunks come at once.
     let options = net.Options { kick_silent: false, chunks_per_tick: 4096, follow_pace: false }
     let network = net.Network.open(std.sys.SocketAddr.localhost(0), options)?
     defer net.Network.close(move network)
     let recording = std.sys.Fs.open("$ready.rec", .Truncate)?
-    provide { world.Journal.File(move recording), driver.Players.Online(network) } {
+    let last_marks = Mutex.new(marks)
+    defer { let _ = Mutex.into_inner(move last_marks) }
+    provide { world.Journal.File(move recording), driver.Players.Online(network), driver.Reloader.AtOnce(network, folder, last_marks) } {
         let engine = world.Engine.new(move blocks, 0)?
         let d = driver.Driver { engine, engine_version: VERSION, minecraft: MINECRAFT }
         scope {
-            let io = fork { serve_players(network, data) }
+            network.load(data, false)
+            let io = fork { serve_players(network) }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
-            d.serve(ready)?
+            d.serve(ready, std.sys.Fs.resolve("$folder/datapacks")?)?
         }
     }
+}
+
+fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks)
+    needs { std.sys.Fs } fails { std.sys.IoError, pack.BadPack, net.DataError }
+{
+    let notes: Vec<str> = []
+    std.sys.Fs.make_dir_all("$folder/datapacks")?
+    let packs = pack.Packs.open_world(".", folder, mut notes)?
+    let ids = packs.ids()
+    for i in pack.BUILTIN..ids.len() { notes.push("Data pack ${ids[i]}") }
+    let (game, kept) = Game.load(packs, compression, world.Numbering {}, notes)?
+    (game, kept.marks())
 }
 
 /// Runs 20 ticks per second until Ctrl-C.
@@ -133,12 +139,12 @@ fn play(settings: Settings)
     }
     fails { std.sys.IoError, pack.BadPack, net.DataError }
 {
-    let notes: Vec<str> = []
-    std.sys.Fs.make_dir_all("${settings.world}/datapacks")?
-    let packs = pack.Packs.open_world(".", settings.world, mut notes)?
-    let ids = packs.ids()
-    for i in pack.BUILTIN..ids.len() { notes.push("Data pack ${ids[i]}") }
-    let (blocks, data) = load_game(packs, settings.compression, notes)?
+    let (game, marks) = load_world(settings.world, settings.compression)?
+    let Game { blocks, data, notes } = game
+    for note in notes { std.sys.Stdio.eprintln(note) }
+    let exchange = Exchange.new()
+    defer Exchange.release(move exchange)
+    let reloads = Reloads {}
     let live = driver.Live.new()?
     let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), net.Options {})?
     defer net.Network.close(move network)
@@ -172,10 +178,15 @@ fn play(settings: Settings)
                 std.sys.Stdio.eprintln("Every program on this machine can control this server, see papercut help")
             }
             std.sys.Stdio.eprintln("Papercut for Minecraft $MINECRAFT is on 127.0.0.1:${network.port}, recording to $recording_path")
-            let io = fork { serve_players(network, data) }
+            network.load(data, false)
+            let io = fork { serve_players(network) }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
+            let reader = fork { read_when_asked(settings, exchange, marks) }
+            defer std.tasks.Task.join_ok(move reader)
+            defer exchange.asked.close()
             while live.wait_for_tick(mut engine)? {
+                reloads.follow(exchange, mut engine, network)?
                 let .Some(inputs) = live.take_inputs(mut engine)? else { continue }
                 engine.tick(inputs)?
                 if !live.deliver(mut engine) { break }
