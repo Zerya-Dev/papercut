@@ -1,0 +1,118 @@
+namespace world
+
+const DATA_SALT: u64 = 0x64617461
+
+/// What the blocks of a chunk keep beside their states, by `BlockPos.pack`, in the form of `DataType.normal`. A block that
+/// is not here has the data of a new one.
+struct ChunkData { cells: Map<u64, nbt.Compound> = Map.new(), hash: u64 = 0 }
+
+fn data_entry(key: u64, data: nbt.Compound) -> u64 { mix2(mix2(key, DATA_SALT), data.code()) }
+
+/// The sum for all of it, whatever its order. 0 for nothing.
+@overflow(wrap)
+fn hash_of_data(all: [(u64, nbt.Compound)]) -> u64 {
+    let sum: u64 = 0
+    for (key, data) in all { sum += data_entry(key, data) }
+    sum
+}
+
+fn Chunks.kept_data(chunks: Chunks, pos: BlockPos) -> Option<view nbt.Compound> from { chunks } {
+    match chunks.data.get_view(ChunkPos.of(pos)) { .Some(here) => here.cells.get_view(pos.pack()), .None => .None }
+}
+
+/// The same, or an empty one.
+fn Chunks.data_of_block(chunks: Chunks, pos: BlockPos) -> nbt.Compound { if chunks.kept_data(pos) is .Some(own) { own.to_owned() } else { nbt.Compound.new() } }
+
+/// An empty one goes away. False if it was the same.
+fn Chunks.keep_data(mut chunks: Chunks, pos: BlockPos, move data: nbt.Compound) -> bool {
+    let (chunk, key) = (ChunkPos.of(pos), pos.pack())
+    let before: u64 = if chunks.kept_data(pos) is .Some(old) { data_entry(key, old) } else { 0 }
+    let after = if data.fields.is_empty() { 0 } else { data_entry(key, data) }
+    if before == after { return false }
+    chunks.hash = replaced(chunks.hash, before, after)
+    if !chunks.data.contains(chunk) { chunks.data.insert(chunk, ChunkData {}) }
+    let is_empty = false
+    let _ = chunks.data.modify(chunk, { mut here =>
+        here.hash = replaced(here.hash, before, after)
+        if after == 0 { let _ = here.cells.remove(key) } else { here.cells.insert(key, std.mem.take(mut data)) }
+        is_empty = here.cells.is_empty()
+    })
+    if is_empty { let _ = chunks.data.remove(chunk) }
+    let _ = chunks.columns.modify(chunk, { mut c => c.is_changed = true })
+    true
+}
+
+fn Chunks.forget_data(mut chunks: Chunks, pos: BlockPos) {
+    if !chunks.data.is_empty() && chunks.kept_data(pos).is_some() { let _ = chunks.keep_data(pos, nbt.Compound.new()) }
+}
+
+fn Chunks.take_data_of(mut chunks: Chunks, gone: Set<ChunkPos>, mut kept: Map<ChunkPos, KeptChunk>) {
+    if chunks.data.is_empty() { return }
+    for pos in gone.items_view() {
+        let .Some(here) = chunks.data.remove(pos) else { continue }
+        chunks.hash = replaced(chunks.hash, here.hash, 0)
+        let _ = kept.modify(pos, { mut k => k.business.data = here.list() })
+    }
+}
+
+fn Chunks.bring_data(mut chunks: Chunks, move all: Vec<(u64, nbt.Compound)>) { for (key, data) in move all { let _ = chunks.keep_data(BlockPos.unpack(key), data) } }
+
+/// In the order of the places, so that it is the same after every way to it.
+fn ChunkData.list(here: ChunkData) -> Vec<(u64, nbt.Compound)> {
+    let all = here.cells.entries()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    all
+}
+
+/// For every chunk in which blocks keep something, a number that changes with it.
+pub fn World.data_marks(w: World) -> Map<ChunkPos, u64> {
+    let marks: Map<ChunkPos, u64> = Map.new()
+    w.chunks.data.for_each { pos, here => marks.insert(pos, here.hash) }
+    marks
+}
+
+/// What the blocks of a chunk keep, by `BlockPos.pack`, as `DataType.normal` gives it.
+pub fn World.data_of(w: World, pos: ChunkPos) -> Vec<(u64, nbt.Compound)> {
+    if w.chunks.data.get_view(pos) is .Some(here) { return here.list() }
+    if w.chunks.column(pos).is_none() && w.loading.kept.get_view(pos) is .Some(kept) { return kept.business.data.clone() }
+    []
+}
+
+/// The entries of `data_of` that clients may see, for `ChunkCopy.data`. Contents of chests are not among them.
+pub fn World.shown_data(w: World, blocks: Blocks, pos: ChunkPos) -> Vec<(u64, nbt.Compound)> {
+    let shown: Vec<(u64, nbt.Compound)> = []
+    let .Some(here) = w.chunks.data.get_view(pos) else { return shown }
+    here.cells.for_each { key, data =>
+        if blocks.data_types.of(w.chunks.get(BlockPos.unpack(key))) is .Some(type) && type.is_sent { shown.push((key, data.clone())) }
+    }
+    shown
+}
+
+/// All that `/data` shows, or nothing for a block that keeps none.
+fn World.data_at(w: World, blocks: Blocks, pos: BlockPos) -> Option<nbt.Compound> {
+    let state = w.chunks.get(pos)
+    let type = blocks.data_types.of(state)?
+    let all = type.whole(w.chunks.data_of_block(pos))
+    if blocks.kind(state).behavior == .Comparator { all.set(OUTPUT_FIELD, .Int(w.chunks.output(pos).to_i32())) }
+    all.set("id", nbt.Value.of(type.name))
+    for (name, place) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] { all.set(name, .Int(place)) }
+    .Some(all)
+}
+
+/// What a comparator gives lies in `Chunks.output`.
+const OUTPUT_FIELD: str = "OutputSignal"
+
+/// Replaces all that the block keeps. False if nothing changed, or if it keeps nothing.
+fn World.read_data(mut w: World, blocks: Blocks, pos: BlockPos, given: nbt.Compound) -> bool {
+    let state = w.chunks.get(pos)
+    let .Some(type) = blocks.data_types.of(state) else { return false }
+    let data = type.normal(given)
+    if blocks.kind(state).behavior == .Comparator {
+        let output = data.whole(OUTPUT_FIELD) ?? 0
+        data.remove(OUTPUT_FIELD)
+        let is_new = w.chunks.output(pos).to_i64() != output
+        w.chunks.set_output(pos, std.num.clamp(output, 0, 15).to_u8())
+        return w.chunks.keep_data(pos, data) || is_new
+    }
+    w.chunks.keep_data(pos, data)
+}
