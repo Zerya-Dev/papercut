@@ -1,11 +1,14 @@
 package mpt.player;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
 import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
@@ -25,6 +28,8 @@ final class Probes {
         LevelEvent.PARTICLES_DESTROY_BLOCK, LevelEvent.PARTICLES_AND_SOUND_BRUSH_BLOCK_COMPLETE);
 
     private static final double SAME_PLACE = 0.01;
+
+    private static final int CRACK_STAGES = 10;
 
     final Entities entities;
     final Inventory inventory;
@@ -95,6 +100,16 @@ final class Probes {
                     effect.addProperty("data", Chunks.describe(Block.stateById(p.getData())));
                 } else {
                     effect.addProperty("data", p.getData());
+                }
+            }
+            case ClientboundBlockDestructionPacket p -> {
+                JsonObject cracks = add("cracks");
+                cracks.addProperty("entity", entities.nameOf(p.getId()));
+                var pos = new JsonArray();
+                List.of(p.getPos().getX(), p.getPos().getY(), p.getPos().getZ()).forEach(pos::add);
+                cracks.add("pos", pos);
+                if (p.getProgress() < CRACK_STAGES) {
+                    cracks.addProperty("stage", p.getProgress());
                 }
             }
             case ClientboundExplodePacket p -> {

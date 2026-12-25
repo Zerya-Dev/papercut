@@ -100,7 +100,7 @@ function call(action: Action): string {
       return `use(${quote(formatPos(action.pos))}${options.length ? `, { ${options.join(", ")} }` : ""})`
     }
     case "break":
-      return `break(${quote(formatPos(action.pos))})`
+      return `break(${quote(formatPos(action.pos))}${action.phase ? `, ${quote(action.phase)}` : ""})`
     case "hold":
       return `hold(${quote(action.item)}${action.count === 1 ? "" : `, ${action.count}`})`
     case "select":
@@ -110,7 +110,7 @@ function call(action: Action): string {
     case "command":
       return `command(${quote(action.text)}${action.mayBeUnknown ? ", { mayBeUnknown: true }" : ""})`
     case "move": {
-      const look = Object.entries({ yaw: action.yaw, pitch: action.pitch }).filter(([, value]) => value !== undefined)
+      const look = Object.entries({ yaw: action.yaw, pitch: action.pitch, ground: action.ground }).filter(([, value]) => value !== undefined)
       return `${action.mayBeRefused ? "tryMoveTo" : "moveTo"}(${quote(formatPos(action.to))}${look.length ? `, { ${look.map(([key, value]) => `${key}: ${value}`).join(", ")} }` : ""})`
     }
     default:

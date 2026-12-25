@@ -85,10 +85,12 @@ import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
+import net.minecraft.network.protocol.game.ServerboundClientCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundConfigurationAcknowledgedPacket;
 import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
@@ -273,8 +275,7 @@ final class TestPlayer {
     /** Types a line into the chat, without a signature as a client does on a server in offline mode. */
     CompletableFuture<Acted> chat(String text) {
         return onNetworkThread(answer -> {
-            var nothingSeen = new LastSeenMessages.Update(0, new BitSet(), (byte) 0);
-            play(new ServerboundChatPacket(text, Instant.now(), 0, Optional.empty(), nothingSeen));
+            say(text);
             answer.complete(new Acted(sent));
         });
     }
@@ -349,7 +350,10 @@ final class TestPlayer {
                 sendInput();
             }
             case "sprint" -> sprint(action.get("on").getAsBoolean());
-            case "break" -> destroy(blockPos(action));
+            case "break" -> destroy(blockPos(action), phase(action));
+            case "say" -> say(action.get("text").getAsString());
+            case "pick" -> play(new ServerboundPickItemFromBlockPacket(blockPos(action), false));
+            case "respawn" -> play(new ServerboundClientCommandPacket(ServerboundClientCommandPacket.Action.PERFORM_RESPAWN));
             case "hold" -> hold(action.get("item").getAsString(), action.get("count").getAsInt(),
                 action.has("slot") ? action.get("slot").getAsInt() : 0);
             case "select" -> {
@@ -373,7 +377,13 @@ final class TestPlayer {
         float pitch = action.has("pitch") ? action.get("pitch").getAsFloat() : position.xRot();
         probes.moving(position.position(), target);
         position = new PositionMoveRotation(target, Vec3.ZERO, yaw, pitch);
-        play(new ServerboundMovePlayerPacket.PosRot(target, yaw, pitch, false, false));
+        boolean ground = action.has("ground") && action.get("ground").getAsBoolean();
+        play(new ServerboundMovePlayerPacket.PosRot(target, yaw, pitch, ground, false));
+    }
+
+    private void say(String text) {
+        var nothingSeen = new LastSeenMessages.Update(0, new BitSet(), (byte) 0);
+        play(new ServerboundChatPacket(text, Instant.now(), 0, Optional.empty(), nothingSeen));
     }
 
     private void use(BlockPos pos, Direction face, JsonArray at) {
@@ -388,12 +398,21 @@ final class TestPlayer {
             InteractionHand.MAIN_HAND, new BlockHitResult(hit, face, pos, false), clicks.next("use", pos, pos.relative(face))));
     }
 
-    private void destroy(BlockPos pos) {
+    private void destroy(BlockPos pos, ServerboundPlayerActionPacket.Action phase) {
         if (watch != null) {
             watch.follow(pos, chunks.get(pos));
         }
-        play(new ServerboundPlayerActionPacket(
-            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK, pos, Direction.UP, clicks.next("break", pos)));
+        play(new ServerboundPlayerActionPacket(phase, pos, Direction.UP, clicks.next("break", pos)));
+    }
+
+    private static ServerboundPlayerActionPacket.Action phase(JsonObject action) throws RequestError {
+        String phase = action.has("phase") ? action.get("phase").getAsString() : "start";
+        return switch (phase) {
+            case "start" -> ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK;
+            case "stop" -> ServerboundPlayerActionPacket.Action.STOP_DESTROY_BLOCK;
+            case "give-up" -> ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK;
+            default -> throw RequestError.invalid("unknown phase " + phase);
+        };
     }
 
     /** One right click at whatever the player looks at, or into the air. */

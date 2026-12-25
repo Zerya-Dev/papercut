@@ -133,12 +133,20 @@ export function describeOperation(operation: Operation, opened: Opened): string 
   }
 }
 
+const BROKE = { all: "broke", start: "started to break", stop: "was done with", "give-up": "stopped breaking" }
+
 function describeAction(action: Action, tick: number, opened: Opened): string {
   switch (action.kind) {
     case "use":
       return `used ${blockName(blockBefore(opened, action.pos, tick))} at ${keyOf(action.pos)}, ${action.face} side`
     case "break":
-      return `broke ${blockName(blockBefore(opened, action.pos, tick))} at ${keyOf(action.pos)}`
+      return `${BROKE[action.phase ?? "all"]} ${blockName(blockBefore(opened, action.pos, tick))} at ${keyOf(action.pos)}`
+    case "say":
+      return `said ${action.text}`
+    case "pick":
+      return `picked ${blockName(blockBefore(opened, action.pos, tick))} at ${keyOf(action.pos)}`
+    case "respawn":
+      return "came back"
     case "move":
       return `moved to ${action.to.join(" ")}`
     case "hold":

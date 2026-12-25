@@ -130,6 +130,12 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
 - `server.addPack("mine", { "data/a/tags/block/b.json": { values: ["stone"] } })` writes a data pack into the world, and the
   command `/reload` or `server.restart()` makes the server read it. A test with packs costs a server of its own, so put
   many cases into one.
+- In survival mode a block takes time: `player.break("2 1 0", "start")`, some steps, then `player.break("2 1 0", "stop")`.
+  Others see the cracks: `player.saw("cracks")`. Drops need `player.command("gamerule block_drops true")`, and what a block
+  gives is the same every time after `player.command("random reset minecraft:blocks/gravel 5")`.
+- A player falls only by saying so: moves of at most 10 blocks downwards, the last one with `{ ground: true }`. Hurt
+  players heal, unless the rule `natural_health_regeneration` is off. `player.respawn()` brings back a dead one.
+- `player.pick("2 1 0")` is the click with the middle button. Which slot it chose is in `player.inventory`.
 - `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
 - A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`. So does the
   answer "NAME has no ... yet" of a server with this name, which knows the command but lacks something for it.

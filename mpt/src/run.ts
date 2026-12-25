@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, Status, Welcome,
+  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, Status, Welcome,
 } from "./protocol.ts"
 import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
@@ -60,7 +60,11 @@ export interface Player {
   readonly name: string
   /** Clicks a block in the middle of a face, or at a point like "0.5 1 0.1", which goes from 0 to 1 inside the block. */
   use(pos: string, options?: { face?: Face; at?: string }): Promise<void>
-  break(pos: string): Promise<void>
+  /**
+   * In survival mode `start` and `stop` are two actions with ticks between them. A real client sends `stop` when it thinks
+   * that the block is through.
+   */
+  break(pos: string, phase?: BreakPhase): Promise<void>
   /** Puts items into a slot of the hotbar, 0 by default, and selects it. */
   hold(item: string, count?: number, options?: { slot?: number }): Promise<void>
   /** The test is unsupported if the server does not know it, but not with `mayBeUnknown`. */
@@ -68,9 +72,9 @@ export interface Player {
   /** Any action of the protocol, for those without a method of their own. */
   act(action: Action): Promise<void>
   /** The test ends when the server puts the player back. */
-  moveTo(place: string, look?: { yaw?: number; pitch?: number }): Promise<void>
+  moveTo(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
   /** For tests of which moves a server accepts: the test goes on, wherever the player is then. */
-  tryMoveTo(place: string, look?: { yaw?: number; pitch?: number }): Promise<void>
+  tryMoveTo(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
   select(slot: number): Promise<void>
   /** A right click at whatever this player looks at. */
   useAhead(reach: number): Promise<void>
@@ -101,6 +105,11 @@ export interface Player {
   /** Drops one item from the hand, or all of them. */
   drop(options?: { all?: boolean }): Promise<void>
   swing(): Promise<void>
+  /** Takes the item of a block into the hand, as the middle button does. */
+  pick(pos: string): Promise<void>
+  say(text: string): Promise<void>
+  /** Comes back after death. */
+  respawn(): Promise<void>
   sneak(on?: boolean): Promise<void>
   sprint(on?: boolean): Promise<void>
   /** Leaving takes no time, joining takes a tick. */
@@ -501,6 +510,9 @@ export class Run {
       interact: (entity) => act({ kind: "interact", entity }),
       drop: ({ all = false } = {}) => act({ kind: "drop", all }),
       swing: () => act({ kind: "swing" }),
+      say: (text) => act({ kind: "say", text }),
+      pick: async (pos) => act({ kind: "pick", pos: parsePos(pos) }),
+      respawn: () => act({ kind: "respawn" }),
       sneak: (on = true) => act({ kind: "sneak", on }),
       sprint: (on = true) => act({ kind: "sprint", on }),
       leave: () => {
@@ -537,7 +549,7 @@ export class Run {
       },
       use: async (pos, { face = "up", at } = {}) =>
         act({ kind: "use", pos: parsePos(pos), face, ...(at !== undefined && { at: parsePoint(at) }) }),
-      break: async (pos) => act({ kind: "break", pos: parsePos(pos) }),
+      break: async (pos, phase) => act({ kind: "break", pos: parsePos(pos), ...(phase && { phase }) }),
       hold: async (item, count = 1, { slot } = {}) =>
         act({ kind: "hold", item: item.replace(/^minecraft:/, ""), count, ...(slot !== undefined && { slot }) }),
       command: async (text, options) => act({ kind: "command", text: text.replace(/^\//, ""), ...options }),
@@ -1033,7 +1045,7 @@ function toScene<Kind extends Probe>(probe: Kind): Kind {
 
 function toWorld(action: Action): Action {
   if (action.kind === "move") return { ...action, to: add(action.to, ORIGIN) }
-  if (action.kind === "use" || action.kind === "break") return { ...action, pos: add(action.pos, ORIGIN) }
+  if (action.kind === "use" || action.kind === "break" || action.kind === "pick") return { ...action, pos: add(action.pos, ORIGIN) }
   return action
 }
 

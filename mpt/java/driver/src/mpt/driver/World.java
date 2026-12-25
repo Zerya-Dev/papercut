@@ -7,6 +7,7 @@ import com.mojang.brigadier.StringReader;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -134,10 +135,15 @@ public final class World {
         JsonArray at = params.getAsJsonArray("pos");
         String data = params.has("data") ? params.get("data").getAsString() : "{}";
         Set<Entity> before = Set.copyOf(Mobs.in(overworld));
-        run("summon %s %s %s %s %s".formatted(params.get("type").getAsString(), at.get(0), at.get(1), at.get(2), data));
+        run("summon %s %s %s %s %s".formatted(params.get("type").getAsString(), exact(at.get(0)), exact(at.get(1)), exact(at.get(2)), data));
         if (params.has("seed")) {
             Mobs.seed(overworld, before, Driver.parseSeed(params));
         }
+    }
+
+    /** To a command a whole number without a point means the middle of the block. */
+    private static String exact(JsonElement number) {
+        return BigDecimal.valueOf(number.getAsDouble()).toPlainString();
     }
 
     Object entities() {
@@ -290,9 +296,18 @@ public final class World {
         }
         server.getPlayerList().getPlayers().forEach(ServerPlayer::doCloseContainer);
         resetRules();
+        // The dead are told nothing, so they would not learn that the blocks go away.
+        if (server.getPlayerList().getPlayers().stream().anyMatch(Entity::isRemoved)) {
+            resetPlayers();
+            sendChunks();
+        }
         emptyOverworld();
         resetServerData();
         resetPlayers();
+        sendChunks();
+    }
+
+    private void sendChunks() {
         settle();
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             player.connection.chunkSender.sendNextChunks(player);

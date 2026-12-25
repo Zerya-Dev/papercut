@@ -204,6 +204,8 @@ function happening(before: string, after: string): string {
   return `${to.name} ${saying ?? changed.map(([name, value]) => `${name} ${from.props[name] ?? "none"} → ${value}`).join(", ")}`
 }
 
+const BREAKING = { all: "breaks", start: "starts to break", stop: "is done with", "give-up": "stops breaking" }
+
 const KNOWN: ReadonlySet<string> = new Set(["join", "leave", "use", "break", "move", "hold", "command", "spawn", "give", "restart", "pack"])
 
 /** A newer runner may write kinds that this viewer has never heard of. */
@@ -229,7 +231,13 @@ function titleOf(operation: Operation, views: ReadonlyMap<string, Timeline>): st
     case "use":
       return `${player} clicks ${block(action.pos)} at ${keyOf(action.pos)}`
     case "break":
-      return `${player} breaks ${block(action.pos)} at ${keyOf(action.pos)}`
+      return `${player} ${BREAKING[action.phase ?? "all"]} ${block(action.pos)} at ${keyOf(action.pos)}`
+    case "say":
+      return `${player} says ${action.text}`
+    case "pick":
+      return `${player} picks ${block(action.pos)} at ${keyOf(action.pos)}`
+    case "respawn":
+      return `${player} comes back`
     case "move":
       return `${player} moves to ${action.to.join(" ")}`
     case "hold":
