@@ -1,0 +1,408 @@
+namespace item
+
+/// Why something is no text. With `is_partly` the rest of it still is one, and then the texts around it say nothing more.
+struct BadLine { why: str, is_partly: bool = false }
+
+const LETTER_COLORS: [str; 16] = [
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue", "green", "aqua", "red", "light_purple", "yellow", "white",
+]
+/// In the order in which vanilla says what is wrong with them.
+const STYLES: [str; 11] = [
+    "font", "insertion", "hover_event", "click_event", "obfuscated", "strikethrough", "underlined", "italic", "bold", "shadow_color", "color",
+]
+const USUAL_ATLAS: str = "minecraft:blocks"
+const SECTION_SIGN: u32 = 167
+/// What a text may hold, in the order in which it is looked for, with the field that it needs.
+const CONTENTS: [(str, str); 7] = [
+    ("text", "text"), ("translatable", "translate"), ("keybind", "keybind"), ("score", "score"), ("selector", "selector"), ("nbt", "nbt"), ("object", "object"),
+]
+
+/// Checks a text and brings it into its shortest form: `{text:A}` is `"A"`, a list is its first element with the others
+/// behind it, and what nobody knows is left out. Every client reads what comes out of this.
+fn Tidying.text(t: Tidying, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    try { t.line(value, depth)? } catch { BadLine { why, .. } => fail Wrong { why }.cut() }
+}
+
+fn neither(second: str, third: str) -> BadLine {
+    BadLine { why: either(either(wrong("Not a string"), Wrong { why: second.clone() }), Wrong { why: third.clone() }).why }
+}
+
+fn Tidying.line(t: Tidying, value: nbt.Value, depth: u64) -> nbt.Value fails { BadLine } {
+    if depth > DEEPEST_SHAPE { fail BadLine { why: "it is nested too deeply" } }
+    match value {
+        .Text(_) => return value.clone(),
+        .Compound(written) => return t.line_of_fields(written, depth)?,
+        _ => (),
+    }
+    let no_map = not_a("map", value).why
+    let spare: Vec<nbt.Value> = []
+    let parts = try { items_in(value, mut spare)? } catch { Wrong { why } => fail neither(why, no_map) }
+    let lines = try { t.lines(parts, depth)? } catch { BadLine { why, is_partly } => {
+        if is_partly { fail BadLine { why, is_partly } }
+        fail neither(why, no_map)
+    } }
+    lines.reverse()
+    let first = lines.pop() ?? text_value("")
+    if lines.is_empty() { return first }
+    let whole = nbt.Compound.new()
+    if first is .Compound(_) { whole = into_fields(move first) } else { whole.set("text", move first) }
+    let extra: Vec<nbt.Value> = if whole.take("extra") is .Some(.List(before)) { before.into_items() } else { [] }
+    lines.reverse()
+    extra.append_move(move lines)
+    whole.set("extra", .List(nbt.List.of(move extra)))
+    .Compound(whole)
+}
+
+fn into_fields(move value: nbt.Value) -> nbt.Compound { match move value { .Compound(fields) => fields, _ => nbt.Compound.new() } }
+
+/// At least one.
+fn Tidying.lines(t: Tidying, parts: [nbt.Value], depth: u64) -> Vec<nbt.Value> fails { BadLine } {
+    let lines: Vec<nbt.Value> = []
+    let faults = Faults {}
+    let is_partly = false
+    // What is wrong with the last one stands first.
+    for i in 0..parts.len() {
+        try { lines.push(t.line(parts[parts.len() - 1 - i], depth + 1)?) } catch { bad => {
+            faults.add(bad.why)
+            is_partly = is_partly || bad.is_partly
+        } }
+    }
+    if lines.is_empty() && !is_partly { faults.add("List must have contents") }
+    if !faults.why.is_empty() { fail BadLine { why: faults.why, is_partly: is_partly || !lines.is_empty() } }
+    lines.reverse()
+    lines
+}
+
+fn Tidying.line_of_fields(t: Tidying, written: nbt.Compound, depth: u64) -> nbt.Value fails { BadLine } {
+    let line = nbt.Compound.new()
+    let faults = Faults {}
+    for name in STYLES { if written.get(name) is .Some(value) {
+        try { line.set(name, t.style(name, value, depth)?) } catch { Wrong { why } => faults.add(why) }
+    } }
+    let behind: Vec<nbt.Value> = []
+    if written.get("extra") is .Some(extra) {
+        try {
+            let spare: Vec<nbt.Value> = []
+            behind = t.lines(items_in(extra, mut spare)?, depth + 1)?
+        } catch { Wrong { why } | BadLine { why, .. } => faults.add(why) }
+    }
+    let content = try { t.content(written, depth)? } catch { Wrong { why } => {
+        faults.add(why)
+        fail neither("Not a list: ${written.format_start(LONGEST_WHY)}", faults.why)
+    } }
+    if !faults.why.is_empty() { fail BadLine { why: faults.why, is_partly: true } }
+    if line.fields.is_empty() && behind.is_empty() && content.fields.len() == 1 && content.get("text") is .Some(text) { return text.to_owned() }
+    line.fields.append_move(move content.fields)
+    if !behind.is_empty() { line.set("extra", .List(nbt.List.of(move behind))) }
+    .Compound(line)
+}
+
+/// The first content that is right wins, unless `type` says which one it is.
+fn Tidying.content(t: Tidying, written: nbt.Compound, depth: u64) -> nbt.Compound fails { Wrong } {
+    if written.get("type") is .Some(named) {
+        let name = text_in(named)?
+        let at = CONTENTS.find_index({ c => c.0 == name }) ?? fail Wrong { why: "Unknown element id: $name" }
+        if CONTENTS[at].0 != "object" { let _ = needed(written, CONTENTS[at].1)? }
+        return try { t.content_of(name, written, depth)? } catch { bad => fail if name is "nbt" | "object" { nothing_fits() } else { bad } }
+    }
+    for (name, _) in CONTENTS { try { return t.content_of(name, written, depth)? } catch { Wrong { .. } => continue } }
+    fail nothing_fits()
+}
+
+fn nothing_fits() -> Wrong { wrong("No matching codec found") }
+
+/// The value of a field that must be there.
+fn needed(written: nbt.Compound, name: str) -> view nbt.Value from { written } fails { Wrong } {
+    written.get(name) ?? fail Wrong { why: "No key $name in MapLike[${written.format_start(LONGEST_WHY)}]" }
+}
+
+fn Tidying.content_of(t: Tidying, kind: str, written: nbt.Compound, depth: u64) -> nbt.Compound fails { Wrong } {
+    let line = nbt.Compound.new()
+    match kind {
+        "text" => line.set("text", text_value(text_in(needed(written, "text")?)?)),
+        "translatable" => {
+            line.set("translate", text_value(text_in(needed(written, "translate")?)?))
+            if written.text("fallback") is .Some(fallback) { line.set("fallback", text_value(fallback)) }
+            if written.get("with") is .Some(with) {
+                let list = nbt.List.new()
+                let spare: Vec<nbt.Value> = []
+                for one in items_in(with, mut spare)? { list.push(if one.number().is_some() { one.clone() } else { t.text(one, depth + 1)? }) }
+                if !list.items().is_empty() { line.set("with", .List(list)) }
+            }
+        },
+        "keybind" => line.set("keybind", text_value(text_in(needed(written, "keybind")?)?)),
+        "score" => {
+            let value = needed(written, "score")?
+            let .Compound(score) = value else { fail not_a("map", value) }
+            let both = nbt.Compound.new()
+            for name in ["name", "objective"] { both.set(name, text_value(text_in(needed(score, name)?)?)) }
+            line.set("score", .Compound(both))
+        },
+        "selector" => {
+            let selector = text_in(needed(written, "selector")?)?
+            if !is_selector(selector) { fail wrong("this selector is not read yet") }
+            line.set("selector", text_value(selector))
+            if written.get("separator") is .Some(separator) { line.set("separator", t.text(separator, depth + 1)?) }
+        },
+        "nbt" => t.data_shown(written, mut line, depth)?,
+        _ => t.picture(written, mut line, depth)?,
+    }
+    line
+}
+
+fn Tidying.data_shown(t: Tidying, written: nbt.Compound, mut line: nbt.Compound, depth: u64) fails { Wrong } {
+    let path = text_in(needed(written, "nbt")?)?
+    if !is_path_of_data(path) { fail wrong("this path is not read yet") }
+    line.set("nbt", text_value(path))
+    let wanted: Vec<str> = if written.get("source") is .Some(source) { [text_in(source)?] } else { ["entity", "block", "storage"] }
+    let sources = [name.clone() for name in wanted if name is "entity" | "block" | "storage" && source_in(written, name).is_some()]
+    if sources.is_empty() { fail wrong("the data has no source") }
+    line.set(sources[0], text_value(source_in(written, sources[0]) ?? ""))
+    for name in ["interpret", "plain"] {
+        let .Some(value) = written.get(name) else { continue }
+        if number_of(value)? != 0.0 { line.set(name, .Byte { number: 1 }) }
+    }
+    if line.has("interpret") && line.has("plain") { fail wrong("the data cannot be plain and a text") }
+    if written.get("separator") is .Some(separator) {
+        // A wrong one is as good as none here.
+        let read: Option<nbt.Value> = try { .Some(t.text(separator, depth + 1)?) } catch { Wrong { .. } => .None }
+        if read is .Some(read) { line.set("separator", read) }
+    }
+}
+
+fn source_in(written: nbt.Compound, kind: str) -> Option<str> {
+    let text = written.text(kind)?
+    let is_good = match kind {
+        "entity" => is_selector(text),
+        "block" => is_place(text),
+        _ => (id_in(text_value(text)) ?? "") != "",
+    }
+    if is_good { .Some(text) } else { .None }
+}
+
+fn Tidying.picture(t: Tidying, written: nbt.Compound, mut line: nbt.Compound, depth: u64) fails { Wrong } {
+    let kind = if written.get("object") is .Some(named) { text_in(named)? } else if written.has("sprite") { "atlas" } else { "player" }
+    match kind {
+        "atlas" => {
+            line.set("sprite", text_value(id_in(needed(written, "sprite")?)?))
+            if written.get("atlas") is .Some(atlas) {
+                let atlas = id_in(atlas)?
+                if atlas != USUAL_ATLAS { line.set("atlas", text_value(atlas)) }
+            }
+        },
+        "player" => {
+            line.set("player", t.profile(needed(written, "player")?)?)
+            if written.get("hat") is .Some(hat) && number_of(hat)? == 0.0 { line.set("hat", .Byte { number: 0 }) }
+        },
+        _ => fail Wrong { why: "Unknown element name: $kind" },
+    }
+    if written.get("fallback") is .Some(fallback) { line.set("fallback", t.text(fallback, depth + 1)?) }
+}
+
+fn Tidying.style(t: Tidying, name: str, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    match name {
+        "color" => text_value(letter_color(text_in(value)?)?),
+        "shadow_color" => .Int { number: shadow_in(value)? },
+        "font" => text_value(id_in(value)?),
+        "insertion" => text_value(text_in(value)?),
+        "click_event" => t.click(value)?,
+        "hover_event" => t.hover(value, depth)?,
+        _ => .Byte { number: if number_of(value)? != 0.0 { 1 } else { 0 } },
+    }
+}
+
+fn letter_color(color: str) -> str fails { Wrong } {
+    if !color.starts_with("#") {
+        if !LETTER_COLORS.any({ known => known == color }) { fail Wrong { why: "Invalid color name: $color" } }
+        return color.clone()
+    }
+    let is_below = color.starts_with("#-")
+    let number = std.num.parse_u64_radix(color[if is_below { 2 } else { 1 }..].clone(), 16) ?? fail Wrong { why: "Invalid color value: $color" }
+    if is_below && number > 0 || number > 16777215 { fail Wrong { why: "Color value out of range: $color" } }
+    let digits = "#"
+    for i in 0..6u64 { std.text.push_scalar(mut digits, "0123456789ABCDEF".byte(number >> (4 * (5 - i)) & 15).to_u32()) }
+    digits
+}
+
+/// Four numbers are red, green, blue and how much of it there is.
+fn shadow_in(value: nbt.Value) -> i32 fails { Wrong } {
+    if value.number().is_some() { return int_in(value)? }
+    let parts = try { elements(value)? } catch { bad => fail either(wrong("Not a number"), bad) }
+    if parts.len() != 4 { fail either(wrong("Not a number"), wrong("Input is not a list of 4 elements")) }
+    let sum: u32 = 0
+    for i in [3u64, 0, 1, 2] {
+        let part = try { number_of(parts[i])? } catch { bad => fail either(wrong("Not a number"), bad) }
+        sum = sum << 8 | (std.num.clamp((part.to_f32() * 255.0).floor().to_f64(), -2147483648.0, 2147483647.0).to_i32().to_u32() & 255)
+    }
+    sum.to_i32()
+}
+
+fn action_in(value: nbt.Value) -> str fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    text_in(needed(written, "action")?)?
+}
+
+fn Tidying.click(t: Tidying, value: nbt.Value) -> nbt.Value fails { Wrong } {
+    let action = action_in(value)?
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let click = nbt.Compound.new()
+    click.set("action", text_value(action))
+    match action {
+        "open_url" => {
+            let url = text_in(needed(written, "url")?)?
+            check_url(url)?
+            click.set("url", text_value(url))
+        },
+        "run_command" | "suggest_command" => {
+            let command = text_in(needed(written, "command")?)?
+            for c in command.chars() { if c < 32 || c == 127 || c == SECTION_SIGN {
+                let shown = ""
+                std.text.push_scalar(mut shown, c)
+                fail Wrong { why: "Disallowed chat character: '$shown'" }
+            } }
+            click.set("command", text_value(command))
+        },
+        "change_page" => {
+            let page = int_in(needed(written, "page")?)?
+            if page < 1 { fail Wrong { why: "Value must be positive: $page" } }
+            click.set("page", .Int { number: page })
+        },
+        "copy_to_clipboard" => click.set("value", text_value(text_in(needed(written, "value")?)?)),
+        "show_dialog" => {
+            let dialog = needed(written, "dialog")?
+            if dialog is .Compound(own) {
+                let _ = needed(own, "type")?
+                fail wrong("dialogs inside of texts are not read yet")
+            }
+            click.set("dialog", text_value(t.entry("dialog", dialog)?))
+        },
+        "custom" => {
+            click.set("id", text_value(id_in(needed(written, "id")?)?))
+            if written.get("payload") is .Some(payload) { click.set("payload", payload.to_owned()) }
+        },
+        "open_file" => fail wrong("Click event type not allowed: OPEN_FILE"),
+        _ => fail Wrong { why: "Unknown element name: $action" },
+    }
+    .Compound(click)
+}
+
+fn Tidying.hover(t: Tidying, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    let action = action_in(value)?
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let hover = nbt.Compound.new()
+    match action {
+        "show_text" => hover.set("value", t.text(needed(written, "value")?, depth + 1)?),
+        "show_item" => {
+            // Clients read the whole text or nothing of it, so there cannot be anything in it that nobody knows.
+            let strict = Tidying { c: t.c, care: if t.care == .Keep { .Refuse } else { t.care } }
+            hover = into_fields(strict.item_of_fields(written, depth + 1)?)
+        },
+        "show_entity" => {
+            hover.set("id", text_value(t.known("entity_type", needed(written, "id")?)?))
+            hover.set("uuid", uuid_in(needed(written, "uuid")?)?)
+            if written.get("name") is .Some(name) { hover.set("name", t.text(name, depth + 1)?) }
+        },
+        _ => fail Wrong { why: "Unknown element name: $action" },
+    }
+    hover.set("action", text_value(action))
+    .Compound(hover)
+}
+
+fn uuid_in(value: nbt.Value) -> nbt.Value fails { Wrong } {
+    if value is .Text(text) {
+        let text = text.to_str()
+        let (high, low) = nbt.parse_uuid(text) ?? fail either(wrong("Not a list"), Wrong { why: "Invalid UUID $text: Invalid UUID string: $text" })
+        return .Ints { numbers: [(high >> 32).to_i32(), high.to_u32().to_i32(), (low >> 32).to_i32(), low.to_u32().to_i32()] }
+    }
+    let parts = try { elements(value)? } catch { Wrong { .. } => fail either(wrong("Not a list"), wrong("Not a string")) }
+    if parts.len() != 4 { fail either(wrong("Input is not a list of 4 ints"), wrong("Not a string")) }
+    .Ints { numbers: [int_in(part)? for part in parts] }
+}
+
+/// A name, the number of an entity or an `@` with its letter. Options behind it are not read yet.
+fn is_selector(text: str) -> bool {
+    if text.starts_with("@") { return text.len() == 2 && "parsen".contains(text[1..]) }
+    if nbt.parse_uuid(text).is_some() { return true }
+    !text.is_empty() && text.len() <= LONGEST_NAME && is_word(text)
+}
+
+fn is_word(text: str) -> bool {
+    for c in text.chars() { if !(c >= 48 && c < 58 || c >= 65 && c < 91 || c >= 97 && c < 123 || c == 95 || c == 45 || c == 43) { return false } }
+    true
+}
+
+/// Names with dots between them, and each may have `[]` or the number of an element behind it. Filters are not read yet.
+fn is_path_of_data(path: str) -> bool {
+    if path.is_empty() { return true }
+    for step in std.text.split(path, ".") {
+        let parts = std.text.split(step, "[")
+        if parts[0].is_empty() || !is_word(parts[0]) { return false }
+        for index in parts[1..] {
+            if !index.ends_with("]") { return false }
+            let number = index[..index.len() - 1].clone()
+            if !number.is_empty() && !is_whole(number) { return false }
+        }
+    }
+    true
+}
+
+/// Three numbers, of which each may count from where the reader is, or all from where he looks.
+fn is_place(text: str) -> bool {
+    let axes = std.text.split(text, " ")
+    if axes.len() != 3 { return false }
+    let turned = 0u8
+    for axis in axes {
+        let is_near = axis.starts_with("~") || axis.starts_with("^")
+        if axis.starts_with("^") { turned += 1 }
+        let number = if is_near { axis[1..].clone() } else { axis }
+        if !(is_near && number.is_empty()) && !is_whole(number) { return false }
+    }
+    turned == 0 || turned == 3
+}
+
+/// Short enough for every kind of number.
+fn is_whole(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..].clone() } else { text }
+    if digits.is_empty() || digits.len() > 8 { return false }
+    for c in digits.chars() { if c < 48 || c >= 58 { return false } }
+    true
+}
+
+/// Only links into the web. Letters outside of ASCII have to be escaped, which vanilla does not ask for.
+fn check_url(url: str) fails { Wrong } {
+    let bytes: [u8] = url
+    let colon = url.find(":") ?? url.len()
+    let part = "scheme name"
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if i > colon {
+            let slashes = bytes.len() > colon + 2 && bytes[colon + 1] == '/' && bytes[colon + 2] == '/'
+            if i == colon + 1 { part = if slashes { "authority" } else { "path" } }
+            if part == "authority" && i > colon + 2 && c == '/' { part = "path" }
+            if c == '?' && part != "fragment" { part = "query" } else if c == '#' && part != "fragment" {
+                part = "fragment"
+                continue
+            }
+        } else if i < colon && colon == url.len() { part = "path" }
+        if c == '%' {
+            if !(i + 2 < bytes.len() && is_hex(bytes[i + 1]) && is_hex(bytes[i + 2])) { fail Wrong { why: "Malformed escape pair at index $i: $url" } }
+            continue
+        }
+        let is_bracket = c == '[' || c == ']'
+        if !(is_word(url_letter(c)) || c < 128 && "._~!$&'()*,;=:@/?".contains(url_letter(c)) || is_bracket && part is "query" | "fragment") {
+            fail Wrong { why: "Illegal character in $part at index $i: $url" }
+        }
+    }
+    if colon == url.len() { fail Wrong { why: "Missing protocol in URI: $url: $url" } }
+    if colon + 1 == url.len() || bytes[colon + 1] == '#' { fail Wrong { why: "Expected scheme-specific part at index ${colon + 1}: $url" } }
+    if url[colon + 1..].starts_with("//") && (url.len() == colon + 3 || "/?#".contains(url[colon + 3..colon + 4])) { fail Wrong { why: "Expected authority at index ${colon + 3}: $url" } }
+    if !["http", "https"].any({ known => std.bytes.eq_ignore_ascii_case(bytes, 0, colon, known) }) { fail Wrong { why: "Unsupported protocol in URI: $url: $url" } }
+}
+
+fn url_letter(byte: u8) -> str {
+    let letter = ""
+    std.text.push_scalar(mut letter, byte.to_u32())
+    letter
+}
+
+fn is_hex(byte: u8) -> bool { byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f' || byte >= 'A' && byte <= 'F' }
