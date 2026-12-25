@@ -17,7 +17,7 @@ done
 # Blood has no test for what must not compile, so this compiles a copy with the wrong commands beside it.
 copy=.blood/refusals
 rm -rf "$copy" && mkdir -p "$copy/pkg"
-cp -r pkg/world pkg/pack pkg/entity pkg/item pkg/rng "$copy/pkg/"
+cp -r pkg/world pkg/pack pkg/entity pkg/item pkg/light pkg/rng "$copy/pkg/"
 sed 's/"app", //' workspace.blood >"$copy/workspace.blood"
 cp pkg/world/data/refused-commands.txt "$copy/pkg/world/refused_commands.blood"
 if said=$(cd "$copy" && blood check world 2>&1); then

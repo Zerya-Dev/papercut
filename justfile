@@ -90,6 +90,11 @@ mpt-bench *args: mpt-install dev
 mpt-calibrate *files: mpt-install dev
     @.blood/dev queue mpt-calibrate node mpt/src/outside/calibrate.ts {{ files }}
 
+# Record the light that vanilla has in the scenes of pkg/world/data
+[group("compare with vanilla")]
+light-record: mpt-install dev
+    @.blood/dev queue light-record .blood/dev record-light
+
 # Play `mpt codegen` with a test player that joins like a person: `just codegen-check lamp --draft`
 [group("compare with vanilla"), positional-arguments]
 codegen-check *args: mpt-install
