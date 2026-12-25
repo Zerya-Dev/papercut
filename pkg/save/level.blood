@@ -1,0 +1,284 @@
+// The files that say how the whole world is: level.dat, and those in data/minecraft.
+namespace save
+
+const VERSION_NAME: str = "26.4.1"
+const SERIES: str = "main"
+/// The form of the folder.
+const STORAGE: i32 = 19133
+const BRAND: str = "papercut"
+
+const LEVEL: str = "level.dat"
+const SETTINGS: str = "data/minecraft/world_gen_settings.dat"
+const RULES: str = "data/minecraft/game_rules.dat"
+const CLOCKS: str = "data/minecraft/world_clocks.dat"
+const SEQUENCES: str = "data/minecraft/random_sequences.dat"
+
+const OVERWORLD: str = "minecraft:overworld"
+
+/// These files as they are on the disk, or as they will be. A field that Papercut does not know stays in them.
+pub struct Level {
+    main: nbt.Compound,
+    settings: nbt.Compound,
+    rules: nbt.Compound = nbt.Compound.new(),
+    clocks: nbt.Compound = nbt.Compound.new(),
+    sequences: nbt.Compound = nbt.Compound.new(),
+    /// The files that are other than on the disk.
+    changed: Vec<str> = [],
+}
+
+/// Why Papercut leaves a world alone.
+@derive(Eq, Show)
+pub struct Refused { pub why: str }
+
+/// What makes the terrain of a dimension.
+@derive(Eq, Show)
+pub enum Ground {
+    /// As in a normal new world of vanilla.
+    Normal
+    /// Block states by name from the lowest one up, each so many times.
+    Flat { layers: Vec<(str, u64)>, biome: str }
+}
+
+fn root_of(move data: nbt.Compound) -> nbt.Compound {
+    let root = nbt.Compound.new()
+    root.set("DataVersion", .Int(DATA_VERSION))
+    root.set("data", .Compound(data))
+    root
+}
+
+fn yes_or_no(is_true: bool) -> nbt.Value { .Byte(if is_true { 1 } else { 0 }) }
+
+/// Everything that a new world has to say. `dimensions` is as in world_gen_settings.dat, and `rules` are those that differ
+/// from vanilla's defaults.
+pub fn Level.new(name: str, seed: i64, dimension: str, move dimensions: nbt.Compound, has_structures: bool, rules: [(str, nbt.Value)], state: world.GameState) -> Level {
+    let data = nbt.Compound.new()
+    data.set("DataVersion", .Int(DATA_VERSION))
+    data.change("Version", { mut v =>
+        v.set("Id", .Int(DATA_VERSION))
+        v.set("Name", .of(VERSION_NAME))
+        v.set("Series", .of(SERIES))
+        v.set("Snapshot", yes_or_no(false))
+    })
+    data.set("version", .Int(STORAGE))
+    data.set("version_history", .List(nbt.List.of([.Int(DATA_VERSION)])))
+    data.set("LevelName", .of(name))
+    data.set("Time", .Long(state.age))
+    data.set("LastPlayed", .Long(0))
+    data.set("GameType", .Int(mode_number(state.mode)))
+    data.change("difficulty_settings", { mut d =>
+        d.set("difficulty", .of(state.difficulty.name()))
+        d.set("hardcore", yes_or_no(false))
+        d.set("locked", yes_or_no(false))
+    })
+    data.change("spawn", { mut s =>
+        s.set("dimension", .of(dimension))
+        s.set("pos", .Ints([state.spawn.x, state.spawn.y, state.spawn.z]))
+        s.set("yaw", .Float(0.0))
+        s.set("pitch", .Float(0.0))
+    })
+    data.set("initialized", yes_or_no(true))
+    data.set("allowCommands", yes_or_no(false))
+    data.change("DataPacks", { mut p =>
+        p.set("Enabled", .List(nbt.List.of([.of("vanilla")])))
+        p.set("Disabled", .List(nbt.List.new()))
+    })
+    data.set("ServerBrands", .List(nbt.List.of([.of(BRAND)])))
+    data.set("WasModded", yes_or_no(false))
+    let main = nbt.Compound.new()
+    main.set("Data", .Compound(data))
+
+    let settings = nbt.Compound.new()
+    settings.set("seed", .Long(seed))
+    settings.set("generate_structures", yes_or_no(has_structures))
+    settings.set("bonus_chest", yes_or_no(false))
+    settings.set("dimensions", .Compound(dimensions))
+    let l = Level { main, settings: root_of(settings), changed: [LEVEL, SETTINGS] }
+    if !rules.is_empty() {
+        l.change_file(RULES, { mut r => for (rule, value) in rules { r.set(rule, value.clone()) } })
+    }
+    let normal = world.GameState { day_time: 0 }
+    l.follow_rules(normal, state)
+    l
+}
+
+/// Changes what a file under data/ says.
+fn Level.change_file(mut l: Level, path: str, with: (mut nbt.Compound) -> ()) {
+    let root = if path == RULES { l.rules.clone() } else if path == CLOCKS { l.clocks.clone() } else { l.sequences.clone() }
+    if root.fields.is_empty() { root = root_of(nbt.Compound.new()) }
+    root.change("data", with)
+    if path == RULES { l.rules = root } else if path == CLOCKS { l.clocks = root } else { l.sequences = root }
+    if !l.changed.contains(path) { l.changed.push(path.clone()) }
+}
+
+/// What a file under data/ says, nothing if there is none.
+fn data_of(root: nbt.Compound) -> nbt.Compound { root.copy_of("data") }
+
+/// `was` is what the files say about the game. Only what has changed since then is written, so a value that Papercut
+/// takes for another one stays.
+pub fn Level.follow(mut l: Level, was: world.GameState, now: world.GameState, clock_ms: i64) {
+    l.main.change("Data", { mut data =>
+        data.set("Time", .Long(now.age))
+        data.set("LastPlayed", .Long(clock_ms))
+        if now.mode != was.mode { data.set("GameType", .Int(mode_number(now.mode))) }
+        if now.difficulty != was.difficulty { data.change("difficulty_settings", { mut d => d.set("difficulty", .of(now.difficulty.name())) }) }
+        add_to_list(mut data, "ServerBrands", .of(BRAND))
+        add_to_list(mut data, "version_history", .Int(DATA_VERSION))
+    })
+    if !l.changed.contains(LEVEL) { l.changed.push(LEVEL.clone()) }
+    l.follow_rules(was, now)
+}
+
+fn add_to_list(mut c: nbt.Compound, name: str, move item: nbt.Value) {
+    let items: Vec<nbt.Value> = []
+    if c.list(name) is .Some(list) { for old in list.items() { items.push(old.clone()) } }
+    for old in items { if old == item { return } }
+    items.push(move item)
+    c.set(name, .List(nbt.List.of(items)))
+}
+
+fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) {
+    if now.day_time != was.day_time {
+        l.change_file(CLOCKS, { mut clocks => clocks.change(OVERWORLD, { mut clock => clock.set("total_ticks", .Long(now.day_time)) }) })
+    }
+    for (rule, before, after) in [
+        ("minecraft:block_drops", was.drops_items, now.drops_items), ("minecraft:mob_drops", was.drops_loot, now.drops_loot),
+        ("minecraft:natural_health_regeneration", was.heals, now.heals),
+    ] {
+        if before != after { l.change_file(RULES, { mut rules => rules.set(rule, yes_or_no(after)) }) }
+    }
+    if now.respawn_radius != was.respawn_radius {
+        l.change_file(RULES, { mut rules => rules.set("minecraft:respawn_radius", .Int(now.respawn_radius)) })
+    }
+    let new = [s.clone() for s in now.loot if !was.loot.contains(s)]
+    if new.is_empty() { return }
+    let is_new = l.sequences.fields.is_empty()
+    l.change_file(SEQUENCES, { mut data =>
+        if is_new {
+            data.set("salt", .Int(0))
+            data.set("include_world_seed", yes_or_no(true))
+            data.set("include_sequence_id", yes_or_no(true))
+        }
+        data.change("sequences", { mut all =>
+            for s in new { all.change(s.name, { mut one => one.set("source", .Longs([s.low.to_i64(), s.high.to_i64()])) }) }
+        })
+    })
+}
+
+/// How the game goes on. What is missing is as in a new world of vanilla.
+pub fn Level.state(l: Level) -> world.GameState {
+    let data = l.data()
+    let state = world.GameState {
+        age: data.whole("Time") ?? 0, day_time: 0, spawn: l.spawn() ?? world.SPAWN, mode: mode_of(data.whole("GameType") ?? 0),
+    }
+    if data.compound("difficulty_settings") is .Some(d) { state.difficulty = difficulty_of(d.text("difficulty") ?? "") }
+    if data_of(l.clocks).compound(OVERWORLD) is .Some(clock) { state.day_time = clock.whole("total_ticks") ?? 0 }
+    let rules = data_of(l.rules)
+    state.drops_items = (rules.whole("minecraft:block_drops") ?? 1) != 0
+    state.drops_loot = (rules.whole("minecraft:mob_drops") ?? 1) != 0
+    state.heals = (rules.whole("minecraft:natural_health_regeneration") ?? 1) != 0
+    state.respawn_radius = std.num.clamp(rules.whole("minecraft:respawn_radius") ?? 10, 0, 1000000).to_i32()
+    if data_of(l.sequences).compound("sequences") is .Some(all) {
+        for field in all.fields {
+            if field.value is .Compound(one) && one.get("source") is .Some(.Longs(numbers)) && numbers.len() == 2 {
+                state.loot.push(item.SequenceState { name: full_name(field.name.to_str()), low: numbers[0].to_u64(), high: numbers[1].to_u64() })
+            }
+        }
+    }
+    state.loot.sort_by { a, b => a.name.cmp(b.name) }
+    state
+}
+
+fn Level.data(l: Level) -> nbt.Compound { l.main.copy_of("Data") }
+
+pub fn Level.seed(l: Level) -> i64 { data_of(l.settings).whole("seed") ?? 0 }
+
+/// The dimension in which players begin.
+pub fn Level.spawn_dimension(l: Level) -> str {
+    let data = l.data()
+    if data.compound("spawn") is .Some(spawn) { full_name(spawn.text("dimension") ?? OVERWORLD) } else { OVERWORLD }
+}
+
+fn Level.spawn(l: Level) -> Option<world.BlockPos> {
+    let data = l.data()
+    let spawn = data.compound("spawn")?
+    let .Ints(pos) = spawn.get("pos")? else { return .None }
+    if pos.len() != 3 { return .None }
+    .Some(world.BlockPos { x: pos[0], y: pos[1], z: pos[2] })
+}
+
+/// Whether Papercut has written this world before.
+pub fn Level.is_own(l: Level) -> bool {
+    let data = l.data()
+    let .Some(brands) = data.list("ServerBrands") else { return false }
+    let own = nbt.Value.of(BRAND)
+    std.slice.any(brands.items(), { brand => brand == own })
+}
+
+/// `normal` are the dimensions of a normal new world of vanilla.
+pub fn Level.ground(l: Level, dimension: str, normal: nbt.Compound) -> Ground fails { Refused } {
+    let settings = data_of(l.settings)
+    let no_ground = "$SETTINGS does not say how the dimension $dimension is made"
+    let .Some(all) = settings.compound("dimensions") else { fail Refused { why: no_ground } }
+    let .Some(one) = all.get(dimension) else { fail Refused { why: no_ground } }
+    if normal.get(dimension) is .Some(usual) && usual == one { return .Normal }
+    let .Compound(fields) = one else { fail Refused { why: no_ground } }
+    let .Some(generator) = fields.compound("generator") else { fail Refused { why: no_ground } }
+    let kind = full_name(generator.text("type") ?? "")
+    if kind != "minecraft:flat" || fields.text("type") != .Some(dimension.clone()) {
+        fail Refused { why: "the terrain of $dimension is not as in a normal world, and Papercut cannot make it: ${one.shorten()}" }
+    }
+    let .Some(flat) = generator.compound("settings") else { fail Refused { why: no_ground } }
+    let layers: Vec<(str, u64)> = []
+    if flat.list("layers") is .Some(list) {
+        for layer in list.items() {
+            let .Compound(each) = layer else { continue }
+            layers.push((full_name(each.text("block") ?? "air"), std.num.clamp(each.whole("height") ?? 0, 0, 4096).to_u64()))
+        }
+    }
+    .Flat { layers, biome: full_name(flat.text("biome") ?? "plains") }
+}
+
+/// What world_gen_settings.dat says about a flat overworld.
+pub fn flat_overworld(layers: [(str, u64)], biome: str) -> nbt.Compound {
+    let all = nbt.Compound.new()
+    all.change(OVERWORLD, { mut one =>
+        one.set("type", .of(OVERWORLD))
+        one.change("generator", { mut generator =>
+            generator.set("type", .of("minecraft:flat"))
+            generator.change("settings", { mut settings =>
+                settings.set("biome", .of(biome))
+                settings.set("features", yes_or_no(false))
+                settings.set("lakes", yes_or_no(false))
+                let list: Vec<nbt.Value> = []
+                for (block, height) in layers {
+                    let layer = nbt.Compound.new()
+                    layer.set("block", .of(block))
+                    layer.set("height", .Int(height.to_i32()))
+                    list.push(.Compound(layer))
+                }
+                settings.set("layers", .List(nbt.List.of(list)))
+            })
+        })
+    })
+    all
+}
+
+/// The files that are other than on the disk, with what they say now.
+fn Level.take_changes(mut l: Level) -> Vec<NewFile> {
+    let files: Vec<NewFile> = []
+    for path in std.mem.take(mut l.changed) {
+        let root = if path == LEVEL { l.main.clone() } else if path == SETTINGS { l.settings.clone() } else if path == RULES { l.rules.clone() } else if path == CLOCKS { l.clocks.clone() } else { l.sequences.clone() }
+        files.push(NewFile { path: path.clone(), bytes: pack_file(root) })
+    }
+    files
+}
+
+fn pack_file(move root: nbt.Compound) -> Vec<u8> { nbt.pack(nbt.write_file(nbt.Root { fields: root }), .Gzip) }
+
+fn mode_number(mode: world.Mode) -> i32 { match mode { .Survival => 0, .Creative => 1, .Adventure => 2, .Spectator => 3 } }
+
+fn mode_of(number: i64) -> world.Mode { match number { 1 => .Creative, 2 => .Adventure, 3 => .Spectator, _ => .Survival } }
+
+fn difficulty_of(name: str) -> world.Difficulty {
+    match name { "peaceful" => .Peaceful, "normal" => .Normal, "hard" => .Hard, _ => .Easy }
+}
