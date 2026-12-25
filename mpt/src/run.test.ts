@@ -1,11 +1,12 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 import { afterEach, expect, test, vi } from "vitest"
 import { fakeEngine } from "./fake/engine.ts"
 import type { Behaviour } from "./fake/world.ts"
 import { messageOf } from "./failure.ts"
-import { type Body, type Options, run } from "./run.ts"
+import { type Body, type Context, type Options, run } from "./run.ts"
 import { Session } from "./session.ts"
 import { Sessions } from "./sessions.ts"
 
@@ -21,6 +22,8 @@ async function start(behaviour: Behaviour = "correct"): Promise<Session> {
   open.push(session)
   return session
 }
+
+const lineOf = (error: Error): number => Number(/run\.test\.ts:(\d+)/.exec(error.stack!)![1])
 
 async function outcomeOf(session: Session, body: Body, options: Options = {}) {
   const { file, stopped } = await run(session, { file: "a.test.ts", name: "a" }, options, body)
@@ -176,6 +179,87 @@ test("a failure stays a failure when the test catches it", async () => {
     await step().catch(() => {})
   })
   expect(late.reason).toContain("expected redstone_lamp[lit=true] within 1 ticks")
+})
+
+test("an action refused among others is the last operation, and its line is in the message", async () => {
+  let line = 0
+  const refused = async (after: (context: Context) => Promise<unknown>) => {
+    const { file, stopped } = await run(await start(), { file: "run.test.ts", name: "a" }, {}, async (context) => {
+      const { scene, player } = context
+      await scene.place(LAMP)
+      await player.use("0 1 0")
+      line = lineOf(new Error()) + 1
+      await player.attack("cow")
+      await player.use("0 1 0")
+      await player.use("0 1 0")
+      await after(context)
+    })
+    expect(messageOf(stopped)).toBe(`internal: there is no cow (run.test.ts:${line})`)
+    expect(file.operations.at(-1)).toMatchObject({ kind: "act", action: { kind: "attack", entity: "cow" }, source: { line } })
+    expect(file.operations).toHaveLength(3)
+    expect(file.lastTick).toBe(1)
+  }
+  await refused(({ step }) => step(3))
+  await refused(async () => {})
+})
+
+test("a server that dies between actions of one tick is an error with its last words", async () => {
+  const session = await start("crash-between")
+  let uses = 0
+  const { reason, outcome } = await outcomeOf(session, async ({ scene, player, step }) => {
+    await scene.place(LAMP)
+    while (!session.broken) {
+      await player.use("0 1 0")
+      if (++uses % 10 === 0) await sleep(1)
+    }
+    await player.use("0 1 0")
+    await step()
+  })
+  expect(uses).toBeGreaterThan(1)
+  expect({ reason, outcome }).toEqual({ outcome: "error", reason: "the server exited with 3: fake server: segmentation fault" })
+})
+
+/** Answers each action late, and remembers that it did. */
+function answerLate(session: Session): string[] {
+  const happened: string[] = []
+  const act = session.act.bind(session)
+  vi.spyOn(session, "act").mockImplementation(async (...action) => {
+    const sent = await act(...action)
+    await sleep(20)
+    happened.push("action")
+    return sent
+  })
+  return happened
+}
+
+test("what a test reads itself waits for the actions before it", async () => {
+  const session = await start()
+  const happened = answerLate(session)
+  const { reason } = await outcomeOf(session, async ({ scene, player }) => {
+    await scene.place(LAMP)
+    await player.use("0 1 0")
+    await player.use("0 1 0")
+    expect(happened).toEqual([])
+    await player.received()
+    happened.push("read")
+  })
+  expect(reason).toBeUndefined()
+  expect(happened).toEqual(["action", "action", "read"])
+})
+
+test("no action is on its way any more when a test ends, also when it throws", async () => {
+  for (const problem of [undefined, "oops"]) {
+    const session = await start()
+    const happened = answerLate(session)
+    const { reason } = await outcomeOf(session, async ({ scene, player }) => {
+      await scene.place(LAMP)
+      await player.use("0 1 0")
+      if (problem) throw new Error(problem)
+    })
+    expect(happened).toEqual(["action"])
+    if (problem) expect(reason).toContain(problem)
+    else expect(reason).toBeUndefined()
+  }
 })
 
 test("an exception in the test names its line", async () => {

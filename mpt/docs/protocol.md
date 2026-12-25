@@ -53,6 +53,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - `player:send` sends bytes as packets, broken ones too. They count in `sent`.
 - Test players are operators, so the action `command` can do anything.
 - Requests for different players may be in flight together. Answers carry the `id` and come in any order.
+- Several `act` of one player may be in flight too, all those of one tick. They are done and answered in the order in which
+  they came. The runner waits for them before the next request of another kind.
 
 ## People
 

@@ -288,7 +288,7 @@ const unknownEngine = (name: string): Hello => ({
 })
 
 /** A run file may leave this machine, so it does not name the folder it came from. */
-const inProject = (path: string, project: string): string => path.replace(`${project}/`, "")
+const inProject = (text: string, project: string): string => text.replaceAll(`${project}/`, "")
 
 const outside = <T extends { source?: Source }>(entry: T, project: string): T =>
   entry.source ? { ...entry, source: { ...entry.source, file: inProject(entry.source.file, project) } } : entry
@@ -297,9 +297,10 @@ export function save({ file, log }: Finished, engine: string, { project }: Pick<
   const path = runFilePath(project, file.test, engine)
   const [operations, checks] = [file.operations.map((entry) => outside(entry, project)), file.checks.map((entry) => outside(entry, project))]
   const test = { ...file.test, file: inProject(file.test.file, project) }
-  writeWhole(path, `${JSON.stringify({ ...file, operations, checks, engineName: engine, date: new Date().toISOString(), test } satisfies RunFile)}\n`)
+  const reason = file.reason && inProject(file.reason, project)
+  writeWhole(path, `${JSON.stringify({ ...file, ...(reason && { reason }), operations, checks, engineName: engine, date: new Date().toISOString(), test } satisfies RunFile)}\n`)
   const report: Report = { outcome: file.outcome, engine, runFile: path }
-  if (file.reason) report.reason = file.reason
+  if (reason) report.reason = reason
   if (file.notes) report.notes = file.notes
   if (file.comparison?.first) report.difference = file.comparison.first
   if (file.comparison?.draft) report.draft = true

@@ -24,6 +24,7 @@ export class Rpc {
   readonly #pending = new Map<number, Pending>()
   #next = 1
   #broken: Error | undefined
+  #gathers = false
 
   constructor(name: string, input: Readable, output: Writable) {
     this.#name = name
@@ -40,8 +41,20 @@ export class Rpc {
     if (this.#broken) throw this.#broken
     const id = this.#next++
     const answer = new Promise<unknown>((resolve, reject) => this.#pending.set(id, { resolve, reject }))
+    this.#gather()
     this.#output.write(`${JSON.stringify({ id, method, params })}\n`)
     return (await answer) as T
+  }
+
+  /** Requests that nothing waited between leave in one write. */
+  #gather(): void {
+    if (this.#gathers) return
+    this.#gathers = true
+    this.#output.cork()
+    process.nextTick(() => {
+      this.#gathers = false
+      this.#output.uncork()
+    })
   }
 
   /** Rejects every open and later request. The first reason wins. */

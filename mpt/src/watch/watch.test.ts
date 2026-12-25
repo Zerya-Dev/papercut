@@ -96,6 +96,17 @@ test.concurrent("a saved test runs only its file, on the server that is already 
   expect(await until(() => project.processes().length === 0)).toBe(true)
 })
 
+test.concurrent("empty lines above a test move the places in it", async () => {
+  const project = await recorded()
+  const source = (...above: string[]) => [...above, `test("one", async ({ player, step }) => {`, `  await player.attack("cow")`, "  await step()", "})"].join("\n")
+  project.write("a.test.ts", source())
+  const watching = new Watching(project)
+  await watching.says("(tests/a.test.ts:3)")
+  await watching.says("waiting for a change")
+  await watching.does(() => void project.write("a.test.ts", source("", "")), "(tests/a.test.ts:5)")
+  await watching.end()
+})
+
 test.concurrent("a file that tests import runs all of them, as it is now", async () => {
   const project = await recorded()
   writeFileSync(join(project.folder, "tests/steps.ts"), "export const steps = 2")

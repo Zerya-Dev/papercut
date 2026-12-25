@@ -249,6 +249,17 @@ ${press("fine")}`)
   expect(loading.text).toContain("tests/b.test.ts:2")
 })
 
+test.concurrent("a reason names a file as the project does, because others may read it", async () => {
+  const project = new Project("empty")
+  project.write("a.test.ts", `test("one", async ({ player, step }) => {
+  await player.attack("cow")
+  await step()
+})`)
+  const { text } = await project.mpt("explore", "tests/a.test.ts", "-e", "correct")
+  expect(project.runs().map(({ reason }) => reason)).toEqual(["internal: there is no cow (tests/a.test.ts:3)"])
+  expect(text).toContain("  internal: there is no cow (tests/a.test.ts:3)")
+})
+
 test.concurrent("runs in different folders do not disturb each other", async () => {
   const projects = ["correct", "wrong", "correct", "static"].map((engine) => {
     const project = new Project()
