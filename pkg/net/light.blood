@@ -1,14 +1,12 @@
 namespace net
 
-/// Sections of light around the world: one more than the blocks below and above.
-pub const LIGHT_SECTIONS: u64 = SECTION_COUNT + 2
 priv const CHUNK_SIDE: u64 = 16
 priv const FULL: u8 = 15
 priv const OPAQUE: u8 = 15
 
 /// Light of a box of chunks. The outermost chunks only lend their light to the others.
 pub struct Light {
-    priv corner: ChunkPos,
+    priv corner: world.ChunkPos,
     /// In chunks.
     priv width: u64,
     priv depth: u64,
@@ -17,6 +15,8 @@ pub struct Light {
     priv height: u64,
     /// One bit for each section of light near blocks, for each chunk of the box.
     priv masks: Vec<u32>,
+    /// The same for sections that have blocks themselves.
+    priv filled: Vec<u32>,
     priv ids: Vec<u16>,
     priv sky: Vec<u8>,
     priv lamps: Vec<u8>,
@@ -25,49 +25,57 @@ pub struct Light {
 @derive(Copy)
 struct Size { x: u64, layer: u64, y: u64 }
 
-/// Both lists together must hold every neighbour of the chunks that will be written.
-pub fn Light.of(table: BlockTable, chunks: Vec<ChunkBlocks>, around: Vec<ChunkBlocks>) -> Light {
+/// Light for the chunks at `inner`. Their neighbours lend theirs if `news` has them.
+pub fn Light.of(table: BlockTable, news: ChunkNews, inner: [world.ChunkPos]) -> Light {
     let empty = Light {
-        corner: ChunkPos { x: 0, z: 0 }, width: 0, depth: 0, lowest: 0, height: 0, masks: [], ids: [], sky: [], lamps: [],
+        corner: world.ChunkPos { x: 0, z: 0 }, width: 0, depth: 0, lowest: 0, height: 0, masks: [], filled: [], ids: [], sky: [], lamps: [],
     }
-    if chunks.is_empty() { return empty }
-    let low = chunks[0].pos
+    if inner.is_empty() { return empty }
+    let low = inner[0]
     let high = low
+    for pos in inner {
+        low = world.ChunkPos { x: std.num.min(low.x, pos.x), z: std.num.min(low.z, pos.z) }
+        high = world.ChunkPos { x: std.num.max(high.x, pos.x), z: std.num.max(high.z, pos.z) }
+    }
+    low = world.ChunkPos { x: low.x - 1, z: low.z - 1 }
+    high = world.ChunkPos { x: high.x + 1, z: high.z + 1 }
+    let near: Vec<u64> = []
     let used: u32 = 0
-    for i in 0..chunks.len() + around.len() {
-        let pos = if i < chunks.len() { chunks[i].pos } else { around[i - chunks.len()].pos }
-        low = ChunkPos { x: std.num.min(low.x, pos.x), z: std.num.min(low.z, pos.z) }
-        high = ChunkPos { x: std.num.max(high.x, pos.x), z: std.num.max(high.z, pos.z) }
-        used = used | (if i < chunks.len() { near_sections(chunks[i].sections) } else { near_sections(around[i - chunks.len()].sections) })
+    for x in low.x..=high.x {
+        for z in low.z..=high.z {
+            let .Some(i) = news.places.lookup(world.ChunkPos { x, z }) else { continue }
+            near.push(i)
+            used = used | near_sections(news.copies[i].sections)
+        }
     }
     if used == 0 { return empty }
     let lowest: u64 = 0
     while (used >> lowest.to_u32()) & 1 == 0 { lowest += 1 }
-    let top: u64 = LIGHT_SECTIONS
+    // One more than the sections with blocks, below and above.
+    let top = news.copies[near[0]].sections.len() + 2
     while (used >> (top - 1).to_u32()) & 1 == 0 { top -= 1 }
     let width = (high.x - low.x).to_u64() + 1
     let depth = (high.z - low.z).to_u64() + 1
     let light = Light {
         corner: low, width, depth, lowest, height: top - lowest,
-        masks: Vec.filled(width * depth, 0u32), ids: [], sky: [], lamps: [],
+        masks: Vec.filled(width * depth, 0u32), filled: Vec.filled(width * depth, 0u32), ids: [], sky: [], lamps: [],
     }
     let size = light.size()
     let cells = size.layer * size.y
     light.ids = Vec.filled(cells, 0u16)
     light.sky = Vec.filled(cells, 0u8)
     light.lamps = Vec.filled(cells, 0u8)
-    for c in chunks { light.add(c) }
-    for c in around { light.add(c) }
+    for i in near { light.add(news.copies[i]) }
     light.shine_down(table)
     light.light_lamps(table)
     light
 }
 
 /// Bit 0 is the section below the world.
-priv fn near_sections(sections: Vec<Vec<u16>>) -> u32 {
+priv fn near_sections(sections: Vec<world.SectionCopy>) -> u32 {
     let near: u32 = 0
     for i in 0..sections.len() {
-        if sections[i].len() == SECTION_BLOCKS { near = near | (7u32 << i.to_u32()) }
+        if !(sections[i] is .Air) { near = near | (7u32 << i.to_u32()) }
     }
     near
 }
@@ -77,7 +85,7 @@ fn Light.size(l: Light) -> Size {
     Size { x, layer: x * l.depth * CHUNK_SIDE, y: l.height * CHUNK_SIDE }
 }
 
-priv fn Light.add(mut l: Light, chunk: ChunkBlocks) {
+priv fn Light.add(mut l: Light, chunk: world.ChunkCopy) {
     let cx = (chunk.pos.x - l.corner.x).to_u64()
     let cz = (chunk.pos.z - l.corner.z).to_u64()
     let near = near_sections(chunk.sections)
@@ -88,12 +96,16 @@ priv fn Light.add(mut l: Light, chunk: ChunkBlocks) {
         }
     }
     let size = l.size()
+    let states: Vec<u16> = []
     for i in 0..chunk.sections.len() {
-        if chunk.sections[i].len() != SECTION_BLOCKS { continue }
+        states.clear()
+        chunk.sections[i].unpack(mut states)
+        if states.is_empty() { continue }
+        l.filled[cz * l.width + cx] |= 1u32 << (i + 1).to_u32()
         let base = ((i + 1 - l.lowest) * size.layer + cz * size.x) * CHUNK_SIDE + cx * CHUNK_SIDE
         for row in 0u64..256 {
             let to = base + (row >> 4) * size.layer + (row & 15) * size.x
-            for x in 0..CHUNK_SIDE { l.ids[to + x] = chunk.sections[i][row * 16 + x] }
+            for x in 0..CHUNK_SIDE { l.ids[to + x] = states[row * 16 + x] }
         }
     }
 }
@@ -103,12 +115,16 @@ priv fn Light.shine_down(mut l: Light, table: BlockTable) {
     let size = l.size()
     let ends: Vec<u64> = Vec.filled(size.layer, 0u64)
     for column in 0..size.layer {
+        let chunk = column / size.x / CHUNK_SIDE * l.width + column % size.x / CHUNK_SIDE
+        let filled = l.filled[chunk] >> l.lowest.to_u32()
         let y = size.y
         let above: u16 = 0
         while y > 0 {
             let at = (y - 1) * size.layer + column
             let id = l.ids[at]
-            if table.dampening(id) > 0 || table.is_closed(above, DOWN) || table.is_closed(id, UP) { break }
+            // As in vanilla, light falls into a section of only air whatever lies on top of it.
+            let falls = y % CHUNK_SIDE == 0 && (filled >> (y / CHUNK_SIDE - 1).to_u32()) & 1 == 0
+            if table.dampening(id) > 0 || (!falls && table.stops(above, id, DOWN)) { break }
             l.sky[at] = FULL
             above = id
             y -= 1
@@ -141,7 +157,6 @@ priv fn Light.light_lamps(mut l: Light, table: BlockTable) {
 }
 
 priv const DOWN: u32 = 0
-priv const UP: u32 = 1
 
 /// Lets light flow from the queued cells to darker neighbours. The faces of the box pass nothing on.
 priv fn spread(table: BlockTable, ids: Vec<u16>, mut levels: Vec<u8>, move queue: Vec<u64>, size: Size) {
@@ -167,15 +182,15 @@ priv fn spread(table: BlockTable, ids: Vec<u16>, mut levels: Vec<u8>, move queue
             let id = ids[to]
             let loss = std.num.max(table.dampening(id), 1)
             if level <= loss || level - loss <= levels[to] { continue }
-            if table.is_closed(ids[from], side) || table.is_closed(id, side ^ 1) { continue }
+            if table.stops(ids[from], id, side) { continue }
             levels[to] = level - loss
             queue.push(to)
         }
     }
 }
 
-/// The light of one chunk, for its packet.
-pub fn Light.packed(l: Light, pos: ChunkPos) -> ChunkLight {
+/// The light of one chunk, for its packet. Without a sky the packet does not speak of it at all.
+pub fn Light.packed(l: Light, pos: world.ChunkPos, has_sky: bool = true) -> ChunkLight {
     let mask: u32 = 0
     let base: u64 = 0
     let size = l.size()
@@ -193,12 +208,12 @@ pub fn Light.packed(l: Light, pos: ChunkPos) -> ChunkLight {
         let bit = 1u32 << (l.lowest + i).to_u32()
         if mask & bit == 0 { continue }
         let start = i * CHUNK_SIDE * size.layer + base
-        if put_layer(mut sky, l.sky, start, size) { bright = bright | bit }
+        if has_sky && put_layer(mut sky, l.sky, start, size) { bright = bright | bit }
         if put_layer(mut lamps, l.lamps, start, size) { lit = lit | bit }
     }
     ChunkLight {
         sky: SectionMask { bits: bright }, lamps: SectionMask { bits: lit },
-        dark_sky: SectionMask { bits: mask & ~bright }, dark_lamps: SectionMask { bits: mask & ~lit },
+        dark_sky: SectionMask { bits: if has_sky { mask & ~bright } else { 0 } }, dark_lamps: SectionMask { bits: mask & ~lit },
         sky_layers: Layers { bytes: sky.into_vec() }, lamp_layers: Layers { bytes: lamps.into_vec() },
     }
 }
