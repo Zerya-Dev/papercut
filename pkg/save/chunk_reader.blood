@@ -1,0 +1,184 @@
+namespace save
+
+/// What a file says about a chunk.
+pub enum Stored {
+    Finished { chunk: world.Chunk }
+    /// The generator has not come to its end there.
+    Unfinished
+}
+
+const FINISHED: str = "minecraft:full"
+const UNFINISHED: [str; 10] = [
+    "minecraft:empty", "minecraft:structure_starts", "minecraft:structure_references", "minecraft:noise_biomes", "minecraft:biomes",
+    "minecraft:terrain", "minecraft:features", "minecraft:initialize_light", "minecraft:light", "minecraft:spawn",
+]
+
+pub fn Names.read_chunk(n: Names, bytes: [u8], pos: world.ChunkPos, heights: world.Heights) -> Stored fails { Unreadable } {
+    try { n.chunk_in(bytes, pos, heights)? } catch {
+        nbt.BadNbt { at, why } => fail Unreadable { why: nbt.BadNbt { at, why }.text(bytes) },
+        Unreadable { why, is_of_other_version } => fail Unreadable { why, is_of_other_version },
+    }
+}
+
+fn Names.chunk_in(n: Names, bytes: [u8], pos: world.ChunkPos, heights: world.Heights) -> Stored fails { nbt.BadNbt, Unreadable } {
+    let r = nbt.Reader.of_file(bytes)?
+    let version: Option<i32> = .None
+    let is_finished = false
+    let sections: Vec<Option<world.Section>> = Vec.filled(heights.count.to_u64(), .None)
+    let chunk = world.Chunk { pos, sections: [], is_saved: true }
+    while r.next()? is .Some(kind) {
+        if r.name_is("DataVersion") && kind == .Int {
+            version = .Some(r.int()?)
+        } else if r.name_is("status") && kind == .Text {
+            let status = full_name(r.text()?)
+            if status != FINISHED {
+                check_version(version)?
+                if !std.slice.any(UNFINISHED, { known => known == status }) { fail Unreadable { why: "it has the unknown status $status" } }
+                return .Unfinished
+            }
+            is_finished = true
+        } else if r.name_is("sections") && kind == .List {
+            n.read_sections(mut r, heights, mut sections)?
+        } else if r.name_is("block_entities") && kind == .List {
+            n.read_block_entities(mut r, pos, heights, mut chunk.business)?
+        } else if r.name_is("block_ticks") && kind == .List {
+            n.read_ticks(mut r, pos, heights, mut chunk.business.resting)?
+        } else if r.name_is("PostProcessing") && kind == .List {
+            read_marks(mut r, heights, mut chunk.marks)?
+        } else { let _ = r.skip(kind)? }
+    }
+    check_version(version)?
+    if !is_finished { fail Unreadable { why: "it does not say whether it is finished" } }
+    if std.slice.all(sections, { section => section.is_none() }) { fail Unreadable { why: "it has no blocks" } }
+    for section in move sections { chunk.sections.push(section ?? world.Section { blocks: world.Cells.filled(world.BlockState.AIR.id), biomes: world.Cells.filled(n.plains()) }) }
+    .Finished(chunk)
+}
+
+fn check_version(version: Option<i32>) fails { Unreadable } {
+    if version != .Some(DATA_VERSION) {
+        fail Unreadable { why: "it has data version ${version ?? 0}, and Papercut reads only $DATA_VERSION", is_of_other_version: true }
+    }
+}
+
+fn Names.read_sections(n: Names, mut r: nbt.Reader, heights: world.Heights, mut into: Vec<Option<world.Section>>) fails { nbt.BadNbt, Unreadable } {
+    let count = r.list(.Compound)?
+    for _ in 0..count {
+        let y: Option<i32> = .None
+        let blocks: Option<world.Cells> = .None
+        let biomes: Option<world.Cells> = .None
+        while r.next()? is .Some(kind) {
+            if r.name_is("Y") && kind == .Byte { y = .Some(r.byte()?.to_i32()) }
+            else if r.name_is("block_states") && kind == .Compound { blocks = .Some(n.read_cells(mut r, false)?) }
+            else if r.name_is("biomes") && kind == .Compound { biomes = .Some(n.read_cells(mut r, true)?) }
+            else { let _ = r.skip(kind)? }
+        }
+        let place = (y ?? { fail Unreadable { why: "a section does not say where it is" } }) - heights.lowest
+        // There can be one more above and below, which has only light.
+        if place < 0 || place >= heights.count.to_i32() { continue }
+        into[place.to_u64()] = .Some(world.Section {
+            blocks: blocks ?? world.Cells.filled(world.BlockState.AIR.id), biomes: biomes ?? world.Cells.filled(n.plains()),
+        })
+    }
+}
+
+fn Names.read_cells(n: Names, mut r: nbt.Reader, are_biomes: bool) -> world.Cells fails { nbt.BadNbt, Unreadable } {
+    let palette: Vec<u16> = []
+    let words: Vec<u64> = []
+    while r.next()? is .Some(kind) {
+        if r.name_is("palette") && kind == .List {
+            let (each, count) = r.any_list()?
+            for _ in 0..count { palette.push(if are_biomes { n.read_biome(mut r, each)? } else { n.read_state(mut r, each)? }) }
+        } else if r.name_is("data") && kind == .Longs {
+            words = [word.to_u64() for word in r.longs()?]
+        } else { let _ = r.skip(kind)? }
+    }
+    cells_of(palette, words, if are_biomes { LEAST_BIOME_BITS } else { LEAST_BLOCK_BITS })?
+}
+
+struct Place { x: Option<i32> = .None, y: Option<i32> = .None, z: Option<i32> = .None }
+
+/// Whether the field was one of the position.
+fn Place.read(mut p: Place, mut r: nbt.Reader, kind: nbt.Kind) -> bool fails { nbt.BadNbt } {
+    if kind != .Int { return false }
+    if r.name_is("x") { p.x = .Some(r.int()?) } else if r.name_is("y") { p.y = .Some(r.int()?) } else if r.name_is("z") { p.z = .Some(r.int()?) } else { return false }
+    true
+}
+
+fn Place.in_chunk(p: Place, chunk: world.ChunkPos, heights: world.Heights) -> Option<world.BlockPos> {
+    let pos = world.BlockPos { x: p.x?, y: p.y?, z: p.z? }
+    if world.ChunkPos.of(pos) == chunk && heights.has(pos) { .Some(pos) } else { .None }
+}
+
+/// Only what the world of Papercut has. The writer takes the rest from the file again.
+fn Names.read_block_entities(n: Names, mut r: nbt.Reader, chunk: world.ChunkPos, heights: world.Heights, mut into: world.Business) fails { nbt.BadNbt, Unreadable } {
+    let count = r.list(.Compound)?
+    for _ in 0..count {
+        let place = Place {}
+        let id = ""
+        let output: i32 = 0
+        let becomes: u16 = world.BlockState.AIR.id
+        let (facing, progress) = (0i32, 0.0f32)
+        let (is_extending, is_source) = (false, false)
+        while r.next()? is .Some(kind) {
+            if place.read(mut r, kind)? { continue }
+            if r.name_is("id") && kind == .Text { id = r.text()? }
+            else if r.name_is("OutputSignal") && kind == .Int { output = r.int()? }
+            else if r.name_is("blockState") && (kind == .Text || kind == .Compound) { becomes = n.read_state(mut r, kind)? }
+            else if r.name_is("facing") && kind == .Int { facing = r.int()? }
+            else if r.name_is("progress") && kind == .Float { progress = r.float()? }
+            else if r.name_is("extending") && kind == .Byte { is_extending = r.bool()? }
+            else if r.name_is("source") && kind == .Byte { is_source = r.bool()? }
+            else { let _ = r.skip(kind)? }
+        }
+        let .Some(pos) = place.in_chunk(chunk, heights) else { continue }
+        if id == COMPARATOR {
+            if output > 0 { into.outputs.push((pos.pack(), std.num.min(output, 15).to_u8())) }
+        } else if id == PISTON && facing >= 0 && facing < 6 {
+            into.moving.push(world.Moving.new(
+                pos, world.BlockState { id: becomes }, world.Face.from_index(facing.to_u8()), is_extending,
+                if !is_source { .Block } else if is_extending { .Arm } else { .Base },
+                if progress >= 1.0 { 2 } else if progress >= 0.5 { 1 } else { 0 },
+            ))
+        }
+    }
+}
+
+const COMPARATOR: str = "minecraft:comparator"
+const PISTON: str = "minecraft:piston"
+
+struct Tick { place: Place = Place {}, id: str = "", rest: i32 = 0, priority: i32 = 0 }
+
+fn Tick.read(mut r: nbt.Reader) -> Tick fails { nbt.BadNbt } {
+    let t = Tick {}
+    while r.next()? is .Some(kind) {
+        if t.place.read(mut r, kind)? { continue }
+        if r.name_is("i") && kind == .Text { t.id = r.text()? }
+        else if r.name_is("t") && kind == .Int { t.rest = r.int()? }
+        else if r.name_is("p") && kind == .Int { t.priority = r.int()? }
+        else { let _ = r.skip(kind)? }
+    }
+    t
+}
+
+fn Names.read_ticks(n: Names, mut r: nbt.Reader, chunk: world.ChunkPos, heights: world.Heights, mut into: Vec<world.RestingTick>) fails { nbt.BadNbt } {
+    let count = r.list(.Compound)?
+    for _ in 0..count {
+        let t = Tick.read(mut r)?
+        if n.block(full_name(t.id)) is .Some(block) && t.place.in_chunk(chunk, heights) is .Some(pos) {
+            into.push(world.RestingTick { pos, block, rest: t.rest.to_i64(), priority: std.num.clamp(t.priority, -3, 3).to_i8() })
+        }
+    }
+}
+
+fn read_marks(mut r: nbt.Reader, heights: world.Heights, mut into: world.Marks) fails { nbt.BadNbt } {
+    let count = r.list(.List)?
+    for section in 0..count {
+        let marks = r.list(.Short)?
+        if marks == 0 { continue }
+        if section < heights.count.to_u64() { into.begin_section(section) }
+        for _ in 0..marks {
+            let code = r.short()?.to_u16().to_u64()
+            if section < heights.count.to_u64() { into.add(code & 15, code >> 4 & 15, code >> 8 & 15) }
+        }
+    }
+}
