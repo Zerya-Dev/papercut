@@ -1,0 +1,94 @@
+namespace world
+
+/// A way into data. The client calls it `nbt_path`.
+@derive(Eq, Show)
+struct DataPath { path: nbt.Path }
+
+@derive(Eq, Show)
+struct GivenCompound { data: nbt.Compound }
+
+@derive(Eq, Show)
+struct GivenValue { value: nbt.Value }
+
+impl Syntax for DataPath {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .NbtPath, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> DataPath fails { Confusion, Missing } { DataPath { path: line.data_path()? } }
+}
+
+impl Syntax for GivenCompound {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .NbtCompound, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> GivenCompound fails { Confusion, Missing } { GivenCompound { data: line.compound()? } }
+}
+
+impl Syntax for GivenValue {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .NbtTag, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> GivenValue fails { Confusion, Missing } { GivenValue { value: line.data()? } }
+}
+
+fn Line.compound(mut line: Line) -> nbt.Compound fails { Confusion } {
+    if line.data()? is .Compound(own) { own.clone() } else { fail Confusion { key: "argument.nbt.expected.compound", at: line.at } }
+}
+
+fn Line.data(mut line: Line) -> nbt.Value fails { Confusion } {
+    let at = line.at
+    let value = try { nbt.Value.parse_at(line.text, mut at)? } catch { nbt.BadText { at: place, why } => fail line.bad_data(place, why) }
+    line.at = at
+    value
+}
+
+/// Vanilla names the letter that it would have liked best. Ours is the same one in the usual cases.
+fn Line.bad_data(line: Line, at: u64, why: str) -> Confusion {
+    let place = at
+    while place < line.text.len() && line.text.byte(place) == ' ' { place += 1 }
+    let before = if place > 0 { line.text.byte(place - 1) } else { 0 }
+    let wanted = match why {
+        "a name is missing" => "\"",
+        "a : is missing" => ":",
+        "a comma or a } is missing" | "a comma or a ] is missing" => if before == ' ' || before >= '0' && before <= '9' { "." } else if is_plain_byte(before) { "(" } else { "," },
+        _ => "",
+    }
+    if !wanted.is_empty() { return Confusion { key: "argument.literal.incorrect", words: [text_word(wanted)], at: place } }
+    if why == "a quote is not closed" { return Confusion { key: "snbt.parser.invalid_string_contents", at: line.text.len() } }
+    Confusion { key: if why == "it is nested too deep" { "arguments.nbtpath.too_deep" } else { "snbt.parser.expected_unquoted_string" }, at: place }
+}
+
+fn Line.data_path(mut line: Line) -> nbt.Path fails { Confusion } {
+    let start = line.at
+    let steps: Vec<nbt.PathStep> = []
+    while !line.is_done() && line.peek() != ' ' {
+        let choice = line.path_step(steps.is_empty())?
+        steps.push(nbt.PathStep { choice, end: line.at - start })
+        if !line.is_done() && !(line.peek() is ' ' | '[' | '{') && !line.skip('.') { fail expected(".", line.at) }
+    }
+    nbt.Path { text: line.text[start..line.at].clone(), steps }
+}
+
+fn Line.path_step(mut line: Line, is_first: bool) -> nbt.Choice fails { Confusion } {
+    let at = line.at
+    if line.peek() == '{' && is_first { return .Whole(.Compound(line.compound()?)) }
+    if line.skip('[') { return line.path_element()? }
+    let is_quoted = line.peek() is '"' | '\''
+    let name = if is_quoted { line.string()? } else { line.taken({ byte => !(byte is ' ' | '"' | '\'' | '[' | ']' | '.' | '{' | '}') }) }
+    if name.is_empty() { fail Confusion { key: "arguments.nbtpath.node.invalid", at: if is_quoted { line.at } else { at } } }
+    .Field { name, like: if line.peek() == '{' { .Some(.Compound(line.compound()?)) } else { .None } }
+}
+
+fn Line.path_element(mut line: Line) -> nbt.Choice fails { Confusion } {
+    let length = line.text.len()
+    if line.is_done() { fail Confusion { key: "command.exception", words: [text_word("Index $length out of bounds for length $length")], at: length } }
+    if line.skip(']') { return .Elements { like: .None } }
+    let choice: nbt.Choice = if line.peek() == '{' { .Elements { like: .Some(.Compound(line.compound()?)) } } else { .Element { index: line.whole_number()? } }
+    if !line.skip(']') { fail expected("]", line.at) }
+    choice
+}
+
+/// What a wrong path or a wrong change says in red.
+fn failure_of(bad: nbt.BadChange) -> Failure {
+    match bad {
+        .Nothing { path } => Failure { key: "arguments.nbtpath.nothing_found", words: [text_word(path)] },
+        .NoList { value } => Failure { key: "commands.data.modify.expected_list", words: [text_word(value.compact())] },
+        .NoCompound { value } => Failure { key: "commands.data.modify.expected_object", words: [text_word(value.compact())] },
+        .NoIndex { index } => Failure { key: "commands.data.modify.invalid_index", words: [number_word(index.to_i64())] },
+        .TooDeep => Failure { key: "arguments.nbtpath.too_deep" },
+    }
+}

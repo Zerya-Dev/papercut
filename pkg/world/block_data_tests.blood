@@ -1,0 +1,107 @@
+namespace world
+
+const BANNER: str = r#"{"id":20,"new":"{Levels:0,Range:1.5f}","missing":"{Levels:-1}","kinds":{"name":"message"},"sent":["name","components"]}"#
+const CHEST: str = r#"{"id":1,"new":"{Items:[]}"}"#
+
+/// Glass keeps something of which clients hear, and stone something of which they do not.
+fn keepers() -> Engine needs { Journal } fails { pack.BadPack, std.sys.IoError } {
+    let blocks = Blocks.sample_with([
+        ("block/glass", r#"{"first_state":2,"conductor":false,"block_entity":"banner"}"#), ("block/redstone_lamp", LAMP_CHEST),
+        ("block_data/banner", BANNER), ("block_data/chest", CHEST),
+    ])?
+    let e = Engine.new(blocks, 7)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }])?
+    let _ = e.take_outputs()
+    e
+}
+
+const LAMP_CHEST: str = r#"{"first_state":29,"properties":{"lit":["true","false"]},"default_state":{"lit":"false"},"block_entity":"chest"}"#
+
+fn compound(text: str) -> nbt.Compound fails { nbt.BadText } {
+    if nbt.Value.parse(text)? is .Compound(own) { own.clone() } else { nbt.Compound.new() }
+}
+
+fn Engine.data_text(e: Engine, pos: BlockPos) -> str { if e.world.data_at(e.blocks, pos) is .Some(own) { nbt.Value.Compound(own).compact() } else { "nothing" } }
+
+test "a kind of data knows its own fields and what they are at first" {
+    provide { Journal.Off } {
+        let e = keepers()?
+        let .Some(type) = e.blocks.data_types.of(e.blocks.parse("glass")?) else { assert false; return }
+        assert type.normal(compound("{Levels:0,foo:1,name:Me,Range:far}")?) == compound("{name:Me}")?
+        assert type.normal(compound("{Levels:0,Range:2}")?) == compound("{Range:2f}")?
+        assert type.normal(compound("{Range:1.5f}")?) == compound("{Levels:-1}")?
+        assert type.whole(compound("{name:Me}")?) == compound("{name:Me,Levels:0,Range:1.5f,components:{}}")?
+        assert type.told(compound("{name:Me,Levels:3}")?) == compound("{name:Me,components:{}}")?
+        assert type.owns("components") && !type.owns("foo")
+        assert e.blocks.data_types.of(e.blocks.parse("stone")?).is_none()
+    }
+}
+
+test "data stays as long as its block" {
+    provide { Journal.Off } {
+        let e = keepers()?
+        let pos = at(0, 65, 0)
+        let _ = after(mut e, "setblock 0 65 0 redstone_lamp")?
+        let empty = e.world.chunks.hash
+        assert e.data_text(pos) == "{Items:[],components:{},id:\"minecraft:chest\",x:0,y:65,z:0}"
+        let _ = after(mut e, "setblock 0 65 0 redstone_lamp{Items:[1]}")?
+        assert e.world.chunks.hash != empty && e.world.data_marks().len() == 1
+        assert after(mut e, "setblock 0 65 0 redstone_lamp")? == "failed commands.setblock.failed"
+        let _ = after(mut e, "setblock 0 66 0 redstone_block")?
+        assert text_at(e, pos) == "redstone_lamp[lit=true]" && e.world.data_of(ChunkPos.of(pos)) == [(pos.pack(), compound("{Items:[1]}")?)]
+        let _ = after(mut e, "setblock 0 66 0 air")?
+        for _ in 0..5 { e.tick([])? }
+        let _ = after(mut e, "setblock 0 65 0 redstone_lamp{}")?
+        assert e.world.chunks.hash == empty && e.world.data_marks().is_empty()
+        let _ = after(mut e, "setblock 0 65 0 redstone_lamp{Items:[1]}")?
+        let _ = after(mut e, "setblock 0 65 0 stone")?
+        assert e.data_text(pos) == "nothing" && e.world.data_marks().is_empty()
+    }
+}
+
+fn data_told(text: str) -> Output fails { nbt.BadText } { .DataTold { pos: at(0, 65, 0), kind: 20, data: compound(text)? } }
+
+test "clients hear of data that they may know" {
+    provide { Journal.Off } {
+        let e = keepers()?
+        e.tick([.Command { player: CLICKER, text: "setblock 0 65 0 glass" }])?
+        let outputs = e.take_outputs()
+        let i = outputs.find_index({ o => o is .BlockChanged { .. } }) ?? 99
+        assert outputs[i + 1] == data_told("{components:{}}")?
+        e.tick([.Command { player: CLICKER, text: "data merge block 0 65 0 {name:Me,Levels:3}" }])?
+        assert e.take_outputs().contains(data_told("{name:Me,components:{}}")?)
+        assert e.world.shown_data(e.blocks, ChunkPos { x: 0, z: 0 }).len() == 1
+        let _ = after(mut e, "setblock 1 65 0 redstone_lamp{Items:[1]}")?
+        assert e.world.shown_data(e.blocks, ChunkPos { x: 0, z: 0 }).len() == 1
+    }
+}
+
+test "data rests with its chunk and comes back" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(keepers()?.blocks.clone(), 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        let pos = at(5, 160, 5)
+        e.put(pos, "glass")?
+        assert e.world.read_data(e.blocks, pos, compound("{name:Me}")?)
+        let (hash, mark) = (e.world.chunks.hash, e.world.data_marks())
+        assert mark.len() == 1
+        e.put_player(WALKER, 5000.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        assert e.world.chunks.column(ChunkPos.of(pos)).is_none() && e.world.data_marks().is_empty()
+        assert e.world.data_of(ChunkPos.of(pos)) == [(pos.pack(), compound("{Levels:-1,name:Me}")?)]
+        e.put_player(WALKER, 0.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        assert e.world.data_marks() == mark && e.world.chunks.kept_data(pos).is_some()
+        assert hash != 0
+    }
+}
+
+@tag("minecraft")
+test "every kind of data fits its blocks" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        for i in 0..blocks.data_types.types.len() { assert blocks.data_types.by_state.contains(i.to_u8()) }
+        for type in blocks.data_types.types { assert type.normal(type.whole(nbt.Compound.new())).fields.is_empty() }
+    }
+}

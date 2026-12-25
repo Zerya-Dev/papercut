@@ -1,0 +1,275 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "data", level: 2)
+enum Data {
+    @Syntax(usage: "get <target> [<path> [<scale>]]") Get { target: DataPlace, path: Option<DataPath>, scale: Option<Scale> }
+    @Syntax(usage: "merge <target> <nbt>") Merge { target: DataPlace, nbt: GivenCompound }
+    @Syntax(usage: "modify <target> <targetPath> <change>") Modify { target: DataPlace, targetPath: DataPath, change: DataChange }
+    @Syntax(usage: "remove <target> <path>") Remove { target: DataPlace, path: DataPath }
+}
+
+@derive(Eq, Show, Syntax)
+enum DataChange {
+    @Syntax(usage: "append <what>") Append { what: DataSource }
+    @Syntax(usage: "insert <index> <what>") Insert { index: WholeNumber, what: DataSource }
+    @Syntax(usage: "merge <what>") Merge { what: DataSource }
+    @Syntax(usage: "prepend <what>") Prepend { what: DataSource }
+    @Syntax(usage: "set <what>") Set { what: DataSource }
+}
+
+@derive(Eq, Show, Syntax)
+@Syntax(lacks: "compute")
+enum DataSource {
+    @Syntax(usage: "from <source> [<sourcePath>]") From { source: DataPlace, sourcePath: Option<DataPath> }
+    @Syntax(usage: "string <source> [<sourcePath> [<start> [<end>]]]") Text { source: DataPlace, sourcePath: Option<DataPath>, start: Option<WholeNumber>, end: Option<WholeNumber> }
+    @Syntax(usage: "value <value>") Value { value: GivenValue }
+}
+
+@derive(Copy, Eq, Show)
+struct Scale { factor: f64 }
+
+@derive(Copy, Eq, Show)
+struct WholeNumber { number: i32 }
+
+/// Who has the data.
+@derive(Eq, Show)
+enum DataPlace { Block { place: BlockPlace }, Entity { who: OneEntity }, Storage { id: str } }
+
+/// The same after the command found it.
+@derive(Eq, Show)
+enum Held { Block { pos: BlockPos }, Storage { id: str } }
+
+impl Syntax for Scale {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Double, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> Scale fails { Confusion, Missing } { Scale { factor: line.number()? } }
+}
+
+impl Syntax for WholeNumber {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Integer { least: .None, most: .None }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> WholeNumber fails { Confusion, Missing } { WholeNumber { number: line.whole_number()? } }
+}
+
+impl Syntax for DataPlace {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) {
+        for word in ["block", "entity", "storage"] {
+            let after: Vec<End> = []
+            tree.word(from, word, 0, mut after)
+            match word {
+                "block" => tree.argument(after, name, .BlockPos, mut ends),
+                "entity" => tree.argument(after, name, .Entity { one: true, players: false }, mut ends),
+                _ => tree.asking(after, name, .ResourceLocation, mut ends),
+            }
+        }
+    }
+
+    fn read(mut line: Line, blocks: Blocks) -> DataPlace fails { Confusion, Missing } {
+        for word in ["block", "entity", "storage"] {
+            if !line.takes(word, 0) { continue }
+            if !line.goes_on()? { fail line.unknown() }
+            return match word { "block" => .Block(Syntax.read(mut line, blocks)?), "entity" => .Entity(Syntax.read(mut line, blocks)?), _ => .Storage(line.id()?) }
+        }
+        fail line.unknown()
+    }
+}
+
+impl Command for Data {
+    fn run(c: Data, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Get { target, path, scale } => {
+                let held = target.found(mut w, source)?
+                let all: nbt.Value = .Compound(w.held_data(blocks, held)?)
+                let .Some(given) = path else {
+                    w.answer(source, "commands.data.${held.kind()}.query", held.words(.Some(data_word(all))))
+                    return 1
+                }
+                w.show_part(source, held, given.path, all, scale)?
+            },
+            .Merge { target, nbt: given } => {
+                let held = target.found(mut w, source)?
+                let old = w.held_data(blocks, held)?
+                let new = old.clone()
+                new.merge(given.data)
+                if new == old { fail Failure { key: "commands.data.merge.failed" } }
+                if nbt.Value.Compound(new.clone()).depth() > nbt.DEEPEST_ALONE { fail failure_of(.TooDeep) }
+                w.change_held(blocks, source, held, new)
+                1
+            },
+            .Modify { target, targetPath, change } => {
+                let held = target.found(mut w, source)?
+                w.modify_held(blocks, source, held, targetPath.path, change.with(mut w, blocks, source)?)?
+            },
+            .Remove { target, path } => {
+                let held = target.found(mut w, source)?
+                w.modify_held(blocks, source, held, path.path, .Remove)?
+            },
+        }
+    }
+}
+
+fn DataPlace.found(holder: DataPlace, mut w: World, source: Source) -> Held fails { Failure, Missing } {
+    match holder {
+        .Block { place } => .Block(place.seen_from(w, source)?),
+        .Entity { who } => {
+            let _ = who.found(mut w, source)?
+            fail Missing { what: "data of entities" }
+        },
+        .Storage { id } => .Storage(id.clone()),
+    }
+}
+
+fn Held.kind(held: Held) -> str { match held { .Block(_) => "block", .Storage(_) => "storage" } }
+
+/// Where the data is, and what else the answer says.
+fn Held.words(held: Held, more: Option<Word> = .None) -> Vec<Word> {
+    let words = match held { .Block { pos } => pos.words(), .Storage { id } => [text_word(id)] }
+    if more is .Some(word) { words.push(word.clone()) }
+    words
+}
+
+fn BlockPos.words(pos: BlockPos) -> Vec<Word> { [number_word(pos.x.to_i64()), number_word(pos.y.to_i64()), number_word(pos.z.to_i64())] }
+
+fn data_word(value: nbt.Value) -> Word { .Data { text: value.shorten() } }
+
+fn World.held_data(w: World, blocks: Blocks, held: Held) -> nbt.Compound fails { Failure } {
+    match held {
+        .Block { pos } => {
+            if !w.chunks.is_loaded(ChunkPos.of(pos)) { fail Failure { key: "argument.pos.unloaded" } }
+            w.data_at(blocks, pos) ?? fail Failure { key: "commands.data.block.invalid" }
+        }
+        .Storage { id } => w.storages.get_cloned(id) ?? nbt.Compound.new(),
+    }
+}
+
+fn World.put_held(mut w: World, blocks: Blocks, held: Held, move data: nbt.Compound) {
+    match held {
+        .Block { pos } => {
+            let _ = w.read_data(blocks, pos, data)
+            w.mark_changed(pos)
+        },
+        .Storage { id } => w.store(id, data),
+    }
+}
+
+fn World.change_held(mut w: World, blocks: Blocks, source: Source, held: Held, move data: nbt.Compound) {
+    w.put_held(blocks, held, data)
+    w.answer(source, "commands.data.${held.kind()}.modified", held.words())
+}
+
+fn World.modify_held(mut w: World, blocks: Blocks, source: Source, held: Held, path: nbt.Path, change: nbt.Change) -> i64 fails { Failure } {
+    let value: nbt.Value = .Compound(w.held_data(blocks, held)?)
+    let failed: Option<nbt.BadChange> = .None
+    let count: u64 = 0
+    try { count = path.change(mut value, change)? } catch { bad => failed = .Some(bad) }
+    let data = if value is .Compound(own) { own.clone() } else { nbt.Compound.new() }
+    if failed.is_none() && count > 0 {
+        w.change_held(blocks, source, held, data)
+        return count.to_i64()
+    }
+    // What the path made on its way stays in a storage, but a block does not get it.
+    if held is .Storage { id } && failed != .Some(nbt.BadChange.TooDeep) { w.store(id, data) }
+    fail if failed is .Some(bad) { failure_of(bad) } else { Failure { key: "commands.data.merge.failed" } }
+}
+
+fn World.show_part(mut w: World, source: Source, held: Held, path: nbt.Path, all: nbt.Value, scale: Option<Scale>) -> i64 fails { Failure } {
+    let found = try { path.find(all)? } catch { bad => fail failure_of(bad) }
+    if found.len() > 1 { fail Failure { key: "commands.data.get.multiple" } }
+    let value = found[0].clone()
+    let .Some(scale) = scale else {
+        w.answer(source, "commands.data.${held.kind()}.query", held.words(.Some(data_word(value))))
+        return weight_of(value)
+    }
+    let number = value.number() ?? fail Failure { key: "commands.data.get.invalid", words: [text_word(path.text)] }
+    let result = whole_below(number * scale.factor)
+    let words: Vec<Word> = [text_word(path.text)]
+    words.append_move(held.words(.Some(text_word(two_digits(scale.factor)))))
+    words.push(number_word(result))
+    w.answer(source, "commands.data.${held.kind()}.get", words)
+    result
+}
+
+/// Rounded down, and as an `i32`.
+fn whole_below(number: f64) -> i64 { std.num.clamp(number.floor(), std.i32.MIN.to_f64(), std.i32.MAX.to_f64()).to_i64() }
+
+/// What `/data get` gives to `/execute store`.
+fn weight_of(value: nbt.Value) -> i64 {
+    match value {
+        .Text(text) => text.to_str().len().to_i64(),
+        .Compound(own) => own.fields.len().to_i64(),
+        _ => if value.number() is .Some(number) { whole_below(number) } else { (value.len() ?? 0).to_i64() },
+    }
+}
+
+fn DataChange.with(change: DataChange, mut w: World, blocks: Blocks, source: Source) -> nbt.Change fails { Failure, Missing } {
+    match change {
+        .Append { what } => .Insert { index: -1, values: what.values(mut w, blocks, source)? },
+        .Insert { index, what } => .Insert { index: index.number, values: what.values(mut w, blocks, source)? },
+        .Merge { what } => .Merge { values: what.values(mut w, blocks, source)? },
+        .Prepend { what } => .Insert { index: 0, values: what.values(mut w, blocks, source)? },
+        .Set { what } => {
+            let values = what.values(mut w, blocks, source)?
+            .Set { value: values[values.len() - 1].clone() }
+        },
+    }
+}
+
+/// At least one.
+fn DataSource.values(what: DataSource, mut w: World, blocks: Blocks, source: Source) -> Vec<nbt.Value> fails { Failure, Missing } {
+    match what {
+        .Value { value } => [value.value.clone()],
+        .From { source: from, sourcePath } => w.values_of(blocks, source, from, sourcePath)?,
+        .Text { source: from, sourcePath, start, end } => {
+            let texts: Vec<nbt.Value> = []
+            for value in w.values_of(blocks, source, from, sourcePath)? { texts.push(nbt.Value.of(cut_text(value, start, end)?)) }
+            texts
+        },
+    }
+}
+
+fn World.values_of(mut w: World, blocks: Blocks, source: Source, from: DataPlace, path: Option<DataPath>) -> Vec<nbt.Value> fails { Failure, Missing } {
+    let held = from.found(mut w, source)?
+    let all: nbt.Value = .Compound(w.held_data(blocks, held)?)
+    let .Some(given) = path else { return [all] }
+    try { given.path.find(all)? } catch { bad => fail failure_of(bad) }
+}
+
+/// The text of a text or a number from one character to before another one, which count from the end if they are negative.
+fn cut_text(value: nbt.Value, start: Option<WholeNumber>, end: Option<WholeNumber>) -> str fails { Failure } {
+    let text = match value {
+        .Text(text) => text.to_str(),
+        _ => if value.number().is_some() { value.format() } else { fail Failure { key: "commands.data.modify.expected_value", words: [text_word(value.compact())] } },
+    }
+    let letters = [c for c in text.chars()]
+    let count = letters.len().to_i64()
+    let from = if start is .Some(given) { given.number.to_i64() } else { 0 }
+    let to = if end is .Some(given) { given.number.to_i64() } else { count }
+    if from < 0 { from += count }
+    if to < 0 { to += count }
+    if from < 0 || from > to || to > count { fail Failure { key: "commands.data.modify.invalid_substring", words: [number_word(from), number_word(to)] } }
+    let cut = ""
+    for i in from.to_u64()..to.to_u64() { std.text.push_scalar(mut cut, letters[i]) }
+    cut
+}
+
+/// As in vanilla, half of a hundredth is rounded up as it is written, although the number itself is a little smaller.
+fn two_digits(value: f64) -> str {
+    let written = "${value.abs()}"
+    let hundredths = (value.abs() * 100.0 + 0.5).floor().to_u64()
+    let point = written.find(".") ?? written.len()
+    if !written.contains("e") && point < written.len() {
+        let digits = "${written[point + 1..]}000"
+        hundredths = (std.num.parse_u64(written[..point]) ?? 0) * 100 + (std.num.parse_u64(digits[..2]) ?? 0) + (if digits.byte(2) >= '5' { 1 } else { 0 })
+    }
+    let rest = "${hundredths % 100 + 100}"
+    "${if value < 0.0 && hundredths > 0 { "-" } else { "" }}${hundredths / 100}.${rest[1..]}"
+}
+
+const STORAGE_SALT: u64 = 0x73746f72
+
+/// Keeps data under a name, for commands and the disk.
+fn World.store(mut w: World, id: str, move data: nbt.Compound) {
+    let key = mix2(std.hash.xxh64(id, 0), STORAGE_SALT)
+    let before: u64 = if w.storages.get_view(id) is .Some(old) { mix2(key, old.code()) } else { 0 }
+    w.storage_hash = replaced(w.storage_hash, before, mix2(key, data.code()))
+    w.storages.insert(id.clone(), data)
+}
