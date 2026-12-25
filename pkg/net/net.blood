@@ -42,6 +42,7 @@ pub struct Network {
     priv inbox: Mutex<Inbox>,
     priv seats: Mutex<Vec<Seat>>,
     priv tracker: Mutex<Tracker>,
+    priv lit: Mutex<LitArea>,
     priv parcels: std.sync.Channel<Parcel>,
     priv waker: Mutex<Option<std.sys.Waker>>,
 }
@@ -75,7 +76,7 @@ priv struct Mailbox {
 priv struct Letter { number: u64, request: Request, bytes: u64 }
 
 /// What goes to the network thread, in this order.
-priv enum Parcel { Tick { frame: Frame }, Data { data: GameData } }
+priv enum Parcel { Tick { frame: Frame }, Data { data: GameData, looks_anew: bool } }
 /// A player who came back from death, and the entities that it saw until then.
 priv struct Reborn { player: world.PlayerId, mode: world.Mode, seen: Vec<i32> }
 
@@ -96,6 +97,7 @@ priv struct Frame {
     acks: Vec<(world.PlayerId, i32)>,
     views: Vec<(world.PlayerId, ViewChange)>,
     chunks: ChunkNews,
+    light: LightNews,
     people: People,
     herd: HerdNews,
     bags: Vec<(world.PlayerId, BagNews)>,
@@ -128,6 +130,7 @@ pub fn Network.open(address: std.sys.SocketAddr, options: Options) -> Network ne
             inbox: Mutex.new(Inbox { mailboxes: [] }),
             seats: Mutex.new([]),
             tracker: Mutex.new(Tracker {}),
+            lit: Mutex.new(LitArea {}),
             parcels: std.sync.Channel.new(FRAMES_IN_FLIGHT),
             waker: Mutex.new(.None),
         },
@@ -225,7 +228,7 @@ pub fn Network.drop_inputs(n: Network) {
 pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
     let frame = Frame {
         tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
-        views: [], chunks: ChunkNews { has_sky: engine.world.climate.has_sky }, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
+        views: [], chunks: ChunkNews {}, light: LightNews {}, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
         let gone: Vec<(world.PlayerId, world.PlayerId)> = []
@@ -288,7 +291,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                         } else if s.seen.remove(player.raw) { gone.push((s.player, player)) }
                     }
                 },
-                .ChunkReady { pos } => for s in mut seats { if s.in_world { s.chunk_is_ready(pos) } },
+                .ChunkReady { pos } => for s in mut seats { if s.in_world && engine.world.chunks.is_ready(pos) { s.chunk_is_ready(pos) } },
                 _ => (),
             }
         }
@@ -343,14 +346,8 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
         frame.people = look_around(mut seats)
         frame.people.gone.append_move(move gone)
     }
-    for middle in frame.chunks.fresh.clone() {
-        for x in middle.x - 1..=middle.x + 1 {
-            for z in middle.z - 1..=middle.z + 1 {
-                let pos = world.ChunkPos { x, z }
-                if !frame.chunks.has(pos) { frame.chunks.add(engine.world.chunks.copy_chunk(pos, false)) }
-            }
-        }
-    }
+    let views = n.seats.with { mut seats => [(s.center ?? world.ChunkPos { x: 0, z: 0 }, s.radius) for s in seats if s.in_world && s.center.is_some()] }
+    frame.light = n.lit.with { mut lit => lit.follow(engine.world, views, mut frame.chunks) }
     let copies = room_of_frame(frame)
     if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.add(copies) } }
     let running = n.parcels.send(.Tick { frame: move frame }).is_ok()
@@ -361,8 +358,11 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
 /// What clients learn from the packs, for everything that follows. With `looks_anew` everybody gets the chunks again,
 /// because blocks look or shine differently now.
 pub fn Network.load(n: Network, move data: GameData, looks_anew: bool) {
-    if looks_anew { n.seats.with { mut seats => for s in mut seats { s.forget_chunks() } } }
-    let _ = n.parcels.send(.Data { data })
+    if looks_anew {
+        n.seats.with { mut seats => for s in mut seats { s.forget_chunks() } }
+        n.lit.with { mut lit => lit = LitArea {} }
+    }
+    let _ = n.parcels.send(.Data { data, looks_anew })
     n.wake()
 }
 
@@ -381,10 +381,11 @@ pub fn Network.stop(n: Network) {
 }
 
 pub fn Network.close(move n: Network) needs { std.sys.Net } {
-    let Network { inbox, seats, tracker, parcels, waker, listener, .. } = move n
+    let Network { inbox, seats, tracker, lit, parcels, waker, listener, .. } = move n
     let _ = Mutex.into_inner(move inbox)
     let _ = Mutex.into_inner(move seats)
     let _ = Mutex.into_inner(move tracker)
+    let _ = Mutex.into_inner(move lit)
     if move Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }
     std.sync.Channel.release(move parcels)
     std.sys.Net.close_quiet(std.os.from_raw(listener))

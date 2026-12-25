@@ -602,3 +602,111 @@ test "a mob goes out of sight and comes back with the way of a player" {
         }
     }
 }
+
+/// The chunks whose light comes anew, with the sections where lamps shine.
+priv fn relit_chunks(seen: Vec<PlayOut>) -> str {
+    let found: Vec<str> = []
+    for packet in seen { if packet is .LightUpdate { x, z, light: levels } { found.push("$x $z: ${levels.lamps.bits}") } }
+    std.text.join(found, ", ")
+}
+
+test "only chunks at the edge of the view get other light from the server" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let engine = world.Engine.new(world.Blocks.sample_with([("block/stone", r#"{"light_emission":15}"#)])?, 0)?
+        let data = fake_data()?
+        data.blocks = BlockTable.of(engine.blocks)
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let player = world.PlayerId { raw: 1 }
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { network.run() ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let inputs = network.take_inputs(counts(0, 0))
+            let ticks: Vec<str> = []
+            for tick in 1..=9 {
+                // In the middle, in a chunk at the edge, and beyond it.
+                if tick == 3 { inputs = [.Command { player, text: "setblock 8 72 8 stone" }] }
+                if tick == 5 { inputs = [.Command { player, text: "setblock 40 72 8 stone" }] }
+                if tick == 7 { inputs = [.Command { player, text: "setblock 40 72 8 air" }, .Command { player, text: "setblock 50 72 8 stone" }] }
+                engine.tick(inputs)?
+                inputs = []
+                network.publish(engine, engine.take_outputs())
+                let (seen, _) = alice.tick(data)?
+                let relit = relit_chunks(seen)
+                if !relit.is_empty() { ticks.push("$tick: $relit") }
+            }
+            // From there light reaches the chunks to the north and south, but not the one to the west.
+            let changed = "2 -1: 512, 2 0: 1792, 2 1: 512"
+            assert ticks == ["5: $changed", "7: $changed"]
+        }
+    }
+}
+
+priv fn chunk_of_first(engine: world.Engine) -> world.ChunkPos {
+    let p = engine.world.players[0]
+    chunk_around(Place { x: p.x, y: p.y, z: p.z })
+}
+
+@tag("slow")
+test "a client has the right light at the edge of its view while chunks come and go" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let engine = world.Engine.streamed(world.Blocks.sample_with([("block/glass", r#"{"light_emission":14}"#)])?, 0, world.Distances { view: 1, simulation: 1 })?
+        let data = fake_data()?
+        data.blocks = BlockTable.of(engine.blocks)
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let player = world.PlayerId { raw: 1 }
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { network.run() ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            engine.tick(network.take_inputs(counts(0, 0)))?
+            let (sight, state) = (Sight {}, seed)
+            let wanted: Vec<world.ChunkPos> = []
+            for round in 0..40u64 {
+                let (is_reset, is_over) = (round % 12 == 11, round > 35)
+                let texts: Vec<str> = []
+                let around = chunk_of_first(engine)
+                for _ in 0..pick(mut state, 4) {
+                    let (x, y, z) = (around.x * 16 + pick(mut state, 112) - 48, pick(mut state, 30) + 25, around.z * 16 + pick(mut state, 112) - 48)
+                    texts.push("setblock $x $y $z ${["glass", "air", "stone"][pick(mut state, 3).to_u64()]}")
+                }
+                // What is on the way when a reset comes is announced for a world that is gone.
+                if !is_over && (round % 12 == 10 || pick(mut state, 3) == 0) { texts.push("tp @s ${pick(mut state, 160) - 80} 60 ${pick(mut state, 160) - 80}") }
+                let orders = engine.take_orders()
+                wanted.append_move(orders.wanted)
+                let count = if is_over || is_reset { wanted.len() } else { std.num.min(pick(mut state, 60).to_u64(), wanted.len()) }
+                engine.bring([world.Delivery.new(orders.seed, world.ChunkSource.chunk(orders.seed, pos)) for pos in wanted.view_of()[0..count]])?
+                wanted = wanted.view_of()[count..].to_vec()
+                engine.tick([.Command { player, text: text.clone() } for text in texts])?
+                if is_reset { engine.reset(round.to_i64())? }
+                if round == 20 {
+                    let packs = world.sample_packs([("block/glass", r#"{"light_emission":7}"#)])?
+                    let blocks = provide { std.sys.MemFs } { world.Blocks.load_after(engine.blocks.numbering(), packs, mut [])? }
+                    data.blocks = BlockTable.of(blocks)
+                    let functions = world.Functions.of(blocks)
+                    engine.reload(blocks, functions, packs.change_since(world.sample_packs([])?.marks()))?
+                    network.load(data.clone(), true)
+                }
+                network.publish(engine, engine.take_outputs())
+                let (seen, _) = alice.tick_with_chunks(data)?
+                let right = light_of_world(engine, data.blocks.light, chunk_of_first(engine))
+                for pos in sight.hear(seen, right) { assert (round, pos, engine.world.chunks.is_ready(pos)) == (round, pos, true) }
+                assert (seed, round, sight.first_wrong(engine.world, right)) == (seed, round, .None)
+                assert sight.chunks.len() <= 25 && network.lit.with({ mut lit => lit.chunks.len() }) <= 49
+            }
+            assert (sight.chunks.len(), network.lit.with({ mut lit => lit.chunks.len() })) == (25, 49)
+        }
+    }
+}
