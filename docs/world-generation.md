@@ -32,3 +32,5 @@ descriptions of how the finished buildings look. No shape or template of Mojang 
 `blood test --release pkg/worldgen --show-output` says which places are wrong. A new kind needs recorded places, too.
 
 `pkg/generator` is the program that MPT talks to: one request in JSON per line, and an answer for each.
+`just mpt worldgen` compares it with recorded hashes of vanilla, and `just mpt worldgen live --structures all` with vanilla
+itself, in random worlds. [mpt/docs/writing.md](../mpt/docs/writing.md) says more.
