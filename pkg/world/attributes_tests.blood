@@ -2,7 +2,7 @@ namespace world
 
 fn value_of(e: Engine, a: entity.Attribute) -> f64 { e.world.players[0].value(a) }
 
-/// What the players hear of attributes.
+/// What the players hear of attributes and effects.
 fn told(mut e: Engine, command: str) -> str needs { Journal } fails { std.sys.IoError } {
     e.tick([.Command { player: CLICKER, text: command.clone() }])?
     written_news(e.take_outputs())
@@ -15,6 +15,9 @@ fn written_news(outputs: [Output]) -> str {
             .PlayerTuned { tuned, .. } => for t in tuned {
                 lines.push("${entity.ATTRIBUTES[t.place.to_u64()].0} ${t.base}${std.text.join([" ${m.id} ${m.amount}" for m in t.modifiers], "")}")
             },
+            .EffectChanged { dose, is_new, .. } => lines.push("${if is_new { "new" } else { "changed" }} ${dose.amplifier} ${dose.left}"),
+            .EffectEnded { .. } => lines.push("ended"),
+            .AuraChanged { aura, .. } => lines.push("${aura.colors.len()} colors, faint ${aura.is_faint}"),
             .HealthChanged { health, .. } => lines.push("health $health"),
             _ => (),
         }
@@ -54,17 +57,18 @@ test "an attribute is told once in a tick, and only if it changed" {
     }
 }
 
-test "a replay notices other attributes" {
+test "a replay notices other attributes and effects" {
     provide { Journal.Off } {
         let hashes: Set<u64> = Set.new()
         for change in [
             "say", "attribute @s luck base set 1", "attribute @s luck modifier add a:b 1 add_value", "attribute @s luck modifier add a:b 1 add_multiplied_base",
+            "effect give @s haste 5", "effect give @s haste 6", "effect give @s haste 5 1", "effect give @s haste 5 0 true",
         ] {
             let e = scene([])?
             let _ = after(mut e, change)?
             let _ = hashes.insert(e.world.players_hash)
         }
-        assert hashes.len() == 4
+        assert hashes.len() == 8
     }
 }
 
@@ -87,6 +91,15 @@ test "/attribute answers with numbers and refuses what an entity does not have" 
     }
 }
 
+test "haste always finds a place among many modifiers" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        for n in 0..entity.MOST_MODIFIERS { let _ = after(mut e, "attribute @s attack_speed modifier add a:$n 0 add_value")? }
+        let _ = after(mut e, "effect give @s haste infinite 9")?
+        assert value_of(e, .AttackSpeed) == 4.0 * (1.0 + FASTER_BLOWS * 10.0)
+    }
+}
+
 @tag("minecraft")
 test "a longer arm and a faster hand count for the server too" {
     provide { std.sys.Host, Journal.Off } {
@@ -96,7 +109,7 @@ test "a longer arm and a faster hand count for the server too" {
         e.tick([.BreakBlock { player: CLICKER, pos: far, face: .Up, sequence: 1 }])?
         assert !e.world.players[0].dig.is_going()
         let _ = after(mut e, "attribute @s block_interaction_range base set 64")?
-        for (command, breaks) in [("say", false), ("attribute @s block_break_speed base set 1024", true)] {
+        for (command, breaks) in [("say", false), ("attribute @s block_break_speed base set 5", false), ("effect give @s haste infinite 255 true", true)] {
             let _ = after(mut e, command)?
             e.tick([.BreakBlock { player: CLICKER, pos: far, face: .Up, sequence: 2 }])?
             assert (e.block(far) == BlockState.AIR) == breaks
@@ -128,17 +141,23 @@ test "breaking a block with the eyes in water has its own speed" {
     }
 }
 
-test "death takes modifiers, but no base, and a reset takes everything" {
+test "death takes modifiers and effects, but no base, and a reset takes everything" {
     provide { Journal.Off } {
         let e = scene([])?
         let _ = after(mut e, "gamemode survival")?
         let _ = after(mut e, "attribute @s max_health base set 30")?
         let _ = after(mut e, "attribute @s max_health modifier add a:b 4 add_value")?
+        let _ = after(mut e, "effect give @s haste infinite 3")?
         let _ = after(mut e, "kill @s")?
         e.tick([.Respawn { player: CLICKER }])?
         assert e.world.players[0].health == 30.0
-        assert written_news(e.take_outputs()).contains("max_health 30.0")
+        assert e.world.players[0].effects.is_empty()
+        assert value_of(e, .AttackSpeed) == 4.0
+        assert written_news(e.take_outputs()).contains("max_health 30.0; attack_speed 4.0")
+        let _ = after(mut e, "effect give @s haste infinite 3 true")?
         e.reset(1)?
+        let news = written_news(e.take_outputs())
+        assert news.contains("ended") && news.contains("0 colors, faint false")
         e.tick([])?
         assert written_news(e.take_outputs()).contains("max_health 20.0")
         assert value_of(e, .BlockRange) == 5.0

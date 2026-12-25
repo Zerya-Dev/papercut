@@ -121,9 +121,9 @@ Every item has one. The fields of blocks are only there if the item places one.
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |
 
-## `names/entity_type.json`
+## `names/entity_type.json` and `names/mob_effect.json`
 
-`values` lists the names of all kinds of entities, so that commands can tell when one is wrong.
+`values` lists the names of all kinds of entities and of all effects, so that commands can tell when one is wrong.
 
 ## `block_family/<name>.json`
 
