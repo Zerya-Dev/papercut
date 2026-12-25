@@ -167,6 +167,24 @@ another way, and why.
 - The names of `goals` are those of vanilla in small letters, with `stroll` for every walk without an aim and
   `look_around` for looking at nothing.
 
+## Messages
+
+A message has `text`, what somebody with the English client reads, and `keys`, the same without the words of the game:
+
+```
+red command.unknown.command
+gray 'setblock ' + red underlined 'x' + red italic command.context.here
+commands.setblock.success(1, 2, 3)
+```
+
+- A key of the language file stands as it is, with its arguments in the types that the server sent: `1` is a number and `'1'`
+  a text. Literal text is in `'`, and `\` stands in front of `'` and `\`.
+- Parts are joined by ` + `. Empty ones are left out, and text of one look is one part. Each names its color and style, an argument only what differs from its
+  message.
+- What happens at a click or under the pointer is left out.
+
+Recorded results hold only keys, because the sentences are Mojang's.
+
 ## Repeated tests
 
 - What is random in vanilla too, such as mobs, is compared by distribution. The test runs `repeat` times on each side, and

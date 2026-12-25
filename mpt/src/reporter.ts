@@ -108,6 +108,7 @@ export function details(report: Report): string[] {
       `  expected  ${show(difference.expected)}`,
       `  actual    ${show(difference.actual)}`,
     )
+    if (difference.reads) lines.push(`  reads     ${difference.reads}`)
   }
   if (report.draft && difference) lines.push("  compared with a draft from one run, not with a confirmed result")
   lines.push(`  run file  ${place(report.runFile)}`)

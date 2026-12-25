@@ -25,7 +25,7 @@ function verdict({ opened, tick, live, beside, name = "it" }: AppState, actions:
     const sides = showDifference(difference)
     return [
       h("p", { class: "text failed", title: `Tick ${difference.tick}, ${difference.where}\nrecorded: ${sides.expected}\n${name}: ${sides.actual}` },
-        `First difference at tick ${difference.tick}, ${difference.where}: ${RECORDING} `, h("code", {}, sides.expected), `, ${name} `, h("code", {}, sides.actual)),
+        `First difference at tick ${difference.tick}, ${difference.where}: ${RECORDING} `, h("code", {}, sides.expected), `, ${name} `, h("code", {}, sides.actual), difference.reads && `, which reads: ${difference.reads}`),
       goTo(difference.tick, "Go to the first difference (X)"),
     ].filter((node) => node instanceof Node)
   }

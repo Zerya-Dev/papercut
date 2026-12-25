@@ -9,7 +9,7 @@ interface Player {
   sent: number
   events: Event[]
   /** Seen since the last marker, so their tick is not known yet. */
-  open: ({ kind: "block"; pos: [number, number, number]; state: string } | { kind: "message"; text: string })[]
+  open: ({ kind: "block"; pos: [number, number, number]; state: string } | { kind: "message"; text: string; keys: string })[]
   marker: number
   gone: boolean
   /** The first and the last x that it sees. */
@@ -36,7 +36,7 @@ function join(key: string, name: string, port: number, view?: number): Promise<u
         resolve({ sent: 0 })
       }
       if (packet.type === "block") player.open.push({ kind: "block", pos: packet.pos, state: packet.state })
-      if (packet.type === "message") player.open.push({ kind: "message", text: packet.text })
+      if (packet.type === "message") player.open.push({ kind: "message", text: packet.text, keys: `'${packet.text}'` })
       if (packet.type === "marker") {
         for (const event of player.open.splice(0)) {
           player.events.push({ tick: packet.tick, ...event })

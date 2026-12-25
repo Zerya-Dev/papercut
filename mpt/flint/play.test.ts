@@ -38,6 +38,7 @@ class Game {
       // The scene begins at 1 64 1.
       block: (pos: string) => this.#blocks.get(pos.split(" ").map((value, axis) => Number(value) + [1, 64, 1][axis]!).join(" "))?.state ?? "air",
       messages: () => [...this.#messages],
+      messageKeys: () => this.#messages.map((message) => `key of "${message}"`),
       items: async () => ({ selected: 0, items: [{ slot: 0, item: "stick", count: 2 }] }),
     } as unknown as Player
     return { player, check: () => {}, step: async (ticks: number) => this.#step(ticks) } as unknown as Context

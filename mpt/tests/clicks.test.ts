@@ -52,5 +52,5 @@ test("player: a wrong command gets an error message", async ({ player, step, che
   await step(1)
   await player.command("setblock 0 400 0 stone")
   await step(1)
-  check("messages", player.messages())
+  check("messages", player.messageKeys())
 })

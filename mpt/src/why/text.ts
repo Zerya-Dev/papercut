@@ -32,12 +32,13 @@ export function textOf(answer: Answer): string {
 
 const at = (source: Source | undefined): string => (source ? ` (${source.file}:${source.line})` : "")
 
-function differenceLines({ tick, where, expected, got, wrong, blocks, before, beside }: Explained): string[] {
+function differenceLines({ tick, where, expected, got, reads, wrong, blocks, before, beside }: Explained): string[] {
   const more = blocks && blocks > 1 ? `, the first of ${blocks} blocks that differ in this tick` : ""
   return [
     `first difference: tick ${tick}, ${where}${more}`,
     `  expected  ${show(expected)}`,
     `  got       ${show(got)}`,
+    ...(reads ? [`  reads     ${reads}`] : []),
     ...(wrong ? [`  so        ${wrong}`] : []),
     ...before.map(({ tick, text, source }) => `  after     ${text}, from tick ${tick + 1} on${at(source)}`),
     ...(beside.length ? [`  beside it ${beside.join(", ")}`] : []),
