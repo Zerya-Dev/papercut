@@ -1,8 +1,7 @@
 namespace net
 
+/// Where the slots of the hotbar begin in a window.
 priv const HOTBAR_START: i32 = 36
-priv const OFF_HAND_SLOT: i32 = 45
-priv const HOTBAR_SIZE: i32 = 9
 priv const FIRST_BATCH: u64 = 9
 priv const MAX_UNANSWERED: u64 = 10
 
@@ -27,6 +26,10 @@ pub struct Seat {
     /// Something that others can see may have changed.
     pub touched: bool,
     pub swung: bool,
+    /// Dead for so long that nobody sees the body, and it sees nobody.
+    pub vanished: bool,
+    /// It came back in this tick, and sees the others from the next one on.
+    pub is_back: bool,
     /// This player may see others now, or no longer.
     pub looks_anew: bool,
     /// What others last saw of this player.
@@ -34,9 +37,10 @@ pub struct Seat {
     pub seen: Set<u32>,
     /// The next frame has to bring everything again.
     pub returns: bool = false,
-    priv hotbar: Vec<Held>,
+    /// What the client has in its slots.
+    pub pockets: Pockets,
+    priv held: item.Stack,
     priv selected: i32,
-    priv off_hand: Held,
     priv teleports: i32,
     priv confirmed: i32,
     priv ignoring: bool,
@@ -51,8 +55,6 @@ pub struct Seat {
     priv unanswered: u64,
     priv has_answered: bool,
 }
-
-pub struct Hotbar { pub items: Vec<Held>, pub selected: i32 }
 
 pub struct ViewChange { pub center: Option<ChunkPos>, pub forget: Vec<ChunkPos>, pub add: Vec<ChunkPos> }
 
@@ -71,12 +73,14 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
         radius: 0,
         touched: false,
         swung: false,
+        vanished: false,
+        is_back: false,
         looks_anew: false,
         shown: .None,
         seen: Set.new(),
-        hotbar: empty_hotbar(),
+        pockets: Pockets.new(),
+        held: item.Stack {},
         selected: 0,
-        off_hand: NOTHING,
         teleports: 0,
         confirmed: 0,
         ignoring: false,
@@ -90,11 +94,9 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
     }
 }
 
-priv fn empty_hotbar() -> Vec<Held> { Vec.filled(HOTBAR_SIZE.to_u64(), NOTHING) }
-
 pub fn Seat.body(s: Seat) -> Body {
     Body {
-        place: s.place, look: s.look, on_ground: s.on_ground, held: s.hotbar[s.selected.to_u64()], sneaking: s.sneaking,
+        place: s.place, look: s.look, on_ground: s.on_ground, held: s.held, sneaking: s.sneaking,
         sprinting: s.sprinting, flying: s.flying, mode: s.mode, settings: s.settings,
     }
 }
@@ -106,7 +108,7 @@ pub fn Seat.swing(mut s: Seat) {
 
 pub fn Seat.change_mode(mut s: Seat, mode: world.Mode) {
     s.mode = mode
-    s.flying = true
+    s.flying = !mode.is_mortal()
     s.touched = true
     s.looks_anew = true
 }
@@ -118,8 +120,38 @@ pub fn Seat.ignore_until_teleport(mut s: Seat) {
     s.ignoring = true
     s.sneaking = false
     s.sprinting = false
-    s.hotbar = empty_hotbar()
-    s.off_hand = NOTHING
+    s.pockets.is_lost = true
+    s.touched = true
+}
+
+/// What the client has to learn about its bag.
+pub fn Seat.look_into_bag(mut s: Seat, engine: world.Engine) -> Option<BagNews> {
+    for p in engine.world.players {
+        if p.id != s.player { continue }
+        s.selected = p.bag.chosen.to_i32()
+        if s.held != p.bag.held() {
+            s.held = p.bag.held()
+            s.touched = true
+        }
+        return s.pockets.compare(p.bag)
+    }
+    .None
+}
+
+fn Seat.is_blind(s: Seat) -> bool { s.vanished || s.is_back }
+
+/// The client starts from nothing after a respawn, and gets everything again.
+pub fn Seat.start_anew(mut s: Seat) {
+    s.has = Set.new()
+    s.seen = Set.new()
+    s.center = .None
+    s.radius = 0
+    s.pockets.is_lost = true
+    s.sneaking = false
+    s.sprinting = false
+    s.vanished = false
+    s.is_back = true
+    s.looks_anew = true
     s.touched = true
 }
 
@@ -170,35 +202,38 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
                 rest.push(.UseBlock { player, pos, face, point, sequence })
             }
         },
-        .StartBreak { pos, sequence } => {
+        .StartBreak { pos, face, sequence } => {
             if s.ignoring || !can_exist(pos) {
                 s.acknowledge(sequence)
             } else {
-                rest.push(.BreakBlock { player, pos, sequence })
+                rest.push(.BreakBlock { player, pos, face, sequence })
             }
         },
+        .FinishBreak { pos, sequence } => if s.ignoring { s.acknowledge(sequence) } else { rest.push(.FinishBreak { player, pos, sequence }) },
+        .GiveUpBreak { sequence } => if s.ignoring { s.acknowledge(sequence) } else { rest.push(.GiveUpBreak { player, sequence }) },
         .UseItem { sequence } | .OtherAction { sequence } => s.acknowledge(sequence),
-        .CreativeSlot { slot, held } => {
-            let index = slot - HOTBAR_START
-            if slot == OFF_HAND_SLOT && !s.ignoring {
-                s.off_hand = held
-                rest.push(s.baits())
-            }
-            if s.ignoring || index < 0 || index >= HOTBAR_SIZE { return }
-            s.hotbar[index.to_u64()] = held
-            if index == s.selected {
-                s.touched = true
-                rest.push(.HoldBlock { player, state: held.state })
-                rest.push(s.baits())
-            }
+        .Throw { all } => if !s.ignoring {
+            s.pockets.throw(HOTBAR_START + s.selected, all)
+            rest.push(.ThrowHeld { player, all })
         },
-        .CarriedSlot { slot } => {
+        .SwapHands => if !s.ignoring { rest.push(.SwapHands { player }) },
+        .Click { click, state, changes, carried } => if !s.ignoring {
+            s.pockets.hear_click(state, changes, carried)
+            rest.push(.ClickBag { player, click })
+        },
+        .CloseWindow => if !s.ignoring { rest.push(.CloseBag { player }) },
+        .Respawn => if !s.ignoring { rest.push(.Respawn { player }) },
+        .Loaded => if !s.ignoring { rest.push(.Loaded { player }) },
+        .Chat { text } => if !s.ignoring { rest.push(.Chat { player, text }) },
+        .CreativeSlot { slot, stack } => if !s.ignoring {
+            s.pockets.believe(slot, .Some(stack))
+            rest.push(.FillSlot { player, slot, stack })
+        },
+        .CarriedSlot { slot } => if !s.ignoring {
             s.selected = slot
-            s.touched = true
-            if s.ignoring { return }
-            rest.push(.HoldBlock { player, state: s.hotbar[slot.to_u64()].state })
-            rest.push(s.baits())
+            rest.push(.ChooseSlot { player, slot: slot.to_u8() })
         },
+        .PickBlock { pos } => if !s.ignoring { rest.push(.PickBlock { player, pos }) },
         .Command { text } => {
             if !s.ignoring { commands.push(.Command { player, text }) }
         },
@@ -228,15 +263,11 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             s.touched = true
         },
         .Fly { on } => {
-            s.flying = on
+            s.flying = on && !s.mode.is_mortal()
             s.touched = true
         },
         .KeepAlive { .. } | .Skipped => (),
     }
-}
-
-priv fn Seat.baits(s: Seat) -> world.Input {
-    .HoldItems { player: s.player, main: s.hotbar[s.selected.to_u64()].bait, off: s.off_hand.bait }
 }
 
 priv fn Seat.go(mut s: Seat, place: Place, look: Look, on_ground: bool) {
@@ -276,18 +307,22 @@ pub fn Seat.pace(s: Seat, most: u64) -> u64 {
 }
 
 /// For a client that has forgotten the world. What it sent before is lost.
-pub fn Seat.start_anew(mut s: Seat) {
+pub fn Seat.return_anew(mut s: Seat) {
+    let vanished = s.vanished
+    s.start_anew()
+    s.vanished = vanished
     s.returns = true
     s.ignoring = true
-    s.looks_anew = true
-    s.seen = Set.new()
     s.unanswered = 0
     s.has_answered = false
     s.wanted = FIRST_BATCH
-    s.forget_chunks()
 }
 
-pub fn Seat.hotbar(s: Seat) -> Hotbar { Hotbar { items: s.hotbar.clone(), selected: s.selected } }
+fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {
+    let found = Returned { player: s.player, selected: s.selected, health: 0.0 }
+    for p in engine.world.players { if p.id == s.player { found.health = p.health } }
+    found
+}
 
 /// The client replaces the chunks that it has with those that come.
 pub fn Seat.forget_chunks(mut s: Seat) {

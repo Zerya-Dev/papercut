@@ -326,3 +326,137 @@ test("command: cows", async (context) => {
   ])
   check("answers", seen)
 })
+
+test("command: what somebody gets and what that is called", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  await player.command("gamemode survival @a")
+  await step()
+  check("answers", await answers(context, [
+    "give", "give ", "give @s", "give @s ", "give @s stone", "give @s stone 0", "give @s stone -1", "give @s stone 1.5", "give @s stone x", "give @s stone 1x", "give @s stone 99999999999", "give @s stone 2 x", "give @s minecraft:stone 2", "give @s stone 64", "give @s stone 65",
+    "give @s nothing", "give @s a:b", "give @s Stone", "give @s #planks", "give @s stone:", "give @s air", "give @s air 5", "give @a stone", "give @a stone 3", "give Guest diamond_sword 2", "give Nobody stone", "give @e stone", "give @e[type=player] stick 2",
+    "give @s stone 6401", "give @s diamond_sword 101", "give @s ender_pearl 1601", "give @s ender_pearl 1600", "give @s torch", "give @s redstone 2", "give @s bread", "give @s oak_sign", "give @s cow_spawn_egg", "give @s water_bucket", "give @s wheat_seeds",
+    "give @s nether_wart", "give @s wheat", "give @s string", "give @s nether_wart_block", "give @s totem_of_undying", "give @s enchanted_golden_apple", "give @s dragon_egg",
+    "give @s stone[", "give @s stone[]", "give @s stone[] 2", "give @s stone{}", "give @s stone]", "give @s stone 2 ", "execute run give @s stone 0", "execute run give @s nothing", "execute as @a run give @s stick",
+  ]))
+})
+
+test("command: what is taken away", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  await player.command("gamemode survival @a")
+  await step()
+  check("answers", Object.entries(await answers(context, [
+    "clear @a", "clear", "clear Guest", "clear Nobody", "clear @e", "clear ", "give Guest stone 5", "clear @a",
+  ])))
+  const seen: string[] = []
+  for (const command of ["give @s stone 5", "give Guest dirt 70", "clear @a", "give Guest stone 5", "clear @a", "give @s stone 5", "clear @a", "give @s stone 5", "clear", "give Guest stone 7", "clear Guest", "give @a stick", "execute as @a run clear"]) {
+    seen.push(...Object.values(await answers(context, [command])))
+  }
+  check("one after the other", seen)
+})
+
+test("command: what hangs on the pointer is taken away too", async (context) => {
+  const { player, step, check } = context
+  const pickUp = () => player.act({ kind: "click", window: "inventory", slot: "hotbar.0", button: 0, input: "pickup" })
+  await player.command("gamemode survival")
+  await step()
+  const seen: string[] = []
+  for (const commands of [["give @s stone 5"], ["clear", "clear"], ["give @s stone 5"], ["give @s dirt 3", "clear", "clear"]]) {
+    for (const command of commands) seen.push(...Object.values(await answers(context, [command])))
+    if (commands.length === 1) await pickUp()
+    await step()
+  }
+  check("answers", seen)
+  check("what is left", player.inventory)
+})
+
+test("command: rules of the game", async (context) => {
+  await context.player.command("gamerule mob_drops true")
+  await context.step()
+  const seen: string[] = []
+  for (const command of [
+    "gamerule", "gamerule ", "gamerule block_drops", "gamerule block_drops true", "gamerule block_drops true", "gamerule block_drops false", "gamerule block_drops false", "gamerule block_drops", "gamerule minecraft:block_drops", "gamerule minecraft:block_drops true",
+    "gamerule block_drops maybe", "gamerule block_drops TRUE", "gamerule block_drops 1", "gamerule block_drops ", "gamerule block_drops true x", "gamerule block_drops true ", "gamerule block_drops \"true\"", "gamerule nowhere", "gamerule nowhere true", "gamerule a:block_drops", "gamerule Block_drops", "gamerule minecraft:nowhere",
+    "gamerule respawn_radius", "gamerule respawn_radius 0", "gamerule respawn_radius 0", "gamerule respawn_radius", "gamerule respawn_radius -1", "gamerule respawn_radius x", "gamerule respawn_radius 1.5", "gamerule respawn_radius 99999999999", "gamerule mob_drops false", "gamerule mob_drops true",
+  ]) seen.push(`${command}: ${Object.values(await answers(context, [command]))[0]}`)
+  context.check("answers", seen)
+})
+
+test("command: random numbers start again", async (context) => {
+  context.check("answers", await answers(context, [
+    "random", "random ", "random reset", "random reset ", "random reset blocks/melon", "random reset minecraft:blocks/melon 5", "random reset blocks/melon 99999999999", "random reset blocks/melon -5", "random reset blocks/melon x", "random reset blocks/melon 1.5", "random reset a:b", "random reset A", "random reset a:b:c", "random reset *x", "random x", "random reset \"a:b\"",
+  ]))
+})
+
+test("command: damage", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  await player.command("gamerule natural_health_regeneration false")
+  await step()
+  check("creative", await answers(context, ["damage @s 1", "damage @s 1 out_of_world", "damage @s 0"]))
+  await player.command("gamemode survival @a")
+  await step(70)
+  const seen: Record<string, string> = {}
+  for (const command of [
+    "damage", "damage @s", "damage @s ", "damage @s 1", "damage @s 1.0", "damage @s 1.5", "damage @s 0.1", "damage @s .5", "damage @s 1.", "damage @s 0", "damage @s -0", "damage @s -1", "damage @s nan", "damage @s inf", "damage @s x", "damage @s 1e1", "damage @s 1x", "damage @s -", "damage @s 0.3333333333", "damage @s 1.23456789",
+    "damage @a 1", "damage @p 1", "damage @a[limit=1] 1", "damage Nobody 1", "damage @s 1 minecraft:generic", "damage @s 1 fall", "damage @s 1 nothing", "damage @s 1 Generic", "damage @s 1 a:generic", "damage @s 1 fall x", "damage @s 1 fall ", "damage Guest 1 generic", "damage @s 1000000 x", "damage Guest 1 out_of_world",
+  ]) {
+    await step(25)
+    Object.assign(seen, await answers(context, [command]))
+  }
+  check("answers", seen)
+  check("health", player.saw("health").map(({ health }) => health))
+  await step(25)
+  const row: string[] = []
+  for (const command of ["damage Guest 1", "damage Guest 1", "damage Guest 2", "damage Guest 100000", "damage Guest 1"]) row.push(...Object.values(await answers(context, [command])))
+  check("in a row", row)
+})
+
+test("command: damage for a cow", async (context) => {
+  const { player, step, check } = context
+  await player.command("fill -8 69 -8 8 69 8 stone")
+  await player.command("tp @s 0 70 0")
+  await player.command("summon cow 3 70 -3")
+  await step()
+  const seen: string[] = []
+  for (const amount of ["1", "1", "3 cramming", "0", "100", "1"]) seen.push(...Object.values(await answers(context, [`damage @e[type=cow,limit=1] ${amount}`])))
+  check("answers", seen)
+})
+
+test("command: who is dead", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  await server.visit(["Third"])
+  await player.command("kill Guest")
+  await step()
+  check("one", await answers(context, [
+    "execute if entity @a", "execute if entity @e", "execute if entity @e[type=player]", "execute if entity @p[name=Guest]", "execute if entity @r[name=Guest]", "execute if entity @n[name=Guest]", "execute if entity @a[name=Guest]", "execute if entity Guest", "execute if entity @e[name=Guest]", "execute if entity @e[limit=1,sort=nearest,name=Guest]",
+    "execute as Guest if entity @s", "execute as Guest run gamemode survival", "kill Guest", "kill @a",
+  ]))
+  check("all", await answers(context, ["execute if entity @e", "execute if entity @r", "execute if entity @p", "damage @p 1", "give @p stone", "tp @p 1 70 1", "kill", "kill @s", "execute as @a run kill @s", "kill @e"]))
+})
+
+test("command: items that lie around", async (context) => {
+  const { player, step, check } = context
+  await player.command("fill -8 69 -8 8 69 8 stone")
+  await player.command("gamerule block_drops true")
+  await player.command("tp @s 0 70 0")
+  await player.command("setblock 4 70 0 oak_planks")
+  await step()
+  check("one", await answers(context, [
+    "setblock 4 70 0 air destroy", "execute if entity @e[type=item]", "execute if entity @e", "execute if entity @e[type=!player]", "execute if entity @e[type=item,distance=..6]", "execute if entity @e[type=item,distance=..1]", "execute if entity @e[type=item,x=3,y=70,z=-1,dx=2,dy=1,dz=2]", "execute as @e[type=item] at @s if block ~ ~-1 ~ stone",
+    "execute as @e[type=item] run gamemode creative", "execute if entity @a[type=item]", "gamemode creative @e[type=item]", "execute as @e[type=item] run kill", "execute if entity @e[type=!item]",
+  ]))
+  await player.command("fill 4 70 0 5 70 0 oak_planks")
+  await player.command("fill 4 70 0 5 70 0 air destroy")
+  await step()
+  check("two", await answers(context, ["execute if entity @e[type=item]", "kill @e[type=item,limit=1]", "kill @e[type=item]", "execute if entity @e[type=item]"]))
+})
+
+test("command: modes", async (context) => {
+  await context.server.visit(["Guest"])
+  context.check("answers", await answers(context, [
+    "gamemode survival", "gamemode adventure", "gamemode adventure @a", "execute if entity @a[gamemode=adventure]", "execute if entity @a[gamemode=!adventure]", "execute if entity @a[gamemode=survival]", "gamemode survival Guest", "execute if entity @a[gamemode=!survival,gamemode=!adventure]", "gamemode Survival", "gamemode 0", "gamemode creative @a",
+  ]))
+})

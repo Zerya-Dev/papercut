@@ -240,7 +240,7 @@ test "new registries send a player through the configuration and back into the s
             assert alice.tick(data)?.0.any({ p => p is .AddEntity { .. } })
 
             let out = std.bytes.Bytes.new()
-            data.packets.play_in.put(mut out, .SetCreativeModeSlot { slot: 37, item: Items { count: 3, item: 2 }, components: Rest { bytes: [0, 0] } })
+            data.packets.play_in.put(mut out, .SetCreativeModeSlot { slot: 37, item: Items { count: 3, item: 1 }, components: Rest { bytes: [0, 0] } })
             data.packets.play_in.put(mut out, .SetCarriedItem { slot: HotbarSlot(1) })
             alice.send(out)?
             assert network.wait_received(alice_sent(2), PATIENCE_NS)
@@ -267,7 +267,8 @@ test "new registries send a player through the configuration and back into the s
             let (seen, _) = alice.tick(data)?
             assert seen[0] is .Login { .. }
             assert seen.any({ p => p is .PlayerPosition { .. } })
-            assert seen.any({ p => p == .SetPlayerInventory { slot: VarInt(1), item: PlainItems { items: Items { count: 3, item: 2 } } } })
+            let bags = [items[37].stack for p in seen if p is .ContainerSetContent { items, .. }]
+            assert bags == [item.Stack { item: 1, count: 3 }]
             assert seen.any({ p => p == .SetHeldSlot { slot: VarInt(1) } })
             assert seen.any({ p => p is .ChunkBatchFinished { .. } })
             assert seen.any({ p => p is .AddEntity { .. } })
@@ -351,5 +352,61 @@ test "ops.json decides who may use commands" {
     assert here.level_of(alex) == 4 && everywhere.level_of(alex) == 0
     for wrong in ["", "{}", "[1]", "[{ \"uuid\": \"Alex\", \"level\": 4 }]", "[{ \"uuid\": \"36532b5e-c442-3dbb-a24c-c7e55d0f979a\", \"level\": 5 }]"] {
         assert try { read_ops(std.bytes.of_str(wrong))?.is_empty() && false } catch { DataError { .. } => true }
+    }
+}
+
+/// The numbers of the entities that come and go, and `respawn`, in the order of the packets.
+priv fn comings(seen: Vec<PlayOut>) -> str {
+    let found: Vec<str> = []
+    for packet in seen {
+        match packet {
+            .AddEntity { entity, .. } => found.push("+$entity"),
+            .RemoveEntities { entities } => for e in entities { found.push("-$e") },
+            .Respawn { .. } => found.push("respawn"),
+            _ => (),
+        }
+    }
+    std.text.join(found, " ")
+}
+
+test "whoever comes back from death loses sight of everything first" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        let player = world.PlayerId { raw: 1 }
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { network.run() ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let bob = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move bob.fd)
+            bob.enter(data, "Bob")?
+            wait_for_players(network, 2)
+            let inputs = network.take_inputs(counts(0, 0))
+            // What Alice hears of everybody else in each tick. `kill` leaves the thing in her hand behind.
+            let ticks: Vec<str> = []
+            for tick in 1..=60 {
+                if tick == 2 || tick == 8 { engine.give(player, 0, item.Stack { item: 1, count: 1 })? }
+                if tick == 3 || tick == 9 { inputs = [.Command { player, text: "kill" }] }
+                if tick == 5 || tick == 40 { inputs = [.Respawn { player }] }
+                // She has forgotten it already, so she must not hear of it.
+                if tick == 35 { engine.world.drops.clear() }
+                engine.tick(inputs)?
+                inputs = []
+                network.publish(engine, engine.take_outputs())
+                let (seen, _) = alice.tick(data)?
+                let told = comings(seen)
+                if !told.is_empty() { ticks.push("$tick: $told") }
+            }
+            let (thing, other) = (1048579i32, 1048580i32)
+            assert std.text.join(ticks, ", ") == "1: +2, 3: +$thing, 5: -2 -$thing respawn, 6: +2 +$thing, 9: +$other, 28: -2 -$thing -$other, 40: respawn, 41: +2"
+        }
     }
 }

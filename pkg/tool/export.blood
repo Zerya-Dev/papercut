@@ -286,6 +286,38 @@ fn Past.quiet_note(mut past: Past, run: Run, from: u64, box: Box) -> str needs {
     "block ticks that wait after tick $from are not in the run: ${some_of(waiting)}$advice"
 }
 
+/// What everybody holds. A player can choose a block and place it in one tick, so it is followed from input to input.
+struct Hands { bags: Map<u32, item.Bag> = Map.new(), held: Map<u32, world.BlockState> = Map.new() }
+
+fn Hands.look(mut h: Hands, engine: world.Engine) {
+    for p in engine.world.players {
+        h.bags.insert(p.id.raw, p.bag.clone())
+        h.held.insert(p.id.raw, p.held)
+    }
+}
+
+/// The block that the player holds after this input, if it is another one than before.
+fn Hands.follow(mut h: Hands, blocks: world.Blocks, input: world.Input) -> Option<world.Input> {
+    let player = input.player()?
+    let bag = h.bags.get_cloned(player.raw) ?? item.Bag.new()
+    match input {
+        .HoldBlock { state, .. } => {
+            h.held.insert(player.raw, state)
+            return .None
+        }
+        .FillSlot { slot, stack, .. } => if item.slot_in_bag(slot) is .Some(at) { bag.slots[at] = stack },
+        .ChooseSlot { slot, .. } => { bag.chosen = slot },
+        _ => { return .None },
+    }
+    let thing = bag.held().item
+    h.bags.insert(player.raw, move bag)
+    h.change(player, if blocks.items.has(thing) { world.BlockState { id: blocks.items.get(thing).places } } else { world.BlockState.AIR })
+}
+
+fn Hands.change(mut h: Hands, player: world.PlayerId, state: world.BlockState) -> Option<world.Input> {
+    if h.held.replace(player.raw, state) == .Some(state) { .None } else { .Some(.HoldBlock { player, state }) }
+}
+
 /// Repeats the range and keeps what a run can hold. The rest becomes notes.
 fn Past.follow(mut past: Past, mut s: Scenario) needs { std.sys.Stdio } fails { Trouble } {
     let blocks_placed: Vec<str> = []
@@ -297,6 +329,8 @@ fn Past.follow(mut past: Past, mut s: Scenario) needs { std.sys.Stdio } fails { 
         let pos = s.box.outside(world.BlockPos { x: b.pos[0], y: b.pos[1], z: b.pos[2] })
         let _ = view.show(pos, past.replay.engine.block(pos))
     }
+    let hands = Hands {}
+    hands.look(past.replay.engine)
     while past.replay.engine.world.tick < s.to {
         let .Some(done) = past.next()? else { break }
         past.warn_of_other_code(done)
@@ -315,9 +349,14 @@ fn Past.follow(mut past: Past, mut s: Scenario) needs { std.sys.Stdio } fails { 
             } else if clicked(input) is .Some(pos) && !s.box.has(pos) {
                 clicks_outside.push("${place_text(pos)} in tick $tick")
             } else {
+                if hands.follow(past.replay.engine.blocks, input) is .Some(holds) { s.inputs.push((tick, move holds)) }
                 s.inputs.push((tick, input.clone()))
             }
         }
+        for p in past.replay.engine.world.players {
+            if hands.change(p.id, p.held) is .Some(holds) { s.inputs.push((tick, move holds)) }
+        }
+        hands.look(past.replay.engine)
         for output in past.replay.outputs {
             match output {
                 .Message { player, text } => s.messages.push((tick, player.raw, text.clone())),
@@ -378,7 +417,7 @@ fn Scenario.play(mut s: Scenario, blocks: world.Blocks) -> Played {
     let run = Played { actors: s.cast() }
     for a in run.actors { run.operations.push(.Join { tick: 0, player: a.name.clone() }) }
     let walkers: Vec<str> = []
-    let (has_commands, has_hits) = (false, false)
+    let (has_commands, has_hits, has_survival) = (false, false, false)
     for n in 0..s.inputs.len() {
         let (tick, input) = s.inputs[n].clone()
         if n == 0 || s.inputs[n - 1].0 != tick { s.turn_heads(mut run, blocks, n) }
@@ -398,7 +437,9 @@ fn Scenario.play(mut s: Scenario, blocks: world.Blocks) -> Played {
             .HoldBlock { state, .. } => run.actors[i].now.held = state,
             .Stand { sneaking, .. } => run.actors[i].now.sneaks = sneaking,
             .Attack { .. } => { has_hits = true },
-            .HoldItems { .. } | .Swing { .. } => {}
+            .HoldItems { .. } | .Swing { .. } | .FillSlot { .. } | .ChooseSlot { .. } | .CloseBag { .. } | .Loaded { .. } | .Chat { .. } => {}
+            .FinishBreak { .. } | .GiveUpBreak { .. } | .ClickBag { .. } | .ThrowHeld { .. } | .SwapHands { .. } | .PickBlock { .. }
+                | .Respawn { .. } => { has_survival = true },
             .UseBlock { pos, .. } | .BreakBlock { pos, .. } => {
                 for j in 0..run.actors.len() {
                     if j == i || s.can_be_in_the_way(run.actors[j]) { s.bring_up_to_date(mut run, j, blocks, tick) }
@@ -417,7 +458,7 @@ fn Scenario.play(mut s: Scenario, blocks: world.Blocks) -> Played {
                 let click: world.Input = if input is .UseBlock { face, point, .. } {
                     .UseBlock { player: player_of(i), pos, face, point, sequence: 0 }
                 } else {
-                    .BreakBlock { player: player_of(i), pos, sequence: 0 }
+                    .BreakBlock { player: player_of(i), pos, face: .Up, sequence: 0 }
                 }
                 run.act(blocks, s.run_tick(tick), i, move click)
             }
@@ -432,6 +473,7 @@ fn Scenario.play(mut s: Scenario, blocks: world.Blocks) -> Played {
     if !walkers.is_empty() {
         s.notes.push("moves are in the run only before a click, but ${some_of(walkers)} also walked through the area")
     }
+    if has_survival { s.notes.push("digging, death and what players do with their bags are not in the run") }
     if has_hits { s.notes.push("mobs and hits are not in the run") }
     if has_commands { s.notes.push("commands are copied as they are: positions in them are those of the recorded world") }
     run
@@ -465,14 +507,7 @@ fn Scenario.cast(mut s: Scenario) -> Vec<Actor> {
     actors
 }
 
-fn Scenario.name_of(s: Scenario, input: world.Input) -> Option<str> {
-    match input {
-        .Join { player, .. } | .Leave { player } | .Move { player, .. } | .UseBlock { player, .. }
-        | .BreakBlock { player, .. } | .HoldBlock { player, .. } | .Stand { player, .. } | .Command { player, .. }
-        | .HoldItems { player, .. } | .Attack { player, .. } | .Swing { player } | .Complete { player, .. } => s.names.get_cloned(player.raw),
-        .ToolSetBlock { .. } => .None,
-    }
-}
+fn Scenario.name_of(s: Scenario, input: world.Input) -> Option<str> { s.names.get_cloned(input.player()?.raw) }
 
 fn Scenario.actor_of(s: Scenario, actors: Vec<Actor>, input: world.Input) -> Option<u64> {
     let name = s.name_of(input)?

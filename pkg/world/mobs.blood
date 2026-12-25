@@ -11,8 +11,9 @@ const PERSON_EYES: f64 = 1.6200000047683716
 const SNEAKING_EYES: f64 = 1.2699999809265137
 /// Players reach 3 blocks, in creative mode 2 more, and the server allows for 3 more.
 const ATTACK_REACH: f64 = 8.0
-/// Ticks until a hit with the bare hand has its full strength.
-const ATTACK_TICKS: f32 = 5.0
+/// Of a bare hand, and how many of its hits fit into a second.
+const ATTACK_DAMAGE: f32 = 1.0
+const ATTACK_SPEED: f32 = 4.0
 const SPRINT_KNOCKBACK: f64 = 0.5
 
 impl entity.Terrain for Chunks {
@@ -98,6 +99,7 @@ fn World.collect_events(mut w: World) {
 }
 
 fn World.spawn(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
+    if spawn.kind == "item" { return w.spawn_item(blocks, spawn) }
     let .Some(kind) = blocks.entities.find_kind(spawn.kind) else { return .None }
     let values: Vec<(entity.Attribute, f64)> = []
     for (name, value) in spawn.attributes {
@@ -113,6 +115,18 @@ fn World.spawn(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
     .Some(id)
 }
 
+fn World.spawn_item(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
+    if spawn.stack.is_empty() || !blocks.items.has(spawn.stack.item) { return .None }
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    w.drops.add(id, entity.Fall {
+        at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack: spawn.stack, most: blocks.items.get(spawn.stack.item).most, wait: spawn.wait, age: spawn.age,
+        velocity: .Some(entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }),
+        yaw: .Some(spawn.yaw), seed: mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64(), first_draw: spawn.seed,
+    })
+    .Some(id)
+}
+
 fn World.run_entities(mut w: World, blocks: Blocks) {
     w.meter.begin(.Entities, 0, NO_PLACE)
     w.people.clear()
@@ -120,7 +134,8 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
     let scene: entity.Scene<Chunks> = entity.Scene {
         terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.tick.to_i64(), version: w.shapes_version,
     }
-    w.herd.tick(scene)
+    if !w.herd.is_empty() { w.herd.tick(scene) }
+    if !w.drops.is_empty() { w.drops.tick(scene, mut w.herd.events) }
     // As in vanilla, players act after everybody else.
     for i in 0..w.players.len() {
         let drift = w.players[i].drift
@@ -130,6 +145,7 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
             w.players[i].changed = true
         }
     }
+    w.drop_mobs(blocks)
     w.collect_events()
     w.meter.end()
 }
@@ -143,7 +159,13 @@ fn Player.person(p: Player) -> entity.Person {
     }
 }
 
-/// A hit with the bare hand. Tools and enchantments come with items.
+/// The damage of a full blow, and the ticks until the next one is full.
+fn Player.blow(p: Player, blocks: Blocks) -> (f32, f32) {
+    let held = blocks.held_item(p)
+    (ATTACK_DAMAGE + held.hit_damage, 20.0 / (ATTACK_SPEED + held.hit_speed))
+}
+
+/// Enchantments do not exist yet.
 fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
     if w.players[i].mode == .Spectator || w.players[i].teleported { return }
     let .Some(mob) = w.herd.find(id) else { return }
@@ -151,18 +173,20 @@ fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
     let eyes = entity.Spot { y: person.at.y + person.eye_height, ..person.at }
     if w.herd.bodies[mob].box().square_to(eyes) > ATTACK_REACH * ATTACK_REACH { return }
     let ticks = std.num.min(w.tick - w.players[i].swung_at, 100).to_f32()
-    let strength = std.num.clamp((ticks + 0.5) / ATTACK_TICKS, 0.0, 1.0)
+    let (base, pause) = w.players[i].blow(blocks)
+    let strength = std.num.clamp((ticks + 0.5) / pause, 0.0, 1.0)
     w.players[i].swung_at = w.tick
     let is_strong = strength > 0.9
     let is_running = w.players[i].sprinting && is_strong
     let is_critical = is_strong && w.players[i].fall > 0.0 && !w.players[i].on_ground && !w.players[i].sprinting
     if is_running { w.speak_attack(person, entity.ATTACK_KNOCKBACK) }
-    let amount = (0.2f32 + strength * strength * 0.8) * (if is_critical { 1.5f32 } else { 1.0f32 })
+    let amount = base * (0.2f32 + strength * strength * 0.8) * (if is_critical { 1.5f32 } else { 1.0f32 })
     let hit = entity.Hit { harm: .Player, amount, from: .Some(person.at), by: .Some(person.id) }
     if !w.herd.hurt(blocks.entities, mob, hit) {
         w.speak_attack(person, entity.ATTACK_NO_DAMAGE)
         return
     }
+    w.wear_held(blocks, i, blocks.held_item(w.players[i]).hit_wear)
     if is_running {
         w.herd.knock_back(blocks.entities, mob, SPRINT_KNOCKBACK, w.players[i].yaw)
         w.players[i].sprinting = false
@@ -185,5 +209,6 @@ fn World.use_egg(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face
     let name = blocks.entities.kinds[kind].name.clone()
     let _ = w.spawn(blocks, Spawn { kind: name, x: place.x.to_f64() + 0.5, y: place.y.to_f64(), z: place.z.to_f64() + 0.5, yaw })
     w.outputs.push(.BlockUsed { player: w.players[i].id, pos })
+    w.use_up_held(blocks, i)
     true
 }

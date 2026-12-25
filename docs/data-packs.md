@@ -102,11 +102,21 @@ Shapes leave out `random_offset`. For `shape_needs_code` they are the ones witho
 
 ## `item/<name>.json`
 
-Only for items that place a block.
+Every item has one. The fields of blocks are only there if the item places one.
 
 | field | default | meaning |
 | --- | --- | --- |
 | `id` | | number in the client's item registry |
+| `title` | `item.<namespace>.<name>` | the key of its name in the client's language file |
+| `rarity` | `common` | `uncommon`, `rare` or `epic`, for the color of its name |
+| `stack` | 64 | how many lie in one slot |
+| `durability` | | how much use it takes before it breaks |
+| `tool` | | how fast it digs which blocks, and which drop something for it, as in the game's `minecraft:tool` |
+| `wear_by_hit` | 0 | how much a hit wears it |
+| `worn_on` | | the slot for armor |
+| `food`, `consumable` | | how much it feeds, and how long one eats it, as in the game's components of these names. What `on_consume_effects` says is missing |
+| `leaves` | | the item that stays after a meal, like a bowl |
+| `attack_damage`, `attack_speed` | 0 | what it adds to the player's own |
 | `places` | | the block |
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |

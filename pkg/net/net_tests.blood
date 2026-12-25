@@ -19,7 +19,7 @@ priv fn fake_data() -> GameData fails { DataError } {
         "move_player_status_only", "use_item_on", "use_item", "player_action", "set_creative_mode_slot",
         "set_carried_item", "chat_command", "chat_command_signed", "keep_alive", "client_information",
         "chunk_batch_received", "punch", "player_input", "player_command", "player_abilities", "configuration_acknowledged",
-        "command_suggestion", "attack",
+        "command_suggestion", "attack", "pick_item_from_block",
     ])
     let play_out = fake_side<PlayOut>([
         "login", "player_abilities", "player_info_update", "player_info_remove", "set_default_spawn_position",
@@ -62,12 +62,12 @@ priv fn fake_data() -> GameData fails { DataError } {
     sorts[6] = ANY_BLOCK | STOPS_MOVEMENT
     sorts[7] = ANY_BLOCK
     GameData {
-        mobs: MobData { types: [30], harms: [i.to_i32() for i in 0..entity.HARMS.len()], sounds: [i.to_i32() for i in 0..16u64], attributes: [i.to_i32() for i in 0..14u64], items: Map.new() },
+        item_type: 74, worn_component: 3, hurt_sound: 9, pickup_sound: 14, death_sound: 10, landing_sounds: (11, 12),
+        mobs: MobData { types: [30], harms: [i.to_i32() for i in 0..entity.HARMS.len()], sounds: [i.to_i32() for i in 0..16u64], attributes: [i.to_i32() for i in 0..14u64] },
         player_type: 1, reach: (8, 13), commands: [std.bytes.Bytes.new() for _ in 0..5u64], tags: std.bytes.Bytes.new(), entries: 0,
         sounds: Sounds { placing: [.Some(PlaceSound { event: 3 })], falling: [.None], voices: Map.new() },
         packets, version: "test", protocol: 1, overworld_type: 0, overworld_clock: 0, plains: 5,
         blocks: BlockTable { kinds, sorts, light, closed, sounds: Vec.filled(3000u64, 0u8), shown: [i.to_u16() for i in 0..3000u64], direct_bits: 12 }, registries: std.bytes.Bytes.new(),
-        block_of_item: [0, 7, 8],
     }
 }
 
@@ -205,7 +205,7 @@ test "after a restart everything old is dropped" {
     seat.ignore_until_teleport()
     let second = seat.teleport(JOINING_PLACE, Look { yaw: 0.0, pitch: 0.0 })
     seat.handle(.Command { text: "old" }, mut commands, mut rest)
-    seat.handle(.StartBreak { pos: world.BlockPos { x: 0, y: 0, z: 0 }, sequence: 1 }, mut commands, mut rest)
+    seat.handle(.StartBreak { pos: world.BlockPos { x: 0, y: 0, z: 0 }, face: .Up, sequence: 1 }, mut commands, mut rest)
     assert commands.is_empty() && rest.is_empty()
     seat.handle(.AcceptTeleport { id: second.id, place: JOINING_PLACE, look: second.look }, mut commands, mut rest)
     seat.handle(.Command { text: "new" }, mut commands, mut rest)
@@ -265,6 +265,7 @@ priv fn samples(data: GameData) -> Vec<std.bytes.Bytes> {
         .UseItem { hand: .Off, sequence: Sequence(VarInt(9)), look: halves },
         .PlayerAction { action: ActionId(VarInt(0)), pos: CLICKED, face: 1, sequence: Sequence(VarInt(9)) },
         .SetCreativeModeSlot { slot: 36, item: Items { count: 1, item: 2 }, components: none.clone() }, .SetCarriedItem { slot: HotbarSlot(3) },
+        .PickItemFromBlock { pos: CLICKED, with_contents: false },
         .ChatCommand { command: "say hi" }, .ChatCommandSigned { command: "say hi", signatures: none }, .KeepAlive { id: 18446744073709551611 },
         .ClientInformation { client: ClientInformation {
             language: "en_us", view: 5, chat: VarInt(0), has_chat_colors: true, skin: 127, main_hand: VarInt(1), filters_text: false,
@@ -308,8 +309,8 @@ test "every known packet is read" {
     let click = packets[6].view_range(0, packets[6].len())
     assert read_request(data, click)? == .UseBlock { main_hand: true, pos: CLICKED, face: .Up, point: MIDDLE, sequence: 9 }
     let slot = packets[9].view_range(0, packets[9].len())
-    assert read_request(data, slot)? == .CreativeSlot { slot: 36, held: Held { item: 2, count: 1, state: world.BlockState { id: 8 } } }
-    let options = packets[14].view_range(0, packets[14].len())
+    assert read_request(data, slot)? == .CreativeSlot { slot: 36, stack: item.Stack { item: 2, count: 1 } }
+    let options = packets[15].view_range(0, packets[15].len())
     assert read_request(data, options)? == .Settings { settings: Settings { view: 5, skin: 127, left_handed: false } }
 }
 
@@ -452,4 +453,27 @@ test "random pitches stay in the range of vanilla and are the same in every run"
         highest = if pitch > highest { pitch } else { highest }
     }
     assert lowest < 0.61 && highest > 0.84
+}
+
+/// How many slots a client is sent as a whole, and the single ones.
+priv fn sent(mut pockets: Pockets, bag: item.Bag) -> (u64, Vec<(i32, item.Stack)>) {
+    if pockets.compare(bag) is .Some(news) { (news.whole.len(), news.slots.clone()) } else { (0, []) }
+}
+
+test "a client that is wrong about its bag is put right" {
+    let (pockets, bag) = (Pockets.new(), item.Bag.new())
+    let (stone, nothing) = (item.Stack { item: 1, count: 10 }, item.Stack {})
+    let empty_pointer = Claim { stack: .Some(nothing) }
+    bag.slots[0] = stone
+    assert sent(mut pockets, bag).0 == 46
+    assert sent(mut pockets, bag) == (0, [])
+    // It believes that it put the stone into the crafting field, which is not there yet.
+    let changes: Vec<ClaimedSlot> = [ClaimedSlot { slot: 36, claim: empty_pointer }, ClaimedSlot { slot: 1, claim: Claim { stack: .Some(stone) } }]
+    pockets.hear_click(pockets.state, changes, empty_pointer)
+    assert sent(mut pockets, bag) == (0, [(1, nothing), (36, stone)])
+    // A hash of components can mean anything.
+    pockets.hear_click(pockets.state, [ClaimedSlot { slot: 36, claim: Claim { stack: .None } }], empty_pointer)
+    assert sent(mut pockets, bag) == (0, [(36, stone)])
+    pockets.hear_click(pockets.state - 1, [], empty_pointer)
+    assert sent(mut pockets, bag).0 == 46
 }

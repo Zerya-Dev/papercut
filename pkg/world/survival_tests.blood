@@ -1,0 +1,311 @@
+namespace world
+
+const THING: BlockPos = BlockPos { x: 2, y: 64, z: 0 }
+
+/// A survival player beside a block on a stone floor. Everything drops.
+fn beside(block: str) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = Engine.new(load_builtin()?, 5)?
+    let stone = e.blocks.parse("stone")?
+    let changes: Vec<(BlockPos, BlockState)> = []
+    for x in FLOOR_LOW..=FLOOR_HIGH { for z in FLOOR_LOW..=FLOOR_HIGH { changes.push((at(x, 63, z), stone)) } }
+    changes.push((THING, e.blocks.parse(block)?))
+    e.place(changes)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }, walk(0.5, 64.0, 0.5)])?
+    let _ = after(mut e, "gamemode survival")?
+    let _ = after(mut e, "gamerule block_drops true")?
+    let _ = after(mut e, "gamerule mob_drops true")?
+    e
+}
+
+fn start(pos: BlockPos) -> Input { .BreakBlock { player: CLICKER, pos, face: .Up, sequence: 1 } }
+
+fn stop(pos: BlockPos) -> Input { .FinishBreak { player: CLICKER, pos, sequence: 2 } }
+
+/// Starts to break the block and stops after so many ticks. Whether it is gone then.
+fn breaks_in(mut e: Engine, ticks: u64) -> bool needs { Journal } fails { std.sys.IoError } {
+    e.tick([start(THING)])?
+    for _ in 1..ticks { e.tick([])? }
+    e.tick([stop(THING)])?
+    e.block(THING) == BlockState.AIR
+}
+
+fn things(e: Engine) -> Vec<str> { ["${d.stack.count} ${e.blocks.items.get(d.stack.item).name[10..]}" for d in e.world.drops.list] }
+
+fn hold(mut e: Engine, name: str) needs { Journal } fails { std.sys.IoError } {
+    let _ = after(mut e, "clear")?
+    let _ = after(mut e, "give @s $name")?
+}
+
+@tag("minecraft")
+test "a stop counts from 0.7 of the time on" {
+    provide { std.sys.Host, Journal.Off } {
+        assert breaks_in(mut beside("dirt")?, 10)?
+        assert !breaks_in(mut beside("dirt")?, 9)?
+        let e = beside("stone")?
+        hold(mut e, "iron_pickaxe")?
+        assert breaks_in(mut e, 5)?
+        assert e.world.players[0].bag.held().worn == 1
+        assert things(e) == ["1 cobblestone"]
+        let e = beside("stone")?
+        assert breaks_in(mut e, 104)?
+        assert things(e).is_empty()
+    }
+}
+
+@tag("minecraft")
+test "after an early stop the block breaks when its time has come" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("dirt")?
+        assert !breaks_in(mut e, 3)?
+        for _ in 0..9 { e.tick([])? }
+        assert e.block(THING) != BlockState.AIR
+        for _ in 0..1 { e.tick([])? }
+        assert e.block(THING) == BlockState.AIR
+        assert things(e) == ["1 dirt"]
+    }
+}
+
+@tag("minecraft")
+test "what falls out is picked up by who walks over it" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("dirt")?
+        assert breaks_in(mut e, 14)?
+        e.tick([walk(-1.0, 64.0, 0.5)])?
+        for _ in 0..20 { e.tick([])? }
+        assert things(e) == ["1 dirt"]
+        e.tick([walk(2.0, 64.0, 0.5)])?
+        assert e.world.drops.is_empty()
+        assert e.world.players[0].bag.held().count == 1
+        assert e.world.players[0].held == e.blocks.parse("dirt")?
+    }
+}
+
+@tag("minecraft")
+test "a door drops once, whichever half is broken" {
+    provide { std.sys.Host, Journal.Off } {
+        for pos in [THING, THING.step(.Up)] {
+            let e = beside("oak_door[half=lower]")?
+            e.place([(THING.step(.Up), e.blocks.parse("oak_door[half=upper]")?)])?
+            e.tick([start(pos)])?
+            for _ in 0..70 { e.tick([])? }
+            e.tick([stop(pos)])?
+            for _ in 0..3 { e.tick([])? }
+            assert things(e) == ["1 oak_door"]
+        }
+    }
+}
+
+@tag("minecraft")
+test "a fall hurts, and the dead leave everything behind" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        hold(mut e, "stone 5")?
+        e.tick([.Command { player: CLICKER, text: "tp 0.5 74 0.5" }])?
+        e.tick([.Move { player: CLICKER, x: 0.5, y: 74.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: false, flying: false }])?
+        e.tick([.Move { player: CLICKER, x: 0.5, y: 69.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: false, flying: false }])?
+        e.tick([walk(0.5, 64.0, 0.5)])?
+        assert e.world.players[0].health == 13.0
+        let _ = after(mut e, "kill")?
+        assert e.world.players[0].health == 0.0
+        assert things(e) == ["5 stone"]
+        e.tick([walk(2.5, 64.0, 0.5)])?
+        assert e.world.players[0].x == 0.5
+        e.tick([.Respawn { player: CLICKER }])?
+        assert e.world.players[0].health == FULL_HEALTH
+    }
+}
+
+@tag("minecraft")
+test "a replay breaks and picks up the same" {
+    provide { std.sys.Host } {
+        let session = provide { Journal.Memory } {
+            let e = beside("gravel")?
+            let _ = breaks_in(mut e, 20)?
+            for _ in 0..20 { e.tick([])? }
+            e.tick([walk(2.0, 64.0, 0.5)])?
+            e.tick([.ThrowHeld { player: CLICKER, all: true }])?
+            for _ in 0..30 { e.tick([])? }
+            e.flush()?
+            (e.hashes(), JournalMemory.recorded())
+        }
+        let result = Replay.new(load_builtin()?, session.1)?
+        assert result.finish(session.1)? is .None
+        assert result.engine.hashes() == session.0
+        assert result.engine.world.drops.len() == 1
+    }
+}
+
+/// A server loads from kept files, so that it can say later what a reload changed.
+@tag("minecraft")
+test "the kept registries are all that blocks and items come from" {
+    provide { std.sys.Host } {
+        let notes: Vec<str> = []
+        let packs = pack.Packs.open_builtin(".", mut notes)?
+        let all = Blocks.load(packs, mut notes)?
+        let kept = Blocks.load(packs.keep(REGISTRIES)?, mut notes)?
+        assert kept.fingerprint == all.fingerprint
+        assert kept.items.len() == all.items.len()
+        assert kept.loot.of_block == all.loot.of_block && kept.loot.of_mob == all.loot.of_mob
+        assert std.slice.any(kept.loot.of_block, { number => number != 0 })
+    }
+}
+
+@tag("minecraft")
+test "the middle button gets a block into the hand" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("stone")?
+        e.tick([.PickBlock { player: CLICKER, pos: THING }])?
+        assert e.world.players[0].bag.held().is_empty()
+        let _ = after(mut e, "give @s dirt")?
+        let _ = after(mut e, "give @s stone")?
+        e.tick([.PickBlock { player: CLICKER, pos: THING }])?
+        assert e.world.players[0].bag.chosen == 1
+        let _ = after(mut e, "gamemode creative")?
+        let _ = after(mut e, "clear")?
+        e.tick([.PickBlock { player: CLICKER, pos: THING }])?
+        assert e.world.players[0].held == e.blocks.parse("stone")?
+    }
+}
+
+@tag("minecraft")
+test "a click beside the window throws what the pointer carries" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        hold(mut e, "stone 5")?
+        for (slot, button) in [(36i32, 0u8), (item.OUTSIDE, 1), (item.OUTSIDE, 0)] {
+            e.tick([.ClickBag { player: CLICKER, click: item.Click { slot, button, kind: 0 } }])?
+        }
+        // The one and the four meet in the air.
+        assert things(e) == ["5 stone"]
+        assert e.world.players[0].bag.held().is_empty()
+        for _ in 0..80 { e.tick([walk(0.5, 64.0, 2.5)])? }
+        assert things(e).is_empty()
+        assert e.world.players[0].bag.held().count == 5
+    }
+}
+
+@tag("minecraft")
+test "a gift shows itself, and one that does not fit lies around, but not in creative mode" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        e.tick([.Command { player: CLICKER, text: "give @s diamond 3" }])?
+        assert e.take_outputs().any({ o => o is .ItemGiven { .. } })
+        assert things(e).is_empty()
+        let _ = after(mut e, "give @s dirt 2240")?
+        let _ = after(mut e, "give @s diamond 70")?
+        let lying: u8 = 0
+        for d in e.world.drops.list { lying += d.stack.count }
+        assert lying == 9
+        let _ = after(mut e, "gamemode creative")?
+        let before = e.world.drops.len()
+        let _ = after(mut e, "give @s diamond 5")?
+        assert e.world.drops.len() <= before
+    }
+}
+
+@tag("minecraft")
+test "commands refuse numbers that make no sense" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        assert after(mut e, "damage @s nan")? == "parsing.float.expected  at 'nan'"
+        assert after(mut e, "damage @s -1")? == "argument.float.low 0.0,-1.0 at '-1'"
+        assert after(mut e, "damage @s 1000000000000000000000")? == "Papercut has no number of more than 18 digits yet"
+        assert e.world.players[0].health == FULL_HEALTH
+        assert after(mut e, "give @s stone 0")? == "argument.integer.low 1,0 at '0'"
+        assert e.world.players[0].bag.held().is_empty()
+    }
+}
+
+/// Says how many things lie around after a tick with these inputs.
+fn thrown_by(mut e: Engine, input: Input, times: u64) -> u64 needs { Journal } fails { std.sys.IoError } {
+    e.tick([input.clone() for _ in 0..times])?
+    e.world.drops.len()
+}
+
+@tag("minecraft")
+test "whoever throws too much in creative mode has to wait" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let _ = after(mut e, "gamemode creative")?
+        let stone = item.Stack { item: e.blocks.items.find("minecraft:stone") ?? 0, count: 64 }
+        let throw: Input = .FillSlot { player: CLICKER, slot: -1, stack: stone }
+        assert thrown_by(mut e, throw, 1900)? == 74
+        for _ in 0..20u8 { assert thrown_by(mut e, throw, 1900)? == 75 }
+        assert thrown_by(mut e, throw, 1900)? == 76
+    }
+}
+
+@tag("minecraft")
+test "holding down the key to throw is free in creative mode, and too many clicks are not" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let _ = after(mut e, "gamemode creative")?
+        let egg = item.Stack { item: e.blocks.items.find("minecraft:egg") ?? 0, count: 16 }
+        for i in 0..1600u64 {
+            if i % 16 == 0 { e.tick([.FillSlot { player: CLICKER, slot: 36, stack: egg }])? }
+            e.tick([.ThrowHeld { player: CLICKER, all: false }])?
+            assert e.world.players[0].bag.held().count.to_u64() == 15 - i % 16
+        }
+        e.world.drops.clear()
+        let copy: Input = .ClickBag { player: CLICKER, click: item.Click { slot: 36, button: 2, kind: 3 } }
+        let throw: Input = .ClickBag { player: CLICKER, click: item.Click { slot: item.OUTSIDE, button: 0, kind: 0 } }
+        e.tick([.FillSlot { player: CLICKER, slot: 36, stack: egg }])?
+        let both: Vec<Input> = []
+        for _ in 0..2000u64 {
+            both.push(copy.clone())
+            both.push(throw.clone())
+        }
+        e.tick(both)?
+        assert e.world.drops.len() == THROWS_IN_DEBT
+    }
+}
+
+@tag("minecraft")
+test "a client that asks for something it cannot have learns what is in its bag" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let stone = item.Stack { item: e.blocks.items.find("minecraft:stone") ?? 0, count: 64 }
+        let refused: Vec<Input> = [
+            .FillSlot { player: CLICKER, slot: 36, stack: stone },
+            .FillSlot { player: CLICKER, slot: 36, stack: item.Stack { count: 65, ..stone } },
+            .ThrowHeld { player: CLICKER, all: true },
+        ]
+        for (i, mode) in [(0u64, "survival"), (1, "creative"), (2, "spectator")] {
+            let _ = after(mut e, "gamemode $mode")?
+            e.tick([refused[i].clone()])?
+            assert e.take_outputs().contains(.BagChanged { player: CLICKER })
+            assert e.world.players[0].bag.held().is_empty()
+        }
+    }
+}
+
+@tag("minecraft")
+test "the dead also leave what the pointer carried" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        hold(mut e, "stone 5")?
+        let _ = after(mut e, "give @s dirt 3")?
+        e.tick([.ClickBag { player: CLICKER, click: item.Click { slot: 36, button: 0, kind: 0 } }])?
+        assert e.world.players[0].bag.carried.count == 5
+        let _ = after(mut e, "kill")?
+        let left = things(e)
+        left.sort()
+        assert left == ["3 dirt", "5 stone"]
+    }
+}
+
+@tag("minecraft")
+test "who gets into adventure mode does not finish what survival mode began" {
+    provide { std.sys.Host, Journal.Off } {
+        for stops_early in [false, true] {
+            let e = beside("dirt")?
+            e.tick([start(THING)])?
+            for _ in 0..5 { e.tick([])? }
+            if stops_early { e.tick([stop(THING)])? }
+            let _ = after(mut e, "gamemode adventure")?
+            for _ in 0..30 { e.tick([])? }
+            e.tick([stop(THING)])?
+            assert text_at(e, THING) == "dirt"
+        }
+    }
+}

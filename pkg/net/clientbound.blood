@@ -1,5 +1,7 @@
 namespace net
 
+priv const SURVIVAL: i32 = 0
+priv const ADVENTURE: i32 = 2
 priv const CREATIVE: i32 = 1
 priv const SPECTATOR: i32 = 3
 priv const LEVEL_CHUNKS_LOAD_START: u8 = 13
@@ -7,6 +9,12 @@ priv const CHANGE_GAME_MODE: u8 = 3
 priv const EASY: i32 = 1
 /// The first of five entity events that say which level the client's player has.
 priv const RIGHTS: u8 = 24
+/// The entity event of a death.
+priv const DIES: u8 = 3
+/// That of a dead body that goes.
+priv const POOF: u8 = 60
+priv const FULL_FOOD: i32 = 20
+priv const FULL_SATURATION: f32 = 5.0
 priv const BLOCK_BROKEN: i32 = 2001
 priv const TORCH_BURNED_OUT: i32 = 1502
 priv const RECORDS: i32 = 2
@@ -29,7 +37,7 @@ fn varint(number: u64) -> VarInt { VarInt(number.to_i32()) }
 
 fn entity(player: world.PlayerId) -> VarInt { VarInt(player.raw.to_i32()) }
 
-fn mode_id(mode: world.Mode) -> VarInt { VarInt(match mode { .Creative => CREATIVE, .Spectator => SPECTATOR }) }
+fn mode_id(mode: world.Mode) -> VarInt { VarInt(match mode { .Creative => CREATIVE, .Spectator => SPECTATOR, .Survival => SURVIVAL, .Adventure => ADVENTURE }) }
 
 fn StatusOut.describe(data: GameData, motd: str, online: u64, max: u64) -> StatusOut {
     let version = "{\"name\":${std.json.encode(data.version)},\"protocol\":${data.protocol}}"
@@ -62,10 +70,7 @@ fn put_enter(
     c.put(mut out, .Login {
         entity: id, is_hardcore: false, dimensions: [OVERWORLD], max_players: VarInt(20), view: VarInt(view), simulation: VarInt(view),
         hides_debug: false, shows_death: true, limits_crafting: false,
-        spawn: SpawnInfo {
-            dimension_type: VarInt(data.overworld_type), dimension: OVERWORLD, mode: VarInt(CREATIVE), previous_mode: VarInt(0),
-            is_flat: true, died_at: .None, portal_cooldown: VarInt(0), sea_level: VarInt(63),
-        },
+        spawn: spawn_info(data, .Creative, 0),
         is_online: false, secures_chat: false,
     })
     c.put(mut out, .ChangeDifficulty { difficulty: VarInt(EASY), is_locked: false })
@@ -75,11 +80,47 @@ fn put_enter(
     out.push_bytes(data.commands[level.to_u64()])
     c.put(mut out, .ServerData { motd: Text.plain(motd), icon: .None })
     c.put(mut out, PlayOut.reach(data, player, .Creative))
-    c.put(mut out, .SetDefaultSpawnPosition {
-        dimension: OVERWORLD, pos: world.BlockPos { x: 0, y: 66, z: 0 }, look: Look { yaw: 0.0, pitch: 0.0 },
-    })
+    c.put(mut out, PlayOut.spawn_point())
     c.put(mut out, PlayOut.time(data, tick, day_time))
     c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
+}
+
+/// `before` is one more than the mode before, or 0.
+fn spawn_info(data: GameData, mode: world.Mode, before: i32) -> SpawnInfo {
+    SpawnInfo {
+        dimension_type: VarInt(data.overworld_type), dimension: OVERWORLD, mode: mode_id(mode), previous_mode: VarInt(before),
+        is_flat: true, died_at: .None, portal_cooldown: VarInt(0), sea_level: VarInt(63),
+    }
+}
+
+fn PlayOut.spawn_point() -> PlayOut {
+    .SetDefaultSpawnPosition { dimension: OVERWORLD, pos: world.BlockPos { x: 0, y: 66, z: 0 }, look: Look { yaw: 0.0, pitch: 0.0 } }
+}
+
+/// For a player who comes back after his death. His place, `put_return` and the bag follow.
+fn put_respawn(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode) {
+    let c = data.packets.play_out
+    c.put(mut out, PlayOut.abilities(mode))
+    c.put(mut out, .Respawn { spawn: spawn_info(data, mode, 0), kept: 0 })
+}
+
+fn put_return(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, mode: world.Mode, level: u8, tick: i64, day_time: i64) {
+    let c = data.packets.play_out
+    c.put(mut out, PlayOut.spawn_point())
+    c.put(mut out, .ChangeDifficulty { difficulty: VarInt(EASY), is_locked: false })
+    c.put(mut out, PlayOut.time(data, tick, day_time))
+    c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
+    c.put(mut out, .EntityEvent { entity: player.raw.to_i32(), event: RIGHTS + level })
+    out.push_bytes(data.commands[level.to_u64()])
+    c.put(mut out, PlayOut.reach(data, player, mode))
+}
+
+/// Hunger does not exist yet, so nobody is ever hungry.
+fn PlayOut.health(health: f32) -> PlayOut { .SetHealth { health, food: VarInt(FULL_FOOD), saturation: FULL_SATURATION } }
+
+/// `<name> text`
+fn PlayOut.said(name: str, text: str) -> PlayOut {
+    PlayOut.message(Text { says: .Key { key: "chat.type.text", with: [Text.plain(name), Text.plain(text)] } })
 }
 
 fn PlayOut.time(data: GameData, tick: i64, day_time: i64) -> PlayOut {
@@ -87,20 +128,16 @@ fn PlayOut.time(data: GameData, tick: i64, day_time: i64) -> PlayOut {
     .SetTime { tick, clocks: [Clock { clock: VarInt(data.overworld_clock), ticks: VarLong(day_time), part_of_tick: 0.0, rate: 0.0 }] }
 }
 
-/// What `put_enter` leaves out for a player who was here before: the mode and what the client knew of the hotbar.
-fn put_return(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, mode: world.Mode, hotbar: Hotbar) {
-    if mode != .Creative { put_mode(mut out, data, player, mode) }
-    let c = data.packets.play_out
-    for i in 0..hotbar.items.len() {
-        let Held { item, count, .. } = hotbar.items[i]
-        if count > 0 { c.put(mut out, .SetPlayerInventory { slot: varint(i), item: PlainItems { items: Items { count, item } } }) }
-    }
-    c.put(mut out, .SetHeldSlot { slot: VarInt(hotbar.selected) })
+/// What `put_enter` leaves out for a player who was here before. The bag follows.
+fn put_comeback(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode, r: Returned) {
+    if mode != .Creative { put_mode(mut out, data, r.player, mode) }
+    data.packets.play_out.put(mut out, .SetHeldSlot { slot: VarInt(r.selected) })
+    data.packets.play_out.put(mut out, PlayOut.health(r.health))
 }
 
-/// Both modes fly from the start and cannot be hurt; only a creative player builds.
+/// Only a survival player walks and can be hurt. A creative one breaks blocks at once.
 fn PlayOut.abilities(mode: world.Mode) -> PlayOut {
-    .PlayerAbilities { flags: if mode == .Creative { 15 } else { 7 }, fly_speed: 0.05, walk_speed: 0.1 }
+    .PlayerAbilities { flags: match mode { .Creative => 15, .Spectator => 7, .Survival | .Adventure => 0 }, fly_speed: 0.05, walk_speed: 0.1 }
 }
 
 /// Without this a client reaches half a block less far than vanilla lets a creative player.
@@ -167,15 +204,22 @@ fn PlayOut.message(move text: Text) -> PlayOut { .SystemChat { text, above_hotba
 
 /// A message in the words of the client's language.
 fn PlayOut.reply(key: str, words: Vec<world.Word>, failed: bool) -> PlayOut {
-    let with: Vec<Text> = [Text.of(word) for word in words]
-    PlayOut.message(Text { says: .Key { key: key.clone(), with }, color: if failed { "red" } else { "" } })
+    let text = Text.sentence(key, words)
+    if failed { text.color = "red" }
+    PlayOut.message(text)
+}
+
+fn Text.sentence(key: str, words: Vec<world.Word>) -> Text {
+    Text { says: .Key { key: key.clone(), with: [Text.of(word) for word in words] } }
 }
 
 fn Text.of(word: world.Word) -> Text {
     match word {
         .Text { text } => Text.plain(text),
         .Number { number } => Text { says: .Number { number } },
+        .Float { number } => Text { says: .Float { number } },
         .Key { key } => Text { says: .Key { key: key.clone(), with: [] } },
+        .Item { key, color } => Text { says: .Key { key: "chat.square_brackets", with: [Text { says: .Key { key: key.clone(), with: [] } }] }, color: color.clone() },
         .Names { names } => {
             let list = Text.plain("")
             for name in names {

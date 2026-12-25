@@ -1,0 +1,140 @@
+namespace net
+
+/// The own window of a player, which is always there.
+priv const OWN_WINDOW: i32 = 0
+priv const WINDOW_SLOTS: u64 = 46
+priv const MOST_PARTS: i32 = 128
+priv const STATES: i32 = 32767
+
+/// An item stack with the only component that Papercut keeps, how worn it is.
+@derive(Copy, Eq, Show)
+pub struct Slot { pub stack: item.Stack, pub worn_component: i32 = 0 }
+
+impl Wire for Slot {
+    fn put(x: Slot, mut out: std.bytes.Bytes) {
+        put_varint(mut out, x.stack.count.to_i32())
+        if x.stack.count == 0 { return }
+        put_varint(mut out, x.stack.item.to_i32())
+        put_varint(mut out, if x.stack.worn > 0 { 1 } else { 0 })
+        put_varint(mut out, 0)
+        if x.stack.worn > 0 {
+            put_varint(mut out, x.worn_component)
+            put_varint(mut out, x.stack.worn.to_i32())
+        }
+    }
+    fn read(bytes: [u8], mut at: u64) -> Slot fails { BadPacket } {
+        let items = Wire.read<Items>(bytes, mut at)?
+        if items.count == 0 { return Slot { stack: item.Stack {} } }
+        let added = read_varint(bytes, mut at)?
+        if added > 1 || read_varint(bytes, mut at)? != 0 { fail BadPacket { why: "an item has other components" } }
+        let component = if added == 1 { read_varint(bytes, mut at)? } else { 0 }
+        let worn = if added == 1 { read_varint(bytes, mut at)? } else { 0 }
+        Slot { stack: item.Stack { item: items.item.to_u16(), count: items.count.to_u8(), worn: worn.to_u16() }, worn_component: component }
+    }
+}
+
+/// What a client says that a stack is. Components come as hashes, so only a stack without any is known for certain.
+@derive(Copy, Eq, Show)
+pub struct Claim { pub stack: Option<item.Stack> }
+
+impl Wire for Claim {
+    fn put(x: Claim, mut out: std.bytes.Bytes) {
+        let stack = x.stack ?? item.Stack {}
+        Wire.put(!stack.is_empty(), mut out)
+        if stack.is_empty() { return }
+        put_varint(mut out, stack.item.to_i32())
+        put_varint(mut out, stack.count.to_i32())
+        put_varint(mut out, 0)
+        put_varint(mut out, 0)
+    }
+    fn read(bytes: [u8], mut at: u64) -> Claim fails { BadPacket } {
+        if !Wire.read<bool>(bytes, mut at)? { return Claim { stack: .Some(item.Stack {}) } }
+        let number = read_varint(bytes, mut at)?
+        let count = read_varint(bytes, mut at)?
+        let is_plain = true
+        // Added ones have a hash of 4 bytes, removed ones none.
+        for hash in [4u64, 0] {
+            let parts = read_varint(bytes, mut at)?
+            if parts < 0 || parts > MOST_PARTS { fail BadPacket { why: "an item has too many components" } }
+            for _ in 0..parts {
+                let _ = read_varint(bytes, mut at)?
+                let _ = take(bytes, mut at, hash)?
+                is_plain = false
+            }
+        }
+        if !is_plain || number < 0 || number > 65535 || count < 0 || count > 99 { return Claim { stack: .None } }
+        Claim { stack: .Some(item.Stack { item: number.to_u16(), count: count.to_u8() }) }
+    }
+}
+
+@derive(Wire, Copy, Eq, Show)
+pub struct ClaimedSlot { pub slot: i16, pub claim: Claim }
+
+/// What the server believes that a client has in its slots, in the order of the window.
+pub struct Pockets {
+    /// Nothing where the client may have anything.
+    priv slots: Vec<Option<item.Stack>>,
+    priv carried: Option<item.Stack>,
+    pub state: i32,
+    /// All of it has to be sent again.
+    pub is_lost: bool,
+}
+
+pub fn Pockets.new() -> Pockets { Pockets { slots: Vec.filled(WINDOW_SLOTS, .None), carried: .None, state: 0, is_lost: true } }
+
+pub fn Pockets.believe(mut p: Pockets, slot: i32, stack: Option<item.Stack>) {
+    if slot >= 0 && slot.to_u64() < p.slots.len() { p.slots[slot.to_u64()] = stack }
+}
+
+/// What has to be sent to a client after its bag may have changed. `state` is the last number before it.
+pub struct BagNews { pub state: i32, pub whole: Vec<item.Stack> = [], pub slots: Vec<(i32, item.Stack)> = [], pub carried: Option<item.Stack> = .None }
+
+fn stack_in(bag: item.Bag, slot: i32) -> item.Stack { if item.slot_in_bag(slot) is .Some(i) { bag.slots[i] } else { item.Stack {} } }
+
+pub fn Pockets.compare(mut p: Pockets, bag: item.Bag) -> Option<BagNews> {
+    let news = BagNews { state: p.state }
+    for i in 0..WINDOW_SLOTS {
+        let stack = stack_in(bag, i.to_i32())
+        if p.is_lost { news.whole.push(stack) } else if p.slots[i] != .Some(stack) {
+            news.slots.push((i.to_i32(), stack))
+            p.state = (p.state + 1) & STATES
+        }
+        p.slots[i] = .Some(stack)
+    }
+    if p.is_lost || p.carried != .Some(bag.carried) { news.carried = .Some(bag.carried) }
+    p.carried = .Some(bag.carried)
+    if p.is_lost { p.state = (p.state + 1) & STATES } else if news.slots.is_empty() && news.carried.is_none() { return .None }
+    p.is_lost = false
+    .Some(news)
+}
+
+/// The client has done what it asked for, and says what came out.
+pub fn Pockets.hear_click(mut p: Pockets, state: i32, changes: Vec<ClaimedSlot>, carried: Claim) {
+    if state != p.state { p.is_lost = true }
+    for change in changes { p.believe(change.slot.to_i32(), change.claim.stack) }
+    p.carried = carried.stack
+}
+
+/// The client has thrown one or all of what it holds.
+pub fn Pockets.throw(mut p: Pockets, slot: i32, all: bool) {
+    let i = slot.to_u64()
+    if p.slots[i] is .Some(stack) && !stack.is_empty() { p.slots[i] = .Some(stack.of(if all { 0 } else { stack.count - 1 })) }
+}
+
+fn put_bag(mut out: std.bytes.Bytes, data: GameData, news: BagNews) {
+    let c = data.packets.play_out
+    let window = VarInt(OWN_WINDOW)
+    let state = (news.state + 1) & STATES
+    if !news.whole.is_empty() {
+        let items = [data.slot(stack) for stack in news.whole]
+        c.put(mut out, .ContainerSetContent { window, state: VarInt(state), items, carried: data.slot(news.carried ?? item.Stack {}) })
+        return
+    }
+    for (slot, stack) in news.slots {
+        c.put(mut out, .ContainerSetSlot { window, state: VarInt(state), slot: slot.to_i16(), item: data.slot(stack) })
+        state = (state + 1) & STATES
+    }
+    if news.carried is .Some(carried) { c.put(mut out, .SetCursorItem { item: data.slot(carried) }) }
+}
+
+fn GameData.slot(d: GameData, stack: item.Stack) -> Slot { Slot { stack, worn_component: d.worn_component } }

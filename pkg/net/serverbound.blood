@@ -6,16 +6,14 @@ priv const FLYING: u8 = 2
 priv const START_BREAKING: i32 = 0
 priv const START_SPRINTING: i32 = 1
 priv const STOP_SPRINTING: i32 = 2
-priv const NOTHING: Held = Held { item: 0, count: 0, state: world.BlockState { id: 0 } }
+priv const GIVE_UP_BREAKING: i32 = 2
+priv const FINISH_BREAKING: i32 = 3
+priv const THROW_ALL: i32 = 4
+priv const THROW_ONE: i32 = 5
+priv const SWAP_HANDS: i32 = 8
+priv const RESPAWN: i32 = 0
+priv const SECTION_SIGN: u32 = 167
 priv const VERTICAL_LIMIT: f64 = 20000000.0
-
-/// What a player holds. Components of the item, such as enchantments, are not kept.
-@derive(Copy, Eq, Show)
-pub struct Held {
-    pub item: i32, pub count: i32, pub state: world.BlockState,
-    /// What mobs see in it, as a place in `entity.Rules.items`.
-    pub bait: u16 = 0,
-}
 
 /// The client's options that concern the server.
 @derive(Copy, Eq, Show)
@@ -28,10 +26,21 @@ pub enum Request {
     Move { place: Option<Place>, look: Option<Look>, on_ground: bool }
     UseBlock { main_hand: bool, pos: world.BlockPos, face: world.Face, point: world.Point, sequence: i32 }
     UseItem { sequence: i32 }
-    StartBreak { pos: world.BlockPos, sequence: i32 }
+    StartBreak { pos: world.BlockPos, face: world.Face, sequence: i32 }
+    FinishBreak { pos: world.BlockPos, sequence: i32 }
+    GiveUpBreak { sequence: i32 }
+    Throw { all: bool }
+    SwapHands
     OtherAction { sequence: i32 }
-    CreativeSlot { slot: i32, held: Held }
+    /// Components of the item, such as enchantments, are not kept.
+    CreativeSlot { slot: i32, stack: item.Stack }
+    Click { click: item.Click, state: VarInt, changes: Vec<ClaimedSlot>, carried: Claim }
+    CloseWindow
+    Respawn
+    Loaded
+    Chat { text: str }
     CarriedSlot { slot: i32 }
+    PickBlock { pos: world.BlockPos }
     Command { text: str }
     Complete { question: i32, text: str }
     KeepAlive { id: i64 }
@@ -67,12 +76,16 @@ pub fn read_request(data: GameData, body: [u8]) -> Request fails { BadPacket } {
         .UseItemOn { hand, pos, face, point, sequence, .. } =>
             .UseBlock { main_hand: hand == .Main, pos, face, point: inside_block(point), sequence },
         .UseItem { sequence, .. } => .UseItem { sequence },
-        .PlayerAction { action, pos, sequence, .. } =>
-            if action == START_BREAKING { .StartBreak { pos, sequence } } else { .OtherAction { sequence } },
+        .PlayerAction { action, pos, face, sequence } =>
+            if action == START_BREAKING { .StartBreak { pos, face: world.Face.from_index(face % 6), sequence } } else if action == FINISH_BREAKING { .FinishBreak { pos, sequence } }
+            else if action == GIVE_UP_BREAKING { .GiveUpBreak { sequence } } else if action == SWAP_HANDS { .SwapHands }
+            else if action == THROW_ALL || action == THROW_ONE { .Throw { all: action == THROW_ALL } } else { .OtherAction { sequence } },
         .SetCreativeModeSlot { slot, item: Items { count, item }, .. } => .CreativeSlot {
-            slot: slot.to_i32(), held: if count > 0 { Held { item, count, state: data.held_state(item), bait: data.mobs.items.get_cloned(item) ?? 0 } } else { NOTHING },
+            slot: slot.to_i32(),
+            stack: if count > 0 && count < 100 && item > 0 && item < 65536 { item.Stack { item: item.to_u16(), count: count.to_u8() } } else { item.Stack {} },
         },
         .SetCarriedItem { slot } => .CarriedSlot { slot: slot.to_i32() },
+        .PickItemFromBlock { pos, .. } => .PickBlock { pos },
         .ChatCommand { command } | .ChatCommandSigned { command, .. } => .Command { text: command.clone() },
         .CommandSuggestion { question, text } => .Complete { question, text: text.clone() },
         .KeepAlive { id } => .KeepAlive { id: id.to_i64() },
@@ -85,6 +98,16 @@ pub fn read_request(data: GameData, body: [u8]) -> Request fails { BadPacket } {
             if action == START_SPRINTING || action == STOP_SPRINTING { .Sprint { on: action == START_SPRINTING } } else { .Skipped },
         .PlayerAbilities { flags } => .Fly { on: flags & FLYING != 0 },
         .ConfigurationAcknowledged => .Skipped,
+        .ContainerClick { window, state, slot, button, kind, changes, carried } => if window != 0 { .Skipped } else {
+            .Click { click: item.Click { slot: slot.to_i32(), button, kind: (if kind >= 0 && kind < 256 { kind } else { VarInt(255) }).to_u8() }, state, changes: changes.clone(), carried }
+        },
+        .ContainerClose { .. } => .CloseWindow,
+        .ClientCommand { action } => if action == RESPAWN { .Respawn } else { .Skipped },
+        .PlayerLoaded => .Loaded,
+        .Chat { text, .. } => {
+            for c in text.chars() { if c < 32 || c == 127 || c == SECTION_SIGN { fail BadPacket { why: "the message has characters that are not allowed" } } }
+            .Chat { text: text.clone() }
+        },
     }
 }
 
