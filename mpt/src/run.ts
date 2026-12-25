@@ -11,7 +11,7 @@ import { Digest } from "./result.ts"
 import { ORIGIN, requireFewBlocks, requireRoom, type RoomName } from "./room.ts"
 import { loadMachine } from "./schematic/load.ts"
 import type { Seen, Session } from "./session.ts"
-import { Call } from "./source.ts"
+import { Call, forgetPlaces } from "./source.ts"
 import type { Entity, View } from "./view.ts"
 import { onBlocked } from "./watchdog.ts"
 import { slotForPart, slotWith } from "./window.ts"
@@ -315,6 +315,8 @@ export class Run {
   /** Who sent a command in this step that the server need not know. */
   readonly #guesses = new Set<string>()
   readonly #calls = new Map<{ source?: Source }, Call>()
+  /** Actions whose answers are only needed before the next tick: most of a run was waiting for them. */
+  #unanswered: Promise<unknown>[] = []
   readonly #digests = new Map<string, Digest>()
   #ready = false
   #current: string | undefined
@@ -329,6 +331,7 @@ export class Run {
     this.#seed = options.seed ?? "0"
     this.#room = options.room
     this.#pause = pause
+    forgetPlaces()
   }
 
   get failure(): Error | undefined {
@@ -395,7 +398,9 @@ export class Run {
     }
     signal?.addEventListener("abort", cancel)
     if (signal?.aborted) cancel()
-    await Promise.race([stopped, work().catch((error: unknown) => this.#fail(error))])
+    // An action still on its way would land in the next test on this server.
+    const finished = work().finally(() => this.#settle())
+    await Promise.race([stopped, finished.catch((error: unknown) => this.#fail(error))])
     clearTimeout(timer)
     clearTimeout(grace)
     signal?.removeEventListener("abort", cancel)
@@ -549,7 +554,7 @@ export class Run {
   }
 
   act(player: string, action: Action, call?: Call): Promise<void> {
-    return this.#do(`${action.kind} by ${player}`, () => this.#act(player, action, call))
+    return this.#do(`${action.kind} by ${player}`, () => this.#act(player, action, call), { waits: false })
   }
 
   step(ticks: number, call?: Call): Promise<void> {
@@ -720,7 +725,7 @@ export class Run {
   }
 
   /** Runs operations strictly one after another and remembers the first failure, even if the test swallows it. */
-  #do<T>(name: string, work: () => Promise<T>): Promise<T> {
+  #do<T>(name: string, work: () => Promise<T>, { waits = true } = {}): Promise<T> {
     const operation = async () => {
       if (this.#ended) throw new Failure("error", `${name} came after the end of the test`)
       if (this.#failure) throw this.#failure
@@ -732,6 +737,7 @@ export class Run {
       try {
         if (!this.#ready) await this.#setUp()
         await this.#pause()
+        if (waits) await this.#settle()
         return await work()
       } catch (error) {
         this.#fail(error)
@@ -822,12 +828,34 @@ export class Run {
       else this.#tries.delete(player)
     }
     if (action.kind === "command" && action.mayBeUnknown) this.#guesses.add(player)
-    await this.#session.act(player, toWorld(action))
+    const done = this.#file.operations.length
+    const answer = this.#session.act(player, toWorld(action))
+    answer.catch((error: unknown) => {
+      if (this.#failure) return
+      this.#fail(error instanceof RpcError ? this.#refusal(error, call) : error)
+      // The run ends with what was refused, although later actions of this tick may be on their way.
+      this.#file.operations.splice(done)
+    })
+    this.#unanswered.push(answer)
+  }
+
+  /** By now the test may be some lines further. */
+  #refusal(error: RpcError, call?: Call): Error {
+    const { message, outcome } = explainRefusal(error)
+    const source = call?.sourceIn(this.#file.test.file)
+    return new Failure(outcome, source ? `${message} (${source.file}:${source.line})` : message)
+  }
+
+  async #settle(): Promise<void> {
+    if (!this.#unanswered.length) return
+    await Promise.allSettled(this.#unanswered.splice(0))
+    if (this.#failure) throw this.#failure
   }
 
   async #step(ticks: number, call?: Call): Promise<void> {
     if (!Number.isInteger(ticks) || ticks < 1) throw new Failure("error", `step(${ticks}): not a number of ticks`)
     this.#begin({ tick: this.#session.tick, kind: "step", ticks }, call)
+    await this.#settle()
     this.#record(this.#toScene(await this.#session.step(ticks)), ticks)
   }
 
@@ -840,6 +868,7 @@ export class Run {
         : Object.entries(condition).map(([pos, state]) => ({ pos: parsePos(pos), state: normalizeState(state) }))
     if (blocks.length) operation.until = { player, blocks }
     this.#begin(operation, call)
+    await this.#settle()
 
     const missing = () => blocks.find(({ pos, state }) => !matches(state, this.block(player, pos)))
     const met = typeof condition === "function" ? condition : () => !missing()
@@ -996,11 +1025,11 @@ function describe(condition: Condition): string {
   return Object.entries(condition).map(([pos, state]) => `${pos} ${state}`).join(", ")
 }
 
+const explainRefusal = ({ code, message }: RpcError): Failure => new Failure(code === "unsupported" ? "unsupported" : "error", `${code}: ${message}`)
+
 function explain(error: unknown): Error {
   if (error instanceof Failure || error instanceof Stopped || error instanceof Cancelled) return error
-  if (error instanceof RpcError) {
-    return new Failure(error.code === "unsupported" ? "unsupported" : "error", `${error.code}: ${error.message}`)
-  }
+  if (error instanceof RpcError) return explainRefusal(error)
   const place = error instanceof Error ? /(?:file:\/\/)?(\/[^\s()]+:\d+):\d+/.exec(error.stack ?? "")?.[1] : undefined
   return new Failure("error", place ? `${messageOf(error)} (${place})` : messageOf(error))
 }

@@ -53,7 +53,10 @@ const game = createServer({ noDelay: true }, (socket) => {
     } else if (client.dropping) {
       client.handled++
       client.dropping = packet?.type !== "accept"
-    } else client.received.push(packet)
+    } else {
+      if (behaviour === "crash-between" && packet?.type === "act") crash()
+      client.received.push(packet)
+    }
   })
   socket.on("close", () => {
     if (clients.get(client.name) === client) clients.delete(client.name)
@@ -132,6 +135,11 @@ async function answer(request: DriverRequest): Promise<unknown> {
   }
 }
 
+function crash(): never {
+  console.error("fake server: segmentation fault")
+  process.exit(3)
+}
+
 async function receive(counts: Record<string, number>): Promise<void> {
   const deadline = Date.now() + 10_000
   for (const [name, count] of Object.entries(counts)) {
@@ -148,10 +156,7 @@ async function receive(counts: Record<string, number>): Promise<void> {
         break
       }
       if (packet.type !== "act") continue
-      if (behaviour === "crash") {
-        console.error("fake server: segmentation fault")
-        process.exit(3)
-      }
+      if (behaviour === "crash") crash()
       if (behaviour === "hang") await new Promise(() => {})
       if (behaviour === "kick") {
         kick(client, "flying is not allowed")

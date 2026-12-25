@@ -14,6 +14,7 @@ export type Behaviour =
   | "short" // runs one tick less when asked for several
   | "misnumbered" // marks what happened with the tick before
   | "crash" // exits at the first action
+  | "crash-between" // exits when an action arrives, without waiting for a step
   | "hang" // never finishes the step after the first action
   | "kick" // disconnects a player at their first action
   | "unsupported" // has no exact steps

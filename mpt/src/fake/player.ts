@@ -102,7 +102,9 @@ async function answer(request: PlayerRequest): Promise<unknown> {
     return { sent: player.sent }
   }
   if (request.method !== "act") throw new Error(`unknown method ${method}`)
-  send(player, { type: "act", action: request.params.action })
+  const { action } = request.params
+  if (action.kind === "attack") throw new Error(`there is no ${action.entity}`)
+  send(player, { type: "act", action })
   return { sent: player.sent }
 }
 
