@@ -92,6 +92,8 @@ lowest corner comes to `at`. After that it is like `scene.place`, and both can b
 - A large machine changes ten thousand blocks and more. `check("after 20 ticks", player.digest())` keeps a hash of every
   change up to now in the place of the changes. Do it every few ticks: the first check that differs says where to look,
   and `mpt explore` on both servers shows the block.
+- An object of at least 8 texts, such as what became of each block, is a table: a failure names the row, and the
+  `.expected` file has one line for each text. With checks, a scene of more than 100 blocks is recorded as a hash.
 - A test must be able to fail. A scene in which nothing changes is refused when it is recorded.
 - Items that drop from blocks are off (`block_drops`), and so are random ticks (`random_tick_speed`), mobs, weather and
   the daylight cycle.

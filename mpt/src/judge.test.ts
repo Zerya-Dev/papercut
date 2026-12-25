@@ -62,6 +62,18 @@ test("checks replace the comparison of block changes", () => {
   expect(judged(expected, runOf([lamp(3, ON)])).comparison?.first?.actual).toBe("no such check")
 })
 
+test("a check with a table shows the row that differs", () => {
+  const table = Object.fromEntries(Array.from("abcdefgh", (name) => [name, "stays"]))
+  const checked = (value: unknown) => runOf([], [{ tick: 3, name: "becomes", value }])
+  expect(judged(checked(table), checked({ ...table, c: "air" })).comparison?.first).toEqual({
+    tick: 3,
+    where: 'check "becomes", c',
+    expected: "stays",
+    actual: "air",
+  })
+  expect(judged(checked(table), checked({ ...table, x: "air" })).comparison?.first).toMatchObject({ where: 'check "becomes", x', expected: "nothing" })
+})
+
 test("a check that was never recorded is a difference", () => {
   const checked = runOf([lamp(3, ON)], [{ tick: 3, name: "ticks", value: 5 }])
   expect(judged(runOf([lamp(3, ON)]), checked)).toMatchObject({ outcome: "fail", comparison: { first: { tick: 3 } } })

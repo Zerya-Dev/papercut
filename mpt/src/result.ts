@@ -10,6 +10,8 @@ export type Check = { name: string; value: unknown }
 /** The part of a run that is compared, in one canonical form. */
 export interface Result {
   scene: RunFile["scene"]
+  /** Stands for a large scene in a recorded result with checks, and `scene` is empty then. */
+  sceneHash?: string
   /** For each player, how the blocks changed in their view. */
   changes: Record<string, Change[]>
   checks: Check[]
@@ -77,7 +79,18 @@ function byTick(events: Event[]): Map<number, Map<string, Change>> {
   return ticks
 }
 
+export function hashOf(scene: RunFile["scene"]): string {
+  const hash = createHash("sha256")
+  for (const { pos, state } of scene.toSorted((a, b) => comparePos(a.pos, b.pos))) hash.update(`${formatPos(pos)} ${state}\n`)
+  return `${scene.length} blocks ${hash.digest("hex").slice(0, 16)}`
+}
+
 export function firstSceneDifference(expected: Result, actual: Result): string | undefined {
+  if (expected.sceneHash !== undefined) {
+    const hash = hashOf(actual.scene)
+    if (hash === expected.sceneHash) return undefined
+    return `${hash} instead of ${expected.sceneHash}. Either the test places something else now, or the server fills in other properties that the test left out`
+  }
   const key = ({ pos }: { pos: Pos }) => formatPos(pos)
   const states = new Map(actual.scene.map((block) => [key(block), block.state]))
   for (const block of expected.scene) {
@@ -126,6 +139,15 @@ function stateAt(scene: RunFile["scene"], changes: Change[], { tick, pos }: Chan
   return `no change, still ${still}${next ? ` (${next.state} at tick ${next.tick})` : ""}`
 }
 
+const FEWEST_ROWS = 8
+
+/** Text by name, for example what became of every block. A difference then names the row, and the recorded result groups equal ones. */
+export function isTable(value: unknown): value is Record<string, string> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const texts = Object.values(value)
+  return texts.length >= FEWEST_ROWS && texts.every((text) => typeof text === "string")
+}
+
 export function firstCheckDifference(expected: Check[], actual: RunFile["checks"], lastTick: number): Difference | undefined {
   for (let index = 0; index < Math.max(expected.length, actual.length); index++) {
     const want = expected[index]
@@ -135,12 +157,14 @@ export function firstCheckDifference(expected: Check[], actual: RunFile["checks"
       if (!check) return "no such check"
       return want?.name === have?.name ? check.value : `check "${check.name}" ${JSON.stringify(check.value)}`
     }
-    return {
-      tick: have?.tick ?? lastTick,
-      where: `check "${(want ?? have)!.name}"`,
-      expected: show(want),
-      actual: show(have),
+    const tick = have?.tick ?? lastTick
+    const where = `check "${(want ?? have)!.name}"`
+    if (want?.name === have?.name && isTable(want?.value) && isTable(have?.value)) {
+      const [wanted, seen] = [want.value, have.value]
+      const key = [...new Set([...Object.keys(wanted), ...Object.keys(seen)])].find((key) => !isDeepStrictEqual(wanted[key], seen[key]))!
+      return { tick, where: `${where}, ${key}`, expected: wanted[key] ?? "nothing", actual: seen[key] ?? "nothing" }
     }
+    return { tick, where, expected: show(want), actual: show(have) }
   }
   return undefined
 }
