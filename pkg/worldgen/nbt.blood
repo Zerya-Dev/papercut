@@ -1,0 +1,94 @@
+namespace worldgen
+
+/// The most bytes in a template.
+const LARGEST_TEMPLATE: u64 = 67108864
+const DEEPEST_TAG: u64 = 512
+
+const TAG_INT: u8 = 3
+const TAG_TEXT: u8 = 8
+const TAG_LIST: u8 = 9
+const TAG_OBJECT: u8 = 10
+
+/// Reads binary NBT from its start to its end.
+struct NbtReader { bytes: Vec<u8>, at: u64, place: str }
+
+fn NbtReader.bad(r: NbtReader, why: str) -> pack.BadPack { pack.BadPack { place: r.place.clone(), why: why.clone() } }
+
+fn NbtReader.number(mut r: NbtReader, size: u64) -> u64 fails { pack.BadPack } {
+    if r.at + size > r.bytes.len() { fail r.bad("the file ends too early") }
+    let value: u64 = 0
+    for i in 0..size { value = value << 8 | r.bytes[r.at + i].to_u64() }
+    r.at += size
+    value
+}
+
+fn NbtReader.tag(mut r: NbtReader) -> u8 fails { pack.BadPack } { r.number(1)?.to_u8() }
+
+fn NbtReader.int(mut r: NbtReader) -> i32 fails { pack.BadPack } { r.number(4)?.to_u32().to_i32() }
+
+/// The number of elements of a list, which cannot be larger than the file.
+fn NbtReader.length(mut r: NbtReader) -> u64 fails { pack.BadPack } {
+    let count = r.int()?
+    if count < 0 || count.to_i64().to_u64() > r.bytes.len() { fail r.bad("a list has $count elements") }
+    count.to_u64()
+}
+
+fn NbtReader.skip_bytes(mut r: NbtReader, count: u64) fails { pack.BadPack } {
+    if count > r.bytes.len() - r.at { fail r.bad("the file ends too early") }
+    r.at += count
+}
+
+fn NbtReader.text(mut r: NbtReader) -> str fails { pack.BadPack } {
+    let count = r.number(2)?
+    let from = r.at
+    r.skip_bytes(count)?
+    std.text.from_utf8_lossy(r.bytes[from..from + count])
+}
+
+fn NbtReader.skip(mut r: NbtReader, tag: u8, depth: u64) fails { pack.BadPack } {
+    if depth > DEEPEST_TAG { fail r.bad("it is nested too deep") }
+    if tag == TAG_TEXT {
+        let _ = r.text()?
+    } else if tag == TAG_LIST {
+        let kind = r.tag()?
+        for _ in 0..r.length()? { r.skip(kind, depth + 1)? }
+    } else if tag == TAG_OBJECT {
+        let kind = r.tag()?
+        while kind != 0 {
+            let _ = r.text()?
+            r.skip(kind, depth + 1)?
+            kind = r.tag()?
+        }
+    } else if tag == 7 || tag == 11 || tag == 12 {
+        let count = r.length()?
+        r.skip_bytes(count * if tag == 7 { 1 } else if tag == 11 { 4 } else { 8 })?
+    } else if tag <= 6 {
+        r.skip_bytes(SIZES[tag.to_u64()])?
+    } else { fail r.bad("there is no tag $tag") }
+}
+
+/// The bytes of the tags with a fixed size: end, byte, short, int, long, float and double.
+const SIZES: [u64; 7] = [0, 1, 2, 4, 8, 4, 8]
+
+/// Starts a list of this kind and gives its length. An empty list may have any kind.
+fn NbtReader.list(mut r: NbtReader, tag: u8, kind: u8) -> u64 fails { pack.BadPack } {
+    if tag != TAG_LIST { fail r.bad("a list is missing") }
+    let own = r.tag()?
+    let count = r.length()?
+    if count > 0 && own != kind { fail r.bad("a list has elements of the wrong kind") }
+    count
+}
+
+fn NbtReader.position(mut r: NbtReader, tag: u8) -> (i32, i32, i32) fails { pack.BadPack } {
+    if r.list(tag, TAG_INT)? != 3 { fail r.bad("a position does not have three numbers") }
+    let x = r.int()?
+    let y = r.int()?
+    (x, y, r.int()?)
+}
+
+fn unpack_gzip(file: pack.File) -> Vec<u8> fails { pack.BadPack } {
+    let count = file.text.len()
+    if count < 18 || file.text[0] != 31 || file.text[1] != 139 || file.text[2] != 8 { return file.text.clone() }
+    if file.text[3] != 0 { fail file.bad("its gzip header has fields that we do not know") }
+    try { std.compress.deflate.inflate_raw(file.text[10..count - 8], LARGEST_TEMPLATE)? } catch { _ => fail file.bad("it is packed in a broken way") }
+}
