@@ -1,0 +1,127 @@
+/// Opens the source that a recording or the command line names. It joins `world`, which stores chunks, with `worldgen`,
+/// which makes them and knows nothing about a server.
+namespace terrain
+
+const PRESET: str = "minecraft:normal"
+
+/// Makes the chunks of one world. Threads share it.
+pub struct Source {
+    pub kind: world.SourceKind,
+    /// The height of the sea. Clients want to know it.
+    pub sea_level: i32 = 63,
+    seed: i64,
+    heights: world.Heights = world.OVERWORLD,
+    climate: world.Climate = world.Climate {},
+    /// Only for generated terrain.
+    rules: Option<Rules> = .None,
+    garden: Garden,
+    /// Memory of threads that are not making a chunk now.
+    idle: Mutex<Vec<worldgen.Worker>>,
+}
+
+struct Rules { generator: worldgen.Generator, decorator: worldgen.Decorator }
+
+/// What a server names in its recording when it uses these packs.
+pub fn kind_of(packs: pack.Packs, dimension: str) -> world.SourceKind needs { std.sys.Fs } fails { pack.BadPack } {
+    .Generated { dimension: dimension.clone(), version: worldgen.version(packs)? }
+}
+
+/// Fails when the files of `packs` are not those that `kind` means.
+pub fn Source.open(kind: world.SourceKind, seed: i64, blocks: world.Blocks, packs: pack.Packs, mut notes: Vec<str>) -> Source
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
+    match kind {
+        .Nothing => Source { kind: .Nothing, seed, garden: Garden.new(), idle: Mutex.new([]) },
+        .Flat { heights, .. } => Source { kind: kind.clone(), seed, heights, garden: Garden.new(), idle: Mutex.new([]) },
+        .Generated { dimension, .. } => {
+            if kind_of(packs, dimension)? != kind { fail pack.BadPack { place: "", why: "the world was made from other files or by another Papercut" } }
+            let states = generator_blocks(blocks)
+            let made = worldgen.Dimension.load(packs, states, PRESET, dimension)?
+            let heights = world.Heights { lowest: made.room.lowest >> 4, count: made.sections().to_u32() }
+            let (climate, sea_level) = (world.Climate { has_sky: made.has_skylight }, made.heights.sea_level)
+            let decorator = worldgen.Decorator.load(packs, states, made)?
+            for name in decorator.skipped { notes.push("Missing in the terrain: $name") }
+            for note in made.missing_of_structures() { notes.push("Missing in the structures: $note") }
+            let generator = worldgen.Generator.new(move made, seed)
+            generator.use_all_sets()
+            Source {
+                kind: kind.clone(), sea_level, seed, heights, climate, rules: .Some(Rules { generator, decorator }),
+                garden: Garden.new(), idle: Mutex.new([]),
+            }
+        }
+    }
+}
+
+/// The states as the generator writes them, with the numbers that they have in the world.
+fn generator_blocks(blocks: world.Blocks) -> worldgen.Blocks {
+    let known = worldgen.Blocks.new()
+    let first: u64 = 0
+    while first < blocks.len() {
+        let block = blocks.block_of(world.BlockState { id: first.to_u16() })
+        let states: Vec<str> = []
+        while first < blocks.len() && blocks.block_of(world.BlockState { id: first.to_u16() }) == block {
+            states.push(sorted_state(blocks.format(world.BlockState { id: first.to_u16() })))
+            first += 1
+        }
+        let default = blocks.default_of(block).id.to_u64() + states.len() - first
+        let name: str = blocks.name_of(block).to_owned()
+        known.add(pack.full_id(name), states, default)
+    }
+    known
+}
+
+
+/// The generator wants the properties sorted by name.
+fn sorted_state(state: str) -> str {
+    let open = state.find("[") ?? return pack.full_id(state)
+    let parts = state[open + 1..state.len() - 1].clone().split(",")
+    parts.sort()
+    let name = pack.full_id(state[..open].clone())
+    "$name[${std.text.join(parts, ",")}]"
+}
+
+pub fn release(move source: std.sync.Shared<Source>) {
+    std.sync.Shared.release_with(move source) { move s =>
+        let Source { idle, garden, .. } = move s
+        Garden.release(move garden)
+        let _ = Mutex.into_inner(move idle)
+    }
+}
+
+pub layer world.ChunkSource.Opened(source: std.sync.Shared<Source>): world.ChunkSource {
+    fn chunk(seed: i64, pos: world.ChunkPos) -> world.Chunk { source.with { s => s.chunk(seed, pos) } }
+    fn heights() -> world.Heights { source.with { s => s.heights } }
+    fn climate() -> world.Climate { source.with { s => s.climate } }
+    fn kind() -> world.SourceKind { source.with { s => s.kind.clone() } }
+    fn memory() -> Vec<world.Holder> { source.with { s => s.memory() } }
+    fn stay_near(centers: Vec<world.ChunkPos>, radius: i32) { source.with { s => s.garden.stay_near(centers.clone(), radius) } }
+}
+
+fn Source.chunk(s: Source, seed: i64, pos: world.ChunkPos) -> world.Chunk {
+    match s.kind {
+        .Nothing => world.flat_chunk(s.heights, [], 0, pos),
+        .Flat { layers, biome, .. } => world.flat_chunk(s.heights, layers, biome, pos),
+        .Generated { .. } => {
+            // The world refuses a chunk without sections, so another seed never gets the wrong terrain.
+            if seed != s.seed { return world.Chunk { pos, sections: [] } }
+            let .Some(rules) = s.rules else { return world.Chunk { pos, sections: [] } }
+            let worker = s.idle.with({ mut idle => take_last(mut idle) }) ?? worldgen.Worker.new(rules.generator)
+            let chunk = s.garden.chunk(rules.decorator, rules.generator, mut worker, pos)
+            s.idle.with { mut idle => idle.push(move worker) }
+            chunk
+        }
+    }
+}
+
+fn Source.memory(s: Source) -> Vec<world.Holder> {
+    let parts = s.garden.memory()
+    let threads = s.idle.with { mut idle =>
+        let room = world.Room {}
+        for worker in idle { room.add(world.Room { count: 1, used: worker.bytes(), held: worker.bytes() }) }
+        room
+    }
+    parts.push(world.Holder { part: "threads that make terrain", room: threads })
+    parts
+}
+
+fn take_last(mut idle: Vec<worldgen.Worker>) -> Option<worldgen.Worker> { if (try idle.pop()) is .Ok(worker) { .Some(move worker) } else { .None } }

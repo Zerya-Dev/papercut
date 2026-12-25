@@ -1,0 +1,154 @@
+namespace terrain
+
+const BLOCK_REPORT: str = ".mc/generated/reports/blocks.json"
+
+fn open_overworld() -> std.sync.Shared<Source> needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let packs = pack.Packs.open_builtin(".", mut notes)?
+    let blocks = world.Blocks.load(packs, mut notes)?
+    std.sync.Shared.new(Source.open(kind_of(packs, "minecraft:overworld")?, 42, blocks, packs, mut notes)?)
+}
+
+@tag("minecraft")
+test "the generator writes the states of the world, which are those of vanilla" {
+    provide { std.sys.Host } {
+        let notes: Vec<str> = []
+        let blocks = generator_blocks(world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?)
+        let report = worldgen.Blocks.read(BLOCK_REPORT)?
+        assert blocks.states == report.states && blocks.defaults == report.defaults
+    }
+}
+
+@tag("minecraft") @tag("slow")
+test "chunks are the same on one thread and on many, in another order, also when all rest between two steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let places = [world.ChunkPos { x: 100 + i % 5, z: -40 + i / 5 } for i in 0..25i32]
+        let source = open_overworld()?
+        defer release(move source)
+        source.with { s => s.garden.plots.with { mut p => p.most_awake = 1000000 } }
+        let first = [source.with { s => s.chunk(42, places[places.len() - 1 - i]).hash() } for i in 0..places.len()]
+        first.reverse()
+        let other = open_overworld()?
+        defer release(move other)
+        other.with { s => s.garden.plots.with { mut p => p.most_awake = 0 } }
+        let hashes = std.tasks.par_map_dynamic(places, 1, { pos => other.with { s => s.chunk(42, pos).hash() } })
+        assert hashes == first
+        assert first[0] == source.with { s => s.chunk(42, places[0]).hash() }
+    }
+}
+
+test "the margin is as wide as what a chunk needs" {
+    let widest = (0i32, 0i32)
+    for x in 0..3i32 {
+        for z in 0..3i32 {
+            for (other_x, other_z) in worldgen.decorations_for(x, z) {
+                widest = (std.num.max(widest.0, (other_x - x).abs() + 1), std.num.max(widest.1, (other_z - z).abs() + 1))
+            }
+        }
+    }
+    assert widest == MARGIN
+}
+
+fn rows(from: i32, to: i32) -> Vec<world.ChunkPos> {
+    let places: Vec<world.ChunkPos> = []
+    for x in from..to { for z in -1..=1i32 { places.push(world.ChunkPos { x, z }) } }
+    places
+}
+
+@tag("minecraft") @tag("slow")
+test "chunks that were forgotten come back as they were, also beside those that stayed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = open_overworld()?
+        defer release(move whole)
+        let places = rows(0, 72)
+        let hashes = std.tasks.par_map_dynamic(places, 1, { pos => whole.with { s => s.chunk(42, pos).hash() } })
+        let source = open_overworld()?
+        defer release(move source)
+        let first = world.ChunkPos { x: 1, z: 0 }
+        let most: u64 = 0
+        // One player stays, the other one flies away and comes back.
+        for step in 0..48u64 {
+            let x = (if step < 24 { step } else { 47 - step }).to_i32() * 3
+            let around = rows(x, x + 3)
+            source.with { s =>
+                s.garden.stay_near([first, world.ChunkPos { x: x + 1, z: 0 }], 1)
+                s.garden.plots.with { mut p => p.next_sweep = 0 }
+            }
+            let made = std.tasks.par_map_dynamic(around, 1, { pos => source.with { s => s.chunk(42, pos).hash() } })
+            for i in 0..around.len() { assert made[i] == hashes[(x * 3).to_u64() + i] }
+            most = std.num.max(most, source.with { s => s.garden.plots.with { mut p => p.unfinished() + p.finished.len() } })
+        }
+        assert source.with { s => s.garden.plots.with { mut p => p.next_bed } } > 1
+        assert most < 2 * 57 * 33
+    }
+}
+
+/// How often a chunk was generated or decorated while one player walks, and another one jumps between two places.
+fn work_of(walks: bool, jumps: u64) -> u64 needs { std.sys.Fs } fails { pack.BadPack } {
+    let source = open_overworld()?
+    defer release(move source)
+    for step in 0..12u64 {
+        let walker = world.ChunkPos { x: step.to_i32() * 3 + 1, z: 0 }
+        let jumper = world.ChunkPos { x: 1000 + (step % 2).to_i32() * 300, z: 0 }
+        let views: Vec<world.ChunkPos> = []
+        if walks { views.push(walker) }
+        if step < jumps { views.push(jumper) }
+        source.with { s =>
+            s.garden.plots.with { mut p => p.next_sweep = 0 }
+            s.garden.stay_near(views.clone(), 1)
+            if walks { for pos in rows(walker.x - 1, walker.x + 2) { let _ = s.chunk(42, pos) } }
+            if step < jumps { let _ = s.chunk(42, jumper) }
+        }
+    }
+    source.with { s => s.garden.plots.with { mut p => p.next_number } }
+}
+
+@tag("minecraft") @tag("slow")
+test "a player who comes back again and again costs the others nothing" {
+    provide { std.sys.Host } {
+        let one_jump = work_of(false, 1)?
+        assert work_of(true, 12)? <= work_of(true, 0)? + 12 * one_jump
+    }
+}
+
+@tag("minecraft") @tag("slow")
+test "a server has the villages of vanilla" {
+    provide { std.sys.Host } {
+        let states = std.json.Doc.parse(std.sys.Fs.read_text(BLOCK_REPORT)?)?
+        let bells: Vec<u16> = []
+        let .Some(listed) = states.root().get("minecraft:bell").and_then({ move bell => bell.get("states") }) else { fail pack.BadPack { place: BLOCK_REPORT, why: "there are no bells" } }
+        for i in 0..listed.len() { if listed.at(i) is .Some(state) { if state.get("id") is .Some(id) { bells.push((id.as_i64() ?? 0).to_u16()) } } }
+        let source = open_overworld()?
+        defer release(move source)
+        // The only bell of the village whose layout was recorded, at 283 65 1654.
+        let chunk = source.with { s => s.chunk(42, world.ChunkPos { x: 17, z: 103 }) }
+        let blocks: Vec<u16> = []
+        chunk.sections[8].blocks.unpack(mut blocks)
+        let places = [i for i in 0..blocks.len() if bells.contains(blocks[i])]
+        assert places == [1u64 << 8 | 6 << 4 | 11]
+    }
+}
+
+/// The first two have only sea where the search looks.
+@tag("minecraft") @tag("slow")
+test "nobody starts in rock or below water in the worlds of real seeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let notes: Vec<str> = []
+        let packs = pack.Packs.open_builtin(".", mut notes)?
+        let blocks = world.Blocks.load(packs, mut notes)?
+        for (dimension, seed) in [("minecraft:overworld", 21i64), ("minecraft:overworld", 32), ("minecraft:overworld", 1), ("minecraft:the_nether", 32), ("minecraft:the_end", 21)] {
+            let source = std.sync.Shared.new(Source.open(kind_of(packs, dimension)?, seed, blocks, packs, mut notes)?)
+            defer release(move source)
+            provide { world.ChunkSource.Opened(source) } {
+                let spawn = world.find_spawn(blocks, seed)
+                let chunk = world.ChunkSource.chunk(seed, world.ChunkPos.of(spawn))
+                let below = blocks.facts(chunk.block(world.ChunkSource.heights(), spawn.step(.Down)))
+                assert below.is_conductor() || below.fluid != .None
+                for pos in [spawn, spawn.step(.Up)] {
+                    let facts = blocks.facts(chunk.block(world.ChunkSource.heights(), pos))
+                    assert facts.collision == world.EMPTY_SHAPE && facts.fluid == .None
+                }
+            }
+        }
+    }
+}
