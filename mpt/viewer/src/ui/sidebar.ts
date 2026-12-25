@@ -1,3 +1,4 @@
+import logo from "../logo.svg?raw"
 import type { Actions } from "../actions.ts"
 import { type Catalog, catalog, codeOf, isOld, latestRun, type State, stateOf, type TestNode } from "../model/catalog.ts"
 import { BROKEN, countKinds, families, type Filter, type Kind, KINDS, NO_FILTER, type Section, sections } from "../model/list.ts"
@@ -125,10 +126,13 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
     benches.hidden = !isBench
   })
 
+  const title = h("h1", { class: "logo" })
+  title.innerHTML = logo
+
   return {
     element: h("aside", {},
       h("header", { class: "side-bar" },
-        h("h1", {}, "Minecraft Platform Tests"), commit, chunks,
+        title, commit, chunks,
         h("button", { class: "help", "aria-label": "Keyboard shortcuts", title: "Keyboard shortcuts (?)", onclick: () => actions.help() }, "?")),
       switcher, tests, benches),
     focus: tree.focus,
