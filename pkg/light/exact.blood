@@ -1,0 +1,154 @@
+namespace light
+
+/// Works out the light of an area from nothing, in the plainest way: this says what is right, whatever is quicker.
+///
+/// No light comes from outside of the area, so only chunks with all neighbours inside get what they have in the world.
+pub struct Exact {
+    /// In chunks.
+    width: u64,
+    depth: u64,
+    /// In blocks, with a section below and one above the chunks.
+    size: Size,
+    kinds: Vec<u16>,
+    /// By section: whether light is stored there, and whether it has only air.
+    stored: Vec<bool>,
+    empty: Vec<bool>,
+    sky: Vec<u8>,
+    lamps: Vec<u8>,
+}
+
+/// The cells of an area are ordered by y, then z, then x.
+@derive(Copy)
+struct Size { x: u64, z: u64, y: u64 }
+
+/// `chunks` are ordered by z, then x, and have the same number of sections. Nothing passes a chunk that is missing.
+pub fn Exact.of(table: Table, width: u64, depth: u64, chunks: [Option<Blocks>], has_sky: bool = true) -> Exact requires chunks.len() == width * depth {
+    let sections: u64 = 2
+    for chunk in chunks { if chunk is .Some(blocks) { sections = blocks.sections.len() + 2 } }
+    let size = Size { x: width * 16, z: depth * 16, y: sections * 16 }
+    let cells = size.x * size.z * size.y
+    let e = Exact {
+        width, depth, size, kinds: Vec.filled(cells, AIR), stored: Vec.filled(sections * width * depth, false),
+        empty: Vec.filled(sections * width * depth, true), sky: Vec.filled(cells, 0u8), lamps: Vec.filled(cells, 0u8),
+    }
+    let missing: Vec<bool> = []
+    for i in 0..chunks.len() {
+        missing.push(chunks[i].is_none())
+        if chunks[i] is .Some(blocks) { e.add(table, i % width, i / width, blocks) }
+    }
+    if has_sky { e.shine(table, missing) }
+    e.light_lamps(table, missing)
+    e
+}
+
+fn Exact.section(e: Exact, x: u64, y: u64, z: u64) -> u64 { (y * e.depth + z) * e.width + x }
+
+fn Exact.cell(e: Exact, x: u64, y: u64, z: u64) -> u64 { (y * e.size.z + z) * e.size.x + x }
+
+fn Exact.add(mut e: Exact, table: Table, chunk_x: u64, chunk_z: u64, blocks: Blocks) {
+    for i in 0..blocks.sections.len() {
+        let section = blocks.sections[i]
+        for cell in 0..SECTION_CELLS {
+            let at = e.cell(chunk_x * 16 + cell % 16, (i + 1) * 16 + cell / 256, chunk_z * 16 + cell / 16 % 16)
+            e.kinds[at] = if section.cells.is_empty() { section.one } else { section.cells[cell] }
+        }
+        if !section.has_blocks(table) { continue }
+        e.empty[e.section(chunk_x, i + 1, chunk_z)] = false
+        for z in std.num.max(chunk_z, 1) - 1..std.num.min(chunk_z + 2, e.depth) {
+            for x in std.num.max(chunk_x, 1) - 1..std.num.min(chunk_x + 2, e.width) {
+                for y in i..i + 3 { e.stored[e.section(x, y, z)] = true }
+            }
+        }
+    }
+}
+
+/// Every column has the full light of the sky down to the first block that takes some of it. From there it spreads.
+fn Exact.shine(mut e: Exact, table: Table, missing: Vec<bool>) {
+    let queue: Vec<u64> = []
+    for z in 0..e.size.z {
+        for x in 0..e.size.x {
+            if missing[z / 16 * e.width + x / 16] { continue }
+            let above = AIR
+            let y = e.size.y
+            while y > 0 {
+                let at = e.cell(x, y - 1, z)
+                let kind = e.kinds[at]
+                // As in vanilla, light falls into a section of only air whatever lies on top of it.
+                let falls = y % 16 == 0 && e.empty[e.section(x / 16, y / 16 - 1, z / 16)]
+                if table.kinds[kind.to_u64()].dampening > 0 || !falls && table.is_closed(above, kind, DOWN) { break }
+                e.sky[at] = FULL
+                queue.push(at)
+                above = kind
+                y -= 1
+            }
+        }
+    }
+    spread(table, e.size, e.width, e.kinds, missing, mut e.sky, move queue)
+}
+
+fn Exact.light_lamps(mut e: Exact, table: Table, missing: Vec<bool>) {
+    let queue: Vec<u64> = []
+    for at in 0..e.kinds.len() {
+        let emission = table.kinds[e.kinds[at].to_u64()].emission
+        if emission == 0 { continue }
+        e.lamps[at] = emission
+        queue.push(at)
+    }
+    spread(table, e.size, e.width, e.kinds, missing, mut e.lamps, move queue)
+}
+
+/// Lets light flow from the cells in the queue to darker neighbours, until no cell can get more.
+fn spread(table: Table, size: Size, width: u64, kinds: Vec<u16>, missing: Vec<bool>, mut levels: Vec<u8>, move queue: Vec<u64>) {
+    let next: u64 = 0
+    while next < queue.len() {
+        let from = queue[next]
+        next += 1
+        for side in 0..SIDES {
+            let to = size.beside(from, side) ?? continue
+            let kind = kinds[to]
+            let loss = std.num.max(table.kinds[kind.to_u64()].dampening, 1)
+            if levels[from] <= loss || levels[from] - loss <= levels[to] || table.is_closed(kinds[from], kind, side) { continue }
+            if missing[to / size.x % size.z / 16 * width + to % size.x / 16] { continue }
+            levels[to] = levels[from] - loss
+            queue.push(to)
+        }
+    }
+}
+
+fn Size.beside(size: Size, at: u64, side: u64) -> Option<u64> {
+    let (x, z, y) = (at % size.x, at / size.x % size.z, at / size.x / size.z)
+    match side {
+        0 => if y == 0 { .None } else { .Some(at - size.x * size.z) },
+        1 => if y + 1 == size.y { .None } else { .Some(at + size.x * size.z) },
+        2 => if z == 0 { .None } else { .Some(at - size.x) },
+        3 => if z + 1 == size.z { .None } else { .Some(at + size.x) },
+        4 => if x == 0 { .None } else { .Some(at - 1) },
+        _ => if x + 1 == size.x { .None } else { .Some(at + 1) },
+    }
+}
+
+/// The light of one chunk of the area.
+pub fn Exact.chunk(e: Exact, x: u64, z: u64) -> ChunkLight {
+    let sections: Vec<LitSection> = []
+    for y in 0..e.size.y / 16 {
+        let is_stored = e.stored[e.section(x, y, z)]
+        sections.push(LitSection {
+            is_stored,
+            sky: if is_stored { e.layer(e.sky, x, y, z) } else { .Even { level: 0 } },
+            lamps: if is_stored { e.layer(e.lamps, x, y, z) } else { .Even { level: 0 } },
+        })
+    }
+    ChunkLight { sections }
+}
+
+fn Exact.layer(e: Exact, levels: Vec<u8>, x: u64, y: u64, z: u64) -> Layer {
+    let bytes: Vec<u8> = []
+    let first = levels[e.cell(x * 16, y * 16, z * 16)]
+    let is_even = true
+    for half in 0..LAYER_BYTES {
+        let at = e.cell(x * 16 + half % 8 * 2, y * 16 + half / 128, z * 16 + half / 8 % 16)
+        is_even = is_even && levels[at] == first && levels[at + 1] == first
+        bytes.push(levels[at + 1] << 4 | levels[at])
+    }
+    if is_even { .Even { level: first } } else { .Levels { bytes } }
+}
