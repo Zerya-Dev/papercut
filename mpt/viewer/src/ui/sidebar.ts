@@ -128,7 +128,7 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
   return {
     element: h("aside", {},
       h("header", { class: "side-bar" },
-        h("h1", {}, "Minecraft Platform Test"), commit, chunks,
+        h("h1", {}, "Minecraft Platform Tests"), commit, chunks,
         h("button", { class: "help", "aria-label": "Keyboard shortcuts", title: "Keyboard shortcuts (?)", onclick: () => actions.help() }, "?")),
       switcher, tests, benches),
     focus: tree.focus,

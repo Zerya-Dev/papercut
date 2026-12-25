@@ -611,7 +611,7 @@ store.listen((state, changed) => {
     secondStore.set({ opened: other, name: beside?.name, beside: other && facing(name!, opened!), tick: Math.min(tick, other?.lastTick ?? 0), selected, hovered })
   }
   if (changed("runId", "test", "view", "tick", "isRecording", "main", "others", "compared", "selected", "opened", "filter", "isBench", "benchId")) keepAddress(state)
-  if (changed("test", "isBench")) document.title = state.isBench ? "Benchmarks, MPT" : state.test ? `${state.test.name}, MPT` : "Minecraft Platform Test"
+  if (changed("test", "isBench")) document.title = state.isBench ? "Benchmarks, MPT" : state.test ? `${state.test.name}, MPT` : "Minecraft Platform Tests"
 })
 
 function emptyState(state: AppState): Node | undefined {
