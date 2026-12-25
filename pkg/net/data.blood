@@ -93,10 +93,9 @@ pub fn GameData.load(mc: str, facts: str, packs: pack.Packs, blocks: world.Block
     let synced: Map<str, Map<str, i32>> = Map.new()
     let registries = std.bytes.Bytes.new()
     for name in synced_names {
-        let entries = list_json("$mc/generated/data/minecraft/$name", "")?
-        entries.sort()
-        put_registry(mut registries, packets, name, entries)
-        synced.insert(name.clone(), number(entries))
+        let entries = registry_entries(packs, name)?
+        synced.insert(name.clone(), number([entry.id.clone() for entry in entries]))
+        packets.configuration_out.put(mut registries, .RegistryData { registry: "minecraft:$name", entries })
     }
     let tagged: Vec<TaggedRegistry> = []
     for name in synced_names {
@@ -152,26 +151,9 @@ priv fn read_facts(path: str, version: str) -> Vec<u8> needs { std.sys.Fs } fail
     }
 }
 
-/// Every `.json` below `dir`, as a path without the extension.
-priv fn list_json(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } fails { DataError } {
-    let found: Vec<str> = []
-    if !(std.sys.Fs.exists(dir) ?? false) { return found }
-    let entries = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => { fail DataError { what: "cannot list $dir" } },
-    }
-    for entry in entries {
-        if entry.name.ends_with(".json") {
-            found.push("$prefix${entry.name[..entry.name.len() - 5]}")
-        } else if entry.kind == .Dir {
-            found.append_move(list_json("$dir/${entry.name}", "$prefix${entry.name}/")?)
-        }
-    }
-    found
-}
-
 priv fn number(names: Vec<str>) -> Map<str, i32> {
     let ids: Map<str, i32> = Map.with_capacity(names.len())
-    for i in 0..names.len() { ids.insert(names[i].clone(), i.to_i32()) }
+    for i in 0..names.len() { ids.insert(bare(names[i]).to_owned(), i.to_i32()) }
     ids
 }
 
@@ -185,10 +167,30 @@ priv fn find_id(all: Map<str, Map<str, i32>>, registry: str, name: str) -> Optio
     if all.get_view_str(registry) is .Some(entries) { entries.get_cloned_str(name) } else { .None }
 }
 
-/// How many bytes of tags fit into a packet, with room for its head and for packing what does not shrink.
+/// How many bytes of entries or tags fit into a packet, with room for its head and for packing what does not shrink.
 priv const MOST_BYTES: u64 = MAX_FRAME - 4096
 /// No length and no number in there needs more bytes.
 priv const LONGEST_NUMBER: u64 = 3
+
+/// What is not from vanilla needs its content. The order gives the entries their numbers.
+fn registry_entries(packs: pack.Packs, name: str) -> Vec<RegistryEntry> needs { std.sys.Fs } fails { pack.BadPack } {
+    let entries: Vec<RegistryEntry> = []
+    let left = MOST_BYTES
+    for id in packs.list(name) {
+        let entry = RegistryEntry { id: id.clone(), data: .None }
+        let place = "$name $id"
+        if !packs.is_vanilla(name, id) {
+            let file = packs.read(name, id)?
+            place = file.place.clone()
+            entry.data = .Some(entry_for_clients(file, name)?)
+        }
+        let size = LONGEST_NUMBER + 1 + id.len() + (if entry.data is .Some(nbt) { nbt.bytes.len() } else { 0 })
+        if size > left { fail pack.BadPack { place, why: "with this the registry $name is too large for clients" } }
+        left -= size
+        entries.push(entry)
+    }
+    entries
+}
 
 /// All tags go to the clients in one packet.
 fn check_tags(tagged: [TaggedRegistry]) fails { pack.BadPack } {
@@ -202,9 +204,42 @@ fn check_tags(tagged: [TaggedRegistry]) fails { pack.BadPack } {
     }
 }
 
-priv fn put_registry(mut out: std.bytes.Bytes, packets: Codecs, name: str, names: Vec<str>) {
-    let entries = [RegistryEntry { id: "minecraft:$entry", has_data: false } for entry in names]
-    packets.configuration_out.put(mut out, .RegistryData { registry: "minecraft:$name", entries })
+/// Only the server reads these fields: of biomes, and of the variants of animals.
+priv const FOR_SERVERS: [str; 3] = ["features", "carvers", "spawn_conditions"]
+/// Clients know all attributes for eyes and ears, and these.
+priv const KNOWN_ATTRIBUTES: [str; 5] = [
+    "gameplay/sky_light_level", "gameplay/water_evaporates", "gameplay/fast_lava", "gameplay/piglins_zombify", "gameplay/creaking_active",
+]
+
+priv fn entry_for_clients(file: pack.File, registry: str) -> Nbt fails { pack.BadPack } {
+    let value = file.json()?.root().to_value()
+    if find_null(value, "") is .Some(field) { fail file.bad("$field: a list cannot have null in it") }
+    let attributes = match registry { "worldgen/biome" | "dimension_type" => "attributes", "timeline" => "tracks", _ => "" }
+    let drops_fields = registry == "worldgen/biome" || registry.ends_with("_variant")
+    if attributes.is_empty() && !drops_fields { return Nbt.of(value) }
+    let entry = NbtFields.new()
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if drops_fields && std.slice.any(FOR_SERVERS, { f => f == keys[i] }) { continue }
+            if keys[i] != attributes {
+                entry.add(keys[i], values[i])
+                continue
+            }
+            let known = NbtFields.new()
+            match values[i] {
+                .Object { keys, values } => for i in 0..keys.len() { if is_known_attribute(keys[i]) { known.add(keys[i], values[i]) } },
+                _ => fail file.bad("$attributes is no object"),
+            }
+            entry.add_compound(keys[i], known)
+        },
+        _ => fail file.bad("it is no object"),
+    }
+    entry.finish()
+}
+
+priv fn is_known_attribute(id: str) -> bool {
+    let name = bare(id)
+    name.starts_with("visual/") || name.starts_with("audio/") || std.slice.any(KNOWN_ATTRIBUTES, { a => name == a })
 }
 
 /// Adds the tags of a registry, if it has any.

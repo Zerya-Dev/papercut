@@ -174,6 +174,11 @@ glowstone shine less:
 { "light_emission": 7 }
 ```
 
+Clients take the entries of vanilla's registries (biomes, dimension types, enchantments and so on) from their own copy.
+For those that another pack adds or changes the server sends the content, without what only a server needs.
+**Known gap:** the server does not check these entries before it sends them. With a wrong or missing field in a biome or an
+enchantment nobody can join. The log only names files that are no JSON, have a null in a list, or are too large to send.
+
 A block that Minecraft does not have needs `looks_like` and has no `first_state`. For now it only comes into the world by
 `/setblock`, because clients have no item for it:
 
