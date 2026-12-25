@@ -828,6 +828,10 @@ export class Run {
       else this.#tries.delete(player)
     }
     if (action.kind === "command" && action.mayBeUnknown) this.#guesses.add(player)
+    const { capabilities, engine } = this.#session.hello
+    if (action.kind === "hold" && capabilities.includes(`no-item:${action.item}`)) {
+      throw new Failure("unsupported", `${engine} does not know what ${action.item} does`)
+    }
     const done = this.#file.operations.length
     const answer = this.#session.act(player, toWorld(action))
     answer.catch((error: unknown) => {
