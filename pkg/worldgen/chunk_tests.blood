@@ -1,0 +1,150 @@
+namespace worldgen
+
+/// One line for each chunk: preset, dimension, seed, x, z, then the hash of each layer. The second half was chosen for rare
+/// biomes.
+const RECORDED_CHUNKS: str = "pkg/worldgen/data/chunks.txt"
+const BLOCK_REPORT: str = ".mc/generated/reports/blocks.json"
+const LAYERS: [str; 11] = [
+    "noise biomes", "biomes", "density", "substances", "mask", "blocks", "updates", "world surface", "ocean floor", "motion blocking",
+    "motion blocking without leaves",
+]
+
+fn hash_bytes(bytes: Vec<u8>) -> str { hex_of(std.hash.fnv1a(bytes)) }
+
+fn hex_of(value: u64) -> str {
+    let digits: Vec<u8> = []
+    for i in 0..16u64 { digits.push("0123456789abcdef".byte((value >> (60 - 4 * i).to_u32()) & 15)) }
+    std.text.from_utf8(digits) ?? ""
+}
+
+/// A hash of the hashes of names.
+fn hash_names(names: Vec<str>, numbers: Vec<u16>) -> str {
+    let hashes = [std.hash.fnv1a(std.bytes.of_str(name)) for name in names]
+    let bytes: Vec<u8> = []
+    for number in numbers {
+        for i in 0..8u32 { bytes.push((hashes[number.to_u64()] >> (8 * i)).to_u8()) }
+    }
+    hash_bytes(bytes)
+}
+
+/// Hashes for each mark its section and its place there, sorted as signed 16-bit numbers.
+fn hash_updates(updates: Vec<u32>, height: u64) -> str {
+    let places: Vec<i64> = []
+    for update in updates {
+        let (column, row) = (update.to_u64() / height, update.to_u64() % height)
+        let place = (column / 16 + row % 16 * 16 + column % 16 * 256).to_i64()
+        places.push((row / 16).to_i64() * 65536 + if place >= 32768 { place - 65536 } else { place } + 32768)
+    }
+    places.sort()
+    let bytes: Vec<u8> = []
+    for sorted in places {
+        let place = sorted % 65536 - 32768
+        for byte in [(sorted / 65536).to_u8(), (place & 255).to_u8(), ((place >> 8) & 255).to_u8()] { bytes.push(byte) }
+    }
+    hash_bytes(bytes)
+}
+
+fn hash_heightmap(maps: Vec<[i32; 4]>, which: u64) -> str {
+    let bytes: Vec<u8> = []
+    for z in 0..16u64 { for x in 0..16u64 { bytes.push_u32_le(maps[x * 16 + z][which].to_u32()) } }
+    hash_bytes(bytes)
+}
+
+fn hash_mask(mask: Mask, noise_height: u64, height: u64) -> str {
+    let bytes: Vec<u8> = []
+    for column in 0..256u64 {
+        for row in 0..height { bytes.push(if row < noise_height && mask.has(column, row) { 1 } else { 0 }) }
+    }
+    hash_bytes(bytes)
+}
+
+/// The hashes of all layers of a chunk.
+fn hash_layers(blocks: Blocks, g: Generator, mut w: Worker, x: i32, z: i32) -> Vec<str> {
+    let height = g.dimension.room.height.to_u64()
+    w.fill_cells(g, x, z)
+    w.fill_density(g, x, z)
+    let density = hash_floats(w.density)
+    w.fill_substances(g, x, z)
+    // The surface can raise columns in the substances.
+    let substances = hash_bytes(w.substances)
+    w.fill_biomes(g, x, z)
+    w.carve(g, x, z)
+    w.fill_blocks(g, x, z)
+    w.fill_heightmaps(g)
+    let hashes = [
+        hash_names(g.dimension.biomes.ids, w.cells), hash_names(g.dimension.biomes.ids, w.biomes), hex_of(density),
+        substances, hash_mask(w.mask, g.dimension.heights.count(), height), hash_names(blocks.states, w.blocks), hash_updates(w.updates, height),
+    ]
+    for i in 0..4u64 { hashes.push(hash_heightmap(w.heightmaps, i)) }
+    hashes
+}
+
+/// Names the layers that differ from vanilla, of each chunk whose line number is a multiple of `every`.
+fn differing(every: u64) -> Vec<str>
+    needs { std.sys.Fs } fails { pack.BadPack, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let wrong: Vec<str> = []
+    let packs = vanilla()?
+    let blocks = Blocks.read(BLOCK_REPORT)?
+    let lines = std.sys.Fs.read_text(RECORDED_CHUNKS)?.lines()
+    for i in 0..lines.len() { if i % every != 0 { lines[i] = "" } }
+    let worlds: Vec<(str, str, str)> = []
+    for line in lines {
+        if line.is_empty() { continue }
+        let words = line.split(" ")
+        let _ = number_in(mut worlds, (words[0].clone(), words[1].clone(), words[2].clone()))
+    }
+    for (preset, id, seed) in worlds {
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:$preset", "minecraft:$id")?, std.num.parse_i64(seed)?)
+        let w = Worker.new(g)
+        for line in lines {
+            if !line.starts_with("$preset $id $seed ") { continue }
+            let words = line.split(" ")
+            let found = hash_layers(blocks, g, mut w, std.num.parse_i64(words[3])?.to_i32(), std.num.parse_i64(words[4])?.to_i32())
+            for i in 0..LAYERS.len() {
+                if found[i] != words[5 + i] { wrong.push("$preset $id $seed at ${words[3]} ${words[4]}: ${LAYERS[i]}") }
+            }
+        }
+    }
+    wrong
+}
+
+@tag("minecraft")
+test "all layers of some chunks as in vanilla" {
+    provide { std.sys.Host } {
+        let wrong = differing(9)?
+        for line in wrong { dbg(line.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+@tag("slow")
+@tag("minecraft")
+test "all layers of all recorded chunks as in vanilla" {
+    provide { std.sys.Host } {
+        let wrong = differing(1)?
+        for line in wrong { std.sys.Stdio.eprintln(line) }
+        assert wrong.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "sections hold the blocks of a chunk by y, z and x" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:the_nether")?, 42)
+        let w = Worker.new(g)
+        w.generate(g, 1, -2)
+        let states: Vec<u16> = []
+        let biomes: Vec<u16> = []
+        assert g.dimension.sections() == 16
+        w.copy_section(g, 2, mut states, mut biomes)
+        assert states.len() == 4096 && biomes.len() == 4096
+        for i in 0..4096u64 {
+            let (x, y, z) = (i & 15, i >> 8, (i >> 4) & 15)
+            let from = (x * 16 + z) * 256 + 32 + y
+            assert states[i] == w.blocks[from] && biomes[i] == w.biomes[from]
+        }
+    }
+}

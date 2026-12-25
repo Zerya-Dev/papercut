@@ -1,0 +1,236 @@
+namespace worldgen
+
+/// The climates that a list of biomes asks for: temperature, humidity, continentalness, erosion, depth, weirdness and
+/// the offset, whose range is one number.
+const CLIMATE_KEYS: [str; 7] = ["temperature", "humidity", "continentalness", "erosion", "depth", "weirdness", "offset"]
+const DEPTH: u64 = 4
+const OFFSET: u64 = 6
+
+@derive(Copy, Eq, Show)
+struct Bounds { min: i64, max: i64 }
+
+fn Bounds.centre(b: Bounds) -> i64 { (b.min + b.max) / 2 }
+
+fn Bounds.hull(a: Bounds, b: Bounds) -> Bounds { Bounds { min: std.num.min(a.min, b.min), max: std.num.max(a.max, b.max) } }
+
+/// The square of how far a value is outside. The upper end is outside too.
+fn Bounds.cost(b: Bounds, value: i64) -> i64 {
+    let above = value.wrapping_sub(b.max).wrapping_add(1)
+    let distance = if above > 0 { above } else { std.num.max(b.min.wrapping_sub(value), 0) }
+    distance.wrapping_mul(distance)
+}
+
+struct ClimateEntry { biome: u16, ranges: [Bounds; 7] }
+
+/// Squares of larger numbers do not fit. Vanilla lets them wrap around and picks a biome without meaning.
+const LARGEST_CLIMATE: i64 = 1000000000
+
+/// A climate as whole numbers, as vanilla compares them.
+fn climate_number(value: f32) -> i64 { std.num.clamp((value * 10000.0).to_i64(), 0 - LARGEST_CLIMATE, LARGEST_CLIMATE) }
+
+fn Bounds.read(json: Json, parameter: u64) -> Bounds fails { pack.BadPack } {
+    let (low, high): (f32, f32) = if parameter == OFFSET { (0.0, 1.0) } else { (-2.0, 2.0) }
+    let (from, to) = if json.node.is_number() {
+        let one = json.float_between(low, high)?
+        (one, one)
+    } else if json.node.is_array() {
+        if json.count()? != 2 { fail json.bad("a range has two numbers") }
+        (json.at(0)?.float_between(low, high)?, json.at(1)?.float_between(low, high)?)
+    } else { (json.get("min")?.float_between(low, high)?, json.get("max")?.float_between(low, high)?) }
+    if from > to { fail json.bad("the minimum is above the maximum") }
+    Bounds { min: climate_number(from), max: climate_number(to) }
+}
+
+fn ClimateEntry.read(json: Json, biomes: Biomes) -> ClimateEntry fails { pack.BadPack } {
+    let parameters = json.get("parameters")?
+    let ranges: [Bounds; 7] = [Bounds { min: 0, max: 0 }; 7]
+    for i in 0..7u64 {
+        ranges[i] = Bounds.read(parameters.get(CLIMATE_KEYS[i])?, i)?
+    }
+    ClimateEntry { biome: biomes.number(json.get("biome")?)?, ranges }
+}
+
+const BRANCHES: u64 = 19
+
+fn centre_of(ranges: [Bounds; 7], dimension: u64) -> i64 { ranges[dimension].centre() }
+
+fn compare(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn compare_centres(a: [Bounds; 7], b: [Bounds; 7], first: u64, plain: bool) -> Ordering {
+    for i in 0..7u64 {
+        let (x, y) = (centre_of(a, (first + i) % 7), centre_of(b, (first + i) % 7))
+        let order = if plain { compare(x, y) } else { compare(x.abs(), y.abs()) }
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+struct ClimateGroup { members: Vec<u32>, ranges: [Bounds; 7] }
+
+/// The order in which vanilla's search visits the entries. It decides between entries that fit equally well.
+fn search_order(entries: Vec<ClimateEntry>, members: Vec<u32>, mut order: Vec<u32>) {
+    let nodes = members.clone()
+    if nodes.len() <= BRANCHES {
+        nodes.sort_by { a, b => compare(centre_sum(entries[a.to_u64()].ranges), centre_sum(entries[b.to_u64()].ranges)) }
+        for node in nodes { order.push(node) }
+        return
+    }
+    let depth = std.f64.floor(std.f64.ln(nodes.len().to_f64() - 0.01) / std.f64.ln(BRANCHES.to_f64())).to_u64()
+    let size: u64 = 1
+    for _ in 0..depth { size *= BRANCHES }
+    let best: Vec<ClimateGroup> = []
+    let (best_cost, best_dimension) = (std.i64.MAX, 0u64)
+    for dimension in 0..7u64 {
+        nodes.sort_by { a, b => compare_centres(entries[a.to_u64()].ranges, entries[b.to_u64()].ranges, dimension, true) }
+        let groups: Vec<ClimateGroup> = []
+        let cost: i64 = 0
+        let start: u64 = 0
+        while start < nodes.len() {
+            let part = nodes.slice(start, std.num.min(start + size, nodes.len()))
+            let ranges = entries[part[0].to_u64()].ranges
+            for member in part {
+                for i in 0..7u64 { ranges[i] = ranges[i].hull(entries[member.to_u64()].ranges[i]) }
+            }
+            for i in 0..7u64 { cost += ranges[i].max - ranges[i].min }
+            groups.push(ClimateGroup { members: move part, ranges })
+            start += size
+        }
+        if cost < best_cost {
+            best = move groups
+            best_cost = cost
+            best_dimension = dimension
+        }
+    }
+    best.sort_by { a, b => compare_centres(a.ranges, b.ranges, best_dimension, false) }
+    for group in best { search_order(entries, group.members, mut order) }
+}
+
+fn centre_sum(ranges: [Bounds; 7]) -> i64 {
+    let sum: i64 = 0
+    for range in ranges { sum += range.centre().abs() }
+    sum
+}
+
+/// Entries that ask for the same, apart from temperature and humidity.
+@derive(Copy)
+struct ClimateRow { continents: u32, erosion: u32, weirdness: u32, depth: u32, offset: i64, first: u32, end: u32 }
+
+/// Finds the entry nearest to a climate. Entries share most of their ranges, so a column of the world first gets its
+/// cost for each range, and a row whose own cost is already too high is left out. Along y only the depth changes.
+pub struct Climates {
+    /// The biomes in the order in which the list first names them.
+    listed: Vec<u16>,
+    entries: Vec<ClimateEntry>,
+    /// The different ranges of each parameter.
+    ranges: [Vec<Bounds>; 6],
+    /// The different pairs of temperature and humidity.
+    pairs: Vec<(u32, u32)>,
+    rows: Vec<ClimateRow>,
+    /// The pair of each entry and its place in `entries`, row after row. In a row the places rise.
+    members: Vec<(u32, u32)>,
+}
+
+/// The place of a value in a list, to which it is added if it is new.
+fn number_in<T: std.Eq>(mut known: Vec<T>, move value: T) -> u32 {
+    let at = known.find_index { other => other == value } ?? known.len()
+    if at == known.len() { known.push(move value) }
+    at.to_u32()
+}
+
+fn Climates.new(listed: Vec<ClimateEntry>) -> Climates {
+    let listed_biomes: Vec<u16> = []
+    for entry in listed { if !listed_biomes.contains(entry.biome) { listed_biomes.push(entry.biome) } }
+    let order: Vec<u32> = []
+    search_order(listed, [i.to_u32() for i in 0..listed.len()], mut order)
+    let entries = [listed[i.to_u64()].clone() for i in order]
+    let ranges: [Vec<Bounds>; 6] = [[], [], [], [], [], []]
+    let pairs: Vec<(u32, u32)> = []
+    let rows: Vec<ClimateRow> = []
+    let row_members: Vec<Vec<(u32, u32)>> = []
+    for place in 0..entries.len() {
+        let at: [u32; 6] = [0; 6]
+        for i in 0..6u64 { at[i] = number_in(mut ranges[i], entries[place].ranges[i]) }
+        let pair = number_in(mut pairs, (at[0], at[1]))
+        let offset = entries[place].ranges[OFFSET].min
+        let row = rows.find_index { r => r.continents == at[2] && r.erosion == at[3] && r.depth == at[4] && r.weirdness == at[5] && r.offset == offset * offset }
+            ?? {
+                rows.push(ClimateRow { continents: at[2], erosion: at[3], depth: at[4], weirdness: at[5], offset: offset * offset, first: 0, end: 0 })
+                row_members.push([])
+                rows.len() - 1
+            }
+        row_members[row].push((pair, place.to_u32()))
+    }
+    let members: Vec<(u32, u32)> = []
+    for i in 0..rows.len() {
+        rows[i].first = members.len().to_u32()
+        for member in row_members[i] { members.push(member) }
+        rows[i].end = members.len().to_u32()
+    }
+    Climates { listed: listed_biomes, entries, ranges, pairs, rows, members }
+}
+
+/// What a search keeps for the columns of a chunk.
+struct ClimateSearch {
+    costs: [Vec<i64>; 6] = [[], [], [], [], [], []],
+    pairs: Vec<i64> = [],
+    /// For each column and each range of depth the cost of the best entry without its depth, and its place.
+    best: Vec<(i64, u32)> = [],
+    /// The entry that won the last search in this chunk.
+    last: Option<u32> = .None,
+}
+
+/// Adds a column. The depth in `climate` does not count.
+@inline
+fn ClimateSearch.add(mut s: ClimateSearch, list: Climates, climate: [i64; 6]) {
+    for i in 0..6u64 {
+        s.costs[i].clear()
+        if i != DEPTH { for range in list.ranges[i] { s.costs[i].push(range.cost(climate[i])) } }
+    }
+    s.pairs.clear()
+    for (t, h) in list.pairs { s.pairs.push(s.costs[0][t.to_u64()].wrapping_add(s.costs[1][h.to_u64()])) }
+    let first = s.best.len()
+    for _ in list.ranges[DEPTH] { s.best.push((std.i64.MAX, 0)) }
+    for row in list.rows {
+        let own = s.row_cost(row)
+        let (cost, place) = s.best[first + row.depth.to_u64()]
+        if own > cost { continue }
+        for i in row.first.to_u64()..row.end.to_u64() {
+            let (pair, at) = list.members[i]
+            let sum = own.wrapping_add(s.pairs[pair.to_u64()])
+            if sum < cost || sum == cost && at < place {
+                cost = sum
+                place = at
+            }
+        }
+        s.best[first + row.depth.to_u64()] = (cost, place)
+    }
+}
+
+fn ClimateSearch.row_cost(s: ClimateSearch, row: ClimateRow) -> i64 {
+    s.costs[2][row.continents.to_u64()].wrapping_add(s.costs[3][row.erosion.to_u64()]).wrapping_add(s.costs[5][row.weirdness.to_u64()])
+        .wrapping_add(row.offset)
+}
+
+/// The biome in a column at the depth in `climate`.
+@inline
+fn ClimateSearch.find(mut s: ClimateSearch, list: Climates, column: u64, climate: [i64; 6]) -> u16 {
+    let depths = list.ranges[DEPTH].len()
+    let (cost, place) = (std.i64.MAX, 0u32)
+    for i in 0..depths {
+        let (rest, at) = s.best[column * depths + i]
+        let sum = rest.wrapping_add(list.ranges[DEPTH][i].cost(climate[DEPTH]))
+        if sum < cost || sum == cost && at < place {
+            cost = sum
+            place = at
+        }
+    }
+    if s.last is .Some(last) && last != place && list.entries[last.to_u64()].cost(climate) == cost { place = last }
+    s.last = .Some(place)
+    list.entries[place.to_u64()].biome
+}
+
+fn ClimateEntry.cost(entry: ClimateEntry, climate: [i64; 6]) -> i64 {
+    let sum = entry.ranges[OFFSET].min * entry.ranges[OFFSET].min
+    for i in 0..6u64 { sum = sum.wrapping_add(entry.ranges[i].cost(climate[i])) }
+    sum
+}

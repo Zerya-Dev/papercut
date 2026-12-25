@@ -1,0 +1,231 @@
+namespace generator
+
+/// Where `just extract` puts the game's data.
+const VANILLA: str = ".papercut/minecraft"
+const BLOCK_REPORT: str = ".mc/generated/reports/blocks.json"
+const BIGGEST_REQUEST: u64 = 16777216
+
+/// Makes chunks for the tests of another program: requests come as lines on standard input, see "World generation" in
+/// `mpt/PROTOCOL.md`. With `measure SIDE ROUNDS [DIMENSION]` it prints how long each
+/// stage takes instead.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { std.tasks.PoolTasks } {
+            if (args.len() == 3 || args.len() == 4) && args[0] == "measure" {
+                measure_all((std.num.parse_i64(args[1]) ?? 8).to_i32(), std.num.parse_u64(args[2]) ?? 3, if args.len() == 4 { args[3].clone() } else { "" })?
+            } else { serve()? }
+        }
+        0
+    } catch {
+        pack.BadPack { place, why } => {
+            std.sys.Stdio.eprintln("$place: $why")
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("$path cannot be read or written")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("a file is no text")
+            1
+        },
+    }
+}
+
+fn measure_all(side: i32, rounds: u64, only: str) needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
+    let packs = open_packs([])?
+    let blocks = worldgen.Blocks.read(BLOCK_REPORT)?
+    // The end has its outer islands only far from its centre.
+    let places = [("minecraft:overworld", (0i32, 0i32)), ("minecraft:the_nether", (0, 0)), ("minecraft:the_end", (0, 0)), ("minecraft:the_end", (100, 100))]
+    for (dimension, from) in places {
+        if only != "" && only != dimension { continue }
+        measure(packs, blocks, "minecraft:normal", dimension, side, rounds, from)?
+    }
+}
+
+/// Vanilla's pack and those in `folders` on top, the last one highest.
+fn open_packs(folders: Vec<str>) -> pack.Packs needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let packs: Vec<pack.Pack> = [pack.Pack.open("vanilla", VANILLA, true, mut notes)?]
+    for folder in folders { packs.push(pack.Pack.open(folder, folder, false, mut notes)?) }
+    pack.Packs.new(packs, mut notes)
+}
+
+/// What the answers need. The world is there after the first request `world`.
+struct Session { blocks: worldgen.Blocks, block_hashes: Vec<u64>, world: Option<World> = .None }
+
+struct World { generator: worldgen.Generator, biome_hashes: Vec<u64> }
+
+/// A request that we cannot answer.
+struct Refused { code: str, message: str }
+
+fn refuse(message: str) -> Refused { Refused { code: "invalid", message: message.clone() } }
+
+fn serve() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
+    let blocks = worldgen.Blocks.read(BLOCK_REPORT)?
+    let block_hashes = hashes_of(blocks.states)
+    let session = Session { blocks, block_hashes }
+    let input = std.bytes.Bytes.new()
+    let start: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(input.view_of(), start, input.len(), 10)
+        if end < input.len() {
+            let line = std.text.from_utf8([byte for byte in input.view_of()[start..end]])?
+            start = end + 1
+            std.sys.Stdio.write_out("${session.answer(line)}\n")?
+            continue()
+        }
+        if std.sys.Stdio.read_in(mut input)? == 0 { return }
+        if input.len() - start > BIGGEST_REQUEST { return }
+        continue()
+    }
+}
+
+fn Session.answer(mut s: Session, line: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let id: i64 = 0
+    try {
+        let doc = try { std.json.Doc.parse(line)? } catch { bad => fail refuse(bad.format_in(line)) }
+        let root = doc.root()
+        id = member(root, "id")?.as_i64() ?? 0
+        let method = member(root, "method")?.as_str() ?? fail refuse("the method is no text")
+        "{\"id\":$id,\"result\":${s.result(method, member(root, "params")?)?}}"
+    } catch {
+        Refused { code, message } => "{\"id\":$id,\"error\":{\"code\":\"$code\",\"message\":${std.json.encode(message)}}}"
+    }
+}
+
+fn member(node: std.json.DocNode, name: str) -> std.json.DocNode from { node } fails { Refused } {
+    node.get(name) ?? fail refuse("$name is missing")
+}
+
+fn text_of(node: std.json.DocNode, name: str) -> str fails { Refused } {
+    member(node, name)?.as_str() ?? fail refuse("$name is no text")
+}
+
+fn Session.result(mut s: Session, method: str, params: std.json.DocNode) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Refused } {
+    match method {
+        "hello" => hello_text(),
+        "world" => s.open_world(params)?,
+        "hashes" => s.hashes(params)?,
+        "look" => s.look(params)?,
+        "time" => s.time(params)?,
+        _ => fail Refused { code: "unsupported", message: "there is no method $method" },
+    }
+}
+
+fn hello_text() -> str {
+    let layers = std.text.join(["\"$name\"" for name in LAYERS], ",")
+    "{\"protocol\":1,\"engine\":\"papercut\",\"engineVersion\":\"0\",\"minecraft\":\"26.4.1\",\"layers\":[$layers],\"extensions\":[]}"
+}
+
+fn Session.open_world(mut s: Session, params: std.json.DocNode) -> str needs { std.sys.Fs } fails { Refused } {
+    let seed = std.num.parse_i64(text_of(params, "seed")?) ?? fail refuse("the seed is no whole number")
+    let folders: Vec<str> = []
+    if params.get("packs") is .Some(given) {
+        for i in 0..given.len() {
+            let node = given.at(i) ?? fail refuse("packs is no list")
+            folders.push(node.as_str() ?? fail refuse("a pack is no text"))
+        }
+    }
+    let (preset, id) = (text_of(params, "preset")?, text_of(params, "dimension")?)
+    try {
+        let dimension = worldgen.Dimension.load(open_packs(folders)?, s.blocks, preset, id)?
+        let biome_hashes = hashes_of(dimension.biomes.ids)
+        let generator = worldgen.Generator.new(move dimension, seed)
+        let room = generator.dimension.room
+        s.world = .Some(World { generator, biome_hashes })
+        "{\"minY\":${room.lowest},\"height\":${room.height}}"
+    } catch { bad => fail refuse(bad.text()) }
+}
+
+/// The positions of the chunks in a request.
+fn read_chunks(params: std.json.DocNode) -> Vec<(i32, i32)> fails { Refused } {
+    let list = member(params, "chunks")?
+    let chunks: Vec<(i32, i32)> = []
+    for i in 0..list.len() { chunks.push(read_chunk(list.at(i) ?? fail refuse("chunks is no list"))?) }
+    chunks
+}
+
+fn read_chunk(node: std.json.DocNode) -> (i32, i32) fails { Refused } {
+    let x = node.at(0) ?? fail refuse("a chunk has no x")
+    let z = node.at(1) ?? fail refuse("a chunk has no z")
+    ((x.as_i64() ?? fail refuse("x is no number")).to_i32(), (z.as_i64() ?? fail refuse("z is no number")).to_i32())
+}
+
+fn read_threads(params: std.json.DocNode) -> u64 {
+    match params.get("threads") { .None => 1, .Some(node) => std.num.max(1, std.num.min(256, node.as_u64() ?? 1)) }
+}
+
+fn Session.hashes(s: Session, params: std.json.DocNode) -> str needs { std.tasks.Tasks } fails { Refused } {
+    let .Some(world) = s.world else { fail refuse("there is no world yet") }
+    let chunks = read_chunks(params)?
+    let list = member(params, "layers")?
+    let layers: Vec<Layer> = []
+    for i in 0..list.len() { layers.push(Layer.of((list.at(i) ?? fail refuse("layers is no list")).as_str() ?? "")?) }
+    let made = run_chunks(world, chunks, layers, s.block_hashes, read_threads(params))
+    let texts = [std.text.join(["\"${hex_of(hash)}\"" for hash in hashes], ",") for hashes in made]
+    "[${std.text.join(["[$text]" for text in texts], ",")}]"
+}
+
+fn Session.look(s: Session, params: std.json.DocNode) -> str fails { Refused } {
+    let .Some(world) = s.world else { fail refuse("there is no world yet") }
+    let (x, z) = read_chunk(member(params, "chunk")?)?
+    let layer = Layer.of(text_of(params, "layer")?)?
+    let w = worldgen.Worker.new(world.generator)
+    let made = Made {}
+    made.add(world.generator, mut w, layer, x, z)
+    world.look_text(s.blocks, w, layer, x, z)
+}
+
+fn Session.time(s: Session, params: std.json.DocNode) -> str needs { std.tasks.Tasks } fails { Refused } {
+    let .Some(world) = s.world else { fail refuse("there is no world yet") }
+    let chunks = read_chunks(params)?
+    let start = std.perf.now_ns()
+    let _ = run_chunks(world, chunks, [], s.block_hashes, read_threads(params)).len().black_box()
+    "{\"nanoseconds\":${std.perf.now_ns() - start}}"
+}
+
+/// Makes chunks on several threads, each with memory of its own, and gives the hashes of `layers` for each chunk. Without
+/// layers it makes them whole.
+fn run_chunks(world: World, chunks: Vec<(i32, i32)>, layers: Vec<Layer>, block_hashes: Vec<u64>, threads: u64) -> Vec<Vec<u64>>
+    needs { std.tasks.Tasks }
+{
+    let groups = group_neighbours(chunks)
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.par_map([i for i in 0..threads]) { _ =>
+        let own: Vec<(u64, Vec<u64>)> = []
+        let w = worldgen.Worker.new(world.generator)
+        loop {
+            let at = next.fetch_add(1, .Relaxed)
+            if at >= groups.len() { break }
+            for i in groups[at] {
+                let (x, z) = chunks[i]
+                if layers.is_empty() { w.generate(world.generator, x, z) }
+                own.push((i, world.chunk_hashes(block_hashes, layers, mut w, x, z)))
+            }
+            continue()
+        }
+        own
+    }
+    let all: Vec<Vec<u64>> = []
+    for _ in chunks { all.push([]) }
+    for part in parts { for (i, hashes) in part { all[i] = hashes.clone() } }
+    all
+}
+
+/// The numbers of the chunks, those of each area of 4 x 2 together: a worker keeps what neighbours share.
+fn group_neighbours(chunks: Vec<(i32, i32)>) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = []
+    let places: Map<(i32, i32), u64> = Map.new()
+    for i in 0..chunks.len() {
+        let area = (chunks[i].0 >> 2, chunks[i].1 >> 1)
+        let at = places.get(area) ?? groups.len()
+        if at == groups.len() {
+            places.insert(area, at)
+            groups.push([])
+        }
+        groups[at].push(i)
+    }
+    groups
+}

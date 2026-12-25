@@ -1,0 +1,185 @@
+namespace worldgen
+
+/// What is known about a condition, for all blocks of a section at once.
+@derive(Copy, Eq)
+enum Certainty { Maybe, Always, Never }
+
+priv fn Certainty.of(always: bool, never: bool) -> Certainty { if always { .Always } else if never { .Never } else { .Maybe } }
+
+/// The material rules without what cannot happen in a section, as steps that run from the first on. Most sections below
+/// the ground need no more than one step.
+@derive(Copy)
+enum Step {
+    /// Goes on with the next step if the condition is as wanted, and with step `other` if not.
+    Test { condition: u32, wanted: bool, other: u32 },
+    Block { state: u16 },
+    Bands,
+    Vein { vein: u32 },
+}
+
+struct Program { steps: Vec<Step> }
+
+/// The state that every block gets, if there is only one.
+fn Program.only_state(p: Program) -> Option<u16> {
+    if p.steps.len() > 0 && p.steps[0] is .Block { state } { .Some(state) } else { .None }
+}
+
+/// Adds the steps of a rule. Gives true if no block gets past them.
+fn Program.add(mut p: Program, rules: Rules, rule: u32, conditions: [Certainty], veins: [Certainty]) -> bool {
+    match rules.rules[rule.to_u64()] {
+        .Block { state } => {
+            p.steps.push(.Block { state })
+            true
+        },
+        .Bands => {
+            p.steps.push(.Bands)
+            true
+        },
+        .Vein { vein } => {
+            if veins[vein.to_u64()] != .Never { p.steps.push(.Vein { vein }) }
+            false
+        },
+        .Sequence { rules: inner } => {
+            for next in inner { if p.add(rules, next, conditions, veins) { return true } }
+            false
+        },
+        .When { condition, rule: inner } => {
+            let (plain, wanted) = rules.without_not(condition)
+            let known = conditions[plain.to_u64()]
+            if known == .Maybe {
+                let at = p.steps.len()
+                p.steps.push(.Test { condition: plain, wanted, other: 0 })
+                let _ = p.add(rules, inner, conditions, veins)
+                // Nothing can happen in it, so there is nothing to ask.
+                if p.steps.len() == at + 1 {
+                    p.steps.truncate(at)
+                    return false
+                }
+                p.steps[at] = .Test { condition: plain, wanted, other: p.steps.len().to_u32() }
+                return false
+            }
+            if (known == .Always) == wanted { p.add(rules, inner, conditions, veins) } else { false }
+        },
+    }
+}
+
+/// The condition inside of any number of `not`, and whether it has to hold.
+fn Rules.without_not(rules: Rules, condition: u32) -> (u32, bool) {
+    let (inner, wanted) = (condition, true)
+    while rules.conditions[inner.to_u64()] is .Not { condition: next } {
+        inner = next
+        wanted = !wanted
+    }
+    (inner, wanted)
+}
+
+/// Programs that were needed before, by what was known when they were made.
+struct Programs { list: Vec<Program> = [], known: Map<Vec<u8>, u32> = Map.new() }
+
+const MOST_PROGRAMS: u64 = 2048
+
+fn Programs.find(mut p: Programs, rules: Rules, conditions: Vec<Certainty>, veins: Vec<Certainty>) -> u32 {
+    let key: Vec<u8> = Vec.with_capacity(conditions.len() + veins.len())
+    for given in conditions { key.push(given.code()) }
+    for given in veins { key.push(given.code()) }
+    if p.known.get_cloned(key) is .Some(found) { return found }
+    let program = Program { steps: [] }
+    let _ = program.add(rules, rules.root, conditions, veins)
+    p.list.push(program)
+    let number = (p.list.len() - 1).to_u32()
+    p.known.insert(key, number)
+    number
+}
+
+fn Certainty.code(c: Certainty) -> u8 { match c { .Maybe => 0, .Always => 1, .Never => 2 } }
+
+/// Layers of blocks for which the rules are the same: at most a section, and less where a random transition ends.
+@derive(Copy)
+struct Band {
+    /// The lowest and the highest row.
+    low: u32, high: u32,
+    program: u32,
+    /// What is left for blocks with more solid ones above and below than any rule asks for.
+    deep_program: u32,
+}
+
+/// What the blocks of a band can be.
+struct BandFacts { low: i32, high: i32, biomes: Vec<u16>, surfaces: (i32, i32), depths: (i32, i32) }
+
+/// Heights and depths are far smaller than the distance from here to the ends of an i32.
+const NEVER_WRAPS: (i64, i64) = (-2000000000, 2000000000)
+
+fn Condition.certainty(c: Condition, rules: Rules, s: BandFacts) -> Certainty {
+    match c {
+        .Biome { set } => {
+            let (all, none) = (true, true)
+            for biome in s.biomes {
+                let is_member = rules.sets[set.to_u64()][biome.to_u64()]
+                all = all && is_member
+                none = none && !is_member
+            }
+            Certainty.of(all, none)
+        },
+        .Fade { low, high, .. } => Certainty.of(s.high <= low, s.low >= high && s.low > low),
+        .Above { y, per_depth, add_stone } => {
+            let (a, b) = (s.depths.0.to_i64() * per_depth.to_i64(), s.depths.1.to_i64() * per_depth.to_i64())
+            let (least, most) = (y.to_i64() + std.num.min(a, b), y.to_i64() + std.num.max(a, b))
+            // Beyond this the sums for a block wrap around.
+            if least < NEVER_WRAPS.0 || most > NEVER_WRAPS.1 { return .Maybe }
+            Certainty.of(s.low.to_i64() >= most, !add_stone && s.high.to_i64() < least)
+        },
+        .NearSurface => Certainty.of(s.low >= s.surfaces.1, s.high < s.surfaces.0),
+        .Hole => Certainty.of(s.depths.1 <= 0, s.depths.0 > 0),
+        .Noise { .. } | .Water { .. } | .Stone { .. } | .Cold | .Steep | .Not { .. } => .Maybe,
+    }
+}
+
+/// How many solid blocks in a row are enough for `Stone` to fail always.
+@derive(Copy)
+struct RuleReach {
+    offset: i32, second_range: i32,
+    /// The largest numbers in either direction.
+    widest_offset: i64, widest_range: i64,
+}
+
+fn Rules.reach(rules: Rules) -> RuleReach {
+    let reach = RuleReach { offset: 0, second_range: 0, widest_offset: 0, widest_range: 0 }
+    for condition in rules.conditions {
+        if condition is .Stone { offset, second_range, .. } {
+            reach = RuleReach {
+                offset: std.num.max(reach.offset, offset),
+                second_range: std.num.max(reach.second_range, second_range),
+                widest_offset: std.num.max(reach.widest_offset, offset.to_i64().abs()),
+                widest_range: std.num.max(reach.widest_range, second_range.to_i64().abs()),
+            }
+        }
+    }
+    reach
+}
+
+fn RuleReach.of(r: RuleReach, depth: i32, second_depth: f64) -> i32 {
+    let share = (second_depth + 1.0) / 2.0
+    let widest = r.widest_offset.to_f64() + depth.to_f64().abs() + share.abs() * r.widest_range.to_f64()
+    if !(widest < NEVER_WRAPS.1.to_f64()) { return std.i32.MAX }
+    1 + r.offset + std.num.max(depth, 0) + std.f64.max(share * r.second_range.to_f64(), 0.0).to_i32()
+}
+
+/// The rows at which a band has to begin.
+fn Rules.cuts(rules: Rules, heights: Heights) -> Vec<bool> {
+    let count = heights.count()
+    let cuts = Vec.filled(count + 1, false)
+    let row: u64 = 0
+    while row < count {
+        cuts[row] = true
+        row += 16
+    }
+    for condition in rules.conditions {
+        if condition is .Fade { low, high, .. } {
+            for y in [low + 1, high] {
+                if y > heights.lowest && y <= heights.highest { cuts[(y - heights.lowest).to_u64()] = true }
+            }
+        }
+    }
+    cuts[count] = true
+    cuts
+}

@@ -1,0 +1,232 @@
+namespace worldgen
+
+/// How the world of one dimension is made. It comes from data packs and does not depend on the seed.
+pub struct Dimension {
+    /// The blocks that the noise fills, which can be fewer than there are.
+    pub heights: Heights,
+    pub room: Room,
+    pub biomes: Biomes,
+    source: BiomeSource,
+    /// Whether random numbers come from the old generator.
+    legacy: bool,
+    graph: Graph,
+    shapes: Vec<NoiseShape>,
+    router: Router,
+    aquifers: Option<AquiferFunctions>,
+    default_fluid: Fluid,
+    carvers: Vec<Carver>,
+    /// The carvers of each biome, in order.
+    carvers_of: Vec<Vec<u32>>,
+    rules: Rules,
+    reach: RuleReach,
+    surface_noises: SurfaceNoises,
+    names: SurfaceNames,
+    /// For each block state.
+    facts: Vec<StateFacts>,
+}
+
+/// All blocks of a dimension along y.
+@derive(Copy, Eq, Show)
+pub struct Room { pub lowest: i32, pub height: i32 }
+
+/// The functions of a dimension that have a fixed meaning.
+@derive(Copy)
+struct Router {
+    final_density: Density,
+    surface_level: Density,
+    temperature: Density,
+    vegetation: Density,
+    continents: Density,
+    erosion: Density,
+    depth: Density,
+    ridges: Density,
+}
+
+/// The functions that place water and lava below the ground.
+@derive(Copy)
+struct AquiferFunctions {
+    barrier: Density,
+    floodedness: Density,
+    spread: Density,
+    lava: Density,
+    exclusion: Density,
+    surface_level: Density,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fluid { None, Water, Lava }
+
+const DIMENSION_FOLDER: str = "dimension"
+
+/// Reads a dimension of a world preset, for example `minecraft:the_nether` of `minecraft:normal`. A pack can bring a
+/// dimension of its own, which goes first.
+pub fn Dimension.load(packs: pack.Packs, blocks: Blocks, preset: str, id: str) -> Dimension needs { std.sys.Fs } fails { pack.BadPack } {
+    let has_file = std.slice.any(packs.list(DIMENSION_FOLDER), { name => name == id })
+    let file = if has_file { packs.read(DIMENSION_FOLDER, id)? } else { packs.read("worldgen/world_preset", preset)? }
+    let doc = file.json()?
+    let root = Json.of(file, doc)
+    let dimension = if has_file { root } else { root.get("dimensions")?.get(id)? }
+    let generator = dimension.get("generator")?
+    let kind = generator.get("type")?
+    if kind.id()? != "minecraft:noise" { fail kind.bad("we do not know the generator ${kind.id()?}") }
+    let type_file = packs.read("dimension_type", dimension.get("type")?.id()?)?
+    let type_doc = type_file.json()?
+    let room = read_room(Json.of(type_file, type_doc), 16)?
+    let settings_file = packs.read("worldgen/noise_settings", generator.get("settings")?.id()?)?
+    let settings_doc = settings_file.json()?
+    let settings = Json.of(settings_file, settings_doc)
+    let noise = settings.get("noise")?
+    let area = read_room(noise, 0)?
+    let lowest = std.num.max(room.lowest, area.lowest)
+    // Without a common part the chunks stay empty, which vanilla allows.
+    let highest = std.num.max(std.num.min(room.lowest + room.height, area.lowest + area.height), lowest) - 1
+    let anchor_top = lowest + std.num.min(room.height, area.height) - 1
+    let heights = Heights { lowest, highest, sea_level: settings.get("sea_level")?.int()?, anchor_top }
+
+    let loader = Loader { packs, heights }
+    let names = settings.get("noise_router")?
+    let router = Router {
+        final_density: loader.input(names, "final_density")?,
+        surface_level: loader.input(names, "chunk_surface_level")?,
+        temperature: loader.input(names, "temperature")?,
+        vegetation: loader.input(names, "vegetation")?,
+        continents: loader.input(names, "continents")?,
+        erosion: loader.input(names, "erosion")?,
+        depth: loader.input(names, "depth")?,
+        ridges: loader.input(names, "ridges")?,
+    }
+    let aquifers: Option<AquiferFunctions> = match settings.find("aquifers") {
+        .None => .None,
+        .Some(given) => .Some(AquiferFunctions {
+            barrier: loader.block_input(given, "barrier")?,
+            floodedness: loader.block_input(given, "fluid_level_floodedness")?,
+            spread: loader.block_input(given, "fluid_level_spread")?,
+            lava: loader.block_input(given, "lava")?,
+            exclusion: loader.block_input(given, "exclusion")?,
+            surface_level: loader.input(given, "surface_level")?,
+        }),
+    }
+    let fluid = settings.get("default_fluid")?
+    let default_fluid: Fluid = match fluid.id()? {
+        "minecraft:air" => .None,
+        "minecraft:water" => .Water,
+        "minecraft:lava" => .Lava,
+        other => fail fluid.bad("$other is no fluid that we know"),
+    }
+    let biomes = Biomes.load(packs)?
+    let ReadRules { rules, surface_noises, graph, shapes } = read_rules(settings.get("material_rule")?, packs, blocks, biomes, move loader)?
+    let legacy = settings.get("legacy_random_source")?.bool()?
+    let source = BiomeSource.read(generator.get("biome_source")?, packs, biomes)?
+    let (carvers, carvers_of) = read_carvers(packs, biomes, heights)?
+    let (names, state_facts) = (SurfaceNames.find(blocks, biomes)?, blocks.facts(packs)?)
+    Dimension {
+        heights, room, biomes, source, legacy, graph, shapes, router, aquifers, default_fluid, carvers, carvers_of,
+        reach: rules.reach(), rules, surface_noises, names, facts: state_facts,
+    }
+}
+
+fn read_room(json: Json, least_height: i32) -> Room fails { pack.BadPack } {
+    let (bottom, size) = (json.get("min_y")?, json.get("height")?)
+    let (lowest, height) = (bottom.int_between(WORLD_BOTTOM, WORLD_TOP)?, size.int_between(least_height, 2 * (WORLD_TOP + 1))?)
+    if lowest % 16 != 0 { fail bottom.bad("$lowest is no multiple of 16") }
+    if height % 16 != 0 { fail size.bad("$height is no multiple of 16") }
+    if lowest + height > WORLD_TOP + 1 { fail size.bad("the top would be at ${lowest + height}, and the most is ${WORLD_TOP + 1}") }
+    Room { lowest, height }
+}
+
+/// A dimension with a seed. Many threads can share it, each with a `Worker` of its own.
+pub struct Generator {
+    pub dimension: Dimension,
+    seeds: Seeds,
+    field: Field,
+    zoom_seed: i64,
+    sines: Sines,
+    temperatures: Temperatures,
+    aquifer_places: rng.Places,
+    ore_places: rng.Places,
+    /// The sources of the rules that hold only at random.
+    fades: Vec<rng.Places>,
+    bands: Vec<u16>,
+}
+
+pub fn Generator.new(move dimension: Dimension, seed: i64) -> Generator {
+    let seeds = Seeds.new(seed, dimension.legacy)
+    let field = Field.new(std.mem.replace(mut dimension.graph, Graph {}), dimension.shapes, seeds)
+    let aquifers = seeds.root.named("minecraft:aquifer")
+    let ores = seeds.root.named("minecraft:ore")
+    let clay = seeds.root.named("minecraft:clay_bands")
+    let fades: Vec<rng.Places> = []
+    for name in dimension.rules.sources {
+        let own = seeds.root.named(name)
+        fades.push(own.places())
+    }
+    let bands = clay_bands(dimension.names, mut clay)
+    Generator {
+        dimension, seeds, field, zoom_seed: zoom_seed(seed), sines: Sines.new(), temperatures: Temperatures.new(),
+        aquifer_places: aquifers.places(), ore_places: ores.places(), fades, bands,
+    }
+}
+
+/// The memory of one thread, and the chunk that it works on. It belongs to one generator, because it keeps what
+/// chunks near each other share. That never changes a result.
+pub struct Worker {
+    evaluator: Evaluator,
+    aquifers: Aquifers,
+    pub density: Vec<f32> = [],
+    pub substances: Vec<u8> = [],
+    pub cells: Vec<u16> = [],
+    pub biomes: Vec<u16> = [],
+    cell_cache: CellCache,
+    near: Vec<u16> = [],
+    sources: SourceCache,
+    burrows: BurrowCache,
+    /// Above this height there is nothing but the sea.
+    liquid_limit: i32 = 0,
+    answers: Vec<Answer> = [],
+    vein_values: Vec<VeinValues> = [],
+    surface_levels: Vec<f32> = [],
+    /// The number of every block state, for the whole height of the dimension.
+    pub blocks: Vec<u16> = [],
+    /// Places in `blocks` with a fluid that has to flow as soon as the chunk lives. One can come twice.
+    pub updates: Vec<u32> = [],
+    pub heightmaps: Vec<[i32; 4]> = [],
+    /// The blocks that caves and canyons remove.
+    pub mask: Mask = Mask {},
+    solid: Mask = Mask {},
+    filled: Mask = Mask {},
+    columns: Vec<GroundColumn> = [],
+    /// The chunk that `planes` belongs to.
+    chunk: (i32, i32),
+    /// For each noise its values at height 0 in the 256 columns, if something asked for them.
+    planes: Vec<Vec<f32>> = [],
+    strips: Vec<NoiseStrip> = [],
+    programs: Programs = Programs {},
+    /// From the bottom up.
+    bands: Vec<Band> = [],
+    /// Where they begin. It depends only on the dimension.
+    cuts: Vec<bool> = [],
+}
+
+pub fn Worker.new(g: Generator) -> Worker {
+    Worker { evaluator: Evaluator.new(), aquifers: Aquifers.new(g.dimension.heights), cell_cache: CellCache.new(), sources: SourceCache.new(), burrows: BurrowCache.new(), chunk: (0, 0) }
+}
+
+fn Heights.count(heights: Heights) -> u64 { (heights.highest - heights.lowest + 1).to_u64() }
+
+fn Heights.is_empty(heights: Heights) -> bool { heights.highest < heights.lowest }
+
+fn Heights.line(heights: Heights) -> Line { Line { from: heights.lowest, count: heights.count(), step: 1 } }
+
+fn chunk_line(chunk: i32) -> Line { Line { from: chunk * 16, count: 16, step: 1 } }
+
+/// The density of all blocks. Above 0 a block is solid. Values lie with y fastest, then z, then x. The generator itself does
+/// without most of the air, see `fill_substances`.
+pub fn Worker.fill_density(mut w: Worker, g: Generator, x: i32, z: i32) {
+    w.evaluator.reset()
+    if g.dimension.heights.is_empty() {
+        w.density.clear()
+        return
+    }
+    let grid = Grid { x: chunk_line(x), y: g.dimension.heights.line(), z: chunk_line(z) }
+    w.evaluator.volume(g.field, g.dimension.router.final_density, grid, mut w.density)
+}

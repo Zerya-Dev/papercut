@@ -1,0 +1,455 @@
+namespace worldgen
+
+/// Digs caves or canyons. They begin in a chunk and can end up to 8 chunks away.
+struct Carver { probability: f32, y: HeightSource, kind: CarverKind }
+
+enum CarverKind {
+    Cave {
+        count: IntSource,
+        thickness: FloatSource,
+        /// Whether some tunnels are much thicker.
+        has_wide_tunnels: bool,
+        room_height: FloatSource,
+        width: FloatSource,
+        height: FloatSource,
+        first_height: FloatSource,
+        floor: FloatSource,
+    },
+    Canyon {
+        rotation: FloatSource,
+        length: FloatSource,
+        thickness: FloatSource,
+        smoothness: i32,
+        width: FloatSource,
+        edge_height: f32,
+        centre_height: f32,
+        y_scale: FloatSource,
+    },
+}
+
+fn Json.float_source_or(json: Json, name: str, default: f32) -> FloatSource fails { pack.BadPack } {
+    match json.find(name) { .None => .One { value: default }, .Some(given) => FloatSource.read(given)? }
+}
+
+/// Vanilla has no such limits, but the first chunk with more would take it hours.
+const MOST_CAVES: i32 = 1000000
+const LONGEST_CANYON: f32 = 10000.0
+
+fn Carver.read(json: Json, heights: Heights) -> Carver fails { pack.BadPack } {
+    let kind = json.get("type")?
+    let read = match kind.id()? {
+        "minecraft:cave" => CarverKind.Cave {
+            count: IntSource.read_between(json.get("count")?, 0, MOST_CAVES)?,
+            thickness: FloatSource.read_between(json.get("thickness")?, 0.0, std.f32.INFINITY)?,
+            has_wide_tunnels: match json.find("weird_thickness_bias") { .None => false, .Some(given) => given.bool()? },
+            room_height: FloatSource.read(json.get("room_vertical_radius_multiplier")?)?,
+            width: FloatSource.read(json.get("horizontal_radius_multiplier")?)?,
+            height: FloatSource.read(json.get("vertical_radius_multiplier")?)?,
+            first_height: json.float_source_or("start_vertical_radius_multiplier", 1.0)?,
+            floor: FloatSource.read_between(json.get("floor_level")?, -1.0, 1.0)?,
+        },
+        "minecraft:canyon" => {
+            let shape = json.get("shape")?
+            CarverKind.Canyon {
+                rotation: FloatSource.read(json.get("vertical_rotation")?)?,
+                length: FloatSource.read_between(shape.get("distance_factor")?, std.f32.NEG_INFINITY, LONGEST_CANYON)?,
+                thickness: FloatSource.read(shape.get("thickness")?)?,
+                smoothness: shape.get("width_smoothness")?.int_between(1, std.i32.MAX)?,
+                width: FloatSource.read(shape.get("horizontal_radius_factor")?)?,
+                edge_height: shape.get("vertical_radius_default_factor")?.float()?,
+                centre_height: shape.get("vertical_radius_center_factor")?.float()?,
+                y_scale: FloatSource.read(shape.get("y_scale")?)?,
+            }
+        },
+        other => fail kind.bad("we do not know the carver $other"),
+    }
+    Carver { probability: json.get("probability")?.float_between(0.0, 1.0)?, y: HeightSource.read(json.get("y")?, heights)?, kind: read }
+}
+
+/// The carvers that biomes name, each once, and for each biome its own.
+fn read_carvers(packs: pack.Packs, biomes: Biomes, heights: Heights) -> (Vec<Carver>, Vec<Vec<u32>>) needs { std.sys.Fs } fails { pack.BadPack } {
+    let carvers: Vec<Carver> = []
+    let names: Vec<str> = []
+    let own: Vec<Vec<u32>> = []
+    for biome in biomes.list {
+        let numbers: Vec<u32> = []
+        for id in biome.carvers {
+            let at = names.find_index { name => name == id } ?? names.len()
+            if at == names.len() {
+                let file = packs.read("worldgen/carver", id)?
+                let doc = file.json()?
+                carvers.push(Carver.read(Json.of(file, doc), heights)?)
+                names.push(id.clone())
+            }
+            numbers.push(at.to_u32())
+        }
+        own.push(numbers)
+    }
+    (carvers, own)
+}
+
+/// The sines that the game reads from a table.
+struct Sines { table: Vec<f32> }
+
+fn Sines.new() -> Sines { Sines { table: [game_sine(i) for i in 0..65536i64] } }
+
+@inline
+fn Sines.sin(s: Sines, angle: f32) -> f32 {
+    let step = (angle.abs().to_f64() * TABLE_STEPS + 0.5).to_i64() & 65535
+    let value = s.table[step.to_u64()]
+    if angle < 0.0 { 0.0 - value } else { value }
+}
+
+@inline
+fn Sines.cos(s: Sines, angle: f32) -> f32 { s.table[((angle.abs().to_f64() * TABLE_STEPS + 16384.5).to_i64() & 65535).to_u64()] }
+
+const PI: f32 = 3.1415927
+const HALF_PI: f32 = 1.5707964
+const TWO_PI: f32 = 6.2831855
+
+/// How a carver leaves out blocks of its ellipsoids.
+enum Trim { Floor { level: f64 }, Widths { squares: Vec<f32> } }
+
+/// An ellipsoid to dig. In a chunk that is too far away for the steps that are left, nothing from here to `end` is dug.
+@derive(Copy)
+struct Hollow { x: f64, y: f64, z: f64, width: f64, height: f64, steps_left: f64, radius: f64, end: u32 }
+
+/// Hollows after each other, and the chunk centres that they can touch.
+@derive(Copy)
+struct Tunnel { start: u32, end: u32, trim: u32, low_x: f64, high_x: f64, low_z: f64, high_z: f64 }
+
+/// All that begins in one chunk. The chunks around dig the same ways, so they are walked only once.
+@derive(std.Default)
+struct Burrow {
+    hollows: Vec<Hollow> = [], tunnels: Vec<Tunnel> = [], trims: Vec<Trim> = [],
+    /// Whether this is only the rest, because there was too much to keep.
+    is_rest: bool = false,
+}
+
+/// More than vanilla's caves have in one chunk.
+const MOST_HOLLOWS: u64 = 8192
+
+fn Burrow.clear(mut b: Burrow) {
+    b.hollows.clear()
+    b.tunnels.clear()
+    b.trims.clear()
+}
+
+/// Digs at once what is too much to keep for the chunks around.
+fn Burrow.dig_surplus(mut b: Burrow, dig: Dig, mut mask: Mask) {
+    if b.hollows.len() <= MOST_HOLLOWS { return }
+    dig.dig(b, mut mask)
+    b.clear()
+    b.is_rest = true
+}
+
+const WITHOUT_END: f64 = 1000000000.0
+
+/// Closes the tunnel that began with the hollow `start`.
+fn Burrow.close(mut b: Burrow, start: u64) {
+    if start == b.hollows.len() { return }
+    let far = std.f64.INFINITY
+    let tunnel = Tunnel {
+        start: start.to_u32(), end: b.hollows.len().to_u32(), trim: b.trims.len().to_u32() - 1, low_x: far, high_x: 0.0 - far, low_z: far, high_z: 0.0 - far,
+    }
+    for i in start..b.hollows.len() {
+        let hollow = b.hollows[i]
+        // One block more than `Dig.ellipsoid` allows, against rounding.
+        let reach = if hollow.width.is_nan() { far } else { 17.0 + 2.0 * hollow.width }
+        tunnel.low_x = std.f64.min(tunnel.low_x, hollow.x - reach)
+        tunnel.high_x = std.f64.max(tunnel.high_x, hollow.x + reach)
+        tunnel.low_z = std.f64.min(tunnel.low_z, hollow.z - reach)
+        tunnel.high_z = std.f64.max(tunnel.high_z, hollow.z + reach)
+    }
+    b.tunnels.push(tunnel)
+}
+
+/// Digs in one chunk.
+@derive(Copy)
+struct Dig {
+    x: i32, z: i32, lowest: i32,
+    /// The highest block that can be dug.
+    limit: i32,
+}
+
+fn Dig.reaches(dig: Dig, hollow: Hollow) -> bool {
+    let (dx, dz) = (hollow.x - (dig.x + 8).to_f64(), hollow.z - (dig.z + 8).to_f64())
+    dx * dx + dz * dz - hollow.steps_left * hollow.steps_left <= hollow.radius * hollow.radius
+}
+
+fn Dig.dig(dig: Dig, burrow: Burrow, mut mask: Mask) {
+    let (x, z) = ((dig.x + 8).to_f64(), (dig.z + 8).to_f64())
+    for tunnel in burrow.tunnels {
+        if x < tunnel.low_x || x > tunnel.high_x || z < tunnel.low_z || z > tunnel.high_z { continue }
+        let i = tunnel.start
+        while i < tunnel.end {
+            let hollow = burrow.hollows[i.to_u64()]
+            if dig.reaches(hollow) {
+                dig.ellipsoid(hollow, burrow.trims[tunnel.trim.to_u64()], mut mask)
+                i += 1
+            } else {
+                i = hollow.end
+            }
+        }
+    }
+}
+
+fn floor_int(value: f64) -> i32 { std.f64.floor(value).to_i32() }
+
+@overflow(wrap)
+fn Dig.ellipsoid(dig: Dig, hollow: Hollow, trim: Trim, mut mask: Mask) {
+    let Hollow { x, y, z, width, height, .. } = hollow
+    if (x - (dig.x + 8).to_f64()).abs() > 16.0 + 2.0 * width || (z - (dig.z + 8).to_f64()).abs() > 16.0 + 2.0 * width { return }
+    let (low, high) = (dig.lowest + 1, dig.limit)
+    let first_x = std.num.max(floor_int(x - width) - dig.x - 1, 0)
+    let last_x = std.num.min(floor_int(x + width) - dig.x, 15)
+    let first_z = std.num.max(floor_int(z - width) - dig.z - 1, 0)
+    let last_z = std.num.min(floor_int(z + width) - dig.z, 15)
+    let top = std.num.min(floor_int(y + height) + 1, high)
+    let bottom = std.num.max(floor_int(y - height) - 1, low)
+    if bottom >= top { return }
+    for i in first_x..last_x + 1 {
+        let dx = ((dig.x + i).to_f64() + 0.5 - x) / width
+        for k in first_z..last_z + 1 {
+            let dz = ((dig.z + k).to_f64() + 0.5 - z) / width
+            let flat = dx * dx + dz * dz
+            if flat >= 1.0 { continue }
+            let column = (i * 16 + k).to_u64()
+            for block in bottom + 1..top + 1 {
+                let dy = (block.to_f64() - 0.5 - y) / height
+                let row = (block - dig.lowest).to_u64()
+                let stays = match trim {
+                    .Floor { level } => dy <= level || flat + dy * dy >= 1.0,
+                    .Widths { squares } => flat * squares[row - 1].to_f64() + dy * dy / 6.0 >= 1.0,
+                }
+                if !stays { mask.set(column, row) }
+            }
+        }
+    }
+}
+
+/// The head of a tunnel that digs its way.
+@derive(Copy)
+struct Walk { x: f64, y: f64, z: f64, yaw: f32, pitch: f32, yaw_change: f32 = 0.0, pitch_change: f32 = 0.0 }
+
+fn Walk.turn(mut w: Walk, mut random: StageRandom, keep: f32, turn: f32, pitch_rest: f32, yaw_rest: f32) {
+    w.pitch = w.pitch * keep
+    w.pitch = w.pitch + w.pitch_change * turn
+    w.yaw = w.yaw + w.yaw_change * turn
+    w.pitch_change = w.pitch_change * pitch_rest
+    w.yaw_change = w.yaw_change * yaw_rest
+    let up = random.float() - random.float()
+    w.pitch_change = w.pitch_change + up * random.float() * 2.0
+    let aside = random.float() - random.float()
+    w.yaw_change = w.yaw_change + aside * random.float() * 4.0
+}
+
+fn Walk.move_on(mut w: Walk, sines: Sines) {
+    let flat = sines.cos(w.pitch)
+    w.x = w.x + (sines.cos(w.yaw) * flat).to_f64()
+    w.y = w.y + sines.sin(w.pitch).to_f64()
+    w.z = w.z + (sines.sin(w.yaw) * flat).to_f64()
+}
+
+/// The factors by which a cave makes the ellipsoids of its tunnels wider and higher.
+@derive(Copy)
+struct Stretch { width: f64, height: f64 }
+
+fn hollow_at(walk: Walk, width: f64, height: f64, steps_left: i32, thickness: f32) -> Hollow {
+    Hollow { x: walk.x, y: walk.y, z: walk.z, width, height, steps_left: steps_left.to_f64(), radius: (thickness + 2.0 + 16.0).to_f64(), end: 0 }
+}
+
+fn Burrow.tunnel(
+    mut b: Burrow, sines: Sines, seed: i64, move walk: Walk, thickness: f32, from: i32, length: i32, y_scale: f64, stretch: Stretch,
+) {
+    let first = b.hollows.len()
+    let random = StageRandom.new(rng.Random.legacy(seed))
+    let split = random.below(length / 2) + length / 4
+    let keep: f32 = if random.below(6) == 0 { 0.92 } else { 0.7 }
+    for step in from..length {
+        let width = 1.5 + (sines.sin(PI * step.to_f32() / length.to_f32()) * thickness).to_f64()
+        let height = width * y_scale
+        walk.move_on(sines)
+        walk.turn(mut random, keep, 0.1, 0.9, 0.75)
+        if step == split && thickness > 1.0 {
+            for side in [0.0 - HALF_PI, HALF_PI] {
+                let next = random.long()
+                let thinner = random.float() * 0.5 + 0.5
+                let turned = Walk { x: walk.x, y: walk.y, z: walk.z, yaw: walk.yaw + side, pitch: walk.pitch / 3.0 }
+                b.tunnel(sines, next, turned, thinner, step, length, 1.0, stretch)
+            }
+            break
+        }
+        if random.below(4) == 0 { continue }
+        b.hollows.push(hollow_at(walk, width * stretch.width, height * stretch.height, length - step, thickness))
+    }
+    b.end_here(first)
+}
+
+/// The hollows since `first` that have no end yet end with the last one.
+fn Burrow.end_here(mut b: Burrow, first: u64) {
+    let end = b.hollows.len().to_u32()
+    for i in first..b.hollows.len() { if b.hollows[i].end == 0 { b.hollows[i].end = end } }
+}
+
+/// A place in a chunk where something begins.
+fn Carver.start(carver: Carver, mut random: StageRandom, x: i32, z: i32) -> (f64, f64, f64) {
+    let start_x = (x + random.below(16)).to_f64()
+    let start_y = carver.y.draw(mut random).to_f64()
+    (start_x, start_y, (z + random.below(16)).to_f64())
+}
+
+/// Walks what begins in the chunk with the lowest block (`from_x`, `from_z`). `dig` and `mask` are for what cannot be kept.
+fn Burrow.add(
+    mut b: Burrow, sines: Sines, carver: Carver, mut random: StageRandom, from_x: i32, from_z: i32, heights: Heights, dig: Dig, mut mask: Mask,
+) {
+    match carver.kind {
+        .Cave { count, thickness, has_wide_tunnels, room_height, width, height, first_height, floor } => {
+            for _ in 0..count.draw(mut random) {
+                let (x, y, z) = carver.start(mut random, from_x, from_z)
+                let stretch_width = width.draw(mut random).to_f64()
+                let stretch_height = height.draw(mut random).to_f64()
+                let y_scale = first_height.draw(mut random).to_f64()
+                b.trims.push(.Floor { level: floor.draw(mut random).to_f64() })
+                let tunnels: i32 = 1
+                if random.below(4) == 0 {
+                    let scale = room_height.draw(mut random).to_f64()
+                    let size = 1.0 + random.float() * 6.0
+                    let radius = 1.5 + size.to_f64()
+                    let start = b.hollows.len()
+                    let end = start.to_u32() + 1
+                    b.hollows.push(Hollow { x: x + 1.0, y, z, width: radius, height: radius * scale, steps_left: WITHOUT_END, radius: 0.0, end })
+                    b.close(start)
+                    tunnels += random.below(4)
+                }
+                for _ in 0..tunnels {
+                    let yaw = random.float() * TWO_PI
+                    let pitch = (random.float() - 0.5) / 4.0
+                    let size = thickness.draw(mut random)
+                    if has_wide_tunnels && random.below(10) == 0 {
+                        let first = random.float()
+                        size = size * (first * random.float() * 3.0 + 1.0)
+                    }
+                    let length = 112 - random.below(28)
+                    let seed = random.long()
+                    let stretch = Stretch { width: stretch_width, height: stretch_height }
+                    let start = b.hollows.len()
+                    b.tunnel(sines, seed, Walk { x, y, z, yaw, pitch }, size, 0, length, y_scale, stretch)
+                    b.close(start)
+                }
+                b.dig_surplus(dig, mut mask)
+            }
+        },
+        .Canyon { rotation, length, thickness, smoothness, width, edge_height, centre_height, y_scale } => {
+            let (x, y, z) = carver.start(mut random, from_x, from_z)
+            let yaw = random.float() * TWO_PI
+            let pitch = rotation.draw(mut random)
+            let scale = y_scale.draw(mut random).to_f64()
+            let size = thickness.draw(mut random)
+            let steps = (112.0 * length.draw(mut random)).to_i32()
+            let own = StageRandom.new(rng.Random.legacy(random.long()))
+            b.trims.push(.Widths { squares: canyon_widths(mut own, smoothness, heights.anchor_top - heights.lowest + 1) })
+            let start = b.hollows.len()
+            let walk = Walk { x, y, z, yaw, pitch }
+            for step in 0..steps {
+                let radius = 1.5 + (sines.sin(step.to_f32() * PI / steps.to_f32()) * size).to_f64()
+                let reach = radius * width.draw(mut own).to_f64()
+                let middle = 1.0 - (0.5 - step.to_f32() / steps.to_f32()).abs() * 2.0
+                let factor = edge_height + centre_height * middle
+                let tall = factor.to_f64() * (radius * scale) * (own.float() * 0.25 + 0.75).to_f64()
+                walk.move_on(sines)
+                walk.turn(mut own, 0.7, 0.05, 0.8, 0.5)
+                if own.below(4) == 0 { continue }
+                b.hollows.push(hollow_at(walk, reach, tall, steps - step, size))
+            }
+            b.end_here(start)
+            b.close(start)
+            b.dig_surplus(dig, mut mask)
+        },
+    }
+}
+
+/// The squares of how wide a canyon is at each height, so that it gets steps.
+fn canyon_widths(mut random: StageRandom, smoothness: i32, count: i32) -> Vec<f32> {
+    let squares: Vec<f32> = []
+    let width: f32 = 1.0
+    for i in 0..count {
+        if i == 0 || random.below(smoothness) == 0 {
+            let first = random.float()
+            width = 1.0 + first * random.float()
+        }
+        squares.push(width * width)
+    }
+    squares
+}
+
+/// The biomes that decide what begins in a chunk, asked for 8 x 8 chunks at once.
+struct SourceCache { owners: Vec<Option<(i32, i32)>>, biomes: Vec<Vec<u16>> }
+
+const SOURCE_SLOTS: i32 = 8
+
+fn SourceCache.new() -> SourceCache {
+    let biomes: Vec<Vec<u16>> = []
+    for _ in 0..SOURCE_SLOTS * SOURCE_SLOTS { biomes.push([]) }
+    SourceCache { owners: Vec.filled((SOURCE_SLOTS * SOURCE_SLOTS).to_u64(), .None), biomes }
+}
+
+fn SourceCache.biome(mut cache: SourceCache, g: Generator, mut evaluator: Evaluator, x: i32, z: i32) -> u16 {
+    let group = (x >> 3, z >> 3)
+    let at = ((group.0 & (SOURCE_SLOTS - 1)) * SOURCE_SLOTS + (group.1 & (SOURCE_SLOTS - 1))).to_u64()
+    if cache.owners[at] != .Some(group) {
+        g.cells(mut evaluator, Grid { x: source_line(group.0), y: ORIGIN, z: source_line(group.1) }, .Single, mut cache.biomes[at])
+        cache.owners[at] = .Some(group)
+    }
+    cache.biomes[at][((x & 7) * 8 + (z & 7)).to_u64()]
+}
+
+fn source_line(group: i32) -> Line { Line { from: group * 128, count: 8, step: 16 } }
+
+const CARVER_REACH: i32 = 8
+
+/// What begins in the chunks around, kept between chunks. Chunks near each other never fight for a slot.
+struct BurrowCache { owners: Vec<Option<(i32, i32)>>, burrows: Vec<Burrow> }
+
+const BURROW_SLOTS: i32 = 32
+
+fn BurrowCache.new() -> BurrowCache {
+    let burrows: Vec<Burrow> = []
+    for _ in 0..BURROW_SLOTS * BURROW_SLOTS { burrows.push(Burrow {}) }
+    BurrowCache { owners: Vec.filled((BURROW_SLOTS * BURROW_SLOTS).to_u64(), .None), burrows }
+}
+
+/// Marks the blocks that caves and canyons remove. Fluids can still fill them.
+pub fn Worker.carve(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
+    let Heights { lowest, highest, anchor_top, .. } = g.dimension.heights
+    w.mask.reset(g.dimension.heights.count())
+    if g.dimension.heights.is_empty() { return }
+    let Room { lowest: bottom, height } = g.dimension.room
+    let limit = std.num.min(std.num.min(anchor_top, bottom + height - 1) - 7, highest)
+    let dig = Dig { x: chunk_x * 16, z: chunk_z * 16, lowest, limit }
+    for x in chunk_x - CARVER_REACH..chunk_x + CARVER_REACH + 1 {
+        for z in chunk_z - CARVER_REACH..chunk_z + CARVER_REACH + 1 {
+            let at = ((x & (BURROW_SLOTS - 1)) * BURROW_SLOTS + (z & (BURROW_SLOTS - 1))).to_u64()
+            if w.burrows.owners[at] != .Some((x, z)) {
+                w.fill_burrow(g, at, x, z, dig)
+                w.burrows.owners[at] = if w.burrows.burrows[at].is_rest { .None } else { .Some((x, z)) }
+            }
+            dig.dig(w.burrows.burrows[at], mut w.mask)
+        }
+    }
+}
+
+fn Worker.fill_burrow(mut w: Worker, g: Generator, at: u64, x: i32, z: i32, dig: Dig) {
+    let biome = w.sources.biome(g, mut w.evaluator, x, z)
+    let burrow = std.mem.take(mut w.burrows.burrows[at])
+    burrow.clear()
+    burrow.is_rest = false
+    let random = StageRandom.new(rng.Random.legacy(0))
+    let own = g.dimension.carvers_of[biome.to_u64()]
+    for i in 0..own.len() {
+        let carver = g.dimension.carvers[own[i].to_u64()]
+        random.seed_large(g.seeds.seed.wrapping_add(i.to_i64()), x, z)
+        if random.float() <= carver.probability { burrow.add(g.sines, carver, mut random, x * 16, z * 16, g.dimension.heights, dig, mut w.mask) }
+    }
+    w.burrows.burrows[at] = burrow
+}

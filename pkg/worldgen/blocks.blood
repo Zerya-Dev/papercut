@@ -1,0 +1,137 @@
+namespace worldgen
+
+/// The block states that the generator can write. Its chunks hold their numbers.
+pub struct Blocks {
+    /// Every state as `minecraft:grass_block[snowy=false]`, with its properties sorted by name.
+    pub states: Vec<str>,
+    numbers: Map<str, u16>,
+    /// The default state of each block, by its id.
+    defaults: Map<str, u16>,
+    /// The default state of the block of each state.
+    default_of: Vec<u16>,
+}
+
+pub fn Blocks.new() -> Blocks { Blocks { states: [], numbers: Map.new(), defaults: Map.new(), default_of: [] } }
+
+/// Adds a block with all its states. They get the next numbers. `default` is the place of the default state among them.
+pub fn Blocks.add(mut b: Blocks, id: str, states: Vec<str>, default: u64) {
+    let own = (b.states.len() + default).to_u16()
+    b.defaults.insert(id.clone(), own)
+    for state in states {
+        b.numbers.insert(state.clone(), b.states.len().to_u16())
+        b.states.push(state.clone())
+        b.default_of.push(own)
+    }
+}
+
+/// Reads the game's own report `blocks.json`. Its states have the numbers of the network protocol.
+pub fn Blocks.read(path: str) -> Blocks needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pack.BadPack } {
+    let text = std.sys.Fs.read_text(path)?
+    let doc = try { std.json.Doc.parse(text)? } catch { bad => fail pack.BadPack { place: path.clone(), why: bad.format_in(text) } }
+    let root = doc.root()
+    let order: Vec<(i32, str)> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let name = field.key_str()
+        let block = Json { node: field.value, place: "$path, $name" }
+        order.push((block.get("states")?.at(0)?.get("id")?.int()?, name))
+    }
+    order.sort_by { a, b => compare(a.0.to_i64(), b.0.to_i64()) }
+    let blocks = Blocks.new()
+    for (_, name) in order {
+        let listed = Json { node: root, place: path.clone() }.get(name)?.get("states")?
+        let states: Vec<str> = []
+        let default: u64 = 0
+        for i in 0..listed.count()? {
+            let state = listed.at(i)?
+            if state.find("default").is_some() { default = i }
+            states.push(if state.find("properties") is .Some(properties) { "$name[${properties_text(properties)?}]" } else { name.clone() })
+        }
+        blocks.add(name, states, default)
+    }
+    blocks
+}
+
+/// The values of an object as `axis=y,lit=true`, sorted by name.
+fn properties_text(json: Json) -> str fails { pack.BadPack } {
+    let parts: Vec<str> = []
+    let fields = json.node.fields()
+    while fields.next(json.node) is .Some(field) {
+        let name = field.key_str()
+        parts.push("$name=${field.value.as_str() ?? fail json.bad("$name is no text")}")
+    }
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+/// A block state in a file: the id of a block for its default state, or an object with its id and its properties.
+/// Older files write `Name` and `Properties`.
+fn Blocks.state(b: Blocks, json: Json) -> u16 fails { pack.BadPack } {
+    if json.node.is_str() { return b.defaults.get(json.id()?) ?? fail json.bad("there is no block ${json.id()?}") }
+    let name = (json.find("Name") ?? json.get("id")?).id()?
+    let default = b.defaults.get(name) ?? fail json.bad("there is no block $name")
+    let upper = json.find("Properties")
+    let .Some(given) = (if upper.is_some() { upper } else { json.find("properties") }) else { return default }
+    let parts = property_parts(b.states[default.to_u64()])
+    for part in mut parts {
+        let property = part.split("=")[0]
+        if given.find(property) is .Some(value) { part = "$property=${value.text()?}" }
+    }
+    let text = if parts.is_empty() { name } else { "$name[${std.text.join(parts, ",")}]" }
+    b.numbers.get(text) ?? fail json.bad("there is no state $text")
+}
+
+fn property_parts(state: str) -> Vec<str> {
+    let start = state.find("[") ?? return []
+    let list = state[start + 1..state.len() - 1]
+    let text = list.clone()
+    text.split(",")
+}
+
+fn Blocks.number(b: Blocks, id: str) -> u16 fails { pack.BadPack } {
+    b.defaults.get(id) ?? fail pack.BadPack { place: "blocks", why: "there is no block $id" }
+}
+
+/// What the generator asks about a state.
+@derive(Copy)
+struct StateFacts {
+    is_air: bool,
+    has_fluid: bool,
+    /// Whether caves leave it alone.
+    is_uncarvable: bool,
+    blocks_motion: bool,
+    /// The same without leaves.
+    blocks_motion_below_leaves: bool,
+}
+
+/// Blocks that always hold water, apart from water itself.
+const WET: [str; 5] = ["minecraft:bubble_column", "minecraft:kelp", "minecraft:kelp_plant", "minecraft:seagrass", "minecraft:tall_seagrass"]
+
+fn Blocks.facts(b: Blocks, packs: pack.Packs) -> Vec<StateFacts> needs { std.sys.Fs } fails { pack.BadPack } {
+    let numbers: Map<str, u32> = Map.new()
+    for id in b.defaults.keys() { numbers.insert(id.clone(), (b.defaults.get(id) ?? 0).to_u32()) }
+    let notes: Vec<str> = []
+    let tags = packs.tags("block", numbers, .Drop, mut notes)?
+    let facts: Vec<StateFacts> = []
+    let marks: [Vec<bool>; 3] = [b.marked(tags, "minecraft:uncarvable"), b.marked(tags, "minecraft:blocks_motion_in_heightmap"),
+        b.marked(tags, "minecraft:blocks_motion_in_heightmap_no_leaves")]
+    for i in 0..b.states.len() {
+        let id = b.states[i][..b.states[i].find("[") ?? b.states[i].len()].clone()
+        let own = b.default_of[i].to_u64()
+        facts.push(StateFacts {
+            is_air: id == "minecraft:air" || id == "minecraft:cave_air" || id == "minecraft:void_air",
+            has_fluid: id == "minecraft:water" || id == "minecraft:lava" || std.slice.any(WET, { wet => wet == id }) || b.states[i].contains("waterlogged=true"),
+            is_uncarvable: marks[0][own],
+            blocks_motion: marks[1][own],
+            blocks_motion_below_leaves: marks[2][own],
+        })
+    }
+    facts
+}
+
+/// For each state whether it is the default of a block in the tag.
+fn Blocks.marked(b: Blocks, tags: pack.Tags, tag: str) -> Vec<bool> {
+    let marks = Vec.filled(b.states.len(), false)
+    if tags.get(tag) is .Some(members) { for member in members { marks[member.to_u64()] = true } }
+    marks
+}

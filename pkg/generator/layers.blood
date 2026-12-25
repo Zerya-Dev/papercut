@@ -1,0 +1,147 @@
+namespace generator
+
+/// What a chunk is made of, in the order in which it is made.
+@derive(Copy, Eq)
+enum Layer { NoiseBiomes, Biomes, Density, Substances, Mask, Terrain, Updates, Heightmaps }
+
+const LAYERS: [str; 8] = ["noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps"]
+const ORDER: [Layer; 8] = [.NoiseBiomes, .Biomes, .Density, .Substances, .Mask, .Terrain, .Updates, .Heightmaps]
+
+fn Layer.of(name: str) -> Layer fails { Refused } {
+    for i in 0..LAYERS.len() { if LAYERS[i] == name { return ORDER[i] } }
+    fail Refused { code: "unsupported", message: "there is no layer $name" }
+}
+
+/// The parts of the current chunk that a worker has made.
+@derive(Copy)
+struct Made { biomes: bool = false, substances: bool = false, mask: bool = false, blocks: bool = false }
+
+/// Makes a layer and what it needs.
+fn Made.add(mut m: Made, g: worldgen.Generator, mut w: worldgen.Worker, layer: Layer, x: i32, z: i32) {
+    match layer {
+        .NoiseBiomes => w.fill_cells(g, x, z),
+        .Biomes => {
+            if !m.biomes { w.fill_biomes(g, x, z) }
+            m.biomes = true
+        },
+        .Density => w.fill_density(g, x, z),
+        .Substances => {
+            if !m.substances { w.fill_substances(g, x, z) }
+            m.substances = true
+        },
+        .Mask => {
+            if !m.mask { w.carve(g, x, z) }
+            m.mask = true
+        },
+        .Terrain | .Updates => {
+            m.add(g, mut w, .Substances, x, z)
+            m.add(g, mut w, .Biomes, x, z)
+            m.add(g, mut w, .Mask, x, z)
+            if !m.blocks { w.fill_blocks(g, x, z) }
+            m.blocks = true
+        },
+        .Heightmaps => {
+            m.add(g, mut w, .Terrain, x, z)
+            w.fill_heightmaps(g)
+        },
+    }
+}
+
+/// The hashes of layers in the order of the request. They are made in their own order, because the surface can still
+/// change what lies below it.
+fn World.chunk_hashes(world: World, block_hashes: Vec<u64>, layers: Vec<Layer>, mut w: worldgen.Worker, x: i32, z: i32) -> Vec<u64> {
+    let hashes: Vec<u64> = Vec.filled(layers.len(), 0)
+    let made = Made {}
+    for layer in ORDER {
+        for i in 0..layers.len() {
+            if layers[i] == layer {
+                made.add(world.generator, mut w, layer, x, z)
+                hashes[i] = world.hash(block_hashes, w, layer)
+            }
+        }
+    }
+    hashes
+}
+
+/// FNV-1a with 64 bits, fed with numbers whose lowest byte goes first.
+@derive(Copy)
+struct Hash { value: u64 = 14695981039346656037 }
+
+@inline
+fn Hash.add(mut h: Hash, number: u64, bytes: u32) {
+    for i in 0..bytes { h.value = (h.value ^ ((number >> (8 * i)) & 255)).wrapping_mul(1099511628211) }
+}
+
+fn hashes_of(names: Vec<str>) -> Vec<u64> { [std.hash.fnv1a(std.bytes.of_str(name)) for name in names] }
+
+fn World.hash(world: World, block_hashes: Vec<u64>, w: worldgen.Worker, layer: Layer) -> u64 {
+    let hash = Hash {}
+    match layer {
+        .NoiseBiomes => { for biome in w.cells { hash.add(world.biome_hashes[biome.to_u64()], 8) } },
+        .Biomes => { for biome in w.biomes { hash.add(world.biome_hashes[biome.to_u64()], 8) } },
+        .Terrain => { for state in w.blocks { hash.add(block_hashes[state.to_u64()], 8) } },
+        .Density => { for value in w.density { hash.add(float_bits(value).to_u64(), 4) } },
+        .Substances => { for value in w.substances { hash.add(value.to_u64(), 1) } },
+        .Mask | .Updates => { for value in world.block_numbers(w, layer) { hash.add(value.to_u64(), 1) } },
+        .Heightmaps => { for column in w.heightmaps { for height in column { hash.add(height.to_u32().to_u64(), 4) } } },
+    }
+    hash.value
+}
+
+/// Every NaN counts as the same.
+fn float_bits(value: f32) -> u32 { if value.is_nan() { 2143289344 } else { value.to_bits() } }
+
+/// The mask or the fluid marks, as one number for each block of the dimension.
+fn World.block_numbers(world: World, w: worldgen.Worker, layer: Layer) -> Vec<u8> {
+    let d = world.generator.dimension
+    let height = d.room.height.to_u64()
+    let numbers: Vec<u8> = Vec.filled(256 * height, 0)
+    if layer == .Updates {
+        for at in w.updates { numbers[at.to_u64()] = numbers[at.to_u64()] + 1 }
+        return numbers
+    }
+    let below = (d.heights.lowest - d.room.lowest).to_u64()
+    for column in 0..256u64 {
+        for row in 0..(d.heights.highest - d.heights.lowest + 1).to_u64() {
+            if w.mask.has(column, row) { numbers[column * height + below + row] = 1 }
+        }
+    }
+    numbers
+}
+
+/// A whole layer, with each value and how often it follows.
+fn World.look_text(world: World, blocks: worldgen.Blocks, w: worldgen.Worker, layer: Layer, x: i32, z: i32) -> str {
+    let d = world.generator.dimension
+    let (noise_height, height) = (d.heights.highest - d.heights.lowest + 1, d.room.height)
+    let (from_y, size, step): (i32, (i32, i32, i32), i32) = match layer {
+        .NoiseBiomes => (d.room.lowest, (4, height / 4, 4), 4),
+        .Density | .Substances => (d.heights.lowest, (16, noise_height, 16), 1),
+        .Heightmaps => (0, (16, 4, 16), 1),
+        _ => (d.room.lowest, (16, height, 16), 1),
+    }
+    let values: Vec<str> = match layer {
+        .NoiseBiomes => ["\"${d.biomes.ids[biome.to_u64()]}\"" for biome in w.cells],
+        .Biomes => ["\"${d.biomes.ids[biome.to_u64()]}\"" for biome in w.biomes],
+        .Terrain => ["\"${blocks.states[state.to_u64()]}\"" for state in w.blocks],
+        .Density => ["${float_bits(value).to_i32()}" for value in w.density],
+        .Substances => ["$value" for value in w.substances],
+        .Mask | .Updates => ["$value" for value in world.block_numbers(w, layer)],
+        .Heightmaps => ["${w.heightmaps[i / 4][i % 4]}" for i in 0..1024u64],
+    }
+    let runs: Vec<str> = []
+    let start: u64 = 0
+    for i in 1..values.len() + 1 {
+        if i == values.len() || values[i] != values[start] {
+            runs.push("${values[start]},${i - start}")
+            start = i
+        }
+    }
+    let (width, tall, depth) = size
+    "{\"from\":[${x * 16},$from_y,${z * 16}],\"size\":[$width,$tall,$depth],\"step\":$step,\"runs\":[${std.text.join(runs, ",")}]}"
+}
+
+fn hex_of(value: u64) -> str {
+    let digits: Vec<u8> = []
+    for i in 0..16u64 { digits.push("0123456789abcdef".byte((value >> (60 - 4 * i).to_u32()) & 15)) }
+    std.text.from_utf8(digits) ?? ""
+}
