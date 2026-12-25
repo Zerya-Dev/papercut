@@ -1,5 +1,8 @@
 namespace world
 
+/// The client's sparks and sound.
+const WAX_PUT_ON: i32 = 3003
+
 /// The direction of a sign that hangs in line with others. One that hangs from its middle can also be turned between.
 fn Blocks.hanging_direction(blocks: Blocks, state: BlockState) -> Option<Face> {
     let kind = blocks.kind(state)
@@ -49,4 +52,208 @@ fn World.hangs_at_side(w: World, blocks: Blocks, pos: BlockPos, state: BlockStat
         }
     }
     false
+}
+
+/// So far beyond his reach somebody may still write.
+const WRITING_REACH: f64 = 4.0
+const SIGN_FRONT: str = "front_text"
+const SIGN_BACK: str = "back_text"
+const GLOWS: str = "has_glowing_text"
+const WAXED: str = "is_waxed"
+const SIGN_COMMAND_LEVEL: u8 = 2
+
+/// A command that somebody clicked on a sign. It runs once the click is over.
+struct SignCommand { player: PlayerId, pos: BlockPos, text: str }
+
+/// How far behind the middle of its block the board of a sign on a wall is.
+const BOARD_BEHIND: f64 = 0.4375
+
+/// Whether the player stands in front of it, wherever he looks. Exactly beside it that depends on the rough angles of vanilla.
+fn Blocks.is_front(blocks: Blocks, pos: BlockPos, state: BlockState, p: Player) -> bool {
+    let kind = blocks.kind(state)
+    let (x, z) = (p.x - (pos.x.to_f64() + 0.5), p.z - (pos.z.to_f64() + 0.5))
+    let yaw: f32 = 0.0
+    if kind.facing.count > 1 {
+        let face = kind.face(state)
+        yaw = match face { .West => 90.0, .North => 180.0, .East => 270.0, _ => 0.0 }
+        if kind.behavior != .WallHangingSign {
+            let ahead = BlockPos { x: 0, y: 0, z: 0 }.step(face)
+            x += ahead.x.to_f64() * BOARD_BEHIND
+            z += ahead.z.to_f64() * BOARD_BEHIND
+        }
+    } else {
+        let steps = kind.get(kind.steps, state).to_i32()
+        yaw = (if steps < 8 { steps } else { steps - 16 }).to_f32() * 22.5
+    }
+    entity.wrap(blocks.entities.circle.yaw(x, z) - yaw).abs() <= 90.0
+}
+
+/// Opens the editor for a player who may write from now on.
+fn World.open_sign(mut w: World, i: u64, pos: BlockPos, is_front: bool) {
+    w.players[i].writes = .Some(pos)
+    w.players[i].changed = true
+    let player = w.players[i].id
+    // The client needs the sign before its editor.
+    w.outputs.push(.BlockShown { player, pos, state: w.chunks.get(pos) })
+    w.outputs.push(.SignOpened { player, pos, is_front })
+}
+
+fn World.leave_sign(mut w: World, i: u64) {
+    if w.players[i].writes is .Some(pos) && !w.players[i].can_reach(pos, WRITING_REACH) {
+        w.players[i].writes = .None
+        w.players[i].changed = true
+    }
+}
+
+/// Whether another player than `i` has the editor and is still near.
+fn World.somebody_else_writes(w: World, i: u64, pos: BlockPos) -> bool {
+    for k in 0..w.players.len() { if k != i && w.players[k].writes == .Some(pos) && w.players[k].can_reach(pos, WRITING_REACH) { return true } }
+    false
+}
+
+fn side_of(data: nbt.Compound, side: str) -> nbt.Compound { if data.compound(side) is .Some(text) { text.to_owned() } else { nbt.Compound.new() } }
+
+fn is_set(data: nbt.Compound, name: str) -> bool { (data.whole(name) ?? 0) != 0 }
+
+/// Whether the click is over.
+fn World.click_sign(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) -> bool {
+    let .Some(type) = blocks.data_types.of(state) else { return true }
+    let data = type.whole(w.chunks.data_of_block(pos))
+    let is_front = blocks.is_front(pos, state, w.players[i])
+    let side = if is_front { SIGN_FRONT } else { SIGN_BACK }
+    let text = side_of(data, side)
+    let lines = if text.list("messages") is .Some(list) { [line.clone() for line in list.items()] } else { [] }
+    let is_waxed = is_set(data, WAXED)
+    let is_used = !is_waxed && !w.somebody_else_writes(i, pos) && w.use_on_sign(blocks, i, pos, data.clone(), side, lines.any({ line => line != nbt.Value.of("") }))
+    if w.click_lines(i, pos, lines, is_set(data, "allow_op_features")) || is_used { return true }
+    if is_waxed {
+        w.outputs.push(.BlockHeard { pos, sound: "block.sign.waxed_interact_fail", volume: 1.0, pitch: 1.0 })
+        return true
+    }
+    let is_plain = lines.all({ line => line.kind() == .Text || line is .Compound(own) && own.text("text").is_some() })
+    if is_plain && w.players[i].mode != .Adventure && !w.somebody_else_writes(i, pos) { w.open_sign(i, pos, is_front) }
+    true
+}
+
+/// Dye, ink and wax out of the main hand. False if they would change nothing.
+fn World.use_on_sign(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, move data: nbt.Compound, side: str, has_text: bool) -> bool {
+    let held = w.players[i].bag.held()
+    if held.is_empty() || !blocks.items.has(held.item) || w.players[i].mode == .Adventure { return false }
+    let name = short_name(blocks.items.get(held.item).name)
+    let text = side_of(data, side)
+    let sound = "item.$name.use"
+    if name == "honeycomb" {
+        sound = "item.honeycomb.wax_on"
+        data.set(WAXED, .Byte(1))
+        w.outputs.push(.Happened { pos, event: WAX_PUT_ON, detail: 0 })
+    } else {
+        if !has_text { return false }
+        let old = text.clone()
+        match name {
+            "glow_ink_sac" => text.set(GLOWS, .Byte(1)),
+            "ink_sac" => text.set(GLOWS, .Byte(0)),
+            _ => {
+                if !name.ends_with("_dye") { return false }
+                sound = "item.dye.use"
+                text.set("color", nbt.Value.of(name[..name.len() - 4].clone()))
+            },
+        }
+        if text == old { return false }
+        data.set(side, .Compound(text))
+    }
+    let _ = w.read_data(blocks, pos, data)
+    w.mark_changed(pos)
+    w.outputs.push(.BlockHeard { pos, sound, volume: 1.0, pitch: 1.0 })
+    w.use_up_held(blocks, i)
+    true
+}
+
+/// What the lines do on a click. Whether there was something to do.
+fn World.click_lines(mut w: World, i: u64, pos: BlockPos, lines: [nbt.Value], may_run: bool) -> bool {
+    let has_one = false
+    for line in lines {
+        let .Compound(own) = line else { continue }
+        let .Some(event) = own.compound("click_event") else { continue }
+        let action = event.text("action") ?? ""
+        if action != "run_command" && action != "show_dialog" && action != "custom" { continue }
+        has_one = true
+        let player = w.players[i].id
+        if !may_run {
+            w.outputs.push(.Refused { player, key: "sign.click_actions_disabled", words: [] })
+            return true
+        }
+        if action == "run_command" { w.sign_commands.push(SignCommand { player, pos, text: event.text("command") ?? "" }) }
+    }
+    has_one
+}
+
+fn World.run_sign_commands(mut w: World, blocks: Blocks, functions: Functions) {
+    for c in std.mem.take(mut w.sign_commands) {
+        let .Some(i) = w.find_player(c.player) else { continue }
+        let middle = Spot { x: c.pos.x.to_f64() + 0.5, y: c.pos.y.to_f64() + 0.5, z: c.pos.z.to_f64() + 0.5 }
+        let source = Source { level: SIGN_COMMAND_LEVEL, answers: .Nobody, ..w.source_of(blocks, i).standing_at(middle) }
+        w.run_text(blocks, functions, source, if c.text.starts_with("/") { c.text[1..].clone() } else { c.text })
+    }
+}
+
+/// The client comes back from the editor.
+fn World.write_sign(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, is_front: bool, lines: [str]) {
+    if w.players[i].writes != .Some(pos) { return }
+    let state = w.chunks.get(pos)
+    let .Some(type) = blocks.data_types.of(state) else { return }
+    let data = type.whole(w.chunks.data_of_block(pos))
+    if is_set(data, WAXED) || !w.players[i].can_reach(pos, WRITING_REACH) { return }
+    w.players[i].writes = .None
+    w.players[i].changed = true
+    let side = if is_front { SIGN_FRONT } else { SIGN_BACK }
+    let text = side_of(data, side)
+    let old: Vec<nbt.Value> = if text.list("messages") is .Some(list) { list.items().to_vec() } else { [] }
+    text.set("messages", .List(nbt.List.of([written_over(if k < old.len() { old[k].clone() } else { nbt.Value.of("") }, without_codes(lines[k])) for k in 0..SIGN_LINES])))
+    text.remove("filtered_messages")
+    data.set(side, .Compound(text))
+    let _ = w.read_data(blocks, pos, data)
+    w.mark_changed(pos)
+}
+
+/// The new words look like the old ones.
+fn written_over(old: nbt.Value, move words: str) -> nbt.Value {
+    let .Compound(own) = old else { return nbt.Value.of(words) }
+    let line = own.clone()
+    line.remove("extra")
+    line.set("text", nbt.Value.of(words))
+    if line.fields.len() == 1 { line.fields[0].value.clone() } else { .Compound(line) }
+}
+
+const STYLE_MARK: u32 = 0xa7
+
+/// 0 to 9, a to f, k to o and r, small or capital.
+fn is_style_letter(c: u32) -> bool {
+    let small = c | 32
+    c >= 48 && c <= 57 || c >= 65 && (small >= 97 && small <= 102 || small >= 107 && small <= 111 || small == 114)
+}
+
+/// Without each `§` that a letter for a style follows, and without that letter.
+fn without_codes(line: str) -> str {
+    let plain = ""
+    let follows_mark = false
+    for c in line.chars() {
+        if follows_mark {
+            follows_mark = false
+            if is_style_letter(c) { continue }
+            std.text.push_scalar(mut plain, STYLE_MARK)
+        }
+        if c == STYLE_MARK { follows_mark = true } else { std.text.push_scalar(mut plain, c) }
+    }
+    if follows_mark { std.text.push_scalar(mut plain, STYLE_MARK) }
+    plain
+}
+
+/// Nobody writes on a block that went away.
+fn World.stop_writing(mut w: World, pos: BlockPos) {
+    for p in mut w.players {
+        if p.writes == .Some(pos) {
+            p.writes = .None
+            p.changed = true
+        }
+    }
 }

@@ -1,0 +1,104 @@
+namespace world
+
+const SIGN: str = r#"{"id":7,"new":"{front_text:{messages:['','','',''],color:black,has_glowing_text:0b},back_text:{messages:['','','',''],color:black,has_glowing_text:0b},is_waxed:0b}","kinds":{"front_text":"sign_text","back_text":"sign_text","allow_op_features":"byte"},"sent":"all"}"#
+const SIGN_BLOCK: str = r#"{"first_state":5,"properties":{"face":["floor","wall","ceiling"],"facing":["north","south","west","east"],"powered":["true","false"]},"default_state":{"face":"wall","facing":"north","powered":"false"},"shape":"air","block_entity":"sign"}"#
+const SIGN_PLACE: BlockPos = BlockPos { x: 2, y: 64, z: 0 }
+
+/// A sign that looks north, and two players south of it.
+fn beside_sign(data: str) -> Engine needs { Journal } fails { pack.BadPack, std.sys.IoError } {
+    let blocks = Blocks.sample_with([
+        ("block/lever", SIGN_BLOCK),
+        ("block_family/lever", r#"{"behavior":"plain","click":"sign","blocks":["lever"]}"#), ("block_data/sign", SIGN),
+        ("item/red_dye", r#"{"id":2}"#), ("item/honeycomb", r#"{"id":3}"#), ("item/ink_sac", r#"{"id":4}"#), ("item/glow_ink_sac", r#"{"id":5}"#),
+    ])?
+    let e = Engine.new(blocks, 7)?
+    e.tick([joining(CLICKER), joining(OTHER)])?
+    for player in [CLICKER, OTHER] { e.tick([.Move { player, x: 2.5, y: 64.0, z: 2.5, yaw: 180.0, pitch: 0.0, on_ground: true, flying: false }])? }
+    e.tick([.Command { player: CLICKER, text: "setblock 2 64 0 lever$data" }])?
+    let _ = e.take_outputs()
+    e
+}
+
+fn writing(player: PlayerId, is_front: bool, line: str) -> Input { .WriteSign { player, pos: SIGN_PLACE, is_front, lines: [line.clone(), "", "", ""] } }
+
+fn click_of(player: PlayerId) -> Input { .UseBlock { player, pos: SIGN_PLACE, face: .South, point: Face.South.middle(), sequence: 0 } }
+
+fn Engine.sign(e: Engine, path: str) -> str {
+    let text = e.data_text(SIGN_PLACE)
+    let from = (text.find(path) ?? { return "" }) + path.len()
+    text[from..(text[from..].find("}") ?? 0) + from].clone()
+}
+
+test "only who has the editor writes on a sign, and once" {
+    provide { Journal.Off } {
+        let e = beside_sign("")?
+        e.tick([writing(CLICKER, false, "early")])?
+        assert !e.data_text(SIGN_PLACE).contains("early")
+        e.tick([click_of(CLICKER)])?
+        assert e.take_outputs().contains(.SignOpened { player: CLICKER, pos: SIGN_PLACE, is_front: false })
+        e.tick([click_of(OTHER)])?
+        assert !e.take_outputs().any({ o => o is .SignOpened { .. } })
+        e.tick([writing(OTHER, false, "other")])?
+        e.tick([writing(CLICKER, false, "a§cb")])?
+        e.tick([writing(CLICKER, false, "late")])?
+        assert e.sign("back_text:{") == "color:\"black\",has_glowing_text:0b,messages:[\"ab\",\"\",\"\",\"\"]"
+        e.tick([click_of(OTHER)])?
+        assert e.take_outputs().contains(.SignOpened { player: OTHER, pos: SIGN_PLACE, is_front: false })
+        e.tick([.Command { player: CLICKER, text: "setblock 2 64 0 stone" }])?
+        e.tick([.Command { player: CLICKER, text: "setblock 2 64 0 lever" }])?
+        e.tick([writing(OTHER, false, "ghost")])?
+        assert !e.data_text(SIGN_PLACE).contains("ghost")
+    }
+}
+
+test "who goes away from a sign loses the editor" {
+    provide { Journal.Off } {
+        let e = beside_sign("")?
+        e.tick([click_of(CLICKER)])?
+        let _ = after(mut e, "tp @s 30 64 0")?
+        let _ = after(mut e, "tp @s 2 64 2")?
+        e.tick([writing(CLICKER, false, "far")])?
+        assert !e.data_text(SIGN_PLACE).contains("far")
+    }
+}
+
+test "dye, ink and wax change a sign" {
+    provide { Journal.Off } {
+        let e = beside_sign("{back_text:{messages:[a,'','','']}}")?
+        let _ = after(mut e, "gamemode survival")?
+        for (item, change) in [("red_dye", "color:\"red\""), ("glow_ink_sac", "has_glowing_text:1b"), ("ink_sac", "has_glowing_text:0b")] {
+            for left in [1u8, 1] {
+                if left == 1 && !e.sign("back_text:{").contains(change) { let _ = after(mut e, "give @s $item 2")? }
+                e.tick([click_of(CLICKER)])?
+                assert e.sign("back_text:{").contains(change)
+                assert e.world.players[0].bag.held().count == 1
+            }
+            let _ = after(mut e, "clear")?
+        }
+        let _ = after(mut e, "give @s honeycomb 2")?
+        for _ in 0..2 { e.tick([click_of(CLICKER)])? }
+        assert e.data_text(SIGN_PLACE).contains("is_waxed:1b") && e.world.players[0].bag.held().count == 1
+        assert e.take_outputs().any({ o => o is .BlockHeard { sound, .. } && sound == "block.sign.waxed_interact_fail" })
+    }
+}
+
+test "a sign runs its commands only if an operator allowed it" {
+    provide { Journal.Off } {
+        let side = "back_text:{messages:[{text:run,click_event:{action:run_command,command:'setblock ~ ~1 ~ stone'}},'','','']}"
+        let e = beside_sign("{$side}")?
+        e.tick([click_of(CLICKER)])?
+        assert e.take_outputs().contains(.Refused { player: CLICKER, key: "sign.click_actions_disabled", words: [] })
+        assert e.block(SIGN_PLACE.step(.Up)) == BlockState.AIR
+        let e = beside_sign("{$side,allow_op_features:1b}")?
+        e.tick([click_of(CLICKER)])?
+        assert text_at(e, SIGN_PLACE.step(.Up)) == "stone"
+        assert !e.take_outputs().any({ o => o is .SignOpened { .. } | .Reply { .. } })
+    }
+}
+
+test "a style mark goes only with its letter, and new words keep the old style" {
+    assert without_codes("§aA§zB§") == "A§zB§" && without_codes("§§R§K1") == "§1"
+    let old = nbt.Value.parse("{text:old,bold:1b,extra:[more]}")?
+    assert written_over(old, "new") == nbt.Value.parse("{text:new,bold:1b}")?
+    assert written_over(nbt.Value.of("old"), "new") == nbt.Value.of("new")
+}
