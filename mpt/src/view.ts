@@ -6,6 +6,12 @@ export interface Entity {
   pos: Place
   yaw: number
   pitch: number
+  head: number
+  /** Whether it stands on something, once it has moved. */
+  ground?: boolean
+  health?: number
+  baby?: boolean
+  variant?: string
   /** By slot, such as `mainhand`, or `item` for what a dropped item is. */
   equipment: Record<string, string>
   pose: string
@@ -59,8 +65,8 @@ export class View {
 
   #entity(probe: Extract<Probe, { kind: "entity" }>): void {
     if (probe.change === "appear") {
-      const { entity: name, type, pos, yaw, pitch } = probe
-      this.entities.set(name, { name, type, pos, yaw, pitch, equipment: {}, pose: "standing", flags: [] })
+      const { entity: name, type, pos, yaw, pitch, head = yaw } = probe
+      this.entities.set(name, { name, type, pos, yaw, pitch, head, equipment: {}, pose: "standing", flags: [] })
       return
     }
     const entity = this.entities.get(probe.entity)
@@ -70,6 +76,12 @@ export class View {
       if (probe.pos) entity.pos = probe.pos
       entity.yaw = probe.yaw ?? entity.yaw
       entity.pitch = probe.pitch ?? entity.pitch
+      entity.head = probe.head ?? entity.head
+      if (probe.ground !== undefined) entity.ground = probe.ground
+    }
+    if (probe.change === "state") {
+      const { health, baby, variant } = probe
+      Object.assign(entity, { ...(health !== undefined && { health }), ...(baby !== undefined && { baby }), ...(variant !== undefined && { variant }) })
     }
     if (probe.change === "pose") entity.pose = probe.pose
     if (probe.change === "flags") entity.flags = probe.flags

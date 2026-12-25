@@ -134,6 +134,11 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
 - A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`.
 - A move over 10 blocks is refused by vanilla. The test then stops and says so. Use `player.command("tp ...")`.
   In a test about refused moves `player.tryMoveTo(place)` goes on from wherever the player is then.
+- A mob that thinks does something else in every run. `{ seed: "1" }` as the last argument of `scene.spawn` makes it the
+  same each time, and `server.entities("cow")` gives exact numbers after each tick: place, goals, path and the state of its
+  random numbers. The first tick with another state shows where a server decided differently. Both need a driver.
+- Without a seed, `movement_speed` 0 keeps a mob from walking, while it still falls and flies back. Wheat in the hand of a
+  player decides where a cow goes. [`tests/cow.test.ts`](../tests/cow.test.ts) uses all of this.
 - **Random results** need `{ repeat: 20 }`. Each repetition checks numbers, and all values together are compared with the
   recorded ones by distribution. A server with the right behaviour fails such a check once in a million, and a small
   difference can stay hidden. [`protocol.md`](protocol.md) has the statistics.

@@ -15,6 +15,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
@@ -132,7 +133,15 @@ public final class World {
     void spawn(JsonObject params) throws RequestError {
         JsonArray at = params.getAsJsonArray("pos");
         String data = params.has("data") ? params.get("data").getAsString() : "{}";
+        Set<Entity> before = Set.copyOf(Mobs.in(overworld));
         run("summon %s %s %s %s %s".formatted(params.get("type").getAsString(), at.get(0), at.get(1), at.get(2), data));
+        if (params.has("seed")) {
+            Mobs.seed(overworld, before, Driver.parseSeed(params));
+        }
+    }
+
+    Object entities() {
+        return Mobs.describe(overworld);
     }
 
     void give(JsonObject params) throws RequestError {

@@ -19,12 +19,17 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
 import net.minecraft.network.protocol.game.VecDeltaCodec;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.PositionPath;
+import net.minecraft.world.entity.PositionStep;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
@@ -43,16 +48,21 @@ final class Entities {
 
     private static final class Known {
         final String name;
+        final EntityType<?> type;
+        final JsonObject state = new JsonObject();
         final VecDeltaCodec position = new VecDeltaCodec();
         float yaw;
         float pitch;
         float head;
+        Boolean ground;
+        Vec3 velocity = Vec3.ZERO;
         int flags;
         Pose pose = Pose.STANDING;
         final Map<String, ItemStack> items = new HashMap<>();
 
-        Known(String name) {
+        Known(String name, EntityType<?> type) {
             this.name = name;
+            this.type = type;
         }
     }
 
@@ -70,7 +80,7 @@ final class Entities {
     }
 
     void self(int id, String name) {
-        known.put(id, new Known(name));
+        known.put(id, new Known(name, EntityTypes.PLAYER));
     }
 
     /** After a reset only players are left, and counting starts again. */
@@ -99,8 +109,8 @@ final class Entities {
             case ClientboundMoveEntityPacket p -> {
                 Known entity = known.get(hiddenId(p));
                 if (entity != null) {
-                    Vec3 to = p.hasPosition() ? p.getPositionDelta().decode(entity.position).endPosition() : null;
-                    moved(entity, to, p.hasRotation() ? p.getYRot() : entity.yaw, p.hasRotation() ? p.getXRot() : entity.pitch);
+                    PositionPath way = p.hasPosition() ? p.getPositionDelta().decode(entity.position) : null;
+                    moved(entity, way, p.hasRotation() ? p.getYRot() : entity.yaw, p.hasRotation() ? p.getXRot() : entity.pitch, entity.head, p.isOnGround());
                 }
             }
             case ClientboundRotateHeadPacket p -> {
@@ -112,7 +122,7 @@ final class Entities {
             case ClientboundEntityPositionSyncPacket p -> {
                 Known entity = known.get(p.id());
                 if (entity != null) {
-                    moved(entity, p.position().endPosition(), p.yRot(), p.xRot());
+                    moved(entity, p.position(), p.yRot(), p.xRot(), p.yHeadRot(), p.onGround());
                 }
             }
             case ClientboundTeleportEntityPacket p -> {
@@ -120,26 +130,37 @@ final class Entities {
                 if (entity != null) {
                     var before = new PositionMoveRotation(entity.position.getBase(), Vec3.ZERO, entity.yaw, entity.pitch);
                     var after = PositionMoveRotation.calculateAbsolute(before, p.change(), p.relatives());
-                    moved(entity, after.position(), after.yRot(), after.xRot());
+                    moved(entity, PositionPath.of(after.position()), after.yRot(), after.xRot(), entity.head, p.onGround());
+                }
+            }
+            case ClientboundSetEntityMotionPacket p -> {
+                Known entity = known.get(p.id());
+                if (entity != null && !place(p.movement()).equals(place(entity.velocity))) {
+                    change(entity.name, "velocity").add("velocity", place(entity.velocity = p.movement()));
                 }
             }
             case ClientboundSetEquipmentPacket p -> p.getSlots().forEach(slot ->
                 equip(p.getEntity(), slot.getFirst().getSerializedName(), slot.getSecond()));
-            case ClientboundSetEntityDataPacket p -> p.packedItems().forEach(value -> {
+            case ClientboundSetEntityDataPacket p -> {
                 Known entity = known.get(p.id());
-                switch (value.value()) {
-                    case ItemStack stack -> equip(p.id(), "item", stack);
-                    case Pose pose when entity != null && entity.pose != pose -> {
-                        entity.pose = pose;
-                        change(p.id(), "pose").addProperty("pose", pose.getSerializedName());
+                p.packedItems().forEach(value -> {
+                    switch (value.value()) {
+                        case ItemStack stack -> equip(p.id(), "item", stack);
+                        case Pose pose when entity != null && entity.pose != pose -> {
+                            entity.pose = pose;
+                            change(p.id(), "pose").addProperty("pose", pose.getSerializedName());
+                        }
+                        case Byte flags when entity != null && value.id() == 0 && entity.flags != flags -> {
+                            entity.flags = flags;
+                            change(p.id(), "flags").add("flags", flags(flags));
+                        }
+                        default -> {}
                     }
-                    case Byte flags when entity != null && value.id() == 0 && entity.flags != flags -> {
-                        entity.flags = flags;
-                        change(p.id(), "flags").add("flags", flags(flags));
-                    }
-                    default -> {}
+                });
+                if (entity != null) {
+                    learn(entity, p);
                 }
-            });
+            }
             case ClientboundDamageEventPacket p -> {
                 JsonObject hurt = change(p.entityId(), "hurt");
                 if (p.sourceCauseId() >= 0) {
@@ -177,7 +198,7 @@ final class Entities {
             int number = counts.merge(type, 1, Integer::sum);
             name = number == 1 ? type : type + "#" + number;
         }
-        var entity = new Known(name);
+        var entity = new Known(name, p.getType());
         entity.position.setBase(new Vec3(p.getX(), p.getY(), p.getZ()));
         entity.yaw = p.getYRot();
         entity.pitch = p.getXRot();
@@ -190,13 +211,36 @@ final class Entities {
         appeared.add("pos", place(entity.position.getBase()));
         appeared.addProperty("yaw", rounded(entity.yaw));
         appeared.addProperty("pitch", rounded(entity.pitch));
+        appeared.addProperty("head", rounded(entity.head));
+        entity.velocity = p.getMovement();
+        if (!place(entity.velocity).equals(place(Vec3.ZERO))) {
+            appeared.add("velocity", place(entity.velocity));
+        }
+    }
+
+    /** Health, age and variant, when they are different now. */
+    private void learn(Known entity, ClientboundSetEntityDataPacket packet) {
+        var told = new JsonObject();
+        packet.packedItems().forEach(value -> Details.read(entity.type, value, told));
+        told.entrySet().removeIf(detail -> detail.getValue().equals(entity.state.get(detail.getKey())));
+        if (!told.isEmpty()) {
+            JsonObject probe = change(entity.name, "state");
+            told.entrySet().forEach(detail -> {
+                entity.state.add(detail.getKey(), detail.getValue());
+                probe.add(detail.getKey(), detail.getValue());
+            });
+        }
     }
 
     /** Only what is different now. Vanilla repeats positions from time to time. */
-    private void moved(Known entity, Vec3 to, float yaw, float pitch) {
+    private void moved(Known entity, PositionPath way, float yaw, float pitch, float head, boolean ground) {
         var move = new JsonObject();
+        Vec3 to = way == null ? null : way.endPosition();
         if (to != null && !place(to).equals(place(entity.position.getBase()))) {
             move.add("pos", place(to));
+            if (way instanceof PositionPath.Stepped steps && steps.steps().size() > 1) {
+                move.add("steps", steps(steps));
+            }
         }
         if (to != null) {
             entity.position.setBase(to);
@@ -207,11 +251,28 @@ final class Entities {
         if (pitch != entity.pitch) {
             move.addProperty("pitch", rounded(entity.pitch = pitch));
         }
+        if (head != entity.head) {
+            move.addProperty("head", rounded(entity.head = head));
+        }
+        if (entity.ground == null || ground != entity.ground) {
+            move.addProperty("ground", entity.ground = ground);
+        }
         if (move.isEmpty()) {
             return;
         }
         JsonObject probe = change(entity.name, "move");
         move.entrySet().forEach(e -> probe.add(e.getKey(), e.getValue()));
+    }
+
+    private static JsonArray steps(PositionPath.Stepped way) {
+        var steps = new JsonArray();
+        for (PositionStep step : way.steps()) {
+            var described = new JsonObject();
+            described.addProperty("ticks", step.tickOffset());
+            described.add("pos", place(step.position()));
+            steps.add(described);
+        }
+        return steps;
     }
 
     private void equip(int id, String slot, ItemStack stack) {

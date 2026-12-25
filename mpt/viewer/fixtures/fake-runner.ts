@@ -56,11 +56,12 @@ export function fakeRunner(runs: string, pace = 400): TestRunner {
 }
 
 /** What the real runner would have told while this run was made. */
-export function* stepsIn({ engine, comparison, observed, operations, scene, checks, lastTick }: RunFile): Generator<RunStep> {
+export function* stepsIn({ engine, comparison, observed, probes, operations, scene, checks, lastTick }: RunFile): Generator<RunStep> {
   const players = Object.keys(observed)
   yield { kind: "begin", engine, players, ...(comparison && { expected: comparison.expected, ...(comparison.expectedChecks && { expectedChecks: comparison.expectedChecks }) }) }
   for (let tick = 0; tick <= lastTick; tick++) {
-    if (tick > 0) yield { kind: "tick", tick, observed: Object.fromEntries(players.map((player) => [player, observed[player]!.filter((event) => event.tick === tick)])) }
+    const now = <T extends { tick: number }>(lists: Record<string, T[]>) => Object.fromEntries(players.map((player) => [player, (lists[player] ?? []).filter((each) => each.tick === tick)]))
+    if (tick > 0) yield { kind: "tick", tick, observed: now(observed), ...(probes && { probes: now(probes) }) }
     if (tick === Math.min(1, lastTick)) yield { kind: "scene", scene }
     for (const [index, check] of checks.entries()) if (check.tick === tick) yield { kind: "check", index, check }
     for (const [index, operation] of operations.entries()) if (operation.tick === tick) yield { kind: "operation", index, operation }

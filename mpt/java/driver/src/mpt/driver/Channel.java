@@ -1,6 +1,7 @@
 package mpt.driver;
 
 import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -22,7 +23,7 @@ final class Channel {
 
     private static final int CONNECT_TIMEOUT_MILLIS = 120_000;
 
-    private final Gson gson = new Gson();
+    private final Gson gson = new GsonBuilder().serializeNulls().create();
     private final BlockingQueue<Request> requests = new LinkedBlockingQueue<>();
     private final ServerSocket listener;
     private OutputStream out;

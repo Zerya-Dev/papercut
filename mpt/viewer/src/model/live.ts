@@ -1,11 +1,12 @@
-import type { Event, RunFile, RunStep } from "../../../src/protocol.ts"
+import type { Event, Probe, RunFile, RunStep } from "../../../src/protocol.ts"
+import { ORIGIN } from "../../../src/room.ts"
 
 /** Adds one piece to a run that is still going. Without its `begin` the rest means nothing. */
 export function withStep(run: RunFile | undefined, test: RunFile["test"], engineName: string, step: RunStep): RunFile | undefined {
   if (step.kind === "begin") {
     const { engine, players, expected, expectedChecks } = step
     return {
-      format: 1, test, engine, engineName, outcome: "explored", origin: [0, 0, 0], scene: [], checks: [], lastTick: 0,
+      format: 1, test, engine, engineName, outcome: "explored", origin: ORIGIN, scene: [], checks: [], lastTick: 0,
       operations: players.map((player) => ({ tick: 0, kind: "join", player })),
       observed: Object.fromEntries(players.map((player) => [player, []])),
       ...((expected || expectedChecks) && { comparison: { equal: true, expected: expected ?? {}, ...(expectedChecks && { expectedChecks }) } }),
@@ -20,7 +21,7 @@ export function withStep(run: RunFile | undefined, test: RunFile["test"], engine
     case "check":
       return { ...run, checks: placed(run.checks, step.index, step.check) }
     case "tick":
-      return { ...run, lastTick: step.tick, observed: joined(run.observed, step.observed), operations: waited(run.operations, step.tick) }
+      return { ...run, lastTick: step.tick, observed: joined(run.observed, step.observed), ...(step.probes && { probes: joined(run.probes ?? {}, step.probes) }), operations: waited(run.operations, step.tick) }
     default:
       return run
   }
@@ -31,14 +32,19 @@ export function withSteps(run: RunFile | undefined, test: RunFile["test"], engin
   const start = steps.findLastIndex(({ kind }) => kind === "begin")
   const joinedSteps: RunStep[] = []
   let ticks: Record<string, Event[]> | undefined
+  let probes: Record<string, Probe[]> | undefined
   for (const step of start < 0 ? steps : steps.slice(start)) {
     const last = joinedSteps.at(-1)
     if (step.kind !== "tick" || last?.kind !== "tick" || !ticks) {
-      if (step.kind === "tick") ticks = Object.fromEntries(Object.entries(step.observed).map(([player, events]) => [player, [...events]]))
-      joinedSteps.push(step.kind === "tick" ? { ...step, observed: ticks! } : step)
+      if (step.kind === "tick") {
+        ticks = copied(step.observed)
+        probes = step.probes && copied(step.probes)
+      }
+      joinedSteps.push(step.kind === "tick" ? { ...step, observed: ticks!, ...(probes && { probes }) } : step)
       continue
     }
     for (const [player, events] of Object.entries(step.observed)) for (const event of events) (ticks[player] ??= []).push(event)
+    for (const [player, noticed] of Object.entries(step.probes ?? {})) if (probes) for (const probe of noticed) (probes[player] ??= []).push(probe)
     joinedSteps[joinedSteps.length - 1] = { ...last, tick: step.tick }
   }
   return joinedSteps.reduce((now, step) => withStep(now, test, engineName, step), run)
@@ -51,7 +57,9 @@ function placed<T>(list: readonly T[], index: number, item: T): T[] {
   return next.filter((each) => each !== undefined)
 }
 
-function joined(seen: RunFile["observed"], more: Record<string, Event[]>): RunFile["observed"] {
+const copied = <T>(lists: Record<string, T[]>): Record<string, T[]> => Object.fromEntries(Object.entries(lists).map(([player, list]) => [player, [...list]]))
+
+function joined<T>(seen: Record<string, T[]>, more: Record<string, T[]>): Record<string, T[]> {
   return { ...seen, ...Object.fromEntries(Object.entries(more).map(([player, events]) => [player, [...(seen[player] ?? []), ...events]])) }
 }
 

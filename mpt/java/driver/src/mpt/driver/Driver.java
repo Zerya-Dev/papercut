@@ -173,6 +173,7 @@ public final class Driver {
                 server.halt(false);
                 yield Map.of();
             }
+            case "entities" -> world.entities();
             case "vanilla:blocks" -> world.blocks(params);
             default -> throw RequestError.unsupported("unknown method " + request.method());
         };
@@ -220,11 +221,11 @@ public final class Driver {
             "engine", "vanilla",
             "engineVersion", version,
             "minecraft", version,
-            "capabilities", List.of("exact-step"),
+            "capabilities", List.of("exact-step", "seeded-mobs", "entities"),
             "extensions", List.of("vanilla:blocks"));
     }
 
-    private static long parseSeed(JsonObject params) throws RequestError {
+    static long parseSeed(JsonObject params) throws RequestError {
         try {
             return Long.parseLong(params.get("seed").getAsString());
         } catch (RuntimeException e) {

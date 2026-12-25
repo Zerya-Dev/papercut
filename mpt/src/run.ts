@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, ClickInput, Difference, Event, Face, Hello, Items, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, Status, Welcome,
+  Action, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, Status, Welcome,
 } from "./protocol.ts"
 import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
@@ -148,9 +148,9 @@ export interface Context<Name extends string = string> {
     floor(state: string, options: { size: number; y?: number }): Promise<void>
     /**
      * Adds an entity between two ticks and returns the name under which a player will see it. `data` is written as in
-     * the command `summon`.
+     * the command `summon`. With a `seed`, a signed 64-bit integer, its random numbers are the same every time.
      */
-    spawn(type: string, pos: string, data?: string): Promise<string>
+    spawn(type: string, pos: string, data?: string, options?: { seed?: string }): Promise<string>
   }
   server: {
     /** Stops the server and starts it again with the same world. Afterwards nobody is in it. */
@@ -169,6 +169,11 @@ export interface Context<Name extends string = string> {
      * pack at `/reload` or at a restart.
      */
     addPack(name: string, files: Readonly<Record<string, unknown>>): Promise<void>
+    /**
+     * What the server knows about every entity but players at this moment, with all digits, by rising id. It is made to
+     * find out why a mob goes another way, and few servers can tell it.
+     */
+    entities(type?: string): Promise<InnerEntity[]>
   }
   player: Player
   players: Record<Name, Player>
@@ -427,9 +432,9 @@ export class Run {
         place: async (blocks) => this.place(blocks),
         load: async (file, { at = "0 0 0" } = {}) => this.load(resolve(dirname(this.#file.test.file), file), parsePos(at)),
         floor: async (state, { size, y = 0 }) => this.place(square(state, size, y)),
-        spawn: (type, pos, data) => {
+        spawn: (type, pos, data, { seed } = {}) => {
           const call = new Call()
-          return this.#do(`spawn of ${type}`, () => this.#spawn(type, parsePlace(pos), data, call))
+          return this.#do(`spawn of ${type}`, () => this.#spawn(type, parsePlace(pos), data, seed, call))
         },
       },
       server: {
@@ -455,6 +460,7 @@ export class Run {
             this.#begin({ tick: this.#session.tick, kind: "pack", name, files: texts }, call)
           })
         },
+        entities: (type) => this.#do("a look into the entities", () => this.#inside(type)),
       },
       player: players[this.#names[0]!]!,
       players,
@@ -576,9 +582,25 @@ export class Run {
     return view!
   }
 
-  async #spawn(type: string, pos: Place, data: string | undefined, call: Call): Promise<string> {
-    this.#begin({ tick: this.#session.tick, kind: "spawn", type, pos, ...(data !== undefined && { data }) }, call)
-    await this.#session.spawn(type, add(pos, ORIGIN), data)
+  async #inside(type?: string): Promise<InnerEntity[]> {
+    this.#require("entities", "cannot show what is inside its entities")
+    const all = await this.#session.entities()
+    return all.filter((entity) => !type || entity.type === type).map(({ pos, path, ...entity }) => ({
+      ...entity,
+      pos: subtract(pos, ORIGIN),
+      ...(path !== undefined && { path: path && { ...path, nodes: path.nodes.map((node) => subtract(node, ORIGIN)) } }),
+    }))
+  }
+
+  #require(capability: string, missing: string) {
+    const { capabilities, engine } = this.#session.hello
+    if (!capabilities.includes(capability)) throw new Failure("unsupported", `${engine} ${missing}`)
+  }
+
+  async #spawn(type: string, pos: Place, data: string | undefined, seed: string | undefined, call: Call): Promise<string> {
+    if (seed !== undefined) this.#require("seeded-mobs", "cannot give an entity a seed")
+    this.#begin({ tick: this.#session.tick, kind: "spawn", type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }) }, call)
+    await this.#session.spawn(type, add(pos, ORIGIN), data, seed)
     const seen = (this.#file.probes?.[this.#names[0]!] ?? []).filter(
       (probe) => probe.kind === "entity" && probe.change === "appear" && probe.type === type,
     )
@@ -905,7 +927,11 @@ export class Run {
   #report(seen: Seen, before: number, onStep: Listener): void {
     for (let tick = before + 1; tick <= this.#session.tick; tick++) {
       const observed = Object.fromEntries(Object.keys(seen).map((player) => [player, seen[player]!.filter((event) => event.tick === tick)]))
-      onStep({ kind: "tick", tick, observed })
+      const probes = Object.fromEntries([...this.#present].flatMap((player) => {
+        const noticed = this.#session.probes(player)
+        return noticed ? [[player, noticed.filter((probe) => probe.tick === tick).map(toScene)]] : []
+      }))
+      onStep({ kind: "tick", tick, observed, ...(Object.keys(probes).length > 0 && { probes }) })
     }
   }
 
@@ -949,8 +975,13 @@ const relative = (place: Place): Place => subtract(place, ORIGIN).map((value) =>
 const shown = (entity: Entity): SeenEntity => ({ ...entity, pos: formatPos(relative(entity.pos)) })
 
 function toScene<Kind extends Probe>(probe: Kind): Kind {
-  const { pos, to } = probe as { pos?: Place; to?: Place }
-  return { ...probe, ...(pos && { pos: relative(pos) }), ...(to && { to: relative(to) }) }
+  const { pos, to, steps } = probe as { pos?: Place; to?: Place; steps?: MoveStep[] }
+  return {
+    ...probe,
+    ...(pos && { pos: relative(pos) }),
+    ...(to && { to: relative(to) }),
+    ...(steps && { steps: steps.map((step) => ({ ...step, pos: relative(step.pos) })) }),
+  }
 }
 
 function toWorld(action: Action): Action {
