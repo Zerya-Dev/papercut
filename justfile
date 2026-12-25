@@ -43,10 +43,16 @@ check:
 lint:
     blood lint
 
-# Run the tests
+# Run the tests. Those that need Minecraft's data are left out where it is missing
 [group("start here")]
-test:
-    blood test
+test: extract
+    #!/usr/bin/env sh
+    if [ -e .mc/server.jar ]; then
+        blood test
+    else
+        echo "LEFT OUT: the tests that need Minecraft's data, because there is no .mc (see \`just setup\`)"
+        blood test --skip-tag minecraft
+    fi
 
 # Everything to run before you finish. GitHub has no Minecraft data and stops before `mpt-test`
 [group("start here")]
