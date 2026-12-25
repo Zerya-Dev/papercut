@@ -163,3 +163,29 @@ for (const [passenger, data] of [["armor_stand", undefined], ["item", '{Item:{id
     context.check("places", places)
   })
 }
+
+for (const [place, height] of [["on top of", 9], ["in the middle of", 15]] as const) {
+  test(`sponge: ${place} a pool`, async ({ scene, player, step }) => {
+    await scene.place({ ...box([-5, 4, -5], [5, height, 5], "glass"), ...box([-4, 5, -4], [4, height, 4], "water"), "0 9 0": "air", "0 8 0": "stone" })
+    await player.moveTo("0.5 10 2.5")
+    await player.hold("sponge")
+    await player.use("0 8 0", { face: "up" })
+    await step(20)
+  })
+}
+
+test("sponge: along a canal, out of a slab and a plant, as far as a fence", async ({ scene, player, step }) => {
+  await scene.place({
+    ...box([-9, 0, -1], [9, 1, 1], "glass"), "0 1 0": "air", ...box([-8, 1, 0], [-1, 1, 0], "water"), "1 1 0": "water",
+    "2 1 0": "oak_slab[waterlogged=true]", "3 0 0": "stone", "3 1 0": "seagrass", "4 1 0": "oak_fence", "5 1 0": "water", "0 1 1": "lava",
+  })
+  await player.hold("sponge")
+  await player.use("0 0 0", { face: "up" })
+  await step(20)
+})
+
+test("sponge: water that comes later", async ({ scene, player, step }) => {
+  await scene.place({ ...box([-1, 0, -1], [6, 1, 1], "glass"), "0 1 0": "sponge", "1 1 0": "air", "2 1 0": "stone", "3 1 0": "water", "4 1 0": "air", "5 1 0": "air" })
+  await player.break("2 1 0")
+  await step(20)
+})
