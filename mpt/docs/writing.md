@@ -191,6 +191,7 @@ test("noise harms only its sender", async ({ server, player, step, check }) => {
 | Compare Papercut | `just mpt-test my-scene` |
 | Compare it again after every save | `just mpt-watch my-scene`, with `--view` also in a browser |
 | Let the machine look for differences | `mpt fuzz`, see `mpt fuzz --help` |
+| Compare the chunks of a new world | `mpt worldgen`, see `mpt worldgen --help` and below |
 
 `mpt` is `just mpt`. A matching draft is `unconfirmed`, never a pass, and git ignores drafts. `-t` is a part of the test
 name as **plain text**, not a pattern: `-t "pulse (sticky)"` needs no escaping.
@@ -208,6 +209,52 @@ vanilla plays them only the first time:
 just mpt fuzz --seed 1 --count 2500 --size 3,3,3 --actions 4 --all --known .mpt/known-pistons.jsonl \
   --blocks piston,sticky_piston,redstone_wire,redstone_block,slime_block,obsidian,stone,glass,lever,observer,repeater
 ```
+
+## World generation
+
+`mpt worldgen` needs no scene, no players and no server. It asks a generator for chunks and compares one layer after the
+other, from the noise biomes to the features, so that the first wrong layer is named and not only the wrong block.
+
+```sh
+just mpt worldgen                                      # papercut and the recorded chunks of all worlds
+just mpt worldgen nether --layer density               # one world and one layer
+just mpt worldgen live --time 600                      # random worlds against vanilla, without recorded results
+just mpt worldgen live --seed 7 --chunk -3,12          # one chunk
+just mpt worldgen show --seed 7 --chunk -3,12          # one chunk for the viewer, also without a difference
+just mpt worldgen bench                                # how fast both are
+```
+
+The worlds are in `mpt/src/worldgen/worlds.ts`, their results in `mpt/worldgen/`. For a new one add a line there and run
+`mpt worldgen record <name>`: it chooses chunks with as many different biomes, blocks and heights as possible.
+
+Structures are off, except in the recorded worlds `structures-...` and where `--structures` names their sets. The chunks
+are then drawn where such a structure starts or where one of its pieces lies. The layers come in the order in which
+mistakes spread: which chunk is a start, its pieces, the chunks that they touch, the ground around them, and with the
+layer `features` the blocks:
+
+```sh
+just mpt worldgen live --structures villages,igloos --time 300 --bugs 20
+just mpt worldgen live --structures all                # every set that papercut says it can make
+```
+
+The first 20 chunks of a run that differ are saved in `.mpt/terrain`, each with the command that opens it: `mpt view <file>`.
+The page shows both sides in 3D, layer by layer, with every place that differs and the first wrong feature. "Hollow" leaves
+out the rock at the edges, so that caves can be seen from outside. The files hold what vanilla generates: do not commit them.
+
+Two layers come last. `block-entities` has the loot tables, seeds and contents of chests, barrels, pots and suspicious sand,
+and `updates` has the scheduled ticks and the blocks that look at their neighbours once the chunk is ready, such as water that
+starts to flow. As long as a server does not have them, the comparison says so and exits with 1: choose the layers with
+`--layer`. `updates` is also recorded, the contents of chests are not.
+
+The layer `features` has the trees, ores and everything else that is placed on the terrain. It takes much longer than
+the others, so it has worlds of its own, `features-...`, and is best compared alone:
+
+```sh
+just mpt worldgen live --layer features --time 600 --bugs 100
+```
+
+It names the first feature that is wrong, and counts at the end how often each one was the first. One that comes later in
+the same chunk shows only when the first one is right.
 
 ## In a sandbox
 
