@@ -203,72 +203,58 @@ struct JointBlock { state: u64, joint: Joint, rolling: Rolling, has_data: bool }
 
 const NO_JOINT: Joint = Joint { at: (0, 0, 0), front: 0, top: 0, is_rollable: false, name: 0, target: 0, pool: NO_POOL }
 
-fn PoolLoader.read_joint(mut l: PoolLoader, mut r: NbtReader) -> JointBlock fails { pack.BadPack } {
+/// The texts in the data of a block that belong to a joint. Chests and signs have data too, so nothing is an error there.
+struct JointData { name: str = EMPTY_POOL, target: str = EMPTY_POOL, pool: Option<str> = .None }
+
+fn read_joint(mut r: nbt.Reader) -> (JointBlock, JointData) fails { nbt.BadNbt } {
     let block = JointBlock { state: 0, joint: NO_JOINT, rolling: .Unknown, has_data: false }
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if name == "pos" { block.joint.at = r.position(tag)? } else if name == "state" && tag == TAG_INT { block.state = r.number(4)? } else if name == "nbt" && tag == TAG_OBJECT {
+    let data = JointData {}
+    while r.next()? is .Some(kind) {
+        if r.name_is("pos") && kind == .List { block.joint.at = r.place()? } else if r.name_is("state") && kind == .Int { block.state = r.int()?.to_u32().to_u64() } else if r.name_is("nbt") && kind == .Compound {
             block.has_data = true
-            l.read_joint_data(mut r, mut block)?
-        } else { r.skip(tag, 0)? }
-        tag = r.tag()?
+            data = read_joint_data(mut r, mut block)?
+        } else { let _ = r.skip(kind)? }
     }
-    block
+    (block, data)
 }
 
-/// Chests and signs have data too, so nothing here may be an error.
-fn PoolLoader.read_joint_data(mut l: PoolLoader, mut r: NbtReader, mut block: JointBlock) fails { pack.BadPack } {
-    let (own_name, target, pool) = (EMPTY_POOL, EMPTY_POOL, EMPTY_POOL)
-    let is_joint = false
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if tag == TAG_TEXT {
-            let text = r.text()?
-            match name {
-                "name" => own_name = text,
-                "target" => target = text,
-                "pool" => {
-                    pool = text
-                    is_joint = true
-                },
-                "joint" => block.rolling = if text == "rollable" { .Free } else { .Fixed },
-                _ => {},
-            }
-        } else if tag == TAG_INT && name == "selection_priority" { block.joint.selection = r.int()? } else if tag == TAG_INT && name == "placement_priority" { block.joint.placement = r.int()? } else { r.skip(tag, 0)? }
-        tag = r.tag()?
+fn read_joint_data(mut r: nbt.Reader, mut block: JointBlock) -> JointData fails { nbt.BadNbt } {
+    let data = JointData {}
+    while r.next()? is .Some(kind) {
+        if kind == .Text {
+            if r.name_is("name") { data.name = r.text()? } else if r.name_is("target") { data.target = r.text()? } else if r.name_is("pool") { data.pool = .Some(r.text()?) } else if r.name_is("joint") { block.rolling = if r.text_is("rollable")? { .Free } else { .Fixed } } else { let _ = r.skip(kind)? }
+        } else if kind == .Int && r.name_is("selection_priority") { block.joint.selection = r.int()? } else if kind == .Int && r.name_is("placement_priority") { block.joint.placement = r.int()? } else { let _ = r.skip(kind)? }
     }
-    block.joint.name = l.name(own_name)
-    block.joint.target = l.name(target)
-    if is_joint { block.joint.pool = l.pool(pool) }
+    data
 }
 
 fn PoolLoader.read_outline(mut l: PoolLoader, file: pack.File, mut outline: Outline) fails { pack.BadPack } {
-    let r = NbtReader { bytes: unpack_gzip(file)?, at: 0, place: file.place.clone() }
-    if r.tag()? != TAG_OBJECT { fail r.bad("it does not start with an object") }
-    let _ = r.text()?
+    let bytes = unpack(file)?
     // For each state its front and its top, if it is a joint.
     let sides: Vec<Option<(u32, u32)>> = []
     let found: Vec<JointBlock> = []
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if name == "size" { outline.size = r.position(tag)? } else if name == "palette" { sides = read_sides(mut r, tag)? } else if name == "palettes" {
-            for i in 0..r.list(tag, TAG_LIST)? {
-                let own = read_sides(mut r, TAG_LIST)?
-                if i == 0 { sides = move own }
-            }
-        } else if name == "blocks" {
-            for _ in 0..r.list(tag, TAG_OBJECT)? {
-                let block = l.read_joint(mut r)?
-                if block.has_data { found.push(block) }
-            }
-        } else { r.skip(tag, 0)? }
-        tag = r.tag()?
-    }
+    try {
+        let r = nbt.Reader.of_file(bytes)?
+        while r.next()? is .Some(kind) {
+            if r.name_is("size") && kind == .List { outline.size = r.place()? } else if r.name_is("palette") && kind == .List { sides = read_sides(mut r)? } else if r.name_is("palettes") && kind == .List {
+                for i in 0..r.list(.List)? {
+                    let own = read_sides(mut r)?
+                    if i == 0 { sides = move own }
+                }
+            } else if r.name_is("blocks") && kind == .List {
+                for _ in 0..r.list(.Compound)? {
+                    let (block, data) = read_joint(mut r)?
+                    if !block.has_data { continue }
+                    block.joint.name = l.name(data.name)
+                    block.joint.target = l.name(data.target)
+                    if data.pool is .Some(pool) { block.joint.pool = l.pool(pool) }
+                    found.push(block)
+                }
+            } else { let _ = r.skip(kind)? }
+        }
+    } catch { bad => fail file.bad(bad.text(bytes)) }
     for block in found {
-        if block.state >= sides.len() { fail r.bad("a block has a state that no palette has") }
+        if block.state >= sides.len() { fail file.bad("a block has a state that no palette has") }
         let .Some((front, top)) = sides[block.state] else { continue }
         let joint = block.joint
         joint.is_rollable = if block.rolling == .Unknown { front <= UP_SIDE } else { block.rolling == .Free }
@@ -283,21 +269,14 @@ fn compare_places(a: (i32, i32, i32), b: (i32, i32, i32)) -> std.Ordering {
     compare(((a.1.to_i64() * 4096) + a.0.to_i64()) * 4096 + a.2.to_i64(), ((b.1.to_i64() * 4096) + b.0.to_i64()) * 4096 + b.2.to_i64())
 }
 
-fn read_sides(mut r: NbtReader, tag: u8) -> Vec<Option<(u32, u32)>> fails { pack.BadPack } {
+fn read_sides(mut r: nbt.Reader) -> Vec<Option<(u32, u32)>> fails { nbt.BadNbt } {
     let sides: Vec<Option<(u32, u32)>> = []
-    for _ in 0..r.list(tag, TAG_OBJECT)? {
+    for _ in 0..r.list(.Compound)? {
         let (is_joint, orientation) = (false, "north_up")
-        let kind = r.tag()?
-        while kind != 0 {
-            let name = r.text()?
-            if (name == "id" || name == "Name") && kind == TAG_TEXT { is_joint = pack.full_id(r.text()?) == "minecraft:jigsaw" } else if (name == "properties" || name == "Properties") && kind == TAG_OBJECT {
-                let property = r.tag()?
-                while property != 0 {
-                    if r.text()? == "orientation" && property == TAG_TEXT { orientation = r.text()? } else { r.skip(property, 0)? }
-                    property = r.tag()?
-                }
-            } else { r.skip(kind, 0)? }
-            kind = r.tag()?
+        while r.next()? is .Some(kind) {
+            if (r.name_is("id") || r.name_is("Name")) && kind == .Text { is_joint = pack.full_id(r.text()?) == "minecraft:jigsaw" } else if (r.name_is("properties") || r.name_is("Properties")) && kind == .Compound {
+                while r.next()? is .Some(kind) { if r.name_is("orientation") && kind == .Text { orientation = r.text()? } else { let _ = r.skip(kind)? } }
+            } else { let _ = r.skip(kind)? }
         }
         sides.push(if is_joint { sides_of(orientation) } else { .None })
     }
