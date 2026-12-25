@@ -1,0 +1,97 @@
+namespace worldgen
+
+/// Vanilla mixes along x first, then z, then y, and between two samples along y it goes in equal steps.
+fn Evaluator.upscale(mut w: Evaluator, field: Field, frame: u64, input: Density, x: Cell, y: Cell, z: Cell) -> Value {
+    let Frame { grid, whole, .. } = w.frames[frame]
+    let by_block = !(x.fits(whole.x) && y.fits(whole.y) && z.fits(whole.z))
+    let (along_x, along_y, along_z) = (Mixing.of(x, whole.x, by_block), Mixing.of(y, whole.y, by_block), Mixing.of(z, whole.z, by_block))
+    let samples = Grid { x: along_x.samples, y: along_y.samples, z: along_z.samples }
+    let coarse = w.frame(field, samples, samples)
+    let value = w.eval(field, coarse, input, [])
+    if value is .One { .. } { return value }
+    let from = ((grid.x.from - whole.x.from) / whole.x.step).to_u64()
+    let (rows, depth, width) = (samples.y.count, samples.z.count, grid.x.count)
+
+    let (x_index, by_x) = w.take(width * depth * rows)
+    for i in 0..width {
+        for k in 0..depth {
+            let to = by_x.slice_mut((i * depth + k) * rows, (i * depth + k + 1) * rows)
+            for part in 0..along_x.reach {
+                let column = along_x.sample(from + i, part) * depth + k
+                add_part(w.column(value, samples, column), along_x.weight(from + i, part), part == 0, mut to)
+            }
+        }
+    }
+
+    let (z_index, by_z) = w.take(grid.columns() * rows)
+    let in_steps = z.blending == .Linear && (along_y.is_exact() || y.blending == .Nearest) && !along_z.is_exact()
+    for i in 0..width {
+        for k in 0..grid.z.count {
+            let to = by_z.slice_mut((i * grid.z.count + k) * rows, (i * grid.z.count + k + 1) * rows)
+            let start = (i * depth + along_z.sample(k, 0)) * rows
+            if in_steps {
+                let (near, far) = (by_x[start..start + rows], by_x[start + rows..start + 2 * rows])
+                let (per_step, steps) = (along_z.per_step, along_z.steps[k])
+                for row in 0..near.len() { to[row] = near[row] + (far[row] - near[row]) * per_step * steps }
+                continue
+            }
+            for part in 0..along_z.reach {
+                add_part(by_x[start + part * rows..start + (part + 1) * rows], along_z.weight(k, part), part == 0, mut to)
+            }
+        }
+    }
+    w.give_back(x_index, move by_x)
+    if along_y.is_exact() { return w.keep(z_index, move by_z) }
+
+    let (index, out) = w.take(grid.len())
+    for column in 0..grid.columns() {
+        let known = by_z[column * rows..(column + 1) * rows]
+        let to = out.slice_mut(column * grid.y.count, (column + 1) * grid.y.count)
+        if y.blending == .Linear { along_y.climb(known, mut to) } else { along_y.mix(known, mut to) }
+    }
+    w.give_back(z_index, move by_z)
+    w.keep(index, move out)
+}
+
+/// The samples of one column along y. A function without y has one for each column.
+fn Evaluator.column(w: Evaluator, value: Value, grid: Grid, column: u64) -> [f32] from { w } {
+    let start = match value { .One { .. } => 0, .Many { axes, .. } => axes.start(grid, column) }
+    w.cells(value)[start..start + grid.y.count]
+}
+
+fn Mixing.sample(m: Mixing, i: u64, part: u64) -> u64 { if m.is_exact() { i } else { m.first[i].to_u64() + part } }
+
+/// Nothing if the sample is taken as it is.
+fn Mixing.weight(m: Mixing, i: u64, part: u64) -> Option<f32> { if m.is_exact() { .None } else { .Some(m.weights[i][part]) } }
+
+@inline
+fn add_part(samples: [f32], weight: Option<f32>, is_first: bool, mut to: [f32]) {
+    let .Some(share) = weight else {
+        for i in 0..samples.len() { to[i] = samples[i] }
+        return
+    }
+    if is_first {
+        for i in 0..samples.len() { to[i] = share * samples[i] }
+    } else {
+        for i in 0..samples.len() { to[i] = to[i] + share * samples[i] }
+    }
+}
+
+/// Goes from cell to cell, because the values within one can be computed at once.
+fn Mixing.climb(m: Mixing, samples: [f32], mut to: [f32]) {
+    for run in m.runs {
+        let (low, high) = (samples[run.sample.to_u64()], samples[run.sample.to_u64() + 1])
+        add_steps(low, (high - low) * m.per_step, m.steps[run.start.to_u64()..run.end.to_u64()], mut to[run.start.to_u64()..run.end.to_u64()])
+    }
+}
+
+@inline
+fn add_steps(low: f32, per_step: f32, steps: [f32], mut to: [f32]) { for i in 0..to.len() { to[i] = low + per_step * steps[i] } }
+
+fn Mixing.mix(m: Mixing, samples: [f32], mut to: [f32]) {
+    for i in 0..to.len() {
+        let sum = m.weights[i][0] * samples[m.first[i].to_u64()]
+        for part in 1..m.reach { sum = sum + m.weights[i][part] * samples[m.first[i].to_u64() + part] }
+        to[i] = sum
+    }
+}

@@ -1,0 +1,301 @@
+namespace worldgen
+
+/// A function in a `Graph`. It gives a float for a block. Its inputs always have smaller numbers.
+@derive(Copy, Eq, Hash, Show)
+pub struct Density { index: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+enum Axis { X, Y, Z }
+
+@derive(Copy, Eq, Hash, Show)
+enum Unary {
+    Abs, Negate, Sign, Square, Cube, Sqrt, Log, Reciprocal, HalfNegative, QuarterNegative, Squeeze, Floor, Ceil, Truncate, Round,
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Binary { Add, Sub, Mul, Div, Min, Max, Pow, FloorTo, CeilTo, TruncateTo, RoundTo }
+
+@derive(Copy, Eq, Hash, Show)
+enum Tiling { Clamp, Repeat, Mirror }
+
+@derive(Copy, Eq, Hash, Show)
+enum Metric { Euclidean, EuclideanSquared, Manhattan, Chebyshev }
+
+/// Which coordinates a noise of the `shift` family reads, always at a quarter of the blocks and times 4.
+@derive(Copy, Eq, Hash, Show)
+enum ShiftKind { All, A, B }
+
+@derive(Copy, Eq, Hash, Show)
+enum Blending { Nearest, Linear, Cosine, Cubic, BSpline }
+
+@derive(Copy, Eq, Hash, Show)
+struct Cell { size: i32, blending: Blending }
+
+/// Floats as their bits, so that nodes can be compared and 0 and -0 stay apart.
+@derive(Copy, Eq, Hash, Show)
+struct Float { bits: u32 }
+
+@derive(Copy, Eq, Hash, Show)
+struct Double { bits: u64 }
+
+@inline
+fn Float.of(value: f32) -> Float { Float { bits: value.to_bits() } }
+@inline
+fn Float.value(f: Float) -> f32 { std.f32.from_bits(f.bits) }
+@inline
+fn Double.of(value: f64) -> Double { Double { bits: value.to_bits() } }
+@inline
+fn Double.value(d: Double) -> f64 { std.f64.from_bits(d.bits) }
+
+@derive(Copy, Eq, Hash, Show)
+enum Node {
+    Constant { value: Float },
+    Unary { op: Unary, input: Density },
+    Binary { op: Binary, left: Density, right: Density },
+    Clamp { input: Density, min: Float, max: Float },
+    Lerp { alpha: Density, first: Density, second: Density },
+    Range { input: Density, from: Float, to: Float, inside: Density, outside: Density },
+    /// A number in `Graph.choices`.
+    Interval { input: Density, choices: u32 },
+    Noise { noise: u32, xz_scale: Double, y_scale: Double, shift: (Density, Density, Density) },
+    Shift { noise: u32, kind: ShiftKind },
+    /// A number in `Graph.blended`.
+    Blended { shape: u32 },
+    Gradient { axis: Axis, tiling: Tiling, from: i32, to: i32, start: Float, slope: Float },
+    Distance { point: (i32, i32, i32), metric: Metric },
+    EndIslands,
+    /// What structures add around them.
+    Beard,
+    Slice { input: Density, axis: Axis, coordinate: i32 },
+    Warp { input: Density, x: Density, y: Density, z: Density },
+    /// A number in `Graph.splines`.
+    Spline { spline: u32 },
+    TopSurface { density: Density, upper: Density, lower: i32, step: i32 },
+    Upscale { input: Density, x: Cell, y: Cell, z: Cell },
+}
+
+@derive(Eq, Show)
+struct Choices { thresholds: Vec<f32>, functions: Vec<Density> }
+
+struct Spline { coordinate: Density, points: Vec<SplinePoint> }
+
+@derive(Copy)
+struct SplinePoint { location: f32, derivative: f32, value: SplineValue }
+
+@derive(Copy)
+enum SplineValue { Fixed { value: f32 }, Spline { spline: u32 } }
+
+/// The axes on which a function depends.
+@derive(Copy, Eq, Show)
+struct Axes { x: bool, y: bool, z: bool }
+
+const NO_AXES: Axes = Axes { x: false, y: false, z: false }
+const ALL_AXES: Axes = Axes { x: true, y: true, z: true }
+
+fn Axes.with(a: Axes, b: Axes) -> Axes { Axes { x: a.x || b.x, y: a.y || b.y, z: a.z || b.z } }
+
+fn Axes.both(a: Axes, b: Axes) -> Axes { Axes { x: a.x && b.x, y: a.y && b.y, z: a.z && b.z } }
+
+fn Axes.without(a: Axes, axis: Axis) -> Axes {
+    match axis {
+        .X => Axes { x: false, ..a },
+        .Y => Axes { y: false, ..a },
+        .Z => Axes { z: false, ..a },
+    }
+}
+
+/// The density functions of some packs. Equal parts exist once, also when several files contain them.
+pub struct Graph {
+    nodes: Vec<Node> = [],
+    axes: Vec<Axes> = [],
+    sizes: Vec<NodeSize> = [],
+    choices: Vec<Choices> = [],
+    splines: Vec<Spline> = [],
+    blended: Vec<BlendedShape> = [],
+    /// The ids of the noises that `Node.Noise` and `Node.Shift` number.
+    noises: Vec<str> = [],
+    priv known: Map<Node, u32> = Map.new(),
+}
+
+/// What a node knows about all functions inside of it. Asking them again for each user could take forever.
+@derive(Copy)
+struct NodeSize {
+    /// How many functions lie inside of each other.
+    depth: u32,
+    /// How many functions have to be asked for the value of a single block.
+    work: u64,
+    /// The cells of the first upscaled function.
+    cells: Option<(i32, i32, i32)>,
+}
+
+fn Graph.size(g: Graph, d: Density) -> NodeSize { g.sizes[d.index.to_u64()] }
+
+fn Graph.size_of(g: Graph, node: Node) -> NodeSize {
+    let inputs: Vec<Density> = match node {
+        .Constant { .. } | .Shift { .. } | .Blended { .. } | .Gradient { .. } | .Distance { .. } | .EndIslands | .Beard => [],
+        .Unary { input, .. } | .Clamp { input, .. } | .Slice { input, .. } | .Upscale { input, .. } => [input],
+        .Binary { left, right, .. } => [left, right],
+        .Lerp { alpha, first, second } => [alpha, first, second],
+        .Range { input, inside, outside, .. } => [input, inside, outside],
+        .Interval { input, choices } => {
+            let all = [input]
+            all.append_copy(g.choices[choices.to_u64()].functions)
+            all
+        },
+        .Noise { shift: (x, y, z), .. } => [x, y, z],
+        .Warp { input, x, y, z } => [input, x, y, z],
+        .Spline { spline } => {
+            let all: Vec<Density> = []
+            g.spline_inputs(spline, mut all)
+            all
+        },
+        .TopSurface { density, upper, .. } => [density, upper],
+    }
+    let size = NodeSize { depth: 0, work: 0, cells: .None }
+    let has_cells = match node { .Unary { .. } | .Clamp { .. } | .Binary { .. } | .Lerp { .. } | .Range { .. } => true, _ => false }
+    for input in inputs {
+        let own = g.size(input)
+        size.depth = std.num.max(size.depth, own.depth)
+        size.work = size.work.saturating_add(own.work)
+        if has_cells && size.cells.is_none() { size.cells = own.cells }
+    }
+    if node is .Upscale { x, y, z, .. } {
+        size.cells = .Some((x.size, y.size, z.size))
+        for cell in [x, y, z] { size.work = size.work.saturating_mul(if cell.size == 1 && cell.blending != .BSpline { 1 } else { cell.blending.reach().1 }) }
+    }
+    NodeSize { depth: size.depth + 1, work: size.work.saturating_add(1), ..size }
+}
+
+fn Graph.add(mut g: Graph, node: Node) -> Density {
+    if g.known.get_cloned(node) is .Some(index) { return Density { index } }
+    let index = g.nodes.len().to_u32()
+    g.axes.push(g.axes_of(node))
+    g.sizes.push(g.size_of(node))
+    g.nodes.push(node)
+    g.known.insert(node, index)
+    Density { index }
+}
+
+fn Graph.constant(mut g: Graph, value: f32) -> Density { g.add(.Constant { value: Float.of(value) }) }
+
+@inline
+fn Graph.node(g: Graph, d: Density) -> Node { g.nodes[d.index.to_u64()] }
+
+fn Graph.value(g: Graph, d: Density) -> Option<f32> {
+    if g.node(d) is .Constant { value } { .Some(value.value()) } else { .None }
+}
+
+fn Graph.axes(g: Graph, d: Density) -> Axes { g.axes[d.index.to_u64()] }
+
+fn Graph.axes_of(g: Graph, node: Node) -> Axes {
+    match node {
+        .Constant { .. } => NO_AXES,
+        .Unary { input, .. } | .Clamp { input, .. } | .Upscale { input, .. } => g.axes(input),
+        .Binary { left, right, .. } => g.axes(left).with(g.axes(right)),
+        .Lerp { alpha, first, second } => g.axes(alpha).with(g.axes(first)).with(g.axes(second)),
+        .Range { input, inside, outside, .. } => g.axes(input).with(g.axes(inside)).with(g.axes(outside)),
+        .Interval { input, choices } => {
+            let axes = g.axes(input)
+            for function in g.choices[choices.to_u64()].functions { axes = axes.with(g.axes(function)) }
+            axes
+        },
+        .Noise { xz_scale, y_scale, shift: (x, y, z), .. } => {
+            let (flat, high) = (xz_scale.value() != 0.0, y_scale.value() != 0.0)
+            Axes { x: flat, y: high, z: flat }.with(g.axes(x)).with(g.axes(y)).with(g.axes(z))
+        },
+        .Shift { kind: .All, .. } | .Blended { .. } | .Distance { .. } | .Beard => ALL_AXES,
+        .Shift { .. } | .EndIslands => Axes { y: false, ..ALL_AXES },
+        .Gradient { axis, .. } => Axes { x: axis == .X, y: axis == .Y, z: axis == .Z },
+        .Slice { input, axis, .. } => g.axes(input).without(axis),
+        .Warp { input, x, y, z } => g.axes(input).with(g.axes(x)).with(g.axes(y)).with(g.axes(z)),
+        .Spline { spline } => g.spline_axes(spline),
+        .TopSurface { density, upper, .. } => g.axes(density).with(g.axes(upper)).without(.Y),
+    }
+}
+
+fn Graph.spline_axes(g: Graph, spline: u32) -> Axes {
+    let at = spline.to_u64()
+    let axes = g.axes(g.splines[at].coordinate)
+    for point in g.splines[at].points {
+        if point.value is .Spline { spline: inner } { axes = axes.with(g.spline_axes(inner)) }
+    }
+    axes
+}
+
+@inline
+fn clamp_float(value: f32, low: f32, high: f32) -> f32 { if value < low { low } else if value > high { high } else { value } }
+
+/// Rounds halves up.
+@inline
+fn round_float(value: f32) -> f32 { std.f32.floor(value + 0.5) }
+
+@inline
+fn Unary.apply(op: Unary, v: f32) -> f32 {
+    match op {
+        .Abs => v.abs(),
+        .Negate => std.f32.from_bits(v.to_bits() ^ SIGN),
+        .Sign => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v },
+        .Square => v * v,
+        .Cube => v * v * v,
+        .Sqrt => std.f64.sqrt(v.to_f64()).to_f32(),
+        .Log => ln(v.to_f64()).to_f32(),
+        .Reciprocal => 1.0 / v,
+        .HalfNegative => if v > 0.0 { v } else { v * 0.5 },
+        .QuarterNegative => if v > 0.0 { v } else { v * 0.25 },
+        .Squeeze => {
+            let c = clamp_float(v, -1.0, 1.0)
+            c / 2.0 - c * c * c / 24.0
+        },
+        .Floor => std.f32.floor(v),
+        .Ceil => std.f32.ceil(v),
+        .Truncate => std.f32.trunc(v),
+        .Round => round_float(v),
+    }
+}
+
+const SIGN: u32 = 0x80000000
+
+@inline
+fn Binary.apply(op: Binary, a: f32, b: f32) -> f32 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => a * b,
+        .Div => a / b,
+        .Min => std.f32.minimum(a, b),
+        .Max => std.f32.maximum(a, b),
+        .Pow => std.f64.pow(a.to_f64(), b.to_f64()).to_f32(),
+        .FloorTo => if b == 0.0 { a } else { std.f32.floor(a / b) * b },
+        .CeilTo => if b == 0.0 { a } else { std.f32.ceil(a / b) * b },
+        .TruncateTo => if b == 0.0 { a } else { std.f32.trunc(a / b) * b },
+        .RoundTo => if b == 0.0 { a } else { round_float(a / b) * b },
+    }
+}
+
+@inline
+fn lerp_exact(alpha: f32, first: f32, second: f32) -> f32 {
+    if alpha == 0.0 { first } else if alpha == 1.0 { second } else { first + alpha * (second - first) }
+}
+
+fn Metric.length(metric: Metric, dx: f32, dy: f32, dz: f32) -> f32 {
+    match metric {
+        .Euclidean => std.f32.sqrt(dx * dx + dy * dy + dz * dz),
+        .EuclideanSquared => dx * dx + dy * dy + dz * dz,
+        .Manhattan => dx.abs() + dy.abs() + dz.abs(),
+        .Chebyshev => std.f32.max(dx.abs(), std.f32.max(dy.abs(), dz.abs())),
+    }
+}
+
+@overflow(wrap)
+fn gradient_at(c: i32, tiling: Tiling, from: i32, to: i32, start: f32, slope: f32) -> f32 {
+    let distance = match tiling {
+        .Clamp => std.num.clamp(c, std.num.min(from, to), std.num.max(from, to)) - from,
+        .Repeat | .Mirror => {
+            let range = (to - from).to_i64()
+            let turns = std.i64.div_floor((c - from).to_i64(), range)
+            let rest = (c - from).to_i64() - turns * range
+            (if tiling == .Mirror && turns & 1 != 0 { range - rest } else { rest }).to_i32()
+        },
+    }
+    start + distance.to_f32() * slope
+}

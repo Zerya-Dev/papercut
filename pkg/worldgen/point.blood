@@ -1,0 +1,93 @@
+namespace worldgen
+
+/// The value for one block. Vanilla builds the terrain from volumes, and between the cells of an upscaled function their
+/// last bits differ from this.
+pub fn Field.at(field: Field, d: Density, x: i32, y: i32, z: i32) -> f32 {
+    let axes = field.graph.axes(d)
+    field.node_at(field.graph.node(d), if axes.x { x } else { 0 }, if axes.y { y } else { 0 }, if axes.z { z } else { 0 })
+}
+
+@overflow(wrap)
+fn Field.node_at(field: Field, node: Node, x: i32, y: i32, z: i32) -> f32 {
+    match node {
+        .Constant { value } => value.value(),
+        .Unary { op, input } => op.apply(field.at(input, x, y, z)),
+        .Binary { op, left, right } => op.apply(field.at(left, x, y, z), field.at(right, x, y, z)),
+        .Clamp { input, min, max } => clamp_float(field.at(input, x, y, z), min.value(), max.value()),
+        .Lerp { alpha, first, second } => {
+            let share = field.at(alpha, x, y, z)
+            if share == 0.0 { return field.at(first, x, y, z) }
+            if share == 1.0 { return field.at(second, x, y, z) }
+            lerp_exact(share, field.at(first, x, y, z), field.at(second, x, y, z))
+        },
+        .Range { input, from, to, inside, outside } => {
+            let value = field.at(input, x, y, z)
+            field.at(if value >= from.value() && value < to.value() { inside } else { outside }, x, y, z)
+        },
+        .Interval { input, choices } => {
+            let value = field.at(input, x, y, z)
+            let Choices { thresholds, functions } = field.graph.choices[choices.to_u64()]
+            field.at(functions[thresholds.find_index { limit => value < limit } ?? thresholds.len()], x, y, z)
+        },
+        .Noise { noise, xz_scale, y_scale, shift: (dx, dy, dz) } => field.noises[noise.to_u64()].at(
+            x.to_f64() * xz_scale.value() + field.at(dx, x, y, z).to_f64(),
+            y.to_f64() * y_scale.value() + field.at(dy, x, y, z).to_f64(),
+            z.to_f64() * xz_scale.value() + field.at(dz, x, y, z).to_f64(),
+        ),
+        .Shift { noise, kind } => {
+            let (a, b, c) = (x.to_f64() * 0.25, y.to_f64() * 0.25, z.to_f64() * 0.25)
+            let noise = field.noises[noise.to_u64()]
+            (match kind { .All => noise.at(a, b, c), .A => noise.at(a, 0.0, c), .B => noise.at(c, a, 0.0) }) * 4.0
+        },
+        .Blended { shape } => field.blended[shape.to_u64()].at(x, y, z),
+        .Gradient { axis, tiling, from, to, start, slope } =>
+            gradient_at(match axis { .X => x, .Y => y, .Z => z }, tiling, from, to, start.value(), slope.value()),
+        .Distance { point: (px, py, pz), metric } => metric.length((x - px).to_f32(), (y - py).to_f32(), (z - pz).to_f32()),
+        .EndIslands => field.end_islands(x, z),
+        // Whole columns ask with `volume`. What asks for single blocks does not see structures.
+        .Beard => 0.0,
+        .Slice { input, axis, coordinate } => match axis {
+            .X => field.at(input, coordinate, y, z),
+            .Y => field.at(input, x, coordinate, z),
+            .Z => field.at(input, x, y, coordinate),
+        },
+        .Warp { input, x: dx, y: dy, z: dz } =>
+            field.at(input, x + field.at(dx, x, y, z).to_i32(), y + field.at(dy, x, y, z).to_i32(), z + field.at(dz, x, y, z).to_i32()),
+        .Spline { spline } => field.graph.spline_value(spline) { d => field.at(d, x, y, z) },
+        .TopSurface { density, upper, lower, step } => {
+            let height = top_cell(field.at(upper, x, 0, z), step)
+            if height <= lower { return lower.to_f32() }
+            for _ in 0..MOST_PROBES {
+                if height < lower { break }
+                if field.at(density, x, height, z) > 0.0 { return height.to_f32() }
+                height = height.saturating_sub(step)
+            }
+            lower.to_f32()
+        },
+        .Upscale { input, x: along_x, y: along_y, z: along_z } => field.upscale_at(input, (along_x, along_y, along_z), x, y, z),
+    }
+}
+
+/// After so many cells from the top the search for a surface gives up. Vanilla goes on, for minutes in each chunk.
+const MOST_PROBES: u32 = 100000
+
+/// The highest edge of a cell that is not above `limit`.
+@overflow(wrap)
+fn top_cell(limit: f32, step: i32) -> i32 { std.f32.floor(limit / step.to_f32()).to_i32() * step }
+
+fn Field.upscale_at(field: Field, input: Density, cells: (Cell, Cell, Cell), x: i32, y: i32, z: i32) -> f32 {
+    let (along_x, along_y, along_z) = cells
+    let (px, py, pz) = (Portion.of(along_x, x), Portion.of(along_y, y), Portion.of(along_z, z))
+    if px.is_corner() && py.is_corner() && pz.is_corner() { return field.at(input, x, y, z) }
+    let sum_y: f32 = 0.0
+    for j in 0..py.count {
+        let sum_z: f32 = 0.0
+        for k in 0..pz.count {
+            let sum_x: f32 = 0.0
+            for i in 0..px.count { sum_x = px.add(sum_x, i, field.at(input, px.sample(i), py.sample(j), pz.sample(k))) }
+            sum_z = pz.add(sum_z, k, sum_x)
+        }
+        sum_y = py.add(sum_y, j, sum_z)
+    }
+    sum_y
+}

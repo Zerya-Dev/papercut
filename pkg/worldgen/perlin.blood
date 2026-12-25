@@ -1,0 +1,112 @@
+namespace worldgen
+
+/// One gradient noise: where its grid begins, and the numbers that choose a gradient for each corner.
+pub struct Perlin {
+    priv x: f64,
+    priv y: f64,
+    priv z: f64,
+    /// A permutation of 0 to 255, twice, so that a sum of two needs no wrap.
+    priv table: [u8; 512],
+    /// For each place in `table` the gradients that it and the next one choose, as two `gradient` numbers of 4 bits.
+    priv gradients: [u8; 512],
+}
+
+const WRAP: f64 = 33554432.0
+const WRAP_FROM: f64 = -16777215.999999998
+const WRAP_TO: f64 = 16777215.999999998
+
+pub fn Perlin.new(mut random: rng.Random) -> Perlin {
+    let x = random.double() * 256.0
+    let y = random.double() * 256.0
+    let z = random.double() * 256.0
+    let table: [u8; 512] = [0; 512]
+    for i in 0..256u64 { table[i] = i.to_u8() }
+    for i in 0..256u64 {
+        let other = i + random.below(256 - i.to_i32()).to_u64()
+        let kept = table[i]
+        table[i] = table[other]
+        table[other] = kept
+    }
+    for i in 0..256u64 { table[i + 256] = table[i] }
+    let gradients: [u8; 512] = [0; 512]
+    for i in 0..512u64 { gradients[i] = gradient(table[i]) | (gradient(table[(i + 1) & 511]) << 4) }
+    Perlin { x, y, z, table, gradients }
+}
+
+/// A gradient with one bit for each question: 1 and 2 for the signs of its two parts, 4 if the second part is z and not
+/// y, 8 if the first part is y and not x.
+fn gradient(corner: u8) -> u8 {
+    match corner & 15 {
+        low if low < 8 => low,
+        12 => 0,
+        14 => 1,
+        other => 12 | (other & 3),
+    }
+}
+
+/// Keeps far coordinates where a double is precise enough.
+@inline
+fn wrap(v: f64) -> f64 {
+    if v >= WRAP_FROM && v < WRAP_TO { v } else { v - std.f64.floor(v / WRAP + 0.5) * WRAP }
+}
+
+/// A coordinate in the grid of a noise: the cell, the place in it, and how far the value has gone over to the next one.
+@derive(Copy)
+struct Spot { cell: u64, part: f32, fade: f32 }
+
+@inline
+fn Spot.of(coordinate: f64) -> Spot {
+    let cell = std.f64.floor(coordinate)
+    let part = (coordinate - cell).to_f32()
+    Spot { cell: (cell.to_i64() & 255).to_u64(), part, fade: fade(part) }
+}
+
+@inline
+fn fade(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+
+@inline
+fn mix_floats(t: f32, a: f32, b: f32) -> f32 { a + t * (b - a) }
+
+/// The product with one of the 16 gradients. Each has two parts that are 1 or -1 and one that is 0.
+@inline
+fn slope(corner: u8, x: f32, y: f32, z: f32) -> f32 {
+    let first = if corner & 8 == 0 { x } else { y }
+    let second = if corner & 12 == 0 { y } else if corner & 13 == 12 { x } else { z }
+    (if corner & 1 == 0 { first } else { 0.0 - first }) + (if corner & 2 == 0 { second } else { 0.0 - second })
+}
+
+pub fn Perlin.at(noise: Perlin, x: f64, y: f64, z: f64) -> f32 {
+    noise.corners(Spot.of(wrap(x) + noise.x), Spot.of(wrap(y) + noise.y), Spot.of(wrap(z) + noise.z))
+}
+
+/// Perlin noise whose slope along y moves only in steps of `smear`.
+pub fn Perlin.smeared_at(noise: Perlin, x: f64, y: f64, z: f64, smear: f64) -> f32 {
+    noise.corners(Spot.of(wrap(x) + noise.x), noise.smeared_spot(y, smear), Spot.of(wrap(z) + noise.z))
+}
+
+@inline
+fn Perlin.smeared_spot(noise: Perlin, y: f64, smear: f64) -> Spot {
+    let coordinate = wrap(y) + noise.y
+    let part = coordinate - std.f64.floor(coordinate)
+    let limit = if y >= 0.0 && y < part { y } else { part }
+    let step = std.f64.floor(limit / smear + SMEAR_MARGIN.to_f64()) * smear
+    Spot { part: (part - step).to_f32(), ..Spot.of(coordinate) }
+}
+
+const SMEAR_MARGIN: f32 = 0.0000001
+
+fn Perlin.corners(noise: Perlin, x: Spot, y: Spot, z: Spot) -> f32 {
+    let near = mix_floats(y.fade, noise.edge(x, y, z, 0, 0), noise.edge(x, y, z, 1, 0))
+    let far = mix_floats(y.fade, noise.edge(x, y, z, 0, 1), noise.edge(x, y, z, 1, 1))
+    mix_floats(z.fade, near, far)
+}
+
+/// The value on one of the four edges of a cell that go along x.
+@inline
+fn Perlin.edge(noise: Perlin, x: Spot, y: Spot, z: Spot, up: u64, far: u64) -> f32 {
+    let p = noise.table
+    let (y_part, z_part) = (y.part - up.to_f32(), z.part - far.to_f32())
+    let left = p[p[x.cell].to_u64() + y.cell + up].to_u64() + z.cell + far
+    let right = p[p[x.cell + 1].to_u64() + y.cell + up].to_u64() + z.cell + far
+    mix_floats(x.fade, slope(p[left], x.part, y_part, z_part), slope(p[right], x.part - 1.0, y_part, z_part))
+}

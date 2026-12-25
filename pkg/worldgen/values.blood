@@ -1,0 +1,272 @@
+namespace worldgen
+
+/// A decimal number that data packs let the game draw.
+@derive(Copy)
+enum FloatSource {
+    One { value: f32 },
+    Uniform { min: f32, max: f32 },
+    Trapezoid { min: f32, max: f32, plateau: f32 },
+    Normal { mean: f32, deviation: f32, min: f32, max: f32 },
+}
+
+fn FloatSource.read(json: Json) -> FloatSource fails { pack.BadPack } {
+    if json.node.is_number() { return .One { value: json.float()? } }
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:uniform" => {
+            let (min, max) = (json.get("min_inclusive")?.float()?, json.get("max_exclusive")?.float()?)
+            if min >= max { fail json.bad("the range from $min to $max is empty") }
+            .Uniform { min, max }
+        },
+        "minecraft:trapezoid" => {
+            let (min, max) = json.float_ends()?
+            let plateau = json.get("plateau")?.float()?
+            if plateau > max - min { fail json.bad("the plateau is wider than the range") }
+            .Trapezoid { min, max, plateau }
+        },
+        "minecraft:clamped_normal" => {
+            let (min, max) = json.float_ends()?
+            .Normal { mean: json.get("mean")?.float()?, deviation: json.get("deviation")?.float()?, min, max }
+        },
+        other => fail kind.bad("we do not know the number type $other"),
+    }
+}
+
+fn Json.float_ends(json: Json) -> (f32, f32) fails { pack.BadPack } {
+    let (min, max) = (json.get("min")?.float()?, json.get("max")?.float()?)
+    if min > max { fail json.bad("the minimum is above the maximum") }
+    (min, max)
+}
+
+/// The least and the most that can be drawn.
+fn FloatSource.ends(source: FloatSource) -> (f32, f32) {
+    match source {
+        .One { value } => (value, value),
+        .Uniform { min, max } | .Trapezoid { min, max, .. } | .Normal { min, max, .. } => (min, max),
+    }
+}
+
+/// A source whose numbers all have to lie between two others.
+fn FloatSource.read_between(json: Json, low: f32, high: f32) -> FloatSource fails { pack.BadPack } {
+    let source = FloatSource.read(json)?
+    let (min, max) = source.ends()
+    if !(min >= low && max <= high) { fail json.bad("this gives numbers from $min to $max, and allowed are $low to $high") }
+    source
+}
+
+fn FloatSource.draw(source: FloatSource, mut random: StageRandom) -> f32 {
+    match source {
+        .One { value } => value,
+        .Uniform { min, max } => random.float() * (max - min) + min,
+        .Trapezoid { min, max, plateau } => {
+            let range = max - min
+            let slope = (range - plateau) / 2.0
+            let first = random.float() * (range - slope)
+            let second = random.float() * slope
+            min + first + second
+        },
+        .Normal { mean, deviation, min, max } => clamp_float(mean + random.gaussian().to_f32() * deviation, min, max),
+    }
+}
+
+/// A whole number that data packs let the game draw.
+enum IntSource {
+    One { value: i32 },
+    Uniform { min: i32, max: i32 },
+    /// Drawn anew below the last result, this many times. Low numbers come more often.
+    Biased { min: i32, max: i32, times: u32 },
+    Trapezoid { min: i32, max: i32, plateau: i32 },
+    Clamped { source: Vec<IntSource>, min: i32, max: i32 },
+    Normal { mean: f32, deviation: f32, min: i32, max: i32 },
+    Weighted { choices: Vec<IntChoice>, total: i32 },
+}
+
+struct IntChoice { weight: i32, source: IntSource }
+
+fn IntSource.read(json: Json) -> IntSource fails { pack.BadPack } {
+    if json.node.is_number() { return .One { value: json.int()? } }
+    let kind = json.get("type")?
+    let id = kind.id()?
+    if id == "minecraft:weighted_list" {
+        let list = json.get("distribution")?
+        let choices: Vec<IntChoice> = []
+        let total: i32 = 0
+        for i in 0..list.count()? {
+            let choice = list.at(i)?
+            let weight = choice.get("weight")?.int_between(0, std.i32.MAX - total)?
+            total += weight
+            choices.push(IntChoice { weight, source: IntSource.read(choice.get("data")?)? })
+        }
+        if total == 0 { fail list.bad("nothing has a weight") }
+        return .Weighted { choices, total }
+    }
+    let is_short = json.find("min").is_some()
+    let (min, max) = (json.get(if is_short { "min" } else { "min_inclusive" })?.int()?, json.get(if is_short { "max" } else { "max_inclusive" })?.int()?)
+    if min > max { fail json.bad("the minimum is above the maximum") }
+    let range = max.to_i64() - min.to_i64()
+    // Vanilla reads such a range and fails when it draws from it.
+    let is_drawn = id != "minecraft:clamped" && id != "minecraft:clamped_normal"
+    if is_drawn && range >= std.i32.MAX.to_i64() { fail json.bad("the range from $min to $max is too wide") }
+    match id {
+        "minecraft:uniform" => .Uniform { min, max },
+        "minecraft:biased_to_bottom" => .Biased { min, max, times: 2 },
+        "minecraft:very_biased_to_bottom" => .Biased { min, max, times: 3 },
+        "minecraft:trapezoid" => .Trapezoid { min, max, plateau: json.get("plateau")?.int_between(0 - std.i32.MAX, range.to_i32())? },
+        "minecraft:clamped" => .Clamped { source: [IntSource.read(json.get("source")?)?], min, max },
+        "minecraft:clamped_normal" => .Normal { mean: json.get("mean")?.float()?, deviation: json.get("deviation")?.float()?, min, max },
+        other => fail kind.bad("we do not know the number type $other"),
+    }
+}
+
+/// The least and the most that can be drawn.
+fn IntSource.ends(source: IntSource) -> (i32, i32) {
+    match source {
+        .One { value } => (value, value),
+        .Uniform { min, max } | .Biased { min, max, .. } | .Trapezoid { min, max, .. } | .Normal { min, max, .. } => (min, max),
+        .Clamped { source: inner, min, max } => {
+            let (low, high) = inner[0].ends()
+            (std.num.clamp(low, min, max), std.num.clamp(high, min, max))
+        },
+        .Weighted { choices, .. } => {
+            let (low, high) = (std.i32.MAX, std.i32.MIN)
+            for choice in choices {
+                let (min, max) = choice.source.ends()
+                low = std.num.min(low, min)
+                high = std.num.max(high, max)
+            }
+            (low, high)
+        },
+    }
+}
+
+fn IntSource.read_between(json: Json, low: i32, high: i32) -> IntSource fails { pack.BadPack } {
+    let source = IntSource.read(json)?
+    let (min, max) = source.ends()
+    if min < low || max > high { fail json.bad("this gives numbers from $min to $max, and allowed are $low to $high") }
+    source
+}
+
+/// Vanilla fails where the limit is not above 0, which only strange packs can cause.
+fn draw_below(mut random: StageRandom, limit: i32) -> i32 { if limit > 0 { random.below(limit) } else { 0 } }
+
+fn draw_spread(mut random: StageRandom, size: i32) -> i32 {
+    let first = draw_below(mut random, size)
+    first - draw_below(mut random, size)
+}
+
+fn IntSource.draw(source: IntSource, mut random: StageRandom) -> i32 {
+    match source {
+        .One { value } => value,
+        .Uniform { min, max } => min + draw_below(mut random, max - min + 1),
+        .Biased { min, max, times } => {
+            let rest = max - min
+            for _ in 0..times { rest = draw_below(mut random, rest + 1) }
+            min + rest
+        },
+        .Trapezoid { min, max, plateau } => draw_trapezoid(mut random, min, max, plateau),
+        .Clamped { source: inner, min, max } => std.num.max(min, std.num.min(max, inner[0].draw(mut random))),
+        .Normal { mean, deviation, min, max } =>
+            clamp_float(mean + random.gaussian().to_f32() * deviation, min.to_f32(), max.to_f32()).to_i32(),
+        .Weighted { choices, total } => {
+            let left = draw_below(mut random, total)
+            for choice in choices {
+                if left < choice.weight { return choice.source.draw(mut random) }
+                left -= choice.weight
+            }
+            0
+        },
+    }
+}
+
+@overflow(wrap)
+fn draw_trapezoid(mut random: StageRandom, min: i32, max: i32, plateau: i32) -> i32 {
+    if plateau == 0 && min == 0 - max {
+        let first = draw_below(mut random, max + 1)
+        return first - draw_below(mut random, max + 1)
+    }
+    let range = max - min
+    if plateau == range { return min + draw_below(mut random, range + 1) }
+    let slope = (range - plateau) / 2
+    let first = draw_below(mut random, range - slope + 1)
+    min + first + draw_below(mut random, slope + 1)
+}
+
+/// A height that data packs let the game draw. Anchors are resolved already.
+enum HeightSource {
+    One { value: i32 },
+    Uniform { min: i32, max: i32 },
+    Biased { min: i32, max: i32, inner: i32 },
+    VeryBiased { min: i32, max: i32, inner: i32 },
+    Trapezoid { min: i32, max: i32, plateau: i32 },
+    Weighted { choices: Vec<HeightChoice>, total: i32 },
+}
+
+struct HeightChoice { weight: i32, source: HeightSource }
+
+fn HeightSource.read(json: Json, heights: Heights) -> HeightSource fails { pack.BadPack } {
+    let .Some(kind) = json.find("type") else { return .One { value: heights.anchor(json)? } }
+    let id = kind.id()?
+    if id == "minecraft:weighted_list" {
+        let list = json.get("distribution")?
+        let choices: Vec<HeightChoice> = []
+        let total: i32 = 0
+        for i in 0..list.count()? {
+            let choice = list.at(i)?
+            let weight = choice.get("weight")?.int_between(0, std.i32.MAX - total)?
+            total += weight
+            choices.push(HeightChoice { weight, source: HeightSource.read(choice.get("data")?, heights)? })
+        }
+        if total == 0 { fail list.bad("nothing has a weight") }
+        return .Weighted { choices, total }
+    }
+    let (min, max) = (heights.anchor(json.get("min_inclusive")?)?, heights.anchor(json.get("max_inclusive")?)?)
+    let inner = match json.find("inner") { .None => 1, .Some(given) => given.int_between(1, std.i32.MAX)? }
+    match id {
+        "minecraft:uniform" => .Uniform { min, max },
+        "minecraft:biased_to_bottom" => .Biased { min, max, inner },
+        "minecraft:very_biased_to_bottom" => .VeryBiased { min, max, inner },
+        "minecraft:trapezoid" =>
+            .Trapezoid { min, max, plateau: match json.find("plateau") { .None => 0, .Some(given) => given.int()? } },
+        other => fail kind.bad("we do not know the height type $other"),
+    }
+}
+
+@overflow(wrap)
+fn draw_between(mut random: StageRandom, low: i32, high: i32) -> i32 {
+    if low >= high { low } else { low + draw_below(mut random, high - low + 1) }
+}
+
+@overflow(wrap)
+fn HeightSource.draw(source: HeightSource, mut random: StageRandom) -> i32 {
+    match source {
+        .One { value } => value,
+        .Uniform { min, max } => if min > max { min } else { min + draw_below(mut random, max - min + 1) },
+        .Biased { min, max, inner } => {
+            let count = max - min - inner + 1
+            if count <= 0 { return min }
+            let limit = draw_below(mut random, count) + inner
+            min + draw_below(mut random, limit)
+        },
+        .VeryBiased { min, max, inner } => {
+            if max - min - inner + 1 <= 0 { return min }
+            let first = draw_between(mut random, min + inner, max)
+            let second = draw_between(mut random, min, first - 1)
+            draw_between(mut random, min, second - 1 + inner)
+        },
+        .Trapezoid { min, max, plateau } => {
+            if min > max { return min }
+            if plateau >= max - min { return min + draw_below(mut random, max - min + 1) }
+            let slope = (max - min - plateau) / 2
+            let first = draw_below(mut random, max - min - slope + 1)
+            min + first + draw_below(mut random, slope + 1)
+        },
+        .Weighted { choices, total } => {
+            let left = draw_below(mut random, total)
+            for choice in choices {
+                if left < choice.weight { return choice.source.draw(mut random) }
+                left -= choice.weight
+            }
+            0
+        },
+    }
+}

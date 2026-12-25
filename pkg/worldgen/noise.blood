@@ -1,0 +1,175 @@
+namespace worldgen
+
+/// A file of the registry `worldgen/noise`.
+@derive(Eq, Show)
+pub struct NoiseShape {
+    pub base_octave: i32,
+    /// One for each octave from the lowest frequency up. An octave with 0 is left out.
+    pub modifiers: Vec<f64>,
+    pub base_amplitude: f64 = 1.0,
+    pub scaling: NoiseScaling = .Normal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoiseScaling { Normal, None, Legacy }
+
+struct Layer { amplitude: f32, frequency: f64, noise: Perlin }
+
+/// A sum of Perlin noises.
+pub struct Noise { priv layers: Vec<Layer> }
+
+/// The grid of the second noise of each octave is a little finer, so that the two never line up.
+const SECOND_FREQUENCY: f64 = 1.0181268882175227
+const THIRD: f64 = 0.3333333333333333
+const PERLIN_DEVIATION: f64 = 0.2702247831245211
+
+fn power_of_two(exponent: i32) -> f64 { std.f64.from_bits((exponent.to_i64() + 1023).to_u64() << 52) }
+
+fn NoiseShape.amplitudes(shape: NoiseShape) -> Vec<f64> {
+    let count = shape.modifiers.len().to_i32()
+    let amplitude = shape.base_amplitude
+    if shape.scaling != .None { amplitude = amplitude * (power_of_two(count - 1) / (power_of_two(count) - 1.0)) }
+    let amplitudes: Vec<f64> = []
+    for modifier in shape.modifiers {
+        amplitudes.push(amplitude * modifier)
+        amplitude = amplitude * 0.5
+    }
+    amplitudes
+}
+
+fn NoiseShape.factor(shape: NoiseShape, amplitudes: Vec<f64>) -> f64 {
+    if shape.scaling == .Legacy {
+        let used = [i for i in 0..shape.modifiers.len() if shape.modifiers[i] != 0.0]
+        let span = if used.is_empty() { 0u64 } else { used[used.len() - 1] - used[0] }
+        return shape.base_amplitude * 0.5 * THIRD / (0.1 * (1.0 + 1.0 / (span + 1).to_f64()))
+    }
+    let total: f64 = 0.0
+    let squares: f64 = 0.0
+    for amplitude in amplitudes {
+        total += std.f64.abs(amplitude)
+        let deviation = PERLIN_DEVIATION * std.f64.abs(amplitude)
+        squares += deviation * deviation
+    }
+    if squares == 0.0 { 0.0 } else { total * THIRD / (std.f64.sqrt(squares) * std.f64.sqrt(2.0)) }
+}
+
+pub fn Noise.new(shape: NoiseShape, mut random: rng.Random) -> Noise {
+    let first = random.places()
+    let second = random.places()
+    let amplitudes = shape.amplitudes()
+    let factor = shape.factor(amplitudes)
+    let layers: Vec<Layer> = []
+    for i in 0..amplitudes.len() {
+        if shape.modifiers[i] == 0.0 { continue }
+        let octave = shape.base_octave + i.to_i32()
+        let amplitude = (factor * amplitudes[i]).to_f32()
+        let frequency = power_of_two(octave)
+        let (a, b) = (first.named("octave_$octave"), second.named("octave_$octave"))
+        layers.push(Layer { amplitude, frequency, noise: Perlin.new(mut a) })
+        layers.push(Layer { amplitude, frequency: frequency * SECOND_FREQUENCY, noise: Perlin.new(mut b) })
+    }
+    Noise { layers }
+}
+
+const DRAWS_OF_A_PERLIN: u64 = 262
+
+/// The old way to build a noise, which the two biome noises of the nether still use.
+pub fn Noise.new_nether(shape: NoiseShape, mut random: rng.Random) -> Noise {
+    let amplitudes = shape.amplitudes()
+    let scale = (shape.factor(amplitudes) * shape.base_amplitude).to_f32()
+    let layers = nether_stack(shape, scale, 1.0, mut random)
+    layers.append_move(nether_stack(shape, scale, SECOND_FREQUENCY, mut random))
+    Noise { layers }
+}
+
+/// Octaves are built from the highest index down and added from the lowest one up.
+fn nether_stack(shape: NoiseShape, scale: f32, finer: f64, mut random: rng.Random) -> Vec<Layer> {
+    let count = shape.modifiers.len().to_i32()
+    let zero = 0 - shape.base_octave
+    let layers: Vec<Layer> = []
+    for back in 0..=zero {
+        let octave = zero - back
+        let used = octave < count && shape.modifiers[octave.to_u64()] != 0.0
+        if !used && back > 0 {
+            random.skip(DRAWS_OF_A_PERLIN)
+            continue
+        }
+        let noise = Perlin.new(mut random)
+        if !used { continue }
+        let amplitude = power_of_two(count - 1) / (power_of_two(count) - 1.0) * power_of_two(0 - octave)
+        layers.push(Layer {
+            amplitude: (amplitude * shape.modifiers[octave.to_u64()]).to_f32() * scale,
+            frequency: power_of_two(octave - zero) * finer,
+            noise,
+        })
+    }
+    layers.reverse()
+    layers
+}
+
+pub fn Noise.at(noise: Noise, x: f64, y: f64, z: f64) -> f32 {
+    let sum: f32 = 0.0
+    for layer in noise.layers {
+        let f = layer.frequency
+        sum += layer.amplitude * layer.noise.at(x * f, y * f, z * f)
+    }
+    sum
+}
+
+/// The density function `old_blended_noise`: `main` chooses between `low` and `high`.
+pub struct BlendedNoise {
+    priv low: Vec<SmearedLayer>,
+    priv high: Vec<SmearedLayer>,
+    priv main: Vec<SmearedLayer>,
+}
+
+/// The scales already contain everything between a block and the grid of the noise.
+struct SmearedLayer { amplitude: f32, xz_scale: f64, y_scale: f64, smear: f64, noise: Perlin }
+
+@derive(Copy, Eq, Show)
+pub struct BlendedShape { pub xz_scale: f64, pub y_scale: f64, pub xz_factor: f64, pub y_factor: f64, pub smear: f64 }
+
+const BLOCK_SCALE: f64 = 684.412
+const LIMIT_START: f32 = 0.99998474
+const MAIN_START: f64 = 12.75
+
+pub fn BlendedNoise.new(shape: BlendedShape, mut random: rng.Random) -> BlendedNoise {
+    let xz = BLOCK_SCALE * shape.xz_scale
+    let y = BLOCK_SCALE * shape.y_scale
+    let smear = y * shape.smear
+    let low = smeared_stack(16, LIMIT_START.to_f64(), xz, y, smear, mut random)
+    let high = smeared_stack(16, LIMIT_START.to_f64(), xz, y, smear, mut random)
+    let main = smeared_stack(8, MAIN_START, xz / shape.xz_factor, y / shape.y_factor, smear / shape.y_factor, mut random)
+    BlendedNoise { low, high, main }
+}
+
+fn smeared_stack(octaves: i32, start: f64, xz: f64, y: f64, smear: f64, mut random: rng.Random) -> Vec<SmearedLayer> {
+    let amplitude = start / (power_of_two(octaves) - 1.0)
+    let frequency: f64 = 1.0
+    let layers: Vec<SmearedLayer> = []
+    for _ in 0..octaves {
+        layers.push(SmearedLayer {
+            amplitude: amplitude.to_f32(), xz_scale: xz * frequency, y_scale: y * frequency, smear: smear * frequency,
+            noise: Perlin.new(mut random),
+        })
+        frequency = frequency / 2.0
+        amplitude = amplitude * 2.0
+    }
+    layers
+}
+
+fn smeared_sum(layers: Vec<SmearedLayer>, x: i32, y: i32, z: i32) -> f32 {
+    let sum: f32 = 0.0
+    for layer in layers {
+        let (fx, fy, fz) = (x.to_f64() * layer.xz_scale, y.to_f64() * layer.y_scale, z.to_f64() * layer.xz_scale)
+        sum += layer.amplitude * layer.noise.smeared_at(fx, fy, fz, layer.smear)
+    }
+    sum
+}
+
+pub fn BlendedNoise.at(noise: BlendedNoise, x: i32, y: i32, z: i32) -> f32 {
+    let share = std.f32.clamp(smeared_sum(noise.main, x, y, z) + 0.5, 0.0, 1.0)
+    if share == 0.0 { return smeared_sum(noise.low, x, y, z) }
+    if share == 1.0 { return smeared_sum(noise.high, x, y, z) }
+    mix_floats(share, smeared_sum(noise.low, x, y, z), smeared_sum(noise.high, x, y, z))
+}
