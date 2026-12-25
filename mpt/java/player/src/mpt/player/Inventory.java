@@ -26,6 +26,7 @@ import net.minecraft.world.item.ItemStack;
 
 /** What one player carries and the window it has open. */
 final class Inventory {
+    private static final int BESIDE_THE_WINDOW = -999;
     private static final String CURSOR = "player.cursor";
     private static final List<String> ARMOR = List.of("head", "chest", "legs", "feet");
     private static final List<String> OWN_WINDOW = ownWindow();
@@ -218,6 +219,9 @@ final class Inventory {
     }
 
     private static int numberOf(Window window, String slot) throws RequestError {
+        if (slot.equals("outside")) {
+            return BESIDE_THE_WINDOW;
+        }
         if (slot.matches("\\d+")) {
             return Integer.parseInt(slot);
         }

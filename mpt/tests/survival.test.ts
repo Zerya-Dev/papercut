@@ -151,6 +151,7 @@ for (const [name, block, tool, ticks] of [
       await player.break("3 1 0", "stop")
     }
     await step(3)
+    check("the block", player.block("3 1 0"))
     check("stacks", stacks(player))
   })
 }
@@ -498,3 +499,117 @@ for (const [name, blocks, heights] of [
     check("the cow", (await server.entities("cow")).map(({ health }) => health))
   })
 }
+
+for (const [name, stopsAt] of [["held on to", 20], ["stopped too early", 5]] as const) {
+  test(`player: digs and gets into adventure mode (${name})`, { players }, async ({ scene, players: { Alice, Bob }, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await scene.place({ "3 1 0": "dirt" })
+    await Bob.moveTo("3.5 1 3.5")
+    await survive(Alice, step)
+    await Alice.break("3 1 0", "start")
+    if (stopsAt === 5) {
+      await step(5)
+      await Alice.break("3 1 0", "stop")
+    }
+    await step(3)
+    await Alice.command("gamemode adventure")
+    await step(17)
+    if (stopsAt === 20) await Alice.break("3 1 0", "stop")
+    await step(5)
+    check("the block", [Alice.block("3 1 0"), Bob.block("3 1 0")])
+    check("the cracks", Bob.saw("cracks"))
+  })
+}
+
+/** A click in the window that a player opens for himself. */
+const click = (player: Player, slot: string, button = 0, input: "pickup" | "swap" | "quick_craft" = "pickup") => player.act({ kind: "click", window: "inventory", slot, button, input })
+
+/** Holds a button down, passes the slots, and lets go. */
+async function drag(player: Player, button: number, slots: readonly string[]): Promise<void> {
+  await click(player, "outside", button * 4, "quick_craft")
+  for (const slot of slots) await click(player, slot, button * 4 + 1, "quick_craft")
+  await click(player, "outside", button * 4 + 2, "quick_craft")
+}
+
+const four = ["inventory.0", "inventory.1", "inventory.2", "inventory.3"]
+
+for (const [name, button, count, slots, mode] of [
+  ["left", 0, 10, four, "survival"], ["left, fewer things than slots", 0, 2, four, "survival"], ["left, one slot", 0, 10, ["inventory.0"], "survival"],
+  ["right", 1, 10, four, "survival"], ["right, one slot", 1, 10, ["inventory.0"], "survival"],
+  ["middle, creative", 2, 10, four, "creative"], ["middle, survival", 2, 10, four, "survival"],
+  ["middle, one slot", 2, 10, ["inventory.1"], "creative"], ["middle, with a rest", 2, 10, ["inventory.1", "inventory.5"], "creative"],
+] as const) {
+  test(`item: dragging shares a stack out (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await player.give("diamond", count, { slot: "hotbar.0" })
+    await player.give("diamond", 63, { slot: "inventory.1" })
+    await player.give("diamond", 60, { slot: "inventory.5" })
+    await player.give("dirt", 1, { slot: "inventory.2" })
+    await survive(player, step)
+    await player.command(`gamemode ${mode}`)
+    await step(1)
+    await click(player, "hotbar.0")
+    await drag(player, button, slots)
+    await step(1)
+    check("the slots", player.inventory)
+  })
+}
+
+for (const [name, slot, button, items] of [
+  ["both full", "inventory.0", 1, { "inventory.0": ["diamond", 5], "hotbar.1": ["dirt", 7] }],
+  ["empty hand", "inventory.0", 1, { "inventory.0": ["diamond", 5] }],
+  ["empty slot", "inventory.0", 1, { "hotbar.1": ["dirt", 7] }],
+  ["the other hand", "inventory.0", 40, { "inventory.0": ["diamond", 5], "weapon.offhand": ["dirt", 7] }],
+  ["a helmet onto the head", "armor.head", 1, { "armor.head": ["iron_helmet", 1], "hotbar.1": ["golden_helmet", 1] }],
+  ["dirt onto the head", "armor.head", 1, { "armor.head": ["iron_helmet", 1], "hotbar.1": ["dirt", 7] }],
+  ["pumpkins onto the head", "armor.head", 1, { "armor.head": ["iron_helmet", 1], "hotbar.1": ["carved_pumpkin", 7] }],
+] as const) {
+  test(`item: a number key changes two slots (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    for (const [at, [item, count]] of Object.entries(items)) await player.give(item, count, { slot: at })
+    await survive(player, step)
+    await click(player, slot, button, "swap")
+    await step(1)
+    check("the slots", player.inventory)
+  })
+}
+
+for (const [name, button] of [["left", 0], ["right", 1]] as const) {
+  test(`item: is thrown by a click beside the window (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await player.give("diamond", 5, { slot: "hotbar.0" })
+    await survive(player, step)
+    await click(player, "hotbar.0")
+    await click(player, "outside", button)
+    await step(2)
+    check("the slots", player.inventory)
+    check("stacks", stacks(player))
+  })
+}
+
+for (const [name, slots] of [["with room", 0], ["without room", 36]] as const) {
+  test(`item: at the pointer when the window closes (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    if (slots) await fillBag(player)
+    await player.give("emerald", 5, { slot: "weapon.offhand" })
+    await survive(player, step)
+    await click(player, "weapon.offhand")
+    await player.act({ kind: "close", window: "inventory" })
+    await step(2)
+    check("the slots", player.inventory)
+    check("stacks", stacks(player))
+  })
+}
+
+test("item: at the pointer when the player dies", { players }, async ({ scene, players: { Alice, Bob }, step, check }) => {
+  await scene.floor("stone", { size: 9 })
+  await Bob.moveTo("3.5 1 3.5")
+  await Alice.give("diamond", 5, { slot: "hotbar.0" })
+  await Alice.give("dirt", 3, { slot: "inventory.4" })
+  await survive(Alice, step)
+  await click(Alice, "hotbar.0")
+  await Bob.command("damage Alice 100 minecraft:generic")
+  await step(1)
+  check("the drops", stacks(Bob))
+  check("the slots", Alice.inventory)
+})
