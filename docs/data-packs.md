@@ -138,7 +138,7 @@ Our own families are in `packs/papercut/`.
 | `needs_power` | false | a hand does not open it |
 | `sticky` | false | the piston takes its block back |
 | `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
-| `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides, on `powder` only falling blocks stand |
+| `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides, on `powder` only falling blocks stand, `bubbles` carry up, or down with `drag=true` |
 | `fall_damage` | 1 | the part of the damage that a fall on it does |
 | `slows` | `[1, 1]` | what is left of the next move of someone in it, to the sides and up or down |
 | `turns` | `""` | how it faces when a player places it, see below |
