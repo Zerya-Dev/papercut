@@ -1,0 +1,119 @@
+namespace save
+
+const PLAYER: world.PlayerId = world.PlayerId { raw: 1 }
+
+/// How the world was before it was saved for the last time.
+@derive(std.Default)
+struct Seen {
+    blocks: Vec<str> = [],
+    mobs: u64 = 0,
+    resting: u64 = 0,
+    at: (f64, f64),
+    mode: world.Mode = .Creative,
+    state: world.GameState = world.GameState {},
+    saves_itself: bool = true,
+    has_saved: bool = false,
+}
+
+/// Opens the world in `w` with one player, runs these commands with one tick each, and ends as a server does.
+fn run_server(commands: [str], places: [(i32, i32, i32)]) -> Seen
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Refused, pack.BadPack }
+{
+    let blocks = sample_blocks()?
+    let seen = Seen.default()
+    let level = open_folder("w", NOW)?.map({ move found => move found.level }) ?? {
+        start_some_world()?
+    }
+    level.changed.clear()
+    let store = std.sync.Shared.new(Store.new("w", OVERWORLD, world.OVERWORLD, Names.new(blocks, ["plains"]), world.SPAWN))
+    defer std.sync.Shared.release_with(move store, { move s => Store.release(move s) })
+    let cutter = Cutter.new(level.state())
+    provide { world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        provide { world.ChunkSource.Kept(store) } {
+            scope {
+                let engine = world.Engine.streamed(blocks, level.seed(), world.Distances { view: 2, simulation: 2 })?
+                engine.be_saved()
+                engine.go_on(level.state(), true, entity.Identity { high: 1, low: level.state().age.to_u64() })?
+                let writer = fork { write_moments(store, level) }
+                defer std.tasks.Task.join_ok(move writer)
+                defer store.with { s => s.finish() }
+                let saved: Vec<world.Belongings> = if store.with({ s => s.player((0, 1)) }) is .Known(b) { [b] } else { [] }
+                engine.tick([.Join { player: PLAYER, uuid_high: 0, uuid_low: 1, name: "Alice", level: 4, saved }])?
+                for text in commands {
+                    let orders = engine.take_orders()
+                    engine.bring([world.Delivery.new(orders.seed, world.ChunkSource.chunk(orders.seed, pos)) for pos in orders.wanted])?
+                    let inputs: Vec<world.Input> = if text.is_empty() { [] } else { [.Command { player: PLAYER, text: text.clone() }] }
+                    engine.tick(inputs)?
+                    if store.with({ s => cutter.try_after_tick(mut engine, s, 5000) }) is .Err(e) { fail e }
+                }
+                let p = engine.world.players[0]
+                seen = Seen {
+                    blocks: [engine.blocks.format(engine.block(world.BlockPos { x, y, z })) for (x, y, z) in places], mobs: engine.world.herd.len(),
+                    resting: engine.world.resting_chunks().len(), at: (p.x, p.z), mode: p.mode, state: engine.world.game_state(), saves_itself: engine.world.saves_itself,
+                    has_saved: store.with({ s => s.saved_count() }) > 0,
+                }
+                if store.with({ s => cutter.try_save_now(mut engine, s, 6000) }) != .Ok(true) { fail Refused { why: "the end was not saved" } }
+            }
+        }
+    }
+    seen
+}
+
+test "a server goes on where the last one ended" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let _ = run_server(["", "tp @s 8 100 8", "setblock 3 110 3 glass", "summon cow 5 100 5", "gamemode survival", "time set 6000", "difficulty peaceful", "gamerule block_drops true"], [])?
+        let seen = run_server(["", "", ""], [(3, 110, 3)])?
+        assert seen.blocks == ["glass"] && seen.mobs == 1 && seen.at == (8.5, 8.5) && seen.mode == .Survival
+        assert seen.state.day_time == 6000 && seen.state.difficulty == .Peaceful && seen.state.drops_items
+    } }
+}
+
+test "a chunk that nobody is near leaves memory once it is saved, and is whole when somebody comes back" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let far: Vec<str> = ["", "tp @s 8 120 8", "setblock 3 110 3 glass", "summon cow 5 100 5", "", "tp @s 4000 120 0", "", "save-all flush", ""]
+        let left = run_server(far, [])?
+        assert left.resting == 0 && left.mobs == 0
+        far.append_move(["tp @s 8 120 8", "", "", "setblock 3 111 3 glass", "tp @s 4000 120 0", "", "", "tp @s 8 120 8"])
+        // Whoever jumps so often waits a second for his chunks.
+        for _ in 0..30u8 { far.push("") }
+        let back = run_server(far, [(3, 110, 3), (3, 111, 3)])?
+        // One cow from each server.
+        assert back.blocks == ["glass", "glass"] && back.mobs == 2
+    } }
+}
+
+test "nothing is written while saving is off, but always at the end" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let commands: Vec<str> = ["", "save-off", "setblock 3 110 3 glass"]
+        for _ in 0..TICKS_BETWEEN + 50 { commands.push("") }
+        let seen = run_server(commands, [])?
+        assert !seen.saves_itself && !seen.has_saved
+        assert run_server(["", "", ""], [(3, 110, 3)])?.blocks == ["glass"]
+    } }
+}
+
+test "what is built where a chunk cannot be read does not replace it" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off } {
+        let blocks = sample_blocks()?
+        let level = start_some_world()?
+        let store = std.sync.Shared.new(Store.new("w", OVERWORLD, world.OVERWORLD, Names.new(blocks, ["plains"]), world.SPAWN))
+        defer std.sync.Shared.release_with(move store, { move s => Store.release(move s) })
+        let folder = store.with { s => s.region_folder() }
+        put_record(folder, [1, 2, 3])?
+        assert store.with({ s => s.try_all_chunks() })?.is_empty()
+        let engine = world.Engine.new(blocks, level.seed())?
+        engine.be_saved()
+        let cutter = Cutter.new(level.state())
+        let (inside, beside) = (world.BlockPos { x: 3, y: 100, z: 3 }, world.BlockPos { x: 19, y: 100, z: 3 })
+        let glass = engine.blocks.parse("glass")?
+        engine.place([(inside, glass), (beside, glass)])?
+        scope {
+            let writer = fork { write_moments(store, level) }
+            defer std.tasks.Task.join_ok(move writer)
+            defer store.with { s => s.finish() }
+            assert store.with({ s => cutter.try_save_now(mut engine, s, 6000) }) == .Ok(true)
+        }
+        assert read_record(folder, PLACE)? is .Some((_, bytes)) && bytes == [1, 2, 3]
+        assert read_record(folder, world.ChunkPos { x: 1, z: 0 })?.is_some()
+    } }
+}

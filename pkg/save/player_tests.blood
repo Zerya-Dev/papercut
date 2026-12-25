@@ -1,0 +1,105 @@
+namespace save
+
+const STEVE: (u64, u64) = (0x1122334455667788, 0x99aabbccddeeff00)
+const STEVE_FILE: str = "players/data/11223344-5566-7788-99aa-bbccddeeff00.dat"
+
+fn a_store() -> Store fails { pack.BadPack } { Store.new("w", OVERWORLD, world.OVERWORLD, Names.new(sample_blocks()?, ["plains"]), world.SPAWN) }
+
+test "a player comes back as he left" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        assert s.player(STEVE) == .New
+        let b = world.Belongings { x: 1.5, y: 70.0, z: -3.5, yaw: 45.0, pitch: -10.0, fall: 0.5, mode: .Survival, health: 7.0, food: world.Food { level: 3, saturation: 0.5, exhaustion: 1.5, timer: 4 }, chosen: 2 }
+        b.slots[0] = item.Kept { item: 1, count: 64 }
+        b.slots[35] = item.Kept { item: PICKAXE, count: 1, worn: 9 }
+        b.slots[39] = item.Kept { item: 1, count: 1 }
+        b.slots[40] = item.Kept { item: STICK, count: 5 }
+        for file in s.pack_player(STEVE, b, false, "now")? {
+            assert file.path == STEVE_FILE
+            put_file("w", file)?
+        }
+        assert s.player(STEVE) == .Known(b)
+    } }
+}
+
+test "what Papercut does not know stays in the file of a player" {
+    let names = Names.new(sample_blocks()?, ["plains"])
+    let known = full_name(names.items.get(1).name)
+    let fields = compound("{DataVersion: $DATA_VERSION, Pos: [0d, 64d, 0d], XpLevel: 30, Inventory: [{Slot: 0b, id: \"$known\", count: 3, components: {\"minecraft:custom_name\": \"Blade\"}}, {Slot: 1b, id: \"my:sword\", count: 1}, {Slot: 2b, id: \"my:axe\", count: 1}], equipment: {head: {id: \"my:hat\", count: 1}}, EnderItems: [{Slot: 0b, id: \"my:x\", count: 1}]}")?
+    let b = names.read_player(fields, entity.Spot {})
+    assert b.slots[0].count == 3 && b.slots[1].is_empty()
+    let same = fields.clone()
+    names.write_player(mut same, b, STEVE, OVERWORLD)
+    for name in ["Inventory", "equipment", "EnderItems", "XpLevel"] { assert same.get(name).get()?.format() == fields.get(name).get()?.format() }
+
+    b.slots[0].count = 2
+    b.slots[1] = item.Kept { item: 1, count: 1 }
+    names.write_player(mut same, b, STEVE, OVERWORLD)
+    let wanted = compound("{Inventory: [{Slot: 0b, id: \"$known\", count: 2, components: {\"minecraft:custom_name\": \"Blade\"}}, {Slot: 1b, id: \"$known\", count: 1}, {Slot: 2b, id: \"my:axe\", count: 1}, {Slot: 3b, id: \"my:sword\", count: 1}]}")?
+    same.fields.retain { field => field.name.is("Inventory") }
+    assert same == wanted
+}
+
+fn chosen_by(s: Store) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio } { if s.player(STEVE) is .Known(b) { .Some(b.chosen) } else { .None } }
+
+test "a broken file of a player is copied, and the one before counts" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        for chosen in [1u8, 2] {
+            for file in s.pack_player(STEVE, world.Belongings { x: 0.0, y: 64.0, z: 0.0, chosen }, false, "now")? { put_file("w", file)? }
+        }
+        std.sys.Fs.write("w/$STEVE_FILE", [7, 7])?
+        assert chosen_by(s) == .Some(1)
+        let files = s.pack_player(STEVE, world.Belongings { x: 0.0, y: 64.0, z: 0.0 }, false, "now")?
+        assert files.len() == 2 && files[0].bytes == [7, 7] && files[0].path.ends_with("_corrupted_now.dat")
+        std.sys.Fs.write("w/${STEVE_FILE}_old", [8])?
+        assert s.player(STEVE) is .Refused(_)
+        assert s.pack_player(STEVE, world.Belongings { x: 0.0, y: 64.0, z: 0.0 }, false, "now")?.len() == 3
+    } }
+}
+
+test "nobody comes in whose file is there but cannot be used" {
+    let other = pack_file(compound("{DataVersion: 5000, XpLevel: 30}")?)
+    let same = pack_file(compound("{DataVersion: $DATA_VERSION, SelectedItemSlot: 3}")?)
+    let cases: [(Option<Vec<u8>>, Option<Vec<u8>>, str)] = [
+        (.Some(other.clone()), .None, "another version"), (.Some(other.clone()), .Some(same.clone()), "another version"), (.Some([1]), .Some(other), "another version"),
+        (.Some(pack_file(compound("{XpLevel: 30}")?)), .None, "another version"), (.Some([1]), .None, "damaged"), (.None, .Some([1]), "damaged"), (.Some([]), .Some([]), "damaged"),
+    ]
+    for (now, old, wanted) in cases {
+        provide { std.sys.Host } { provide { std.sys.MemFs } {
+            let s = a_store()?
+            defer Store.release(move s)
+            std.sys.Fs.make_dir_all("w/$PLAYER_FILES")?
+            if now is .Some(bytes) { std.sys.Fs.write("w/$STEVE_FILE", bytes)? }
+            if old is .Some(bytes) { std.sys.Fs.write("w/${STEVE_FILE}_old", bytes)? }
+            let told = match s.player(STEVE) { .Refused(why) => why, .New => "new", .Known { .. } => "known" }
+            assert told.contains(wanted)
+        } }
+    }
+    provide { std.sys.Host } { provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        std.sys.Fs.make_dir_all("w/$PLAYER_FILES")?
+        std.sys.Fs.write("w/$STEVE_FILE", same)?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: 1 })
+        assert s.player(STEVE) is .Refused(_)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+        assert chosen_by(s) == .Some(3)
+    } } }
+}
+
+test "whoever comes from another dimension begins at the start place, with all he has" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = world.Belongings { x: 100.5, y: 40.0, z: -7.5, fall: 3.0, health: 11.0, chosen: 4 }
+        for file in s.pack_player(STEVE, b, true, "")? { put_file("w", file)? }
+        assert s.player(STEVE) is .Known(same) && same.x == 100.5 && same.fall == 3.0
+        change_state("w/$STEVE_FILE", ["Dimension"], .of("minecraft:the_nether"))?
+        let .Known(found) = s.player(STEVE) else { assert false }
+        assert (found.x, found.y, found.z, found.fall) == (s.spawn.x, s.spawn.y, s.spawn.z, 0.0)
+        assert found.health == 11.0 && found.chosen == 4
+    } }
+}

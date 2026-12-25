@@ -1,0 +1,79 @@
+namespace save
+
+const PLACE: world.ChunkPos = world.ChunkPos { x: 0, z: 0 }
+
+fn made() -> world.Chunk {
+    let section = world.Section { blocks: world.Cells.filled(1), biomes: world.Cells.filled(0) }
+    world.Chunk { pos: PLACE, sections: Vec.filled(world.OVERWORLD.count.to_u64(), section) }
+}
+
+fn put_record(folder: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    write_region(folder, [Put { pos: PLACE, form: .Bare, data: .Some(bytes.to_vec()), seconds: 0 }])?
+}
+
+fn written(s: Store) -> Vec<u8> fails { Unreadable } {
+    let bytes = s.with_names { n => try { Result.Ok(n.write_chunk(Picture { chunk: made(), time: 0 }, s.heights, [])?.view_of().to_vec()) } catch { bad => Result.Err(bad) } }
+    match move bytes { .Ok(fine) => fine, .Err(bad) => fail bad }
+}
+
+/// How many entities come with the chunk, or nothing if it is closed.
+fn guests_at_place(s: Store) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
+    let chunk = s.chunk(PLACE, { => made() })
+    if chunk.sections.is_empty() { .None } else { .Some(chunk.business.mobs.len() + chunk.business.drops.len()) }
+}
+
+test "a chunk stays closed while its entities are there but do not come" {
+    provide { std.sys.Host } { provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        put_record(s.region_folder(), written(s)?)?
+        let cow = record_of(COW)?
+        put_record(s.entity_folder(), cow)?
+        assert guests_at_place(s) == .Some(1)
+
+        let other = nbt.read_file(cow, ENOUGH)?.fields
+        other.set("DataVersion", .Int(5000))
+        put_record(s.entity_folder(), nbt.write_file(nbt.Root { fields: other }))?
+        assert guests_at_place(s) == .None
+
+        // These bytes mean nothing to anybody, so the blocks come without them.
+        put_record(s.entity_folder(), [1, 2, 3])?
+        assert guests_at_place(s) == .Some(0)
+    } } }
+}
+
+test "a disk that fails once does not cost any animals" {
+    let closed: u64 = 0
+    // Which read of the disk fails, the ones before included.
+    for at in 1u64..60 {
+        provide { std.sys.Host } { provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+            let s = a_store()?
+            defer Store.release(move s)
+            put_record(s.region_folder(), written(s)?)?
+            put_record(s.entity_folder(), record_of(COW)?)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: at })
+            match guests_at_place(s) {
+                .None => closed += 1,
+                .Some(count) => assert count == 1,
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert guests_at_place(s) == .Some(1)
+        } } }
+    }
+    assert closed > 1
+}
+
+test "a chunk with an unknown status is not made anew" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let fields = nbt.read_file(written(s)?, ENOUGH)?.fields
+        for (status, is_closed) in [("minecraft:full", false), ("minecraft:features", false), ("my:almost", true), ("", true)] {
+            let changed = fields.clone()
+            changed.set("status", .of(status))
+            put_record(s.region_folder(), nbt.write_file(nbt.Root { fields: changed }))?
+            assert guests_at_place(s).is_none() == is_closed
+        }
+    } }
+}
