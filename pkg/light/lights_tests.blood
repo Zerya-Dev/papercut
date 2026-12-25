@@ -1,0 +1,149 @@
+namespace light
+
+/// Air, stone, a lamp of stone, a torch, water, a lit slab below, a slab above, posts that close a side only together.
+priv const STATES: u64 = 9
+priv const AREA: i32 = 5
+priv const SECTIONS: u64 = 4
+
+priv fn small_table() -> Table {
+    let table = Table.new()
+    let (whole, none) = (63u8, 0u8)
+    table.add(true, 0, 0, [], none)
+    table.add(false, 0, 15, [], whole)
+    table.add(false, 15, 15, [], none)
+    table.add(false, 14, 0, [], none)
+    table.add(false, 0, 1, [], none)
+    table.add(false, 5, 0, [Part { low: (0.0, 0.0, 0.0), high: (1.0, 0.5, 1.0) }], none)
+    table.add(false, 0, 1, [Part { low: (0.0, 0.5, 0.0), high: (1.0, 1.0, 1.0) }], none)
+    table.add(false, 0, 0, [Part { low: (0.0, 0.0, 0.0), high: (0.5, 1.0, 1.0) }], none)
+    table.add(false, 0, 0, [Part { low: (0.5, 0.0, 0.0), high: (1.0, 1.0, 1.0) }], none)
+    table
+}
+
+@derive(Copy)
+priv struct Chance { state: u64 }
+
+priv fn Chance.below(mut c: Chance, limit: u64) -> u64 {
+    c.state = c.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (c.state >> 33) % limit
+}
+
+/// The blocks of an area of chunks, and which of them are there.
+priv struct Model { table: Table, has_sky: bool, chunks: Vec<Vec<u16>>, here: Vec<bool> }
+
+priv fn Model.new(has_sky: bool) -> Model {
+    let chunks: Vec<Vec<u16>> = []
+    let here: Vec<bool> = []
+    for _ in 0..AREA * AREA {
+        chunks.push(Vec.filled(SECTIONS * SECTION_CELLS, 0u16))
+        here.push(false)
+    }
+    Model { table: small_table(), has_sky, chunks, here }
+}
+
+/// Fills some sections of each chunk, so that there are also some without blocks between them.
+priv fn Model.scatter(mut m: Model, mut chance: Chance, percent: u64) {
+    for chunk in 0..m.chunks.len() {
+        for section in 0..SECTIONS {
+            let kind = chance.below(4)
+            if kind == 0 { continue }
+            for cell in 0..SECTION_CELLS {
+                let is_solid = kind == 1 && cell < 2048
+                if is_solid || chance.below(100) < percent { m.chunks[chunk][section * SECTION_CELLS + cell] = if is_solid { 1 } else { chance.below(STATES).to_u16() } }
+            }
+        }
+    }
+}
+
+priv fn Model.blocks(m: Model, chunk: u64) -> Blocks {
+    let blocks = Blocks.new()
+    for section in 0..SECTIONS { blocks.add_states(m.table, m.chunks[chunk].view_of()[section * SECTION_CELLS..(section + 1) * SECTION_CELLS]) }
+    blocks
+}
+
+/// The first chunk whose light is not what it is when worked out from nothing.
+priv fn Model.first_wrong(m: Model, lights: Lights) -> Option<u64> {
+    let blocks: Vec<Option<Blocks>> = [if m.here[i] { .Some(m.blocks(i)) } else { .None } for i in 0..m.here.len()]
+    let exact = Exact.of(m.table, AREA.to_u64(), AREA.to_u64(), blocks, m.has_sky)
+    for i in 0..m.here.len() {
+        let found = lights.chunk(i.to_i32() % AREA, i.to_i32() / AREA)
+        if found != (if m.here[i] { Option.Some(exact.chunk(i % AREA.to_u64(), i / AREA.to_u64())) } else { Option.None }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn near(a: u64, b: u64) -> bool { std.num.max(a % 5, b % 5) - std.num.min(a % 5, b % 5) < 2 && std.num.max(a / 5, b / 5) - std.num.min(a / 5, b / 5) < 2 }
+
+/// Whether the chunk and all around it are there.
+priv fn Model.is_surrounded(m: Model, chunk: u64) -> bool {
+    let count: u64 = 0
+    for other in 0..25u64 { if m.here[other] && near(chunk, other) { count += 1 } }
+    count == 9
+}
+
+priv fn all_light(lights: Lights) -> Vec<Option<ChunkLight>> { [lights.chunk(i.to_i32() % AREA, i.to_i32() / AREA) for i in 0..(AREA * AREA).to_u64()] }
+
+/// Which sections differ between two states of an area.
+priv fn compare_all(before: Vec<Option<ChunkLight>>, after: Vec<Option<ChunkLight>>) -> Vec<Place> {
+    let places: Vec<Place> = []
+    for i in 0..before.len() {
+        let .Some(old) = before[i] else { continue }
+        let .Some(new) = after[i] else { continue }
+        for section in 0..old.sections.len() {
+            if old.sections[section] != new.sections[section] { places.push(Place { x: i.to_i32() % AREA, z: i.to_i32() / AREA, section }) }
+        }
+    }
+    places
+}
+
+@tag("slow")
+test "chunks come, go and change, and the light is as if worked out from nothing" {
+    for seed in 0..8u64 {
+        let chance = Chance { state: seed * 977 + 1 }
+        let model = Model.new(seed % 4 != 3)
+        model.scatter(mut chance, [2u64, 12, 40, 75][seed % 4])
+        let lights = Lights.new(small_table(), model.has_sky)
+        for round in 0..24u64 {
+            let before = all_light(lights)
+            let settled = [model.is_surrounded(i) for i in 0..25u64]
+            for _ in 0..chance.below(6) {
+                let chunk = chance.below(25)
+                let (x, z) = (chunk.to_i32() % AREA, chunk.to_i32() / AREA)
+                if model.here[chunk] && chance.below(3) == 0 { lights.leave(x, z) } else { lights.arrive(x, z, model.blocks(chunk)) }
+                model.here[chunk] = lights.has(x, z)
+                for other in 0..25u64 { if near(chunk, other) { settled[other] = false } }
+            }
+            for _ in 0..chance.below(40) * chance.below(40) {
+                let (x, y, z) = (chance.below(80), chance.below(SECTIONS * 16), chance.below(80))
+                let chunk = z / 16 * 5 + x / 16
+                let state = if chance.below(2) == 0 { 0u64 } else { chance.below(STATES) }.to_u16()
+                model.chunks[chunk][(y * 16 + z % 16) * 16 + x % 16] = state
+                if model.here[chunk] { lights.change(x.to_i32(), y, z.to_i32(), state) }
+            }
+            let named = lights.settle()
+            let wrong = model.first_wrong(lights)
+            // Seed, round and chunk, to find it again.
+            assert (seed, round, wrong ?? 99) == (seed, round, 99)
+            for place in compare_all(before, all_light(lights)) { if settled[(place.z * AREA + place.x).to_u64()] { assert named.contains(place) } }
+        }
+    }
+}
+
+test "the first block of a section makes others store light" {
+    let table = small_table()
+    let lights = Lights.new(small_table(), true)
+    for i in 0..9i32 {
+        let blocks = Blocks.new()
+        for _ in 0..SECTIONS { blocks.add_filled(table, 0) }
+        lights.arrive(i % 3, i / 3, blocks)
+    }
+    let _ = lights.settle()
+    for state in [3u16, 0] {
+        lights.change(24, 24, 24, state)
+        let named = lights.settle()
+        assert named.len() == 27
+        let .Some(corner) = lights.chunk(0, 0) else { assert false }
+        assert [section.is_stored for section in corner.sections] == [false, state == 3, state == 3, state == 3, false, false]
+        assert lights.settle().is_empty()
+    }
+}

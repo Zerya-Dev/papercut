@@ -1,0 +1,590 @@
+namespace light
+
+const NONE: u32 = std.u32.MAX
+
+@derive(Copy, Eq)
+enum Sort { Sky, Lamps }
+
+@derive(Copy, Eq)
+enum Stage {
+    /// It has blocks but no light yet.
+    New
+    Lit
+    /// It is gone, but its light is still in the chunks beside it.
+    Leaving
+}
+
+struct Room {
+    blocks: Grid,
+    sky: Levels,
+    lamps: Levels,
+    /// Its number in `Lights.slots` while light moves through it.
+    slot: u32 = NONE,
+}
+
+fn Room.dark(move blocks: Grid) -> Room { Room { blocks, sky: .Even { level: 0 }, lamps: .Even { level: 0 } } }
+
+struct Chunk {
+    x: i32,
+    z: i32,
+    stage: Stage = .New,
+    /// The chunks to the north, south, west and east.
+    beside: [u32; 4] = [NONE; 4],
+    /// One more than its blocks have, below and above.
+    rooms: Vec<Room>,
+    changed: Vec<Cell> = [],
+}
+
+@derive(Copy)
+struct Cell { room: u32, cell: u32 }
+
+@derive(Copy)
+struct Spot { chunk: u64, room: u64 }
+
+/// A section of a chunk whose light is not the same as before. 0 is the one below the lowest blocks.
+@derive(Copy, Eq, Show)
+pub struct Place { pub x: i32, pub z: i32, pub section: u64 }
+
+/// The light of chunks that come, go and change. It is the same as if it had been worked out from nothing for the blocks that
+/// are there, and does not depend on the order in which they came.
+pub struct Lights {
+    table: Table,
+    has_sky: bool,
+    chunks: Vec<Chunk> = [],
+    free: Vec<u32> = [],
+    places: Map<(i32, i32), u32> = Map.new(),
+    new: Vec<u32> = [],
+    leaving: Vec<u32> = [],
+    changed: Vec<u32> = [],
+    /// Where the first block of a section came or the last one went, so that light is stored for other sections now.
+    filled: Vec<Place> = [],
+    slots: Vec<Slot> = [],
+}
+
+pub fn Lights.new(move table: Table, has_sky: bool) -> Lights { Lights { table, has_sky } }
+
+/// Takes a chunk in. All chunks have the same number of sections.
+pub fn Lights.arrive(mut l: Lights, x: i32, z: i32, move blocks: Blocks) {
+    l.leave(x, z)
+    let rooms: Vec<Room> = [Room.dark(Grid.even(l.table, AIR))]
+    for grid in move blocks.sections { rooms.push(Room.dark(grid)) }
+    rooms.push(Room.dark(Grid.even(l.table, AIR)))
+    let chunk = Chunk { x, z, rooms }
+    let index = l.free.pop() ?? l.chunks.len().to_u32()
+    for side in 2..SIDES {
+        let (east, south) = step_to(side)
+        let .Some(other) = l.places.lookup((x + east, z + south)) else { continue }
+        chunk.beside[side - 2] = other
+        l.chunks[other.to_u64()].beside[(side ^ 1) - 2] = index
+    }
+    if index.to_u64() == l.chunks.len() { l.chunks.push(chunk) } else { l.chunks[index.to_u64()] = chunk }
+    l.places.insert((x, z), index)
+    l.new.push(index)
+}
+
+fn step_to(side: u64) -> (i32, i32) {
+    match side { 2 => (0, -1), 3 => (0, 1), 4 => (-1, 0), 5 => (1, 0), _ => (0, 0) }
+}
+
+/// Lets a chunk go, if it is there.
+pub fn Lights.leave(mut l: Lights, x: i32, z: i32) {
+    let .Some(index) = l.places.lookup((x, z)) else { return }
+    l.places.remove((x, z))
+    for i in 0..4u64 {
+        let other = l.chunks[index.to_u64()].beside[i]
+        if other != NONE && l.chunks[other.to_u64()].beside[i ^ 1] == index { l.chunks[other.to_u64()].beside[i ^ 1] = NONE }
+    }
+    if l.chunks[index.to_u64()].stage == .New {
+        l.new.retain({ i => i != index })
+        l.chunks[index.to_u64()].rooms = []
+        l.free.push(index)
+        return
+    }
+    l.chunks[index.to_u64()].stage = .Leaving
+    l.chunks[index.to_u64()].changed = []
+    l.leaving.push(index)
+}
+
+/// Puts a block state in a chunk that is there. `y` counts from the lowest block.
+pub fn Lights.change(mut l: Lights, x: i32, y: u64, z: i32, state: u16) {
+    let .Some(index) = l.places.lookup((x >> 4, z >> 4)) else { return }
+    let kind = l.table.kind(state)
+    let cell = (y % 16) << 8 | (z & 15).to_u64() << 4 | (x & 15).to_u64()
+    let room = y / 16 + 1
+    let chunk = index.to_u64()
+    if room + 1 >= l.chunks[chunk].rooms.len() || l.chunks[chunk].rooms[room].blocks.get(cell) == kind { return }
+    let was_filled = l.chunks[chunk].rooms[room].blocks.filled > 0
+    l.chunks[chunk].rooms[room].blocks.set(l.table, cell, kind)
+    if was_filled != (l.chunks[chunk].rooms[room].blocks.filled > 0) { l.filled.push(Place { x: x >> 4, z: z >> 4, section: room }) }
+    if l.chunks[chunk].stage != .Lit { return }
+    if l.chunks[chunk].changed.is_empty() { l.changed.push(index) }
+    l.chunks[chunk].changed.push(Cell { room: room.to_u32(), cell: cell.to_u32() })
+}
+
+/// Brings the light up to date, and names the sections where it is not the same as before. They are sorted. Of a chunk that
+/// is new, or beside one that came or went, it does not name all.
+pub fn Lights.settle(mut l: Lights) -> Vec<Place> {
+    let found: Vec<Place> = []
+    for sort in [Sort.Sky, Sort.Lamps] {
+        if sort == .Sky && !l.has_sky { continue }
+        l.darken(sort)
+        l.brighten(sort)
+        l.store(sort, mut found)
+    }
+    for i in l.new { l.chunks[i.to_u64()].stage = .Lit }
+    for i in l.changed { l.chunks[i.to_u64()].changed.clear() }
+    for i in l.leaving {
+        l.chunks[i.to_u64()].rooms = []
+        l.free.push(i)
+    }
+    l.new.clear()
+    l.changed.clear()
+    l.leaving.clear()
+    for place in std.mem.take(mut l.filled) { l.add_around(place, mut found) }
+    found.sort_by { a, b => a.compare(b) }
+    found.dedup()
+    found
+}
+
+fn Place.compare(a: Place, b: Place) -> Ordering {
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    if a.z != b.z { return if a.z < b.z { .Less } else { .Greater } }
+    if a.section == b.section { .Equal } else if a.section < b.section { .Less } else { .Greater }
+}
+
+fn Lights.add_around(l: Lights, place: Place, mut found: Vec<Place>) {
+    for x in place.x - 1..=place.x + 1 {
+        for z in place.z - 1..=place.z + 1 {
+            if !l.places.contains((x, z)) { continue }
+            for section in place.section - 1..=place.section + 1 { found.push(Place { x, z, section }) }
+        }
+    }
+}
+
+/// The place beside another one.
+@inline
+fn Lights.next(l: Lights, at: Spot, side: u64) -> Option<Spot> {
+    if side == 0 { return if at.room == 0 { .None } else { .Some(Spot { chunk: at.chunk, room: at.room - 1 }) } }
+    if side == 1 { return if at.room + 1 == l.chunks[at.chunk].rooms.len() { .None } else { .Some(Spot { chunk: at.chunk, room: at.room + 1 }) } }
+    let other = l.chunks[at.chunk].beside[side - 2]
+    if other == NONE { .None } else { .Some(Spot { chunk: other.to_u64(), room: at.room }) }
+}
+
+fn Lights.levels(l: Lights, at: Spot, sort: Sort) -> view Levels {
+    if sort == .Sky { l.chunks[at.chunk].rooms[at.room].sky } else { l.chunks[at.chunk].rooms[at.room].lamps }
+}
+
+/// The level of a section where it is the same everywhere and no light moves.
+@inline
+fn Lights.even_level(l: Lights, at: Spot, sort: Sort) -> Option<u64> {
+    if l.chunks[at.chunk].rooms[at.room].slot != NONE { return .None }
+    match l.levels(at, sort) { .Even { level } => .Some(level.to_u64()), .Planes { .. } => .None }
+}
+
+/// The number of the slot for a section, which is loaded if it has none yet.
+fn Lights.load(mut l: Lights, at: Spot, sort: Sort) -> u64 {
+    let known = l.chunks[at.chunk].rooms[at.room].slot
+    if known != NONE { return known.to_u64() }
+    let levels: [u64; 256] = [0; 256]
+    match l.levels(at, sort) {
+        .Even { level } => { for i in 0..256u64 { levels[i] = ones(level.to_u64(), (i / 64).to_u32()) } },
+        .Planes { words } => { for i in 0..256u64 { levels[i] = words[i] } },
+    }
+    let slot = Slot {
+        chunk: at.chunk, section: at.room, open: l.chunks[at.chunk].rooms[at.room].blocks.where_kind(l.table, { kind => kind.dampening < FULL }),
+        ways: l.ways(at), levels, marked: [0; 64], layers: [0; 16], lost: [0; 64], sunny: [0; 64],
+    }
+    l.slots.push(slot)
+    l.chunks[at.chunk].rooms[at.room].slot = (l.slots.len() - 1).to_u32()
+    l.slots.len() - 1
+}
+
+fn Lights.ways(l: Lights, at: Spot) -> Vec<u64> {
+    let blocks = l.chunks[at.chunk].rooms[at.room].blocks
+    let ways = blocks.ways(l.table)
+    if ways.is_empty() || !blocks.has_halves(l.table) { return ways }
+    for side in 0..SIDES {
+        let (halves, other) = (blocks.halves(l.table, side), blocks.halves(l.table, side ^ 1))
+        for i in 0..SECTION_WORDS {
+            let cells = halves[i]
+            while cells != 0 {
+                let cell = i * 64 + cells.trailing_zeros()
+                cells &= cells - 1
+                let .Some((spot, beyond)) = l.beyond(at, cell, side) else { continue }
+                if spot.room == at.room && spot.chunk == at.chunk && other[beyond / 64] >> (beyond % 64).to_u32() & 1 == 0 { continue }
+                if l.table.is_closed(blocks.get(cell), l.chunks[spot.chunk].rooms[spot.room].blocks.get(beyond), side) {
+                    ways[side * SECTION_WORDS + i] &= ~(1u64 << (cell % 64).to_u32())
+                }
+            }
+        }
+    }
+    ways
+}
+
+/// The cell beside another one, which can lie in the next section.
+fn Lights.beyond(l: Lights, at: Spot, cell: u64, side: u64) -> Option<(Spot, u64)> {
+    let (stride, axis) = match side { 0 | 1 => (256u64, cell / 256), 2 | 3 => (16u64, cell / 16 % 16), _ => (1u64, cell % 16) }
+    let goes_up = side % 2 == 1
+    if axis != (if goes_up { 15u64 } else { 0u64 }) { return .Some((at, if goes_up { cell + stride } else { cell - stride })) }
+    let .Some(spot) = l.next(at, side) else { return .None }
+    .Some((spot, if goes_up { cell - 15 * stride } else { cell + 15 * stride }))
+}
+
+/// Moves light on, one level after the other from the brightest.
+fn Lights.flow(mut l: Lights, sort: Sort, comes: bool) {
+    for back in 0..14u64 {
+        let level = 15 - back
+        let i: u64 = 0
+        while i < l.slots.len() {
+            if l.slots[i].layers[level] != 0 {
+                let fronts = l.slots[i].fronts(level)
+                l.slots[i].step(fronts, level, comes)
+                l.cross(i, fronts, level, sort, comes)
+            }
+            i += 1
+        }
+    }
+}
+
+/// Moves light of this level from a slot into the sections around it.
+fn Lights.cross(mut l: Lights, from: u64, fronts: [u64; 72], level: u64, sort: Sort, comes: bool) {
+    let all = NOWHERE
+    for y in 1..17u64 { for j in 0..LAYER_WORDS { all[j] |= fronts[y * LAYER_WORDS + j] } }
+    for side in 0..SIDES {
+        if !any_of(across(match side { 0 => layer_of(fronts, 4), 1 => layer_of(fronts, 64), _ => all }, side)) { continue }
+        let .Some(at) = l.next(Spot { chunk: l.slots[from].chunk, room: l.slots[from].section }, side) else { continue }
+        if !comes && l.chunks[at.chunk].stage == .New { continue }
+        if l.even_level(at, sort) is .Some(even) {
+            if if comes { even + 1 >= level } else { even + 1 != level } { continue }
+            if comes && !l.is_open(at) { continue }
+        }
+        let to = l.load(at, sort)
+        for y in 0..16u64 {
+            if side < 2 && y != side * 15 { continue }
+            let leaving = layer_of(fronts, (y + 1) * LAYER_WORDS)
+            let cells = across(if comes { l.slots[from].leaving(leaving, y, side) } else { leaving }, side)
+            if !any_of(cells) { continue }
+            let there = if side < 2 { 15 - y } else { y }
+            if comes { l.slots[to].enter(there, cells, side ^ 1, level - 1) } else { l.slots[to].lose(there, cells, level - 1) }
+        }
+    }
+}
+
+fn Lights.is_open(l: Lights, at: Spot) -> bool { l.chunks[at.chunk].rooms[at.room].blocks.any_kind(l.table, { kind => kind.dampening < FULL }) }
+
+/// Gives light to cells that it reaches over a side of the section.
+fn Slot.enter(mut s: Slot, y: u64, cells: [u64; 4], side: u64, level: u64) {
+    let inside = s.leaving(cells, y, side)
+    for j in 0..LAYER_WORDS { inside[j] &= s.open[y * LAYER_WORDS + j] }
+    s.raise(y, inside, level)
+}
+
+/// Takes away all light that came through a changed block, from a chunk that left, or from a part of the sky that is closed now.
+fn Lights.darken(mut l: Lights, sort: Sort) {
+    for i in 0..l.leaving.len() {
+        let from = l.leaving[i].to_u64()
+        for side in 2..SIDES {
+            let other = l.chunks[from].beside[side - 2]
+            if other == NONE || l.chunks[other.to_u64()].stage != .Lit { continue }
+            for room in 0..l.chunks[from].rooms.len() { l.lose_over(Spot { chunk: from, room }, side, Spot { chunk: other.to_u64(), room }, sort) }
+        }
+    }
+    for i in 0..l.changed.len() {
+        let chunk = l.changed[i].to_u64()
+        if l.chunks[chunk].stage != .Lit { continue }
+        for j in 0..l.chunks[chunk].changed.len() {
+            let cell = l.chunks[chunk].changed[j]
+            let at = Spot { chunk, room: cell.room.to_u64() }
+            if l.is_quiet(at, sort) { continue }
+            let slot = l.load(at, sort)
+            let cells = NOWHERE
+            cells[(cell.cell / 64 % 4).to_u64()] = 1u64 << cell.cell % 64
+            l.slots[slot].mark((cell.cell / 256).to_u64(), cells)
+        }
+        if sort == .Sky { l.look_up(chunk) }
+    }
+    if l.slots.is_empty() { return }
+    l.flow(sort, false)
+    l.refill(sort)
+}
+
+/// Whether nothing in or around a section can give light to a changed block.
+fn Lights.is_quiet(l: Lights, at: Spot, sort: Sort) -> bool {
+    if !(l.even_level(at, sort) is .Some(0)) { return false }
+    for side in 0..SIDES {
+        let .Some(next) = l.next(at, side) else { continue }
+        if !(l.even_level(next, sort) is .Some(0)) { return false }
+    }
+    sort == .Sky || !l.chunks[at.chunk].rooms[at.room].blocks.any_kind(l.table, { kind => kind.emission > 0 })
+}
+
+fn Lights.lose_over(mut l: Lights, from: Spot, side: u64, at: Spot, sort: Sort) {
+    let source = l.copy_levels(from, sort)
+    if l.even_level(from, sort) is .Some(level) {
+        if level < 2 { return }
+        if l.even_level(at, sort) is .Some(other) { if other + 1 != level { return } }
+    } else if l.even_level(at, sort) is .Some(other) {
+        if other == 0 || other == 15 { return }
+    }
+    let to = l.load(at, sort)
+    for y in 0..16u64 {
+        for back in 0..14u64 {
+            let cells = across(cells_at(source, y, 15 - back, EVERYWHERE), side)
+            if any_of(cells) { l.slots[to].lose(y, cells, 14 - back) }
+        }
+    }
+}
+
+fn Lights.copy_levels(l: Lights, at: Spot, sort: Sort) -> [u64; 256] {
+    let slot = l.chunks[at.chunk].rooms[at.room].slot
+    if slot != NONE { return l.slots[slot.to_u64()].levels }
+    let levels: [u64; 256] = [0; 256]
+    match l.levels(at, sort) {
+        .Even { level } => { for i in 0..256u64 { levels[i] = ones(level.to_u64(), (i / 64).to_u32()) } },
+        .Planes { words } => { for i in 0..256u64 { levels[i] = words[i] } },
+    }
+    levels
+}
+
+/// The cells of a section that the open sky reaches from `above`, the cells just over it. Then these are the lowest ones.
+fn Lights.walk_down(l: Lights, at: Spot, ways: Vec<u64>, upper: Vec<u64>, mut above: [u64; 4]) -> [u64; 64] {
+    let blocks = l.chunks[at.chunk].rooms[at.room].blocks
+    let clear = blocks.where_kind(l.table, { kind => kind.dampening == 0 })
+    let sunny: [u64; 64] = [0; 64]
+    // As in vanilla, light falls into a section of only air whatever lies on top of it.
+    if blocks.filled > 0 {
+        for j in 0..LAYER_WORDS {
+            if !upper.is_empty() { above[j] &= upper[j] }
+            if !ways.is_empty() { above[j] &= ways[SECTION_WORDS + 60 + j] }
+        }
+    }
+    for back in 0..16u64 {
+        let y = 15 - back
+        for j in 0..LAYER_WORDS {
+            above[j] &= clear[y * LAYER_WORDS + j]
+            sunny[y * LAYER_WORDS + j] = above[j]
+            if y > 0 && !ways.is_empty() { above[j] &= ways[y * LAYER_WORDS + j] }
+        }
+    }
+    sunny
+}
+
+/// Finds the columns of a changed chunk where the open sky now ends somewhere else.
+fn Lights.look_up(mut l: Lights, chunk: u64) {
+    let (top, bottom) = (0u64, l.chunks[chunk].rooms.len())
+    for cell in l.chunks[chunk].changed {
+        top = std.num.max(top, cell.room.to_u64())
+        bottom = std.num.min(bottom, cell.room.to_u64())
+    }
+    let above = cells_at(l.copy_levels(Spot { chunk, room: top + 1 }, .Sky), 0, 15, EVERYWHERE)
+    let upper = l.ways(Spot { chunk, room: top + 1 })
+    for back in 0..=top {
+        let at = Spot { chunk, room: top - back }
+        let ways = l.ways(at)
+        let sunny = l.walk_down(at, ways, upper, mut above)
+        let old = l.copy_levels(at, .Sky)
+        let differs = false
+        for y in 0..16u64 {
+            let cells = cells_at(old, y, 15, EVERYWHERE)
+            for j in 0..LAYER_WORDS { cells[j] ^= sunny[y * LAYER_WORDS + j] }
+            if !any_of(cells) { continue }
+            if y == 0 { differs = true }
+            l.slots[l.load(at, .Sky)].mark(y, cells)
+        }
+        let slot = l.chunks[chunk].rooms[at.room].slot
+        if slot != NONE { l.slots[slot.to_u64()].sunny = sunny }
+        // A changed block can close the way to the section below it.
+        if !differs && at.room < bottom { return }
+        upper = ways
+    }
+}
+
+/// Puts out all light that is marked, and marks what can flow back.
+fn Lights.refill(mut l: Lights, sort: Sort) {
+    let count = l.slots.len()
+    for i in 0..count { l.slots[i].put_out() }
+    for i in 0..count {
+        if sort == .Sky {
+            for y in 0..16u64 { l.slots[i].raise(y, both(layer_of(l.slots[i].lost, y * 4), layer_of(l.slots[i].sunny, y * 4)), 15) }
+        } else {
+            l.light_lamps(i, l.slots[i].lost)
+        }
+    }
+    for i in 0..count {
+        let lost = l.slots[i].lost
+        for side in 0..SIDES { l.pull(Spot { chunk: l.slots[i].chunk, room: l.slots[i].section }, side, lost, sort, false) }
+    }
+}
+
+@inline
+fn both(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { [a[0] & b[0], a[1] & b[1], a[2] & b[2], a[3] & b[3]] }
+
+fn Slot.put_out(mut s: Slot) {
+    s.lost = s.marked
+    s.marked = [0; 64]
+    s.layers = [0; 16]
+    let around: [u64; 72] = [0; 72]
+    for i in 0..SECTION_WORDS { around[LAYER_WORDS + i] = s.lost[i] }
+    for i in 0..256u64 { s.levels[i] &= ~s.lost[i % 64] }
+    for y in 0..16u64 {
+        let near = reached(around, y)
+        for j in 0..LAYER_WORDS { near[j] &= ~s.lost[y * LAYER_WORDS + j] }
+        if any_of(near) { s.mark(y, near) }
+    }
+}
+
+/// Lights the lamps among these cells of a slot.
+fn Lights.light_lamps(mut l: Lights, slot: u64, cells: [u64; 64]) {
+    let (chunk, room) = (l.slots[slot].chunk, l.slots[slot].section)
+    for number in 0..l.chunks[chunk].rooms[room].blocks.palette.len() {
+        let level = l.table.kinds[l.chunks[chunk].rooms[room].blocks.palette[number].to_u64()].emission.to_u64()
+        if level == 0 { continue }
+        let lamps: [u64; 64] = [0; 64]
+        l.chunks[chunk].rooms[room].blocks.add_cells(mut lamps, number)
+        for y in 0..16u64 { l.slots[slot].raise(y, both(layer_of(lamps, y * 4), layer_of(cells, y * 4)), level) }
+    }
+}
+
+/// Lets light into these cells of a section from the one beside it.
+fn Lights.pull(mut l: Lights, at: Spot, side: u64, cells: [u64; 64], sort: Sort, with_new: bool) {
+    let .Some(from) = l.next(at, side) else { return }
+    if !with_new && l.chunks[from.chunk].stage == .New { return }
+    if l.even_level(from, sort) is .Some(level) {
+        if level < 2 { return }
+        if l.even_level(at, sort) is .Some(own) { if own + 1 >= level { return } }
+    } else if l.even_level(at, sort) is .Some(own) { if own >= 14 { return } }
+    if !l.is_open(at) { return }
+    let ways = l.ways(from)
+    let source = l.copy_levels(from, sort)
+    for y in 0..16u64 {
+        if side < 2 && y != side * 15 { continue }
+        let there = if side < 2 { 15 - y } else { y }
+        let wanted = across(layer_of(cells, y * LAYER_WORDS), side)
+        if !ways.is_empty() { for j in 0..LAYER_WORDS { wanted[j] &= ways[(side ^ 1) * SECTION_WORDS + there * LAYER_WORDS + j] } }
+        if !any_of(wanted) { continue }
+        for back in 0..14u64 {
+            let lit = cells_at(source, there, 15 - back, wanted)
+            if any_of(lit) { l.slots[l.load(at, sort)].enter(y, across(lit, side ^ 1), side, 14 - back) }
+        }
+    }
+}
+
+/// Lets the light of new chunks and what flows back spread.
+fn Lights.brighten(mut l: Lights, sort: Sort) {
+    for i in 0..l.new.len() { if sort == .Sky { l.open_sky(l.new[i].to_u64()) } else { l.open_lamps(l.new[i].to_u64()) } }
+    for i in 0..l.new.len() {
+        let chunk = l.new[i].to_u64()
+        for room in 0..l.chunks[chunk].rooms.len() {
+            let at = Spot { chunk, room }
+            for side in 0..SIDES {
+                let .Some(next) = l.next(at, side) else { continue }
+                if l.chunks[next.chunk].stage == .Lit { l.pull(next, side ^ 1, [std.u64.MAX; 64], sort, true) }
+                l.pull(at, side, [std.u64.MAX; 64], sort, true)
+            }
+        }
+    }
+    if !l.slots.is_empty() { l.flow(sort, true) }
+}
+
+fn Lights.open_sky(mut l: Lights, chunk: u64) {
+    let above = EVERYWHERE
+    let upper: Vec<u64> = []
+    for back in 0..l.chunks[chunk].rooms.len() {
+        let at = Spot { chunk, room: l.chunks[chunk].rooms.len() - 1 - back }
+        if !any_of(above) { return }
+        let ways = l.ways(at)
+        let sunny = l.walk_down(at, ways, upper, mut above)
+        upper = ways
+        if sunny == [std.u64.MAX; 64] {
+            l.chunks[chunk].rooms[at.room].sky = .Even { level: FULL }
+        } else if sunny != [0u64; 64] {
+            let slot = l.load(at, .Sky)
+            for y in 0..16u64 { l.slots[slot].raise(y, layer_of(sunny, y * LAYER_WORDS), 15) }
+        }
+    }
+}
+
+fn Lights.open_lamps(mut l: Lights, chunk: u64) {
+    for room in 0..l.chunks[chunk].rooms.len() {
+        if !l.chunks[chunk].rooms[room].blocks.any_kind(l.table, { kind => kind.emission > 0 }) { continue }
+        let slot = l.load(Spot { chunk, room }, .Lamps)
+        l.light_lamps(slot, [std.u64.MAX; 64])
+    }
+}
+
+/// Puts the light of all slots back into their sections.
+fn Lights.store(mut l: Lights, sort: Sort, mut found: Vec<Place>) {
+    for i in 0..l.slots.len() {
+        let (chunk, room) = (l.slots[i].chunk, l.slots[i].section)
+        l.chunks[chunk].rooms[room].slot = NONE
+        let levels = Levels.of(l.slots[i].levels)
+        if levels == l.levels(Spot { chunk, room }, sort) { continue }
+        if sort == .Sky { l.chunks[chunk].rooms[room].sky = levels } else { l.chunks[chunk].rooms[room].lamps = levels }
+        found.push(Place { x: l.chunks[chunk].x, z: l.chunks[chunk].z, section: room })
+    }
+    l.slots.clear()
+}
+
+fn Levels.of(levels: [u64; 256]) -> Levels {
+    let level: u8 = 0
+    for plane in 0..4u64 {
+        let first = levels[plane * 64]
+        if first != 0 && first != std.u64.MAX { return .Planes { words: [word for word in levels] } }
+        for i in 1..SECTION_WORDS { if levels[plane * 64 + i] != first { return .Planes { words: [word for word in levels] } } }
+        if first != 0 { level |= 1u8 << plane.to_u8() }
+    }
+    .Even { level }
+}
+
+/// The light of a chunk, or nothing if it is not there. It is what the world has once the chunks around it are there too.
+pub fn Lights.chunk(l: Lights, x: i32, z: i32) -> Option<ChunkLight> {
+    let .Some(found) = l.places.lookup((x, z)) else { return .None }
+    let index = found.to_u64()
+    let count = l.chunks[index].rooms.len()
+    let stored: Vec<bool> = Vec.filled(count, false)
+    for other_x in x - 1..=x + 1 {
+        for other_z in z - 1..=z + 1 {
+            let .Some(other) = l.places.lookup((other_x, other_z)) else { continue }
+            for room in 1..count - 1 {
+                if l.chunks[other.to_u64()].rooms[room].blocks.filled == 0 { continue }
+                for near in room - 1..=room + 1 { stored[near] = true }
+            }
+        }
+    }
+    let sections: Vec<LitSection> = []
+    for room in 0..count {
+        let own = l.chunks[index].rooms[room]
+        sections.push(if stored[room] {
+            LitSection { is_stored: true, sky: own.sky.layer(), lamps: own.lamps.layer() }
+        } else {
+            LitSection { is_stored: false, sky: .Even { level: 0 }, lamps: .Even { level: 0 } }
+        })
+    }
+    .Some(ChunkLight { has_sky: l.has_sky, sections })
+}
+
+fn Levels.layer(levels: Levels) -> Layer {
+    match levels {
+        .Even { level } => .Even { level },
+        .Planes { words } => {
+            let bytes = std.bytes.Bytes.with_capacity(LAYER_BYTES)
+            for row in 0..256u64 {
+                let cells: u64 = 0
+                for plane in 0..4u64 { cells |= spread_bits(words[plane * 64 + row / 4] >> (row % 4 * 16).to_u32() & 65535) << plane.to_u32() }
+                bytes.push_u64_le(cells)
+            }
+            .Levels { bytes: bytes.into_vec() }
+        },
+    }
+}
+
+/// Moves each of 16 bits to the lowest of 4.
+@inline
+fn spread_bits(bits: u64) -> u64 {
+    let bytes = (bits | bits << 24) & 1095216660735
+    let pairs = (bytes | bytes << 12) & 4222189076152335
+    let ones = (pairs | pairs << 6) & 217020518514230019
+    (ones | ones << 3) & 1229782938247303441
+}
+
+pub fn Lights.has(l: Lights, x: i32, z: i32) -> bool { l.places.contains((x, z)) }
