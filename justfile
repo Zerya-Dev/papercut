@@ -8,8 +8,8 @@ default:
 
 # Fetch Minecraft's source and data, which most of the others need (instant when cached)
 [group("start here")]
-setup:
-    @{{ extractor }} setup
+setup *options:
+    @{{ extractor }} setup {{ options }}
 
 # Say what is missing and how to fix it
 [group("start here")]
