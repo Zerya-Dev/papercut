@@ -1,0 +1,130 @@
+/// Compares hunger, healing and meals with recordings that MPT made of vanilla, tick by tick and exactly.
+namespace driver
+
+/// `food` has lines of tick, health, food level, saturation, exhaustion and timer. In a tick without a line nothing has
+/// changed but the timer, which goes on if it went on before.
+@derive(std.Json)
+struct RecordedMeal { how: str, scene: Vec<Filled>, steps: Vec<MealStep>, end: u64, food: Vec<Vec<f64>> }
+
+@derive(std.Json)
+struct MealStep { after: u64, who: u64 = 0, player: Option<MealAct> = .None, spawn: Option<SpawnRequest> = .None }
+
+@derive(std.Json)
+struct MealAct {
+    kind: str, to: Vec<f64> = [], yaw: f64 = 0.0, pitch: f64 = 0.0, ground: bool = true, text: str = "", on: bool = false,
+    slot: u8 = 0, all: bool = false, pos: Vec<i32> = [], phase: str = "", reach: f64 = 0.0, entity: str = "",
+}
+
+const MEALS: str = "pkg/driver/recorded/food"
+/// Papercut has no effects. This is what vanilla's hunger of the highest level costs in a tick.
+const HUNGER_EFFECT: f32 = 1.28
+
+/// The commands about effects and items are done here, because Papercut does not know them.
+fn command(mut engine: world.Engine, text: str, mut hunger: u64) -> Option<world.Input>
+    needs { world.Journal } fails { std.sys.IoError }
+{
+    let words = [word.clone() for word in std.text.split(text, " ")]
+    match words[0] {
+        "effect" => {
+            if words[3] == "hunger" { hunger = (std.num.parse_u64(words[4]) ?? 0) * 20 } else {
+                engine.world.players[0].food.saturation = 20.0
+                engine.world.players[0].rested = .None
+            }
+            .None
+        }
+        "item" => {
+            let thing = engine.blocks.items.find("minecraft:${words[6]}") ?? 0
+            let stack = item.Stack { item: thing, count: (std.num.parse_u64(words[7]) ?? 1).to_u8() }
+            engine.give(TESTER, engine.world.players[0].bag.chosen, stack)?
+            .None
+        }
+        _ => .Some(.Command { player: TESTER, text: text.clone() }),
+    }
+}
+
+fn meal_act(mut engine: world.Engine, who: u64, act: MealAct, mut hunger: u64) -> Option<world.Input>
+    needs { world.Journal } fails { std.sys.IoError }
+{
+    let player = engine.world.players[who].id
+    match act.kind {
+        "command" => command(mut engine, act.text, mut hunger)?,
+        "move" => .Some(.Move {
+            player, x: act.to[0], y: act.to[1], z: act.to[2], yaw: act.yaw.to_f32(), pitch: act.pitch.to_f32(), on_ground: act.ground, flying: false,
+        }),
+        "sprint" => .Some(.Stand { player, sneaking: false, sprinting: act.on }),
+        "sneak" => .Some(.Stand { player, sneaking: act.on, sprinting: false }),
+        "use-ahead" => .Some(.UseItem { player, is_off_hand: false, sequence: 0 }),
+        "let-go" => .Some(.LetGo { player }),
+        "select" => .Some(.ChooseSlot { player, slot: act.slot }),
+        "drop" => .Some(.ThrowHeld { player, all: act.all }),
+        "break" => {
+            let pos = world.BlockPos { x: act.pos[0], y: act.pos[1], z: act.pos[2] }
+            .Some(if act.phase == "start" { .BreakBlock { player, pos, face: .Up, sequence: 0 } } else { .FinishBreak { player, pos, sequence: 0 } })
+        },
+        "attack" => .Some(.Attack { player, entity: engine.world.herd.lives[0].id }),
+        "respawn" => .Some(.Respawn { player }),
+        kind => {
+            assert kind == "swing"
+            .Some(.Swing { player })
+        },
+    }
+}
+
+fn replay_meal(mut engine: world.Engine, recorded: RecordedMeal) -> Option<str>
+    needs { world.Journal } fails { world.BadState, std.sys.IoError, Refusal, std.json.Bad }
+{
+    for player in [world.PlayerId { raw: 1 }, world.PlayerId { raw: 2 }] { engine.tick([.Leave { player }])? }
+    engine.reset(0)?
+    fill(mut engine, recorded.scene)?
+    let inputs: Vec<world.Input> = [
+        .Join { player: TESTER, uuid_high: 0, uuid_low: 1, name: "Tester", level: 4 },
+        .Join { player: world.PlayerId { raw: 2 }, uuid_high: 0, uuid_low: 2, name: "Other", level: 4 },
+    ]
+    let hunger: u64 = 0
+    let line: u64 = 0
+    let wanted: Vec<f64> = []
+    for tick in 1..=recorded.end {
+        engine.tick(inputs)?
+        inputs.clear()
+        if tick >= recorded.food[0][0].to_u64() {
+            if line < recorded.food.len() && recorded.food[line][0].to_u64() == tick {
+                wanted = recorded.food[line].clone()
+                line += 1
+            } else if wanted[5] > 0.0 { wanted[5] += 1.0 }
+            let p = engine.world.players[0]
+            let ours: Vec<f32> = [p.health, p.food.level.to_f32(), p.food.saturation, p.food.exhaustion, p.food.timer.to_f32()]
+            for i in 0..5 { if ours[i] != wanted[i + 1].to_f32() { return .Some("tick $tick: $ours, vanilla ${wanted[1..].to_vec()}") } }
+        }
+        for step in recorded.steps {
+            if step.after != tick { continue }
+            if step.spawn is .Some(wanted) { spawn(mut engine, std.json.Cursor.new(std.json.encode(wanted)))? }
+            if step.player is .Some(done) { if meal_act(mut engine, step.who, done, mut hunger)? is .Some(input) { inputs.push(input) } }
+        }
+        if hunger > 0 {
+            hunger -= 1
+            if engine.world.players[0].mode.is_mortal() {
+                engine.world.players[0].food.exhaustion += HUNGER_EFFECT
+                engine.world.players[0].rested = .None
+            }
+        }
+    }
+    .None
+}
+
+@tag("minecraft")
+test "players get hungry, heal and eat as in vanilla" {
+    provide { std.sys.Host, world.Journal.Off } {
+        let folder = std.sys.Env.var("PAPERCUT_RECORDED_FOOD") ?? MEALS
+        let notes: Vec<str> = []
+        let engine = world.Engine.new(world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?, 0)?
+        let wrong: u64 = 0
+        for file in std.sys.Fs.list(folder)? {
+            let recorded = std.json.decode<RecordedMeal>(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/${file.name}")?))?
+            if replay_meal(mut engine, recorded)? is .Some(difference) {
+                std.sys.Stdio.eprintln("${file.name}: $difference")
+                wrong += 1
+            }
+        }
+        assert wrong == 0
+    }
+}

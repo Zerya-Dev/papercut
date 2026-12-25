@@ -413,6 +413,47 @@ for (const [name, rest, mode, item, count, slot] of [
   })
 }
 
+test("player: heals until there is too little food", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await player.command("gamemode survival")
+  await player.moveTo("0.5 1 0.5", { ground: true })
+  await step(1)
+  await player.command("damage @s 12 minecraft:generic")
+  await step(400)
+  check("health and food", hurts(player))
+})
+
+for (const [name, ...wayOut] of [["to the end"], ["until another slot is chosen", 1], ["and takes the other slot back at once", 1, 0]] as const) {
+  test(`player: eats bread (${name})`, { players }, async ({ scene, players: { Alice, Bob }, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await Bob.moveTo("3.5 1 3.5")
+    await Alice.give("bread", 3, { slot: "hotbar.0" })
+    await Alice.command("gamemode survival")
+    await Alice.moveTo("0.5 1 0.5", { yaw: 0, pitch: 0, ground: true })
+    await step(1)
+    await Alice.command("damage @s 12 minecraft:generic")
+    await step(175)
+    await Alice.command("gamerule natural_health_regeneration false")
+    await Alice.useAhead(4)
+    await step(20)
+    for (const slot of wayOut) await Alice.select(slot)
+    await step(20)
+    check("health and food", hurts(Alice))
+    check("bread", Alice.inventory)
+    check("sounds for the other player", sounds(Bob))
+  })
+}
+
+test("player: is not hungry", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await player.give("bread", 3, { slot: "hotbar.0" })
+  await survive(player, step)
+  await player.useAhead(4)
+  await step(40)
+  check("bread", player.inventory)
+  check("health and food", hurts(player))
+})
+
 test("player: changes the game mode", async ({ scene, player, step, check }) => {
   await scene.floor("stone", { size: 9 })
   await player.moveTo("0.5 1 0.5", { ground: true })

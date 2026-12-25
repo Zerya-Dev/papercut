@@ -1,0 +1,222 @@
+namespace world
+
+const FULL_FOOD: u8 = 20
+const MOST_EXHAUSTION: f32 = 40.0
+/// Above this, one point of saturation or food goes.
+const HUNGRY: f32 = 4.0
+const HEALING_FOOD: u8 = 18
+const FAST_HEALING: u8 = 10
+const SLOW_HEALING: u8 = 80
+/// The most saturation that heals at once.
+const HEALING_PORTION: f32 = 6.0
+const JUMP_COST: f32 = 0.05
+const SPRINT_JUMP_COST: f32 = 0.2
+const SPRINT_COST: f32 = 0.1
+const SWIM_COST: f32 = 0.01
+const DIG_COST: f32 = 0.005
+const ATTACK_COST: f32 = 0.1
+/// Vanilla moves players on its own too, and so long nobody can jump again.
+const JUMP_TICKS: u64 = 7
+/// The part of a meal that is over before it is heard.
+const SILENT_PART: f32 = 0.21875
+const CHEW_TICKS: u16 = 4
+
+/// What a player has eaten and what his work has cost since.
+@derive(Copy, Eq, Show)
+pub struct Food {
+    pub level: u8 = FULL_FOOD,
+    pub saturation: f32 = 5.0,
+    pub exhaustion: f32 = 0.0,
+    /// Ticks since he last healed or starved.
+    pub timer: u8 = 0,
+}
+
+const FRESH_FOOD: Food = Food {}
+
+pub fn Difficulty.number(d: Difficulty) -> i32 { match d { .Peaceful => 0, .Easy => 1, .Normal => 2, .Hard => 3 } }
+
+/// What a player is eating or drinking.
+@derive(Copy, Eq)
+struct Meal { item: u16, is_off_hand: bool, left: u16 }
+
+pub fn Difficulty.name(d: Difficulty) -> str {
+    match d { .Peaceful => "peaceful", .Easy => "easy", .Normal => "normal", .Hard => "hard" }
+}
+
+fn Food.code(f: Food) -> u64 {
+    mix2(f.level.to_u64() << 8 | f.timer.to_u64(), f.saturation.to_bits().to_u64() << 32 | f.exhaustion.to_bits().to_u64())
+}
+
+fn Player.tire(mut p: Player, cost: f32) {
+    if !p.mode.is_mortal() || cost == 0.0 { return }
+    p.food.exhaustion = std.num.min(p.food.exhaustion + cost, MOST_EXHAUSTION)
+    p.changed = true
+}
+
+/// What the way of a player costs. `was_wet` and `had_wet_eyes` are from the end of the last tick, as in vanilla.
+fn World.tire_by_way(mut w: World, blocks: Blocks, i: u64, to: Arrival) {
+    let p = w.players[i]
+    let (x, y, z) = (to.spot.x - p.x, to.spot.y - p.y, to.spot.z - p.z)
+    if y > 0.0 && !to.on_ground && w.tick - p.jumped >= JUMP_TICKS && w.stood(blocks, p) {
+        let cost = if p.sprinting { SPRINT_JUMP_COST } else { JUMP_COST }
+        w.players[i].jumped = w.tick
+        w.players[i].tire(cost)
+    }
+    let p = w.players[i]
+    let is_diving = p.swims || p.had_wet_eyes
+    let hundredths = ((x * x + (if is_diving { y * y } else { 0.0 }) + z * z).sqrt().to_f32() * 100.0 + 0.5).floor()
+    if hundredths <= 0.0 { return }
+    let cost: f32 = if is_diving || p.was_wet { SWIM_COST } else if to.on_ground && p.sprinting { SPRINT_COST } else { 0.0 }
+    w.players[i].tire(cost * hundredths * 0.01)
+}
+
+/// Whether the player stood on something after the last move that the server knows of.
+fn World.stood(w: World, blocks: Blocks, p: Player) -> bool { if p.moves > 1 { p.on_ground } else { w.is_standing(blocks, p) } }
+
+/// Notes for the next tick where in the water the player is.
+fn World.look_for_water(mut w: World, blocks: Blocks, i: u64) {
+    let p = w.players[i]
+    let pos = BlockPos { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() }
+    let facts = blocks.facts(w.chunks.get(pos))
+    let is_wet = facts.fluid is .Water | .FlowingWater && p.y < pos.y.to_f64() + facts.fluid_level.to_f64() / 9.0
+    let has_wet_eyes = is_wet && w.has_wet_eyes(blocks, p)
+    let swims = p.sprinting && is_wet && (p.swims || has_wet_eyes)
+    if (is_wet, has_wet_eyes, swims) == (p.was_wet, p.had_wet_eyes, p.swims) { return }
+    w.players[i].was_wet = is_wet
+    w.players[i].had_wet_eyes = has_wet_eyes
+    w.players[i].swims = swims
+    w.players[i].changed = true
+}
+
+fn World.heal(mut w: World, i: u64, amount: f32) {
+    if w.players[i].health <= 0.0 { return }
+    w.players[i].health = std.num.min(w.players[i].health + amount, FULL_HEALTH)
+    w.players[i].changed = true
+}
+
+/// A peaceful world feeds and heals everybody, before anything else happens to him.
+fn World.feed_in_peace(mut w: World, i: u64) {
+    let age = w.tick - w.players[i].born
+    if age % 10 != 0 { return }
+    if age % 20 == 0 {
+        if w.players[i].health < FULL_HEALTH { w.heal(i, 1.0) }
+        if w.players[i].food.saturation < 20.0 { w.players[i].food.saturation += 1.0 }
+    }
+    if w.players[i].food.level < FULL_FOOD { w.players[i].food.level += 1 }
+    w.players[i].changed = true
+}
+
+/// Work makes hungry, and food heals.
+fn World.digest(mut w: World, blocks: Blocks, i: u64) {
+    let food = w.players[i].food
+    if food.exhaustion > HUNGRY {
+        food.exhaustion -= HUNGRY
+        if food.saturation > 0.0 { food.saturation = std.num.max(food.saturation - 1.0, 0.0) }
+        else if w.difficulty != .Peaceful { food.level = std.num.max(food.level, 1) - 1 }
+    }
+    let health = w.players[i].health
+    let can_heal = w.heals && health > 0.0 && health < FULL_HEALTH
+    let is_fast = can_heal && food.level >= FULL_FOOD && food.saturation > 0.0
+    let heals = can_heal && food.level >= HEALING_FOOD
+    let pause = if is_fast { FAST_HEALING } else { SLOW_HEALING }
+    let starves = false
+    food.timer = if heals || food.level == 0 { food.timer + 1 } else { 0 }
+    if food.timer >= pause {
+        food.timer = 0
+        if is_fast {
+            let portion = std.num.min(food.saturation, HEALING_PORTION)
+            food.exhaustion = std.num.min(food.exhaustion + portion, MOST_EXHAUSTION)
+            w.heal(i, portion / HEALING_PORTION)
+        } else if heals {
+            food.exhaustion = std.num.min(food.exhaustion + HEALING_PORTION, MOST_EXHAUSTION)
+            w.heal(i, 1.0)
+        } else { starves = true }
+    }
+    if food != w.players[i].food {
+        w.players[i].food = food
+        w.players[i].changed = true
+    }
+    let mercy: f32 = match w.difficulty { .Peaceful | .Easy => 10.0, .Normal => 1.0, .Hard => 0.0 }
+    if starves && health > mercy { let _ = w.hurt_player(blocks, i, .Starve, 1.0, false) }
+}
+
+/// The item in the hand is used without a block. Only what one can eat or drink does something.
+fn World.use_item(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) {
+    let p = w.players[i]
+    if p.mode == .Spectator || p.meal.is_some() { return }
+    let stack = p.bag.slots[p.slot_of(is_off_hand)]
+    if stack.is_empty() || !blocks.items.has(stack.item) { return }
+    let .Some(dish) = blocks.items.get(stack.item).dish else { return }
+    if dish.is_food && !dish.fits_always && p.food.level >= FULL_FOOD && p.mode.is_mortal() { return }
+    w.players[i].meal = .Some(Meal { item: stack.item, is_off_hand, left: dish.ticks })
+    w.players[i].changed = true
+}
+
+fn Player.slot_of(p: Player, is_off_hand: bool) -> u64 { if is_off_hand { item.OFF_HAND.to_u64() } else { p.bag.chosen.to_u64() } }
+
+fn World.stop_meal(mut w: World, i: u64) {
+    if w.players[i].meal.is_none() { return }
+    w.players[i].meal = .None
+    w.players[i].changed = true
+}
+
+fn World.stop_meal_in_main_hand(mut w: World, i: u64) {
+    if w.players[i].meal is .Some(meal) && !meal.is_off_hand { w.stop_meal(i) }
+}
+
+/// Others see the hand that eats, one tick late if the meal ended by itself, as in vanilla.
+fn World.show_meal(mut w: World, i: u64) {
+    let hand: UsedHand = match w.players[i].meal { .None => .None, .Some(meal) => if meal.is_off_hand { .Off } else { .Main } }
+    if hand == w.players[i].shown_hand { return }
+    w.players[i].shown_hand = hand
+    let p = w.players[i]
+    w.outputs.push(.HandUsed { player: p.id, hand, stack: p.bag.slots[p.slot_of(hand == .Off)] })
+}
+
+fn World.run_meal(mut w: World, blocks: Blocks, i: u64) {
+    let .Some(meal) = w.players[i].meal else { return }
+    let slot = w.players[i].slot_of(meal.is_off_hand)
+    let stack = w.players[i].bag.slots[slot]
+    if stack.is_empty() || stack.item != meal.item { w.stop_meal(i); return }
+    let found: Option<item.Dish> = if blocks.items.has(meal.item) { blocks.items.get(meal.item).dish } else { .None }
+    let .Some(dish) = found else { w.stop_meal(i); return }
+    // Other packs may have made the meal shorter since it began.
+    meal.left = std.num.min(meal.left, dish.ticks)
+    let is_heard = dish.ticks - meal.left > (dish.ticks.to_f32() * SILENT_PART).to_u16()
+    if is_heard && meal.left % CHEW_TICKS == 0 { w.chew(i, meal.item, dish.is_drink) }
+    w.players[i].changed = true
+    if meal.left > 1 {
+        w.players[i].meal = .Some(Meal { left: meal.left - 1, ..meal })
+        return
+    }
+    w.players[i].meal = .None
+    let player = w.players[i].id
+    w.outputs.push(.MealEaten { player })
+    w.chew(i, meal.item, dish.is_drink)
+    if dish.is_food {
+        let pitch = 1.0 + (w.random.float() - w.random.float()) * 0.4
+        w.outputs.push(.MealHeard { player, sound: .Of { item: meal.item }, volume: 1.0, pitch })
+        w.outputs.push(.MealHeard { player, sound: .Burp, volume: 0.5, pitch: w.random.float() * 0.1 + 0.9 })
+        let food = w.players[i].food
+        food.level = std.num.min(food.level + dish.nutrition, FULL_FOOD)
+        food.saturation = std.num.min(food.saturation + dish.saturation, food.level.to_f32())
+        w.players[i].food = food
+    }
+    if !w.players[i].mode.is_mortal() { return }
+    let _ = w.players[i].bag.take(slot, false)
+    if dish.leaves != 0 {
+        let rest = item.Stack { item: dish.leaves, count: 1 }
+        if w.players[i].bag.slots[slot].is_empty() { w.players[i].bag.slots[slot] = rest } else {
+            w.throw(blocks, i, w.players[i].bag.add(blocks.items, rest))
+        }
+    }
+    w.bag_changed(blocks, i)
+}
+
+fn World.chew(mut w: World, i: u64, thing: u16, is_drink: bool) {
+    let (volume, pitch): (f32, f32) = if is_drink { (0.5, w.random.float() * 0.1 + 0.9) } else {
+        let is_loud = w.random.bool()
+        (if is_loud { 1.0 } else { 0.5 }, 1.0 + (w.random.float() - w.random.float()) * 0.2)
+    }
+    w.outputs.push(.MealHeard { player: w.players[i].id, sound: .Of { item: thing }, volume, pitch })
+}

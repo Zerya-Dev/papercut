@@ -378,8 +378,16 @@ test("command: rules of the game", async (context) => {
   for (const command of [
     "gamerule", "gamerule ", "gamerule block_drops", "gamerule block_drops true", "gamerule block_drops true", "gamerule block_drops false", "gamerule block_drops false", "gamerule block_drops", "gamerule minecraft:block_drops", "gamerule minecraft:block_drops true",
     "gamerule block_drops maybe", "gamerule block_drops TRUE", "gamerule block_drops 1", "gamerule block_drops ", "gamerule block_drops true x", "gamerule block_drops true ", "gamerule block_drops \"true\"", "gamerule nowhere", "gamerule nowhere true", "gamerule a:block_drops", "gamerule Block_drops", "gamerule minecraft:nowhere",
-    "gamerule respawn_radius", "gamerule respawn_radius 0", "gamerule respawn_radius 0", "gamerule respawn_radius", "gamerule respawn_radius -1", "gamerule respawn_radius x", "gamerule respawn_radius 1.5", "gamerule respawn_radius 99999999999", "gamerule mob_drops false", "gamerule mob_drops true",
+    "gamerule respawn_radius", "gamerule respawn_radius 0", "gamerule respawn_radius 0", "gamerule respawn_radius", "gamerule respawn_radius -1", "gamerule respawn_radius x", "gamerule respawn_radius 1.5", "gamerule respawn_radius 99999999999", "gamerule mob_drops false", "gamerule mob_drops true", "gamerule natural_health_regeneration", "gamerule natural_health_regeneration false", "gamerule natural_health_regeneration", "gamerule natural_health_regeneration true",
   ]) seen.push(`${command}: ${Object.values(await answers(context, [command]))[0]}`)
+  context.check("answers", seen)
+})
+
+test("command: difficulty", async (context) => {
+  const seen: string[] = []
+  for (const command of ["difficulty", "difficulty ", "difficulty easy", "difficulty hard", "difficulty hard", "difficulty", "difficulty normal", "difficulty peaceful", "difficulty peaceful", "difficulty x", "difficulty Easy", "difficulty 1", "difficulty easy x", "difficulty easy"]) {
+    seen.push(`${command}: ${Object.values(await answers(context, [command]))[0]}`)
+  }
   context.check("answers", seen)
 })
 
