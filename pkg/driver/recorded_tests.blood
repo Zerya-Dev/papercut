@@ -1,0 +1,160 @@
+/// Compares the cow with recordings that MPT made of vanilla, tick by tick and exactly. `PAPERCUT_RECORDED` can name a
+/// folder with more of them.
+namespace driver
+
+@derive(std.Json)
+struct Recorded { players: u32 = 1, scene: Vec<Filled>, steps: Vec<RecordedStep>, ticks: Vec<Vec<RecordedEntity>> }
+
+@derive(std.Json)
+struct Filled { state: str, from: Vec<i32>, to: Vec<i32> }
+
+@derive(std.Json)
+struct RecordedStep { after: u64, who: u64 = 0, player: Option<Act> = .None, spawn: Option<SpawnRequest> = .None }
+
+@derive(std.Json)
+struct Act {
+    kind: str, to: Vec<f64> = [], yaw: f64 = 0.0, pitch: f64 = 0.0, text: str = "", on: bool = false,
+}
+
+/// What is not there is as in the tick before.
+@derive(std.Json)
+struct RecordedEntity {
+    pos: Option<Vec<f64>> = .None, velocity: Option<Vec<f64>> = .None, yaw: Option<f64> = .None, pitch: Option<f64> = .None,
+    head: Option<f64> = .None, body: Option<f64> = .None, ground: Option<bool> = .None, fall: Option<f64> = .None,
+    age: Option<i32> = .None, health: Option<f64> = .None,
+    @std.Json(rename: "hurtTime") hurt_time: Option<i32> = .None, cooldown: Option<i32> = .None,
+    @std.Json(rename: "deathTime") death_time: Option<i32> = .None, idle: Option<i32> = .None, goals: Option<Vec<str>> = .None,
+    /// Without nodes there is no path.
+    path: Option<PathView> = .None, random: Option<str> = .None,
+}
+
+fn EntityView.follow(mut e: EntityView, change: RecordedEntity) {
+    if change.pos is .Some(pos) { e.pos = pos.clone() }
+    if change.velocity is .Some(velocity) { e.velocity = velocity.clone() }
+    if change.goals is .Some(goals) { e.goals = goals.clone() }
+    if change.path is .Some(path) { e.path = if path.nodes.is_empty() { .None } else { .Some(PathView { nodes: path.nodes.clone(), next: path.next }) } }
+    if change.random is .Some(random) { e.random = random.clone() }
+    e.yaw = change.yaw ?? e.yaw
+    e.pitch = change.pitch ?? e.pitch
+    e.head = change.head ?? e.head
+    e.body = change.body ?? e.body
+    e.ground = change.ground ?? e.ground
+    e.fall = change.fall ?? e.fall
+    e.age = change.age ?? e.age
+    e.health = change.health ?? e.health
+    e.hurt_time = change.hurt_time ?? e.hurt_time
+    e.cooldown = change.cooldown ?? e.cooldown
+    e.death_time = change.death_time ?? e.death_time
+    e.idle = change.idle ?? e.idle
+}
+const RECORDED: str = "pkg/driver/recorded"
+const TESTER: world.PlayerId = world.PlayerId { raw: 1 }
+
+fn fill(mut engine: world.Engine, scene: Vec<Filled>) needs { world.Journal } fails { world.BadState, std.sys.IoError } {
+    for area in scene {
+        let state = engine.blocks.parse(area.state)?
+        let changes: Vec<(world.BlockPos, world.BlockState)> = []
+        for y in area.from[1]..=area.to[1] { for z in area.from[2]..=area.to[2] { for x in area.from[0]..=area.to[0] {
+            changes.push((world.BlockPos { x, y, z }, state))
+        } } }
+        engine.place(changes)?
+    }
+}
+
+fn act(mut engine: world.Engine, who: u64, act: Act) -> Option<world.Input> {
+    match act.kind {
+        "move" => {
+            // The recorded player was moved by the tool, so nothing checks the way.
+            let p = engine.world.players[who].clone()
+            p.x = act.to[0]
+            p.y = act.to[1]
+            p.z = act.to[2]
+            p.yaw = act.yaw.to_f32()
+            p.pitch = act.pitch.to_f32()
+            p.on_ground = false
+            engine.world.players[who] = p
+            .None
+        },
+        "attack" => .Some(.Attack { player: TESTER, entity: engine.world.herd.lives[0].id }),
+        "sprint" => .Some(.Stand { player: TESTER, sneaking: false, sprinting: act.on }),
+        "command" => if act.text.starts_with("item ") {
+            let name = "minecraft:${act.text[(act.text.rfind(" ") ?? 0) + 1..]}"
+            let main = engine.blocks.entities.items.find_index({ known => known == name }) ?? 0
+            .Some(.HoldItems { player: TESTER, main: main.to_u16(), off: 0 })
+        } else if act.text.contains("spectator") { .Some(.Command { player: TESTER, text: "gamemode spectator" }) } else { .None },
+        _ => .None,
+    }
+}
+
+fn differences(ours: EntityView, theirs: EntityView) -> str {
+    let found = std.bytes.Bytes.new()
+    for (name, a, b) in [
+        ("x", ours.pos[0], theirs.pos[0]), ("y", ours.pos[1], theirs.pos[1]), ("z", ours.pos[2], theirs.pos[2]),
+        ("vx", ours.velocity[0], theirs.velocity[0]), ("vy", ours.velocity[1], theirs.velocity[1]),
+        ("vz", ours.velocity[2], theirs.velocity[2]), ("yaw", ours.yaw, theirs.yaw), ("pitch", ours.pitch, theirs.pitch),
+        ("head", ours.head, theirs.head), ("body", ours.body, theirs.body), ("fall", ours.fall, theirs.fall),
+        ("health", ours.health, theirs.health), ("age", ours.age.to_f64(), theirs.age.to_f64()),
+        ("hurtTime", ours.hurt_time.to_f64(), theirs.hurt_time.to_f64()), ("cooldown", ours.cooldown.to_f64(), theirs.cooldown.to_f64()),
+        ("deathTime", ours.death_time.to_f64(), theirs.death_time.to_f64()), ("idle", ours.idle.to_f64(), theirs.idle.to_f64()),
+    ] { if a != b { found.push_str("; $name $a, vanilla $b") } }
+    if ours.ground != theirs.ground { found.push_str("; ground ${ours.ground}") }
+    if ours.random != theirs.random { found.push_str("; random ${ours.random}, vanilla ${theirs.random}") }
+    let (a, b) = (std.json.encode(ours.goals), std.json.encode(theirs.goals))
+    if a != b { found.push_str("; goals $a, vanilla $b") }
+    let (p, q) = (std.json.encode(ours.path), std.json.encode(theirs.path))
+    if p != q { found.push_str("; path $p, vanilla $q") }
+    std.text.from_utf8_lossy(found)
+}
+
+/// The first tick that differs and how, or nothing.
+fn replay_recorded(mut engine: world.Engine, recorded: Recorded) -> Option<str>
+    needs { world.Journal } fails { world.BadState, std.sys.IoError, Refusal, std.json.Bad }
+{
+    let players = [world.PlayerId { raw: n } for n in 1..=recorded.players]
+    for player in [world.PlayerId { raw: 1 }, world.PlayerId { raw: 2 }] { engine.tick([.Leave { player }])? }
+    engine.reset(0)?
+    fill(mut engine, recorded.scene)?
+    let known: Vec<EntityView> = []
+    let inputs: Vec<world.Input> = [.Join { player, uuid_high: 0, uuid_low: player.raw.to_u64(), name: "Tester${player.raw}" } for player in players]
+    for tick in 1..=recorded.ticks.len() {
+        engine.tick(inputs)?
+        inputs.clear()
+        for step in recorded.steps {
+            if step.after != tick { continue }
+            if step.spawn is .Some(wanted) { spawn(mut engine, std.json.Cursor.new(std.json.encode(wanted)))? }
+            if step.player is .Some(done) { if act(mut engine, step.who, done) is .Some(input) { inputs.push(input) } }
+        }
+        let ours = entity_list(engine).entities
+        let theirs = recorded.ticks[tick - 1]
+        // Some recordings looked before the first steps were done.
+        if tick == 1 && theirs.is_empty() { continue }
+        if ours.len() != theirs.len() { return .Some("tick $tick: ${ours.len()} cows, vanilla ${theirs.len()}") }
+        for i in 0..ours.len() {
+            if i == known.len() { known.push(ours[i].clone()) }
+            known[i].follow(theirs[i])
+            let found = differences(ours[i], known[i])
+            if !found.is_empty() { return .Some("tick $tick, cow $i: $found") }
+        }
+    }
+    .None
+}
+
+@tag("minecraft")
+test "the cow does what vanilla's cow does" {
+    provide { std.sys.Host, world.Journal.Off } {
+        let folder = std.sys.Env.var("PAPERCUT_RECORDED") ?? RECORDED
+        let notes: Vec<str> = []
+        let engine = world.Engine.new(world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?, 0)?
+        let wrong: u64 = 0
+        for file in std.sys.Fs.list(folder)? {
+            if !file.name.ends_with(".json") { continue }
+            let name = file.name.replace(".json", "")
+            let recorded = std.json.decode<Recorded>(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/${file.name}")?))?
+            if replay_recorded(mut engine, recorded)? is .Some(difference) {
+                std.sys.Stdio.eprintln("$name: $difference")
+                wrong += 1
+            }
+        }
+        assert wrong == 0
+    }
+}

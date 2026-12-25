@@ -1,0 +1,121 @@
+namespace driver
+
+@derive(std.Json)
+struct SpawnRequest { @std.Json(rename: "type") kind: str, pos: Vec<f64>, data: Option<str> = .None, seed: Option<str> = .None }
+
+/// What the server knows about one entity, see `entities` in `mpt/docs/protocol.md`.
+@derive(std.Json)
+pub struct EntityView {
+    pub id: i32,
+    @std.Json(rename: "type") pub kind: str,
+    pub pos: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub head: f64,
+    pub body: f64,
+    pub ground: bool,
+    pub fall: f64,
+    pub age: i32,
+    pub health: f64,
+    @std.Json(rename: "hurtTime") pub hurt_time: i32,
+    pub cooldown: i32,
+    @std.Json(rename: "deathTime") pub death_time: i32,
+    pub idle: i32,
+    pub goals: Vec<str>,
+    pub path: Option<PathView>,
+    pub random: str,
+}
+
+@derive(std.Json)
+pub struct PathView { pub nodes: Vec<Vec<i32>>, pub next: u64 }
+
+@derive(std.Json)
+pub struct EntityList { pub entities: Vec<EntityView> }
+
+fn entity_list(engine: world.Engine) -> EntityList {
+    let herd = engine.world.herd
+    let list = EntityList { entities: [] }
+    for i in 0..herd.len() {
+        let body = herd.bodies[i]
+        let life = herd.lives[i]
+        let mind = herd.minds[i]
+        let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
+        let path: Option<PathView> = if mind.path is .Some(path) && !path.is_done() {
+            .Some(PathView { nodes: [[c.x, c.y, c.z] for c in path.nodes], next: path.next })
+        } else { .None }
+        list.entities.push(EntityView {
+            id: life.id, kind: kind.name.clone(), pos: numbers(body.at), velocity: numbers(body.velocity), yaw: body.yaw.to_f64(),
+            pitch: body.pitch.to_f64(), head: mind.head.to_f64(), body: mind.body.to_f64(), ground: body.on_ground, fall: body.fall,
+            age: life.age, health: life.health.to_f64(), hurt_time: life.hurt_time, cooldown: life.cooldown,
+            death_time: life.death_time, idle: life.idle, goals: mind.goal_names(kind), path, random: "${life.random.state()}",
+        })
+    }
+    list
+}
+
+fn numbers(at: entity.Spot) -> Vec<f64> { [at.x, at.y, at.z] }
+
+fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError } {
+    let wanted = params.decode<SpawnRequest>()?
+    if wanted.pos.len() != 3 { fail Refusal { code: .Invalid, message: "a position has three coordinates" } }
+    let kind = if wanted.kind.starts_with("minecraft:") { wanted.kind[10..].clone() } else { wanted.kind.clone() }
+    let mob = world.Spawn { kind, x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
+    if wanted.data is .Some(text) {
+        let data = try { Tag.parse(text)? } catch { BadTag { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
+        take_data(mut mob, data)?
+    }
+    if wanted.seed is .Some(text) {
+        mob.seed = .Some(std.num.parse_i64(text) ?? {
+            fail Refusal { code: .Invalid, message: "seed is not a signed 64-bit integer: $text" }
+        })
+    }
+    if engine.spawn(mob)?.is_none() { fail Refusal { code: .Unsupported, message: "Papercut has no ${wanted.kind}" } }
+}
+
+/// Takes over what a test says about the mob. A key that means nothing here is refused, never ignored.
+fn take_data(mut mob: world.Spawn, data: Tag) fails { Refusal } {
+    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
+    for (name, tag) in fields {
+        let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
+        match name {
+            "NoAI" => mob.has_ai = (tag.number() ?? fail wrong) == 0.0,
+            "Silent" => mob.is_silent = (tag.number() ?? fail wrong) != 0.0,
+            "Health" => mob.health = .Some((tag.number() ?? fail wrong).to_f32()),
+            "Motion" => {
+                let n = tag.numbers() ?? fail wrong
+                if n.len() != 3 { fail wrong }
+                mob.speed_x = n[0]
+                mob.speed_y = n[1]
+                mob.speed_z = n[2]
+            },
+            "Rotation" => {
+                let n = tag.numbers() ?? fail wrong
+                if n.len() != 2 { fail wrong }
+                mob.yaw = n[0].to_f32()
+                mob.pitch = n[1].to_f32()
+            },
+            "Age" => if (tag.number() ?? fail wrong) < 0.0 { fail Refusal { code: .Unsupported, message: "Papercut has no babies" } },
+            "attributes" => {
+                let .List { items } = tag else { fail wrong }
+                for item in items { mob.attributes.push(read_attribute(item)?) }
+            },
+            _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an entity" },
+        }
+    }
+}
+
+fn read_attribute(item: Tag) -> (str, f64) fails { Refusal } {
+    let wrong = Refusal { code: .Invalid, message: "data: an attribute needs an id and a base" }
+    let .Compound { fields } = item else { fail wrong }
+    let (id, base): (str, Option<f64>) = ("", .None)
+    for (name, tag) in fields {
+        match (name, tag) {
+            ("id", .Text { text }) => id = if text.starts_with("minecraft:") { text[10..].clone() } else { text.clone() },
+            ("base", .Number { value }) => base = .Some(value),
+            _ => fail wrong,
+        }
+    }
+    if entity.Attribute.from_name(id).is_none() { fail Refusal { code: .Unsupported, message: "Papercut has no attribute $id" } }
+    (id, base ?? fail wrong)
+}
