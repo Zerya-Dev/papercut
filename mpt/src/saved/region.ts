@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "node:zlib"
 import { lz4Blocks, unpackLz4Blocks } from "./lz4.ts"
@@ -73,6 +73,7 @@ export class RegionFile {
   writeStored({ x, z, packing, packed }: Stored): void {
     const bytes = this.#bytes()
     const isLarge = Math.ceil((packed.length + 5) / SECTOR) > MOST_SECTORS
+    mkdirSync(dirname(this.#path), { recursive: true })
     if (isLarge) writeFileSync(this.#large(x, z), packed)
     else rmSync(this.#large(x, z), { force: true })
     const content = isLarge ? Buffer.alloc(0) : packed
