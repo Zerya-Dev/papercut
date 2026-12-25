@@ -35,14 +35,15 @@ Players are not saved yet: whoever leaves loses what they carry, and comes back 
 ## Recordings of vanilla
 
 `pkg/driver/recorded` has mobs and items as they were on vanilla, with a seed and every value of every tick, and
-`recorded/food` the same for hunger and health. The tests want them exactly equal. A mob without a recording is not done.
-`PAPERCUT_RECORDED` and `PAPERCUT_RECORDED_FOOD` name folders with more recordings:
+`recorded/food` the same for hunger and health, and `recorded/falling` for falling blocks. The tests want them exactly
+equal. A mob without a recording is not done. `PAPERCUT_RECORDED`, `PAPERCUT_RECORDED_FOOD` and
+`PAPERCUT_RECORDED_FALLS` name folders with more recordings:
 
 ```bash
 PAPERCUT_RECORDED=/path/to/folder blood test pkg/driver -k vanilla
 ```
 
-What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `players` and `survival`.
+What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `falling`, `players` and `survival`.
 
 ## Speed
 
