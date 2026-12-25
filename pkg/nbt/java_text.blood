@@ -1,0 +1,141 @@
+namespace nbt
+
+/// Text as Java stores it. Almost every text is `Plain`. `Odd` keeps the bytes of one that no `str` can hold, for example
+/// with half of an emoji, so that it can be written back.
+@derive(Eq, Show)
+pub enum Text { Plain { text: str }, Odd { bytes: Vec<u8> } }
+
+/// The length of a text is a `u16`.
+const LONGEST_TEXT: u64 = 65535
+
+pub fn Text.of(text: str) -> Text { .Plain(text.clone()) }
+
+pub fn Text.is(text: Text, other: str) -> bool { if text is .Plain(own) { own == other } else { false } }
+
+/// Half a character becomes a replacement character.
+pub fn Text.to_str(text: Text) -> str {
+    match text {
+        .Plain(text) => text.clone(),
+        .Odd(bytes) => if decode(bytes) is .Some((text, _)) { text } else { "" },
+    }
+}
+
+/// `None` if Java would refuse the bytes.
+fn Text.from_java(bytes: [u8]) -> Option<Text> {
+    if is_simple(bytes) { return .Some(.Plain(std.text.from_utf8_lossy(bytes))) }
+    let .Some((text, is_exact)) = decode(bytes) else { return .None }
+    .Some(if is_exact { .Plain(text) } else { .Odd(bytes.to_vec()) })
+}
+
+/// Whether the bytes are the same in UTF-8 and in Java's form of it.
+fn is_simple(bytes: [u8]) -> bool {
+    for byte in bytes { if byte == 0 || byte > 127 { return false } }
+    true
+}
+
+/// Whether `decode` gives text that encodes to the same bytes again comes second.
+fn decode(bytes: [u8]) -> Option<(str, bool)> {
+    let (text, is_exact, at) = ("", true, 0u64)
+    while at < bytes.len() {
+        let size = unit_size(bytes[at])
+        let unit = read_unit(bytes, at, size)?
+        if size == 1 && unit == 0 || size == 2 && unit > 0 && unit < 128 || size == 3 && unit < 2048 { is_exact = false }
+        at += size
+        if unit >= 55296 && unit < 57344 {
+            let low = if unit < 56320 && at < bytes.len() && unit_size(bytes[at]) == 3 { read_unit(bytes, at, 3)? } else { 0 }
+            if low >= 56320 && low < 57344 {
+                unit = 65536 + ((unit - 55296) << 10) + (low - 56320)
+                at += 3
+            } else {
+                unit = 65533
+                is_exact = false
+            }
+        }
+        std.text.push_scalar(mut text, unit)
+    }
+    .Some((text, is_exact))
+}
+
+/// All characters, and half of one where the other half is missing.
+fn units_of(bytes: [u8]) -> Vec<u32> {
+    let (units, at): (Vec<u32>, u64) = ([], 0)
+    while at < bytes.len() {
+        let size = unit_size(bytes[at])
+        let .Some(unit) = read_unit(bytes, at, size) else { break }
+        at += size
+        let high = if units.is_empty() { 0 } else { units[units.len() - 1] }
+        if high >= 55296 && high < 56320 && unit >= 56320 && unit < 57344 { units[units.len() - 1] = 65536 + ((high - 55296) << 10) + (unit - 56320) } else { units.push(unit) }
+    }
+    units
+}
+
+fn unit_size(first: u8) -> u64 { if first < 128 { 1 } else if first < 224 { 2 } else { 3 } }
+
+/// One UTF-16 unit, if all of its bytes are there and look like it.
+fn read_unit(bytes: [u8], at: u64, size: u64) -> Option<u32> {
+    let first = bytes[at].to_u32()
+    if size == 1 { return .Some(first) }
+    if first < 192 || first > 239 || size > bytes.len() - at { return .None }
+    let unit = first & if size == 2 { 31 } else { 15 }
+    for byte in bytes[at + 1..at + size] {
+        if byte & 192 != 128 { return .None }
+        unit = unit << 6 | (byte & 63).to_u32()
+    }
+    .Some(unit)
+}
+
+/// The length and the bytes. What does not fit is cut off.
+pub fn add_text(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    if bytes.len() <= LONGEST_TEXT && is_simple(bytes) {
+        out.push_u16_be(bytes.len().to_u16())
+        out.push_bytes(bytes)
+        return
+    }
+    let at = out.len()
+    out.push_u16_be(0)
+    for c in text.chars() {
+        let size: u64 = if c > 65535 { 6 } else if c > 2047 { 3 } else if c > 127 || c == 0 { 2 } else { 1 }
+        if out.len() - at - 2 + size > LONGEST_TEXT { break }
+        add_character(mut out, c)
+    }
+    out.put_u16_be(at, (out.len() - at - 2).to_u16())
+}
+
+fn java_form(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() { add_character(mut out, c) }
+    out
+}
+
+fn add_character(mut out: std.bytes.Bytes, c: u32) {
+    if c > 65535 { add_unit(mut out, 55296 + ((c - 65536) >> 10)) }
+    add_unit(mut out, if c > 65535 { 56320 + ((c - 65536) & 1023) } else { c })
+}
+
+/// One UTF-16 unit.
+fn add_unit(mut out: std.bytes.Bytes, unit: u32) {
+    if unit > 2047 {
+        out.push_byte((224 | (unit >> 12)).to_u8())
+        out.push_byte((128 | ((unit >> 6) & 63)).to_u8())
+    } else if unit > 127 || unit == 0 {
+        out.push_byte((192 | (unit >> 6)).to_u8())
+    } else {
+        out.push_byte(unit.to_u8())
+        return
+    }
+    out.push_byte((128 | (unit & 63)).to_u8())
+}
+
+fn add_java_text(mut out: std.bytes.Bytes, text: Text) {
+    match text {
+        .Plain(text) => add_text(mut out, text),
+        .Odd(bytes) => {
+            let end = std.num.min(bytes.len(), LONGEST_TEXT)
+            // Behind a cut, the rest of a character must not stay.
+            while end < bytes.len() && bytes[end] & 192 == 128 { end -= 1 }
+            out.push_u16_be(end.to_u16())
+            out.push_bytes(bytes[0..end])
+        },
+    }
+}

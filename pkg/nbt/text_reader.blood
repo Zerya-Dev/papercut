@@ -1,0 +1,223 @@
+namespace nbt
+
+/// What is wrong with a text, and how many bytes stand before it.
+@derive(Eq, Show)
+pub struct BadText { pub at: u64, pub why: str }
+
+/// Reads the text form of commands: `{Count: 1b, Pos: [0.5, 64]}`.
+struct TextReader { text: view str, at: u64 = 0 }
+
+/// Reads a text that is one value and nothing else.
+pub fn Value.parse(text: str) -> Value fails { BadText } {
+    let at: u64 = 0
+    let value = Value.parse_at(text, mut at)?
+    if at < text.len() { fail BadText { at, why: "something stands behind the value" } }
+    value
+}
+
+/// Reads the value that starts at a byte, and moves behind it, but not behind space that follows.
+pub fn Value.parse_at(text: str, mut at: u64) -> Value fails { BadText } {
+    let r = TextReader { text, at }
+    let value = r.value(0)?
+    if value.depth() > DEEPEST_ALONE { fail BadText { at, why: "it is nested too deep" } }
+    at = r.at
+    value
+}
+
+fn TextReader.bad(r: TextReader, why: str) -> BadText { BadText { at: r.at, why: why.clone() } }
+
+/// 0 at the end, which no valid text has elsewhere.
+fn TextReader.peek(r: TextReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+const DOUBLE_QUOTE: u8 = 34
+const SINGLE_QUOTE: u8 = 39
+const BACKSLASH: u8 = 92
+const UNDERSCORE: u8 = 95
+
+fn TextReader.at_quote(r: TextReader) -> bool { r.peek() is DOUBLE_QUOTE | SINGLE_QUOTE }
+
+fn is_space(byte: u8) -> bool { byte == 32 || byte >= 9 && byte <= 13 || byte >= 28 && byte <= 31 }
+
+fn TextReader.skip_space(mut r: TextReader) { while is_space(r.peek()) { r.at += 1 } }
+
+/// Goes over a mark of one byte if it comes next, with space around it.
+fn TextReader.comes(mut r: TextReader, mark: str) -> bool {
+    let start = r.at
+    r.skip_space()
+    if r.peek() != mark.byte(0) {
+        r.at = start
+        return false
+    }
+    r.at += 1
+    r.skip_space()
+    true
+}
+
+/// The mark at the end of something. What follows it belongs to somebody else.
+fn TextReader.closes(mut r: TextReader, mark: str) -> bool {
+    let start = r.at
+    r.skip_space()
+    if r.peek() == mark.byte(0) {
+        r.at += 1
+        return true
+    }
+    r.at = start
+    false
+}
+
+/// The start of a word, for messages.
+fn brief(word: str) -> str { if word.len() > 64 { "${word[0..64]}..." } else { word.clone() } }
+
+fn TextReader.value(mut r: TextReader, depth: u64) -> Value fails { BadText } {
+    if depth > DEEPEST_ALONE { fail r.bad("it is nested too deep") }
+    r.skip_space()
+    if r.comes("{") { return .Compound(r.compound(depth)?) }
+    if r.comes("[") { return r.list(depth)? }
+    if r.at_quote() { return .Text(r.quoted()?) }
+    let start = r.at
+    let word = r.word()
+    if word.is_empty() { fail r.bad("a value is missing") }
+    if !std.text.is_ascii_digit(word.byte(0)) && !word.starts_with("+") && !word.starts_with("-") && !word.starts_with(".") {
+        if r.comes("(") { return r.operation(word, start, depth)? }
+        return if std.text.eq_ignore_ascii_case(word, "true") { .Byte(1) } else if std.text.eq_ignore_ascii_case(word, "false") { .Byte(0) } else { Value.of(word) }
+    }
+    let .Some(number) = number_of(word, .Int) else { fail BadText { at: start, why: "${brief(word)} is no number" } }
+    number
+}
+
+fn TextReader.word(mut r: TextReader) -> str {
+    let start = r.at
+    while is_plain(r.peek()) { r.at += 1 }
+    r.text[start..r.at]
+}
+
+/// Letters, digits and the marks `_+-.`, of which a text without quotes consists.
+fn is_plain(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte is UNDERSCORE | 43 | 45 | 46
+}
+
+fn TextReader.compound(mut r: TextReader, depth: u64) -> Compound fails { BadText } {
+    let places: Map<str, u64> = Map.new()
+    let compound = Compound.new()
+    while !r.closes("}") {
+        if !compound.fields.is_empty() && !r.comes(",") { fail r.bad("a comma or a } is missing") }
+        if !compound.fields.is_empty() && r.closes("}") { break }
+        let start = r.at
+        let name = if r.at_quote() { r.quoted()? } else { Text.of(r.word()) }
+        if name.is("") { fail BadText { at: start, why: "a name is missing" } }
+        if !r.comes(":") { fail r.bad("a : is missing") }
+        let value = r.value(depth + 1)?
+        let key = "$name"
+        if places.get_cloned(key) is .Some(place) { compound.fields[place].value = value } else {
+            places.insert(key, compound.fields.len())
+            compound.fields.push(Field { name, value })
+        }
+    }
+    compound
+}
+
+fn TextReader.list(mut r: TextReader, depth: u64) -> Value fails { BadText } {
+    if r.kind_of_array() is .Some(kind) { return r.array(kind)? }
+    let list = List.new()
+    while !r.closes("]") {
+        if !list.items.is_empty() && !r.comes(",") { fail r.bad("a comma or a ] is missing") }
+        if !list.items.is_empty() && r.closes("]") { break }
+        list.push(r.value(depth + 1)?)
+    }
+    .List(list)
+}
+
+/// Goes over the start of an array, like `I;`.
+fn TextReader.kind_of_array(mut r: TextReader) -> Option<Kind> {
+    let start = r.at
+    let kind: Kind = if r.comes("B") { .Byte } else if r.comes("I") { .Int } else if r.comes("L") { .Long } else { return .None }
+    if r.comes(";") { return .Some(kind) }
+    r.at = start
+    .None
+}
+
+/// Smaller kinds of numbers fit into an array too.
+fn TextReader.array(mut r: TextReader, kind: Kind) -> Value fails { BadText } {
+    let numbers: Vec<i64> = []
+    while !r.closes("]") {
+        if !numbers.is_empty() && !r.comes(",") { fail r.bad("a comma or a ] is missing") }
+        if !numbers.is_empty() && r.closes("]") { break }
+        let start = r.at
+        let number = number_of(r.word(), kind)
+        let fits = number is .Some(own) && own.kind().tag() <= kind.tag()
+        if number is .Some(own) && fits && own.whole() is .Some(whole) { numbers.push(whole) } else { fail BadText { at: start, why: "an array cannot have this" } }
+    }
+    match kind { .Byte => .Bytes([number.to_u8() for number in numbers]), .Int => .Ints([number.to_i32() for number in numbers]), _ => .Longs(numbers) }
+}
+
+/// `bool(1)` and `uuid("…")`, the only ones that there are.
+fn TextReader.operation(mut r: TextReader, name: str, start: u64, depth: u64) -> Value fails { BadText } {
+    let given: Vec<Value> = []
+    while !r.closes(")") {
+        if !given.is_empty() && !r.comes(",") { fail r.bad("a comma or a ) is missing") }
+        if !given.is_empty() && r.closes(")") { break }
+        given.push(r.value(depth + 1)?)
+    }
+    if given.len() != 1 || name != "bool" && name != "uuid" { fail BadText { at: start, why: "there is no operation ${brief(name)} with ${given.len()} values" } }
+    if name == "bool" {
+        let .Some(number) = given[0].number() else { fail BadText { at: start, why: "bool needs a number" } }
+        return .Byte(if number != 0.0 { 1 } else { 0 })
+    }
+    let id: Option<Vec<i32>> = if given[0] is .Text(text) { uuid_of(text.to_str()) } else { .None }
+    let .Some(id) = id else { fail BadText { at: start, why: "uuid needs the text of an id" } }
+    .Ints(id)
+}
+
+/// Every part of an id may have fewer digits, or more, of which only the last ones count.
+fn uuid_of(text: str) -> Option<Vec<i32>> {
+    let parts = text.split("-")
+    if text.len() > 36 || parts.len() != 5 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts { numbers.push(digits_of(part, 16)?) }
+    .Some([
+        numbers[0].to_i32(), ((numbers[1] & 65535) << 16 | (numbers[2] & 65535)).to_i32(),
+        ((numbers[3] & 65535) << 16 | ((numbers[4] >> 32) & 65535)).to_i32(), numbers[4].to_i32(),
+    ])
+}
+
+/// Text in quotes, which Minecraft reads as UTF-16. So two escapes can be one character together.
+fn TextReader.quoted(mut r: TextReader) -> Text fails { BadText } {
+    let start = r.at
+    let quote = r.peek()
+    r.at += 1
+    let units = std.bytes.Bytes.new()
+    loop {
+        let from = r.at
+        while r.at < r.text.len() && r.peek() != quote && r.peek() != BACKSLASH { r.at += 1 }
+        for c in r.text[from..r.at].chars() { add_character(mut units, c) }
+        if r.at == r.text.len() { fail BadText { at: start, why: "a quote is not closed" } }
+        if r.peek() == quote { break }
+        add_character(mut units, r.escape()?)
+    }
+    r.at += 1
+    Text.from_java(units.view_of()) ?? Text.of("")
+}
+
+/// What stands behind the backslash of an escape, and the character that it means.
+const ESCAPES: [(str, u32); 9] = [("n", 10), ("t", 9), ("s", 32), ("b", 8), ("f", 12), ("r", 13), ("\\", 92), ("\"", 34), ("'", 39)]
+/// Those that need digits, and how many.
+const NUMBERED: [(str, u64); 3] = [("x", 2), ("u", 4), ("U", 8)]
+
+fn TextReader.escape(mut r: TextReader) -> u32 fails { BadText } {
+    let start = r.at
+    r.at += 1
+    let letter = r.peek()
+    r.at += 1
+    for (own, c) in ESCAPES { if own.byte(0) == letter { return c } }
+    for (own, count) in NUMBERED {
+        if own.byte(0) != letter { continue }
+        let from = r.at
+        while r.at < from + count && digit(r.peek()) < 16 { r.at += 1 }
+        let code = digits_of(r.text[from..r.at], 16) ?? 0
+        if r.at < from + count { fail BadText { at: start, why: "an escape needs $count digits" } }
+        if code > 1114111 { fail BadText { at: start, why: "there is no character with this number" } }
+        return code.to_u32()
+    }
+    // Minecraft also knows \N{name} for all characters of Unicode. The table of names is not worth its size.
+    fail BadText { at: start, why: "there is no such escape" }
+}

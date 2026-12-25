@@ -6,6 +6,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server. `pkg/tool`: the commands.
   `pkg/dev`: what the justfile runs for you while you develop, not a part of the server.
 - `pkg/pack`: finds data packs and says which of their files count. It knows nothing about blocks.
+- `pkg/nbt`: the format of saved worlds, of structures and of some data in packets, also as text in commands.
 - `pkg/item`: items, bags and loot tables, without a world around them.
 - `pkg/worldgen`: makes chunks from data packs and a seed, see [docs/world-generation.md](docs/world-generation.md).
   `pkg/generator` is the program with which MPT compares them, `pkg/rng` the random numbers.

@@ -1,0 +1,157 @@
+namespace nbt
+
+/// Reads a number of the text form. Without a letter at its end, a whole number has the kind `usual`.
+fn number_of(word: str, usual: Kind) -> Option<Value> {
+    let is_negative = word.starts_with("-")
+    let rest = if is_negative || word.starts_with("+") { word[1..] } else { word[0..] }
+    if rest.starts_with("0x") || rest.starts_with("0X") { return whole_of(rest[2..], 16, is_negative, usual) }
+    let has_bits = rest.len() > 2 && (rest.byte(2) == 48 || rest.byte(2) == 49)
+    if has_bits && (rest.starts_with("0b") || rest.starts_with("0B")) { return whole_of(rest[2..], 2, is_negative, usual) }
+    if whole_of(rest, 10, is_negative, usual) is .Some(value) { return .Some(value) }
+    fraction_of(rest, is_negative)
+}
+
+/// Digits, then perhaps `s` or `u` for signed or unsigned, then perhaps the letter of a kind. Numbers in other bases are
+/// unsigned if they do not say it. In base 16 a `b` at the end is a digit.
+fn whole_of(text: str, base: u32, is_negative: bool, usual: Kind) -> Option<Value> {
+    let end: u64 = 0
+    while end < text.len() && (digit(text.byte(end)) < base || text.byte(end) == UNDERSCORE) { end += 1 }
+    let digits = text[0..end]
+    let letters = std.text.ascii_lower_str(text[end..].clone())
+    if base == 10 && digits.len() > 1 && digits.starts_with("0") { return .None }
+    let size = digits_of(digits, base)?
+    let kind: Kind = if letters.is_empty() { usual } else {
+        if letters.ends_with("b") { .Byte } else if letters.ends_with("s") { .Short } else if letters.ends_with("i") { .Int } else if letters.ends_with("l") { .Long } else { return .None }
+    }
+    let is_unsigned = base != 10
+    if letters.len() > 2 { return .None }
+    if letters.len() == 2 {
+        is_unsigned = letters.starts_with("u")
+        if !is_unsigned && !letters.starts_with("s") { return .None }
+    }
+    let bits: u32 = match kind { .Byte => 8, .Short => 16, .Int => 32, _ => 64 }
+    let half = 1u64 << (bits - 1)
+    let most = if is_unsigned { half - 1 + half } else if is_negative { half } else { half - 1 }
+    if size > most || is_negative && is_unsigned { return .None }
+    let number = if is_negative && size > 0 { -(size - 1).to_i64() - 1 } else { size.to_i64() }
+    .Some(match kind { .Byte => .Byte(number.to_i8()), .Short => .Short(number.to_i16()), .Int => .Int(number.to_i32()), _ => .Long(number) })
+}
+
+/// Digits with `_` between them, if the number fits.
+fn digits_of(text: str, base: u32) -> Option<u64> {
+    if text.is_empty() || text.starts_with("_") || text.ends_with("_") { return .None }
+    let value: u64 = 0
+    let bytes: [u8] = text
+    for byte in bytes {
+        if byte == UNDERSCORE { continue }
+        let own = digit(byte).to_u64()
+        if own >= base.to_u64() || value > (std.u64.MAX - own) / base.to_u64() { return .None }
+        value = value * base.to_u64() + own
+    }
+    .Some(value)
+}
+
+/// 99 for what is no digit in any base.
+fn digit(byte: u8) -> u32 {
+    if byte >= 48 && byte <= 57 { return byte.to_u32() - 48 }
+    let lower = byte | 32
+    if lower >= 97 && lower <= 102 { lower.to_u32() - 87 } else { 99 }
+}
+
+/// A number with a point, an exponent or the letter `f` or `d`, of which one has to be there.
+fn fraction_of(text: str, is_negative: bool) -> Option<Value> {
+    let plain = if is_negative { "-" } else { "" }
+    let (at, has_mark) = (0u64, false)
+    let whole = take_digits(text, mut at)?
+    let part = ""
+    if at < text.len() && text.byte(at) == 46 {
+        at += 1
+        has_mark = true
+        part = take_digits(text, mut at)?
+    }
+    if whole.is_empty() && part.is_empty() { return .None }
+    plain.push("${if whole.is_empty() { "0" } else { whole }}.${if part.is_empty() { "0" } else { part }}")
+    if at < text.len() && (text.byte(at) == 69 || text.byte(at) == 101) {
+        at += 1
+        has_mark = true
+        plain.push("e")
+        if text[at..].starts_with("-") || text[at..].starts_with("+") {
+            plain.push(text[at..at + 1])
+            at += 1
+        }
+        let power = take_digits(text, mut at)?
+        if power.is_empty() { return .None }
+        plain.push(power)
+    }
+    let letter = std.text.ascii_lower_str(text[at..].clone())
+    if letter == "f" {
+        let number = std.num.parse_f32(plain) ?? std.f32.INFINITY
+        return if std.f32.is_finite(number) { .Some(.Float(if number == 0.0 { 0.0 } else { number })) } else { .None }
+    }
+    if letter != "d" && (!letter.is_empty() || !has_mark) { return .None }
+    let number = std.num.parse_f64(plain) ?? std.f64.INFINITY
+    // Minecraft drops the sign of zero.
+    if std.f64.is_finite(number) { .Some(.Double(if number == 0.0 { 0.0 } else { number })) } else { .None }
+}
+
+/// The digits without the `_` between them, which may be none. `None` if a `_` stands at an edge.
+fn take_digits(text: str, mut at: u64) -> Option<str> {
+    let start = at
+    while at < text.len() && (std.text.is_ascii_digit(text.byte(at)) || text.byte(at) == UNDERSCORE) { at += 1 }
+    let own = text[start..at].clone()
+    if own.starts_with("_") || own.ends_with("_") { .None } else { .Some(own.replace("_", "")) }
+}
+
+/// Writes a number as Java does: always with a point, and with an exponent below 0.001 and from 10000000 on.
+fn show_fraction(mut out: str, shortest: str, number: f64) {
+    if !std.f64.is_finite(number) {
+        out.push(if number == std.f64.INFINITY { "Infinity" } else if number == -std.f64.INFINITY { "-Infinity" } else { "NaN" })
+        return
+    }
+    if shortest.starts_with("-") { out.push("-") }
+    let (digits, point) = parts_of(shortest)
+    // Java prefers the best number with two digits to one with a single digit. That only differs for the smallest numbers.
+    if digits.len() == 1 && std.f64.abs(number) < 1.0e-40 {
+        let two = ""
+        std.text.push_f64_sci(mut two, number, 1)
+        let (own, own_point) = parts_of(two)
+        digits = own
+        point = own_point
+    }
+    let count = digits.len().to_i64()
+    if point > 7 || point < -2 {
+        let rest = if count > 1 { digits[1..] } else { "0" }
+        out.push("${digits[0..1]}.${rest}E${point - 1}")
+    } else if point <= 0 {
+        out.push("0.${std.text.repeat("0", (-point).to_u64())}$digits")
+    } else if count <= point {
+        out.push("$digits${std.text.repeat("0", (point - count).to_u64())}.0")
+    } else {
+        out.push("${digits[0..point.to_u64()]}.${digits[point.to_u64()..]}")
+    }
+}
+
+/// The digits without zeros at their ends, and how many of them stand in front of the point.
+fn parts_of(text: str) -> (str, i64) {
+    let (digits, point, power) = ("", 0i64, 0i64)
+    let (behind_point, at) = (false, 0u64)
+    while at < text.len() {
+        let byte = text.byte(at)
+        at += 1
+        if byte == 101 {
+            power = std.num.parse_i64(text[at..].clone().replace("+", "")) ?? 0
+            break
+        }
+        if byte == 46 { behind_point = true }
+        if !std.text.is_ascii_digit(byte) { continue }
+        if digits.is_empty() && byte == 48 {
+            if behind_point { point -= 1 }
+            continue
+        }
+        if !behind_point { point += 1 }
+        std.text.push_ascii(mut digits, std.text.Ascii(byte))
+    }
+    let count = digits.len()
+    while count > 0 && digits.byte(count - 1) == 48 { count -= 1 }
+    if count == 0 { ("0", 1) } else { (digits[0..count].clone(), point + power) }
+}
