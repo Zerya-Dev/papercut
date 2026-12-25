@@ -1,0 +1,128 @@
+namespace world
+
+/// Slots that a command names, which are only names of numbers: `hotbar.3` is the fourth place of whatever holds items.
+@derive(Eq, Show)
+struct Places { name: str, numbers: Vec<u16> }
+
+struct SlotGroup { name: str, first: u16, count: u16 }
+
+const SLOT_GROUPS: [SlotGroup; 7] = [
+    SlotGroup { name: "container", first: 0, count: 54 }, SlotGroup { name: "hotbar", first: 0, count: 9 }, SlotGroup { name: "inventory", first: 9, count: 27 },
+    SlotGroup { name: "enderchest", first: 200, count: 27 }, SlotGroup { name: "mob.inventory", first: 300, count: 8 },
+    SlotGroup { name: "horse", first: 500, count: 15 }, SlotGroup { name: "player.crafting", first: 500, count: 4 },
+]
+
+const SINGLE_SLOTS: [(str, u16); 12] = [
+    ("contents", 0), ("weapon", MAIN_HAND_SLOT), ("weapon.mainhand", MAIN_HAND_SLOT), ("weapon.offhand", OFF_HAND_SLOT), ("armor.feet", FEET_SLOT),
+    ("armor.legs", 101), ("armor.chest", 102), ("armor.head", HEAD_SLOT), ("armor.body", BODY_SLOT), ("saddle", SADDLE_SLOT), ("horse.chest", POINTER_SLOT),
+    ("player.cursor", POINTER_SLOT),
+]
+
+const MAIN_HAND_SLOT: u16 = 98
+const OFF_HAND_SLOT: u16 = 99
+const FEET_SLOT: u16 = 100
+const HEAD_SLOT: u16 = 103
+const BODY_SLOT: u16 = 105
+const SADDLE_SLOT: u16 = 106
+const ENDER_CHEST_SLOT: u16 = 200
+const ENDER_CHEST_SIZE: u16 = 27
+const POINTER_SLOT: u16 = 499
+const CRAFTING_SLOT: u16 = 500
+
+impl Syntax for Places {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Slots, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> Places fails { Confusion, Missing } {
+        if line.peek() == '{' || line.peek() == '[' {
+            let _ = line.nbt()?
+            line.lacking = .Some("slot sources")
+            return Places { name: "", numbers: [] }
+        }
+        let name = line.slot_word()
+        let numbers = slot_numbers(name)
+        if numbers.is_empty() { fail no_such_element(name, "slot_source", line.at) }
+        Places { name, numbers }
+    }
+}
+
+fn Line.slot_word(mut line: Line) -> str { line.taken({ byte => is_slot_byte(byte) }) }
+
+fn is_slot_byte(byte: u8) -> bool { is_id_byte(byte) || byte == '*' }
+
+fn no_such_element(name: str, registry: str, at: u64) -> Confusion {
+    Confusion { key: "argument.resource_or_id.no_such_element", words: [text_word(pack.full_id(name)), text_word("minecraft:$registry")], at }
+}
+
+fn slot_numbers(name: str) -> Vec<u16> {
+    for (known, number) in SINGLE_SLOTS { if known == name { return [number] } }
+    if name == "weapon.*" { return [MAIN_HAND_SLOT, OFF_HAND_SLOT] }
+    if name == "armor.*" { return [FEET_SLOT, 101, 102, HEAD_SLOT, BODY_SLOT] }
+    let dot = name.rfind(".") ?? { return [] }
+    let last = name[dot + 1..].clone()
+    for group in SLOT_GROUPS {
+        if group.name != name[..dot] { continue }
+        if last == "*" { return [n for n in group.first..group.first + group.count] }
+        let number = std.num.parse_u16(last) ?? { return [] }
+        return if number < group.count && "$number" == last { [group.first + number] } else { [] }
+    }
+    []
+}
+
+/// Where something of a player is.
+@derive(Copy, Eq, Show)
+enum Pocket {
+    Bag { slot: u64 }
+    Pointer
+    EnderChest { slot: u64 }
+    /// Players have it, but nothing for players fits in there.
+    ForAnimals
+}
+
+fn Player.pocket(p: Player, number: u16) -> Option<Pocket> {
+    if number < item.FEET.to_u16() { return .Some(.Bag { slot: number.to_u64() }) }
+    if number >= FEET_SLOT && number <= HEAD_SLOT { return .Some(.Bag { slot: (item.FEET.to_u16() + number - FEET_SLOT).to_u64() }) }
+    if number >= ENDER_CHEST_SLOT && number < ENDER_CHEST_SLOT + ENDER_CHEST_SIZE { return .Some(.EnderChest { slot: (number - ENDER_CHEST_SLOT).to_u64() }) }
+    if number >= CRAFTING_SLOT && number < CRAFTING_SLOT + 4 { return .Some(.Bag { slot: (item.CRAFTING.to_u16() + number - CRAFTING_SLOT).to_u64() }) }
+    match number {
+        MAIN_HAND_SLOT => .Some(.Bag { slot: p.bag.chosen.to_u64() }),
+        OFF_HAND_SLOT => .Some(.Bag { slot: item.OFF_HAND.to_u64() }),
+        POINTER_SLOT => .Some(.Pointer),
+        BODY_SLOT | SADDLE_SLOT => .Some(.ForAnimals),
+        _ => .None,
+    }
+}
+
+fn Player.stack_in(p: Player, pocket: Pocket) -> item.Stack {
+    match pocket {
+        .Bag { slot } => p.bag.slots[slot],
+        .Pointer => p.bag.carried,
+        .EnderChest { slot } => if slot < p.ender_chest.len() { p.ender_chest[slot] } else { item.Stack {} },
+        .ForAnimals => item.Stack {},
+    }
+}
+
+/// Whether the stack may be there. Commands put anything on the head.
+fn Pocket.takes(pocket: Pocket, shelf: item.Shelf, stack: item.Stack) -> bool {
+    if stack.is_empty() { return true }
+    match pocket {
+        .Bag { slot } => slot < item.FEET.to_u64() || slot >= item.HEAD.to_u64() || shelf.get(stack).worn_on == .Some(slot.to_u8()),
+        .ForAnimals => false,
+        _ => true,
+    }
+}
+
+fn World.put_in_pocket(mut w: World, i: u64, pocket: Pocket, stack: item.Stack) {
+    match pocket {
+        .Bag { slot } => {
+            if slot == w.players[i].bag.chosen.to_u64() && w.players[i].bag.slots[slot].item != stack.item { w.gather_strength(i) }
+            w.players[i].bag.slots[slot] = stack
+        },
+        .Pointer => { w.players[i].bag.carried = stack },
+        .EnderChest { slot } => {
+            if w.players[i].ender_chest.is_empty() { w.players[i].ender_chest = Vec.filled(ENDER_CHEST_SIZE.to_u64(), item.Stack {}) }
+            w.players[i].ender_chest[slot] = stack
+            w.players[i].chest_sum = w.variants.code_of_all(w.players[i].ender_chest)
+        },
+        .ForAnimals => (),
+    }
+}
