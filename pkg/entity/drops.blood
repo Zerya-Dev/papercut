@@ -1,0 +1,233 @@
+namespace entity
+
+const DROP_HALF: f64 = 0.125
+const DROP_HEIGHT: f64 = 0.25
+const DROP_GRAVITY: f64 = 0.04
+const DROP_DRAG: f64 = 0.9800000190734863
+const DROP_LIFE: i32 = 6000
+/// Deeper than this in water or lava it floats.
+const DROP_FLOATS: f64 = 0.10000000149011612
+const DROP_RISE: f64 = 0.0005000000237487257
+const DROP_RISES_BELOW: f64 = 0.05999999865889549
+/// Changes of the velocity whose square is above this are sent at once.
+const DROP_JERK: f64 = 0.01
+/// Below this square of the speed it lies still in three of four ticks.
+const DROP_SLOW: f64 = 0.000009999999747378752
+const MERGE_WAY: f64 = 0.5
+
+/// Items that lie around.
+pub struct Drop {
+    pub id: i32,
+    pub uuid: (u64, u64),
+    pub body: Body,
+    pub stack: item.Stack,
+    /// What players were told. As in vanilla they do not hear of it when somebody takes only a part.
+    pub shown: item.Stack,
+    /// How many of them make a full stack.
+    pub most: u8,
+    pub age: i32 = 0,
+    /// Ticks until somebody can pick it up.
+    pub wait: i32,
+    /// The player who alone can pick it up, by his UUID, or zeros.
+    pub owner: (u64, u64),
+    pub ticks: i32 = 0,
+    /// How it came into the world, which is what players see first.
+    pub born: (Spot, Spot),
+    /// How far the last move went down.
+    priv way_down: f64 = 0.0,
+    pub is_out: bool = false,
+    priv random: Random,
+}
+
+pub struct Drops {
+    pub list: Vec<Drop> = [],
+    priv sections: Sections = Sections {},
+    priv solids: Vec<Box> = [],
+    priv near: Vec<u32> = [],
+    priv has_gone: bool = false,
+}
+
+pub fn Drops.new() -> Drops { Drops {} }
+
+pub fn Drops.is_empty(d: Drops) -> bool { d.list.is_empty() }
+
+pub fn Drops.len(d: Drops) -> u64 { d.list.len() }
+
+/// Something falls from here. Without a `velocity` it pops up a little.
+pub struct Fall {
+    pub at: Spot, pub stack: item.Stack, pub most: u8, pub wait: i32 = 10, pub age: i32 = 0, pub velocity: Option<Spot> = .None, pub seed: i64,
+    /// Turned like this and not by chance.
+    pub yaw: Option<f32> = .None,
+    /// Starts its random numbers anew after it appeared.
+    pub first_draw: Option<i64> = .None,
+}
+
+pub fn Drops.add(mut d: Drops, id: i32, fall: Fall) {
+    let random = Random.new(fall.seed)
+    let uuid = as_uuid(random.long(), random.long())
+    // How far the client has turned its picture. It does not matter here.
+    let _ = random.float()
+    let yaw = random.float() * 360.0
+    let velocity = fall.velocity ?? {
+        let x = random.double() * 0.2 - 0.1
+        Spot { x, y: 0.2, z: random.double() * 0.2 - 0.1 }
+    }
+    if fall.first_draw is .Some(seed) { random = Random.new(seed) }
+    let body = Body { at: fall.at, velocity, yaw: fall.yaw ?? yaw, half: DROP_HALF, height: DROP_HEIGHT, is_thing: true }
+    d.sections.add(d.list.len().to_u32(), fall.at)
+    d.sections.widen(DROP_HALF, DROP_HEIGHT)
+    d.list.push(Drop { id, uuid, body, stack: fall.stack, shown: fall.stack, most: fall.most, wait: fall.wait, owner: (0, 0), age: fall.age, born: (fall.at, velocity), random })
+}
+
+pub fn Drops.clear(mut d: Drops) { d = Drops {} }
+
+/// Lets everything that lies around move once.
+pub fn Drops.tick<T: Terrain>(mut d: Drops, s: Scene<T>, mut events: Vec<Event>) {
+    for i in 0..d.list.len() {
+        let at = d.list[i].body.at
+        if d.list[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
+        d.list[i].body.is_marked = false
+        d.list[i].body.has_bounced = false
+        d.list[i].ticks += 1
+        s.move_drop(mut d.list[i], mut d.solids, mut events)
+        d.sections.moved(i.to_u32(), at, d.list[i].body.at)
+        d.merge(i, d.list[i].body.at.cell() != at.cell())
+        let drop = d.list[i]
+        let (lowest, _) = s.heights()
+        if drop.is_out { continue }
+        d.list[i].age += 1
+        if d.list[i].age >= DROP_LIFE || d.list[i].body.at.y < lowest.to_f64() - VOID_DEPTH { d.end(i) }
+    }
+    d.sweep()
+}
+
+/// The place stays in the list until `sweep`.
+pub fn Drops.end(mut d: Drops, i: u64) {
+    d.list[i].is_out = true
+    d.has_gone = true
+}
+
+pub fn Drops.sweep(mut d: Drops) {
+    if !d.has_gone { return }
+    d.has_gone = false
+    let places: Vec<Option<u32>> = []
+    let count: u32 = 0
+    for drop in d.list {
+        places.push(if drop.is_out { .None } else { .Some(count) })
+        if !drop.is_out { count += 1 }
+    }
+    d.list.retain { drop => !drop.is_out }
+    d.sections.compact(places)
+}
+
+fn Scene.splash_honey<T: Terrain>(s: Scene<T>, d: Drop, mut events: Vec<Event>) {
+    if !s.facts_at(s.cell_below(d.body, LANDING_DEPTH)).matter.is_sticky { return }
+    events.push(.Sound { sound: HONEY, by_player: false, at: d.body.at, volume: 1.0, pitch: 1.0 })
+    events.push(.Status { id: d.id, code: SPLASHES_HONEY })
+}
+
+fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, mut events: Vec<Event>) {
+    if d.wait > 0 { d.wait -= 1 }
+    let before = d.body.velocity
+    let around = s.surroundings(d.body, DROP_HEIGHT * 0.85)
+    let is_wet = around.water > DROP_FLOATS || around.lava > DROP_FLOATS
+    if is_wet {
+        let drag: f64 = if around.water > DROP_FLOATS { 0.9900000095367432 } else { 0.949999988079071 }
+        d.body.velocity.x *= drag
+        d.body.velocity.z *= drag
+        if d.body.velocity.y < DROP_RISES_BELOW { d.body.velocity.y += DROP_RISE }
+    } else {
+        d.body.velocity.y -= DROP_GRAVITY
+    }
+    let own = d.body.box()
+    let tight = Box {
+        low: own.low.plus(Spot { x: HAIR, y: HAIR, z: HAIR }), high: own.high.minus(Spot { x: HAIR, y: HAIR, z: HAIR }),
+    }
+    let is_stuck = !s.is_free(tight, mut solids)
+    if is_stuck { s.push_out(mut d) }
+    let v = d.body.velocity
+    if !d.body.on_ground || v.flat_square() > DROP_SLOW || (d.ticks + d.id) % 4 == 0 {
+        if is_stuck { d.body.at = d.body.at.plus(v) } else {
+            let landing = s.move_body(mut d.body, DROP_GRAVITY, mut solids)
+            d.way_down = -landing.found.y
+            if landing.landed_from.is_some() { s.splash_honey(d, mut events) }
+        }
+        let side = if d.body.on_ground { (s.facts_at(s.cell_below(d.body, THING_BRAKING_DEPTH)).matter.friction * 0.98).to_f64() } else { DROP_DRAG }
+        let after = d.body.velocity
+        d.body.velocity = Spot { x: after.x * side, y: after.y * DROP_DRAG, z: after.z * side }
+        if d.body.on_ground && d.body.velocity.y < 0.0 { d.body.velocity.y *= -0.5 }
+    } else {
+        s.stand_on(mut d.body)
+        // In vanilla the blocks see the last move again while it rests.
+        if d.way_down > 0.0 { s.splash_honey(d, mut events) }
+    }
+    if around.water > 0.0 || around.lava > 0.0 || d.body.velocity.minus(before).square() > DROP_JERK { d.body.is_marked = true }
+}
+
+/// Out of the block, through the nearest side that is free.
+fn Scene.push_out<T: Terrain>(s: Scene<T>, mut d: Drop) {
+    let middle = Spot { y: d.body.at.y + DROP_HALF, ..d.body.at }
+    let c = middle.cell()
+    let (x, y, z) = (middle.x - c.x.to_f64(), middle.y - c.y.to_f64(), middle.z - c.z.to_f64())
+    let ways: [(i32, i32, i32, f64); 5] = [(0, 0, -1, z), (0, 0, 1, 1.0 - z), (-1, 0, 0, x), (1, 0, 0, 1.0 - x), (0, 1, 0, 1.0 - y)]
+    let nearest: f64 = 2.0
+    let chosen: (i32, i32, i32) = (0, 1, 0)
+    for (dx, dy, dz, distance) in ways {
+        let there = s.state(c.x + dx, c.y + dy, c.z + dz)
+        if distance >= nearest || s.rules.ground.is_cube(there) { continue }
+        nearest = distance
+        chosen = (dx, dy, dz)
+    }
+    let speed = (d.random.float() * 0.2 + 0.1).to_f64()
+    let v = d.body.velocity
+    d.body.velocity = Spot { x: pushed(v.x, chosen.0, speed), y: pushed(v.y, chosen.1, speed), z: pushed(v.z, chosen.2, speed) }
+}
+
+fn pushed(own: f64, side: i32, speed: f64) -> f64 { if side == 0 { own * 0.75 } else { side.to_f64() * speed } }
+
+fn Drop.can_merge(d: Drop) -> bool { !d.is_out && d.age < DROP_LIFE && d.stack.count < d.most }
+
+/// Joins this one with those of the same kind around it. The smaller stack goes into the larger one.
+fn Drops.merge(mut d: Drops, i: u64, has_moved: bool) {
+    if d.list[i].ticks % (if has_moved { 2 } else { 40 }) != 0 || !d.list[i].can_merge() { return }
+    let own = d.list[i].body.box()
+    let area = Box { low: Spot { x: own.low.x - MERGE_WAY, z: own.low.z - MERGE_WAY, ..own.low }, high: Spot { x: own.high.x + MERGE_WAY, z: own.high.z + MERGE_WAY, ..own.high } }
+    d.near.clear()
+    d.sections.gather(area, mut d.near)
+    for k in 0..d.near.len() {
+        let j = d.near[k].to_u64()
+        if j == i || !d.list[j].can_merge() || !d.list[j].body.box().touches(area) { continue }
+        let (a, b) = (d.list[i].stack, d.list[j].stack)
+        if d.list[i].owner != d.list[j].owner || !a.is_like(b) || a.count.to_u32() + b.count.to_u32() > d.list[i].most.to_u32() { continue }
+        let (stays, goes) = if b.count < a.count { (i, j) } else { (j, i) }
+        d.list[stays].stack = a.of(a.count + b.count)
+        d.list[stays].shown = d.list[stays].stack
+        d.list[stays].wait = std.num.max(d.list[i].wait, d.list[j].wait)
+        d.list[stays].age = std.num.min(d.list[i].age, d.list[j].age)
+        d.end(goes)
+        if goes == i { return }
+    }
+}
+
+/// Which ones a body like this touches, for whoever picks them up.
+pub fn Drops.touching(mut d: Drops, area: Box) -> Vec<u32> {
+    d.near.clear()
+    d.sections.gather(area, mut d.near)
+    [i for i in d.near if !d.list[i.to_u64()].is_out && d.list[i.to_u64()].body.box().touches(area)]
+}
+
+/// The state of the random numbers of one, to compare it with vanilla.
+pub fn Drop.random_state(d: Drop) -> u64 { d.random.state() }
+
+pub fn Drops.hash(d: Drops) -> u64 {
+    let sum = Digest { sum: d.list.len() }
+    for drop in d.list {
+        sum.add_two(drop.id, drop.ticks)
+        sum.add(drop.stack.code())
+        drop.body.digest(mut sum)
+        sum.add_two(drop.age, drop.wait)
+        sum.add(drop.random.state())
+        if drop.owner != (0, 0) { sum.add(drop.owner.0 ^ drop.owner.1) }
+    }
+    sum.sum
+}
