@@ -1,0 +1,524 @@
+namespace world
+
+const NEAR: Distances = Distances { view: 2, simulation: 2 }
+const WALKER: PlayerId = PlayerId { raw: 9 }
+
+/// Ground of stone and glass that differs from chunk to chunk and from seed to seed.
+layer ChunkSource.Hills: ChunkSource {
+    fn chunk(seed: i64, pos: ChunkPos) -> Chunk {
+        let height = 100 + mix2(seed.to_u64(), mix2(pos.x.to_u32().to_u64(), pos.z.to_u32().to_u64())) % 30
+        flat_chunk(OVERWORLD, [(1 + y % 2).to_u16() for y in 0..height], (height % 5).to_u16(), pos)
+    }
+    fn heights() -> Heights { OVERWORLD }
+    fn climate() -> Climate { Climate {} }
+    fn kind() -> SourceKind { .Generated { dimension: "hills", version: 7 } }
+    fn memory() -> Vec<Holder> { [] }
+    fn stay_near(_centers: Vec<ChunkPos>, _radius: i32) {}
+}
+
+fn joining(id: PlayerId) -> Input { .Join { player: id, uuid_high: 0, uuid_low: id.raw.to_u64(), name: "P${id.raw}", level: 4 } }
+
+/// A tick after everything that was wanted has come.
+fn Engine.tick_loaded(mut e: Engine, inputs: [Input]) -> Vec<Output> needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    let orders = e.take_orders()
+    e.bring([Delivery.new(orders.seed, ChunkSource.chunk(orders.seed, o)) for o in orders.wanted])?
+    e.tick(inputs)?
+    e.take_outputs()
+}
+
+/// Moves a player without the rules for moves.
+fn Engine.put_player(mut e: Engine, id: PlayerId, x: f64, z: f64) {
+    let .Some(i) = e.world.find_player(id) else { return }
+    let p = e.world.players[i].clone()
+    p.x = x
+    p.z = z
+    p.y = 200.0
+    e.world.players[i] = p
+}
+
+fn streamed() -> Engine needs { Journal, ChunkSource } fails { pack.BadPack, std.sys.IoError } {
+    let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+    let _ = e.tick_loaded([joining(WALKER)])?
+    let _ = e.tick_loaded([])?
+    e
+}
+
+fn Engine.put(mut e: Engine, pos: BlockPos, state: str) needs { Journal } fails { BadState, std.sys.IoError } {
+    e.place([(pos, e.blocks.parse(state)?)])?
+}
+
+fn is_near(centers: [ChunkPos], pos: ChunkPos, radius: u32) -> bool {
+    centers.find_index({ c => c.distance(pos) <= radius }).is_some()
+}
+
+/// The first chunk whose state is not what follows from the places of the players.
+fn Engine.first_wrong_chunk(e: Engine) -> Option<ChunkPos> {
+    let centers = [p.chunk() for p in e.world.players]
+    for pos in e.world.chunks.columns.keys_view() { if !is_near(centers, pos, 4) { return .Some(pos) } }
+    for center in centers {
+        for pos in square(center, 7, .None) {
+            let chunks = e.world.chunks
+            if chunks.is_loaded(pos) != is_near(centers, pos, 4) || chunks.runs_blocks(pos) != is_near(centers, pos, 3) || chunks.runs_entities(pos) != is_near(centers, pos, 2) {
+                return .Some(pos)
+            }
+            if is_near(centers, pos, 3) && !chunks.is_ready(pos) { return .Some(pos) }
+        }
+    }
+    .None
+}
+
+/// Ticks until the view of every player is where the player is.
+fn Engine.catch_up(mut e: Engine) needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    let _ = e.tick_loaded([])?
+    while std.slice.any(e.world.players, { p => p.anchor != .Some(p.chunk()) }) { let _ = e.tick_loaded([])? }
+    let _ = e.tick_loaded([])?
+}
+
+test "the chunks around walking and jumping players are loaded, and no others" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        let ids = [PlayerId { raw: i } for i in 0..3u32]
+        let _ = e.tick_loaded([joining(id) for id in ids])?
+        let chance: u64 = 1
+        for _ in 0..150u64 {
+            for id in ids {
+                chance = mix(chance)
+                let far: f64 = if chance % 11 == 0 { 100000.0 } else { 60.0 }
+                let x = ((chance >> 8) % 1000).to_f64() / 1000.0 * far
+                let z = ((chance >> 24) % 1000).to_f64() / 1000.0 * far
+                if chance % 3 != 0 { e.put_player(id, x - far / 2.0, z - far / 2.0) }
+            }
+            e.catch_up()?
+            assert e.first_wrong_chunk() == .None
+        }
+        assert e.world.loading.kept.is_empty()
+        for id in ids { let _ = e.tick_loaded([.Leave { player: id }])? }
+        let _ = e.tick_loaded([])?
+        assert e.world.chunks.columns.is_empty()
+        assert e.world.chunks.sections.used == 0
+        assert e.world.chunks.hash == 0
+        assert e.take_orders().wanted.is_empty()
+    }
+}
+
+fn count_ready(outputs: [Output]) -> u64 {
+    let ready: Set<ChunkPos> = Set.new()
+    let count: u64 = 0
+    for o in outputs { if o is .ChunkReady { pos } && ready.insert(pos) { count += 1 } }
+    count
+}
+
+test "a chunk is ready once, when its neighbours are there" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        assert e.tick_loaded([joining(WALKER)])? == [.PlayerJoined { player: WALKER }]
+        assert !e.world.chunks.is_loaded(ChunkPos { x: 0, z: 0 })
+        assert count_ready(e.tick_loaded([])?) == 49
+        assert count_ready(e.tick_loaded([])?) == 0
+        assert e.world.chunks.is_loaded(ChunkPos { x: 4, z: -4 })
+        assert !e.world.chunks.is_ready(ChunkPos { x: 4, z: -4 })
+        assert !e.world.chunks.is_loaded(ChunkPos { x: 5, z: 0 })
+    }
+}
+
+test "changed chunks come back as they were" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let blocks = [(at(3, 200, 3), "stone"), (at(3, 201, 3), "repeater[facing=west]"), (at(-3, 130, 3), "glass")]
+        for (pos, state) in blocks { e.put(pos, state)? }
+        let hash = e.world.chunks.hash
+        for _ in 0..3u8 {
+            e.put_player(WALKER, 5000.0, 0.0)
+            e.catch_up()?
+            assert e.block(at(3, 200, 3)) == BlockState.AIR
+            assert e.world.loading.kept.len() == 2
+            for kept in e.world.loading.kept.values_view() { assert kept.sections.len() == 1 }
+            e.put_player(WALKER, 0.0, 0.0)
+            e.catch_up()?
+            assert e.world.loading.kept.is_empty()
+            for (pos, state) in blocks { assert e.blocks.parse(state)? == e.block(pos) }
+        }
+        e.put(at(-3, 130, 3), "stone")?
+        assert e.world.chunks.hash != hash
+    }
+}
+
+test "nothing can be placed where no chunk is" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let hash = e.hashes()
+        e.put(at(100, 70, 0), "stone")?
+        assert e.block(at(100, 70, 0)) == BlockState.AIR
+        assert e.hashes() == hash
+        assert e.world.chunks.holds(at(79, 70, 0)) && !e.world.chunks.holds(at(80, 70, 0))
+    }
+}
+
+/// A torch that goes off after `delay` ticks, in a chunk `distance` chunks from the player.
+fn torch_at_distance(mut e: Engine, distance: i32, delay: u32) -> BlockPos needs { Journal } fails { BadState, std.sys.IoError } {
+    let x = distance * 16 + 8
+    e.put(at(x, 201, 0), "redstone_block")?
+    e.world.schedule_tick(at(x, 202, 0), e.blocks.block_of(e.blocks.parse("redstone_torch")?), delay, PRIORITY_NORMAL)
+    e.put(at(x, 202, 0), "redstone_torch")?
+    at(x, 202, 0)
+}
+
+test "blocks tick one chunk beyond the distance of the simulation" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let on = e.blocks.parse("redstone_torch")?
+        let inside = torch_at_distance(mut e, 3, 2)?
+        let outside = torch_at_distance(mut e, 4, 2)?
+        for _ in 0..5u8 { let _ = e.tick_loaded([])? }
+        assert e.block(inside) != on
+        assert e.block(outside) == on
+        assert e.scheduled().len() == 1
+        e.put_player(WALKER, 17.0, 0.0)
+        for _ in 0..3u8 { let _ = e.tick_loaded([])? }
+        assert e.block(outside) != on
+        assert e.scheduled().is_empty()
+    }
+}
+
+test "time stands still for the ticks of a chunk that is gone" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let on = e.blocks.parse("redstone_torch")?
+        let torch = torch_at_distance(mut e, 0, 50)?
+        for _ in 0..10u8 { let _ = e.tick_loaded([])? }
+        e.put_player(WALKER, 5000.0, 0.0)
+        for _ in 0..200u8 { let _ = e.tick_loaded([])? }
+        assert e.scheduled().is_empty()
+        e.put_player(WALKER, 0.0, 0.0)
+        for _ in 0..35u8 { let _ = e.tick_loaded([])? }
+        assert e.block(torch) == on
+        for _ in 0..10u8 { let _ = e.tick_loaded([])? }
+        assert e.block(torch) != on
+    }
+}
+
+fn tick(at: u64, priority: i8, order: u64, x: i32) -> ScheduledTick {
+    ScheduledTick { tick: at, priority, order, block: 1, pos: BlockPos { x, y: 0, z: 0 } }
+}
+
+test "late ticks of a chunk run by their time, but chunks take turns by priority and age" {
+    let due: Vec<ScheduledTick> = [tick(3, 0, 5, 0), tick(4, -1, 1, 0), tick(9, 0, 2, 20), tick(10, 0, 3, 20), tick(10, 0, 9, 20)]
+    assert [t.order for t in order_late(due)] == [2, 3, 5, 1, 9]
+}
+
+test "ticks that waited in chunks that were loaded all the time run when a player comes nearer, the most urgent chunk first" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 4, simulation: 2 })?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        let stone = e.blocks.block_of(e.blocks.parse("stone")?)
+        let (calm, urgent) = (at(70, 200, 0), at(70, 200, 20))
+        for pos in [calm, urgent] { e.put(pos, "stone")? }
+        e.world.schedule_tick(calm, stone, 2, PRIORITY_NORMAL)
+        e.world.schedule_tick(urgent, stone, 4, PRIORITY_HIGH)
+        for _ in 0..8u8 { let _ = e.tick_loaded([])? }
+        assert e.scheduled().len() == 2 && e.world.chunks.is_ready(ChunkPos.of(calm))
+        e.put_player(WALKER, 17.0, 0.0)
+        // The player moves at the end of a tick.
+        for _ in 0..2u8 { let _ = e.tick_loaded([])? }
+        assert e.scheduled().is_empty()
+        assert [t.pos for t in e.world.schedule.due] == [urgent, calm]
+    }
+}
+
+/// A walk in which chunks come late and in any order, as from slow threads.
+fn record_walk() -> (Vec<Hashes>, Vec<u8>) fails { pack.BadPack, BadState, std.sys.IoError } {
+    provide { Journal.Memory, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 11, NEAR)?
+        let hashes: Vec<Hashes> = []
+        let late: Vec<ChunkPos> = []
+        let chance: u64 = 3
+        for step in 0..400u64 {
+            let orders = e.take_orders()
+            late.append_move(orders.wanted)
+            let now: Vec<Delivery> = []
+            for o in std.mem.take(mut late) {
+                chance = mix(chance)
+                if chance % 4 == 0 { now.push(Delivery.new(orders.seed, ChunkSource.chunk(orders.seed, o))) } else { late.push(o) }
+            }
+            now.reverse()
+            e.bring(now)?
+            let inputs: Vec<Input> = if step == 0 { [joining(CLICKER)] } else { [] }
+            let x = (step % 200).to_f64() * 0.5
+            inputs.push(.Move { player: CLICKER, x, y: 66.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: false, flying: true })
+            if step == 120 { inputs.push(.Command { player: CLICKER, text: "tp @s 0.5 66 -900" }) }
+            if step == 30 { e.place([(at(20, 65, 0), e.blocks.parse("stone")?), (at(20, 66, 0), e.blocks.parse("lever[face=floor]")?)])? }
+            if step == 32 { inputs.push(click(at(20, 66, 0))) }
+            e.tick(inputs)?
+            let _ = e.take_outputs()
+            hashes.push(e.hashes())
+        }
+        e.flush()?
+        (hashes, JournalMemory.recorded())
+    }
+}
+
+test "a replay takes in every chunk in the same tick" {
+    let (hashes, recording) = record_walk()?
+    provide { ChunkSource.Hills } {
+        let r = Replay.new(Blocks.sample()?, recording)?
+        assert r.finish(recording)? == .None
+        assert r.ticks == 400
+        assert r.engine.hashes() == hashes[399]
+    }
+}
+
+test "a replay refuses another source" {
+    let (_, recording) = record_walk()?
+    provide { ChunkSource.Nothing } {
+        let r = Replay.new(Blocks.sample()?, recording)?
+        assert (try r.finish(recording)) is .Err(_)
+    }
+}
+
+/// Says that it is `Hills`, but it is not.
+layer ChunkSource.Impostor: ChunkSource {
+    fn chunk(_seed: i64, pos: ChunkPos) -> Chunk { flat_chunk(OVERWORLD, [1], 0, pos) }
+    fn heights() -> Heights { OVERWORLD }
+    fn climate() -> Climate { Climate {} }
+    fn kind() -> SourceKind { .Generated { dimension: "hills", version: 7 } }
+    fn memory() -> Vec<Holder> { [] }
+    fn stay_near(_centers: Vec<ChunkPos>, _radius: i32) {}
+}
+
+test "a replay stops at a chunk that is not the recorded one" {
+    let (_, recording) = record_walk()?
+    provide { ChunkSource.Impostor } {
+        let r = Replay.new(Blocks.sample()?, recording)?
+        assert try { r.finish(recording)?; false } catch { BadRecording { message, .. } => message.contains("another chunk") }
+    }
+}
+
+test "a recording names its source" {
+    let (_, recording) = record_walk()?
+    assert recorded_source(recording)? == (SourceKind.Generated { dimension: "hills", version: 7 }, 11)
+    provide { Journal.Memory, ChunkSource.Flat(OVERWORLD, [1, 2], 3) } {
+        let e = Engine.streamed(Blocks.sample()?, 11, NEAR)?
+        e.flush()?
+        assert recorded_source(JournalMemory.recorded())? == (SourceKind.Flat { heights: OVERWORLD, layers: [1, 2], biome: 3 }, 11)
+    }
+}
+
+test "changes that reach out of the loaded world are counted" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        e.put(at(77, 200, 0), "stone")?
+        assert e.world.edge.changes == 0
+        e.put(at(78, 200, 0), "stone")?
+        assert e.world.edge == Edge { changes: 1, tick: e.world.tick, pos: .Some(at(78, 200, 0)) }
+        e.put(at(15, 200, 0), "stone")?
+        assert e.world.edge.changes == 1
+    }
+}
+
+test "commands refuse places that are not loaded" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        for (place, key) in [("100 70 0", "argument.pos.unloaded"), ("100 400 0", "argument.pos.unloaded"), ("0 400 0", "argument.pos.outofworld")] {
+            let told = e.tick_loaded([.Command { player: WALKER, text: "setblock $place stone" }])?
+            assert "$told".contains(key)
+        }
+    }
+}
+
+/// Lets go of everything around the player and loads it again.
+fn Engine.go_and_return(mut e: Engine) needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    let place = e.world.players[0].spot()
+    e.put_player(WALKER, place.x + 5000.0, place.z)
+    e.catch_up()?
+    e.put_player(WALKER, place.x, place.z)
+    e.catch_up()?
+}
+
+test "comparators and moving blocks are the same in a chunk that comes back" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let comparator = at(3, 200, 3)
+        e.put(comparator, "comparator")?
+        e.world.chunks.set_output(comparator, 7)
+        let block = Moving { pos: at(5, 200, 3), becomes: e.blocks.parse("stone")?, facing: .Up, outward: true, part: .Block }
+        e.put(block.pos, "moving_piston[facing=up]")?
+        e.world.pistons.moving.push(block)
+        e.put_player(WALKER, 5000.0, 0.0)
+        e.world.follow_players()
+        assert e.world.chunks.output(comparator) == 0 && e.world.pistons.moving.is_empty()
+        e.put_player(WALKER, 0.0, 0.0)
+        e.world.follow_players()
+        let orders = e.take_orders()
+        e.bring([Delivery.new(orders.seed, ChunkSource.chunk(orders.seed, pos)) for pos in orders.wanted])?
+        assert e.world.chunks.output(comparator) == 7
+        assert [m.entry() for m in e.world.pistons.moving] == [block.entry()]
+    }
+}
+
+/// A lonely wire in the middle of every chunk that has to find its shape.
+layer ChunkSource.Marked: ChunkSource {
+    fn chunk(_seed: i64, pos: ChunkPos) -> Chunk {
+        let chunk = flat_chunk(OVERWORLD, [1, 0], 0, pos)
+        let states: Vec<u16> = []
+        chunk.sections[0].blocks.unpack(mut states)
+        states[1 << 8 | 8 << 4 | 8] = FIRST_WIRE
+        chunk.sections[0].blocks = Cells.from_blocks(states)
+        chunk.marks.begin_section(0)
+        chunk.marks.add(8, 1, 8)
+        chunk
+    }
+    fn heights() -> Heights { OVERWORLD }
+    fn climate() -> Climate { Climate {} }
+    fn kind() -> SourceKind { .Generated { dimension: "marked", version: 1 } }
+    fn memory() -> Vec<Holder> { [] }
+    fn stay_near(_centers: Vec<ChunkPos>, _radius: i32) {}
+}
+
+/// In the sample, connected upwards on all sides.
+const FIRST_WIRE: u16 = 31
+
+test "marks are followed once, also when the chunk comes back" {
+    provide { Journal.Off, ChunkSource.Marked } {
+        let e = streamed()?
+        let _ = e.tick_loaded([])?
+        let wire = at(8, OVERWORLD.min_y() + 1, 8)
+        assert e.block(wire).id != FIRST_WIRE
+        e.put(wire, "redstone_wire[east=up,north=up,south=up,west=up]")?
+        assert e.block(wire).id == FIRST_WIRE
+        e.go_and_return()?
+        assert e.block(wire).id == FIRST_WIRE
+    }
+}
+
+test "a wire at the edge forgets the power of a chunk that is gone" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let wire = at(-48, 200, 0)
+        e.put(at(-49, 200, 0), "redstone_block")?
+        e.put(wire, "redstone_wire")?
+        assert e.world.net_cell(e.blocks, wire).source == 15
+        e.put_player(WALKER, 16.0, 0.0)
+        let _ = e.tick_loaded([])?
+        assert e.world.chunks.is_loaded(ChunkPos.of(wire)) && !e.world.chunks.is_loaded(ChunkPos { x: -4, z: 0 })
+        assert e.world.net_cell(e.blocks, wire).source == 0
+        e.put_player(WALKER, 0.0, 0.0)
+        let _ = e.tick_loaded([])?
+        // The chunk with the power is on its way, and nothing else happens before it comes.
+        assert e.world.net_cell(e.blocks, wire).source == 0
+        let _ = e.tick_loaded([])?
+        assert e.world.net_cell(e.blocks, wire).source == 15
+    }
+}
+
+@tag("minecraft")
+test "mobs stand still beyond the distance of the simulation" {
+    provide { std.sys.Host, Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(load_builtin()?, 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        for x in [40.5f64, 56.5] { let _ = e.spawn(Spawn { kind: "cow", x, y: 200.0, z: 0.5, has_ai: true })? }
+        for _ in 0..5u8 { let _ = e.tick_loaded([])? }
+        assert e.world.herd.bodies[0].at.y < 200.0
+        assert e.world.herd.bodies[1].at.y == 200.0
+        e.put_player(WALKER, 16.0, 0.0)
+        for _ in 0..5u8 { let _ = e.tick_loaded([])? }
+        assert e.world.herd.bodies[1].at.y < 200.0
+    }
+}
+
+test "two worlds differ where their blocks do, also in chunks that nobody changed" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let (a, b) = (streamed()?, streamed()?)
+        assert a.world.chunks.different_from(b.world.chunks).is_empty()
+        let places = [at(-33, -64, 17), at(3, 200, 3)]
+        for pos in places { b.put(pos, "redstone_lamp")? }
+        let found = a.world.chunks.different_from(b.world.chunks)
+        found.sort()
+        assert found == places && b.world.chunks.different_from(a.world.chunks).len() == 2
+        b.put_player(WALKER, 16.0, 0.0)
+        let _ = b.tick_loaded([])?
+        assert a.world.chunks.different_from(b.world.chunks).len() > 9 * 256 * 100
+    }
+}
+
+test "a stroke waits in a chunk that goes away" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let stroke = Stroke { pos: at(3, 100, 3), block: 1, facing: .Up, kind: .Note }
+        e.world.pistons.strokes.push(stroke)
+        e.put_player(WALKER, 5000.0, 0.0)
+        e.world.follow_players()
+        assert e.world.pistons.strokes.is_empty()
+        e.put_player(WALKER, 0.0, 0.0)
+        e.world.follow_players()
+        let orders = e.take_orders()
+        e.bring([Delivery.new(orders.seed, ChunkSource.chunk(orders.seed, pos)) for pos in orders.wanted])?
+        assert e.world.pistons.strokes == [stroke]
+    }
+}
+
+test "a fill needs every chunk between its corners" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER), joining(CLICKER), .Command { player: CLICKER, text: "tp @s 400 200 0" }])?
+        let _ = e.tick_loaded([])?
+        let told = e.tick_loaded([.Command { player: WALKER, text: "fill 0 200 0 400 200 0 stone" }])?
+        assert "$told".contains("argument.pos.unloaded")
+        assert e.block(at(0, 200, 0)) == BlockState.AIR
+    }
+}
+
+test "many chunks leave over several ticks" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 5, simulation: 2 })?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        assert e.world.chunks.count_loaded() == 225
+        e.put_player(WALKER, 9000.0, 0.0)
+        let _ = e.tick_loaded([])?
+        assert e.world.chunks.count_loaded() == 225 - MAX_DEPARTURES
+        e.put_player(WALKER, 0.0, 0.0)
+        for _ in 0..4u8 { let _ = e.tick_loaded([])? }
+        assert e.world.chunks.count_loaded() == 225
+        for pos in square(ChunkPos { x: 0, z: 0 }, 5, .None) { assert e.world.chunks.is_ready(pos) }
+    }
+}
+
+test "moving blocks and strokes wait in chunks that are loaded but too far away" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        let (near, far) = (at(56, 200, 3), at(72, 200, 3))
+        for pos in [near, far] {
+            e.put(pos, "moving_piston[facing=up]")?
+            e.world.pistons.moving.push(Moving { pos, becomes: e.blocks.parse("stone")?, facing: .Up, outward: true, part: .Block })
+            e.world.pistons.strokes.push(Stroke { pos: pos.step(.South), block: 1, facing: .Up, kind: .Note })
+        }
+        for _ in 0..5u8 { let _ = e.tick_loaded([])? }
+        assert e.blocks.format(e.block(near)) == "stone"
+        assert [(m.pos, m.covered) for m in e.world.pistons.moving] == [(far, 0u8)]
+        assert [s.pos for s in e.world.pistons.strokes] == [far.step(.South)]
+        e.put_player(WALKER, 17.0, 0.0)
+        for _ in 0..6u8 { let _ = e.tick_loaded([])? }
+        assert e.blocks.format(e.block(far)) == "stone" && e.world.pistons.moving.is_empty() && e.world.pistons.strokes.is_empty()
+    }
+}
+
+test "each tick says which chunks came and went before its end" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let known: Set<ChunkPos> = Set.new()
+        for step in 0..40u64 {
+            if step % 5 == 4 { e.put_player(WALKER, (step * 7 % 60).to_f64(), 0.0) }
+            if step == 21 { e.reset(6)? }
+            let _ = e.tick_loaded([])?
+            for passage in e.world.last_passages() {
+                assert if passage.came { known.insert(passage.pos) } else { known.remove(passage.pos) }
+            }
+            assert known.len() == e.world.chunks.count_loaded()
+            for pos in known.items_view() { assert e.world.chunks.is_loaded(pos) }
+        }
+        assert known.len() > 0
+    }
+}
