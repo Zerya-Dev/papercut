@@ -29,7 +29,7 @@ pub struct MobData {
     pub harms: Vec<i32>,
     /// By place in `entity.Rules.sounds`.
     pub sounds: Vec<i32>,
-    /// By `entity.Attribute.index`.
+    /// By place in `entity.ATTRIBUTES`.
     pub attributes: Vec<i32>,
 }
 
@@ -38,7 +38,7 @@ fn load_mobs(rules: entity.Rules, static_ids: Map<str, Map<str, i32>>, synced: M
     for kind in rules.kinds { data.types.push(id_in(static_ids, "entity_type", kind.name)?) }
     for harm in entity.HARMS { data.harms.push(id_in(synced, "damage_type", harm.name())?) }
     for sound in rules.sounds { data.sounds.push(id_in(static_ids, "sound_event", bare(sound).to_owned())?) }
-    for (name, _, _) in entity.ATTRIBUTES { data.attributes.push(id_in(static_ids, "attribute", name)?) }
+    for row in entity.ATTRIBUTES { data.attributes.push(id_in(static_ids, "attribute", row.0)?) }
     data
 }
 
@@ -46,7 +46,7 @@ fn load_mobs(rules: entity.Rules, static_ids: Map<str, Map<str, i32>>, synced: M
 @derive(Eq)
 struct Portrait {
     id: i32, kind: u16, uuid: Uuid, place: Place, motion: Motion, turn: Turn, head: u8, looks: Looks, has_ai: bool, is_silent: bool,
-    values: Vec<(u8, f64)>,
+    tuned: Vec<entity.Tuned>,
 }
 
 /// The entity data that changes.
@@ -77,7 +77,7 @@ enum MobNews {
     Turned { id: i32, on_ground: bool, turn: Turn }
     HeadTurned { id: i32, yaw: u8 }
     Changed { id: i32, looks: Looks, is_first: bool, before: Looks }
-    Valued { id: i32, values: Vec<(u8, f64)> }
+    Tuned { id: i32, tuned: Vec<entity.Tuned> }
     Hurt { id: i32, harm: u8, by: Option<i32> }
     Status { id: i32, code: u8 }
     ThingAppears { thing: ThingPortrait }
@@ -143,6 +143,8 @@ struct Tracked {
     velocity: entity.Spot = entity.Spot {},
     section: (i32, i32, i32),
     is_gone: bool = false,
+    /// How many changes of its attributes are told.
+    told_tuning: u64 = 0,
 }
 
 /// Who sees which mob, item and falling block, and what they know about it. Only the thread of the world uses it.
@@ -185,15 +187,14 @@ priv fn Tracked.of(engine: world.Engine, i: u64) -> Tracked {
     let life = herd.lives[i]
     let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
     let head = angle(herd.minds[i].head)
-    let values: Vec<(u8, f64)> = []
-    for a in 0..life.values.len() { if life.values[a] != kind.base[a] { values.push((a.to_u8(), life.values[a])) } }
     Tracked {
         id: life.id,
         portrait: Portrait {
             id: life.id, kind: life.kind, uuid: Uuid { high: life.uuid.0, low: life.uuid.1 }, place: place_at(body.at),
             motion: motion_of(body.velocity), turn: turn_of(Look { yaw: body.yaw, pitch: body.pitch }), head,
-            looks: looks_of(life), has_ai: life.has_ai, is_silent: life.is_silent, values,
+            looks: looks_of(life), has_ai: life.has_ai, is_silent: life.is_silent, tuned: life.tuning.since(0),
         },
+        told_tuning: life.tuning.changes,
         velocity: body.velocity, section: section_at(body.at), pause: kind.update_interval,
     }
 }
@@ -230,8 +231,9 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
                     id: birth.id, kind: birth.kind, uuid: Uuid { high: birth.uuid.0, low: birth.uuid.1 }, place: place_at(birth.at),
                     motion: motion_of(birth.velocity), turn: turn_of(Look { yaw: birth.yaw, pitch: birth.pitch }), head: angle(birth.head),
                     looks: Looks { health: birth.health, air: FULL_AIR, is_dying: false, is_young: birth.is_young }, has_ai: birth.has_ai, is_silent: birth.is_silent,
-                    values: birth.values.clone(),
+                    tuned: birth.tuning.since(0),
                 },
+                told_tuning: birth.tuning.changes,
                 velocity: birth.velocity, section: section_at(birth.at), pause: kind.update_interval,
             }
             for s in seats { if s.in_world && s.sees_mob(birth.at, kind.tracking_range) { mob.viewers.push(s.player.raw) } }
@@ -326,17 +328,32 @@ priv fn Tracked.send_changes(
     }
     if is_first {
         // Vanilla's mobs have this attribute from their first tick on.
-        let speed = entity.Attribute.MovementSpeed.index().to_u8()
-        if !std.slice.any(m.portrait.values, { v => v.0 == speed }) { m.portrait.values.push((speed, life.value(.MovementSpeed))) }
-        m.tell(.Valued { id, values: m.portrait.values.clone() }, mut news)
+        let speed = entity.Attribute.MovementSpeed.place()
+        learn_tuning(mut m.portrait.tuned, [life.tuning.get(speed, life.value(.MovementSpeed))])
+        m.tell(.Tuned { id, tuned: m.portrait.tuned.clone() }, mut news)
     }
     let head = angle(mind.head)
     if head != m.portrait.head {
         m.portrait.head = head
         m.tell(.HeadTurned { id, yaw: head }, mut news)
     }
+    if life.tuning.changes != m.told_tuning {
+        let tuned = life.tuning.since(m.told_tuning)
+        m.told_tuning = life.tuning.changes
+        if !tuned.is_empty() {
+            learn_tuning(mut m.portrait.tuned, tuned)
+            m.tell(.Tuned { id, tuned }, mut news)
+        }
+    }
     m.corners.clear()
     m.way_since = m.counter
+}
+
+/// Puts what is new over what is known.
+fn learn_tuning(mut known: Vec<entity.Tuned>, news: Vec<entity.Tuned>) {
+    for one in news {
+        if known.find_index({ old => old.place == one.place }) is .Some(at) { known[at] = one.clone() } else { known.push(one.clone()) }
+    }
 }
 
 priv fn Tracked.send_way(mut m: Tracked, body: entity.Body, mind: entity.Mind, mut news: HerdNews) {
@@ -410,7 +427,7 @@ fn put_mob_news(mut out: std.bytes.Bytes, data: GameData, news: MobNews) {
             if looks.is_young != before.is_young || is_first && looks.is_young { fields.push(DataField { number: FIELD_YOUNG, value: .Bool { value: looks.is_young } }) }
             c.put(mut out, .SetEntityData { entity: VarInt(id), data: EntityData { fields } })
         },
-        .Valued { id, values } => c.put(mut out, attributes_of(data, id, values)),
+        .Tuned { id, tuned } => c.put(mut out, attributes_of(data, VarInt(id), tuned)),
         .Hurt { id, harm, by } => {
             let cause = VarInt(if by is .Some(who) { who + 1 } else { 0 })
             c.put(mut out, .DamageEvent { entity: VarInt(id), kind: VarInt(data.mobs.harms[harm.to_u64()]), cause, direct: cause, place: .None })
@@ -444,11 +461,6 @@ priv fn step_between(from: Place, to: Place) -> Step {
     Step { x: (steps(to.x) - steps(from.x)).to_i16(), y: (steps(to.y) - steps(from.y)).to_i16(), z: (steps(to.z) - steps(from.z)).to_i16() }
 }
 
-priv fn attributes_of(data: GameData, id: i32, values: Vec<(u8, f64)>) -> PlayOut {
-    let attributes = [Attribute { attribute: VarInt(data.mobs.attributes[v.0.to_u64()]), base: v.1, modifiers: [] } for v in values]
-    .UpdateAttributes { entity: VarInt(id), attributes }
-}
-
 priv fn put_portrait(mut out: std.bytes.Bytes, data: GameData, p: Portrait) {
     let c = data.packets.play_out
     let id = VarInt(p.id)
@@ -465,6 +477,6 @@ priv fn put_portrait(mut out: std.bytes.Bytes, data: GameData, p: Portrait) {
     if !p.has_ai { fields.push(DataField { number: FIELD_MOB_FLAGS, value: .Byte { value: NO_AI } }) }
     if p.looks.is_young { fields.push(DataField { number: FIELD_YOUNG, value: .Bool { value: true } }) }
     c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } })
-    if !p.values.is_empty() { c.put(mut out, attributes_of(data, p.id, p.values)) }
+    if !p.tuned.is_empty() { c.put(mut out, attributes_of(data, id, p.tuned)) }
     c.put(mut out, .BundleDelimiter)
 }
