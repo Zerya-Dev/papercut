@@ -1,7 +1,7 @@
 import { type BlockKind, type Player, test } from "mpt"
-import { at, type Blocks, type Doing, fill, plus, type Pos, type Side, SIDE_NAMES, SIDES } from "./every-block/cells.ts"
+import { at, type Blocks, type Doing, fill, leftAt, plus, type Pos, type Side, SIDE_NAMES, SIDES } from "./every-block/cells.ts"
 import { blocksOf, examplesOf, FAMILY_NAMES, type Family, type Sample, usualOf, variantsOf } from "./every-block/families.ts"
-import { solidFor, type Surroundings, surroundingsOf } from "./every-block/support.ts"
+import { placesAround, solidFor, type Surroundings, surroundingsOf } from "./every-block/support.ts"
 
 /** These need no support, but hear the others break or look for players, and change by themselves. */
 const RESTLESS = /sculk_(sensor|shrieker)$|^(vault|trial_spawner)$/
@@ -68,6 +68,7 @@ for (const family of FAMILY_NAMES) {
     const became = await watch({ player, step }, cells, async () => {
       for (const support of supports) await fill(player, [START, 0, START], [END, top, END], "air", support)
     })
+    check("left of the supports", leftAt(player, cells.flatMap(({ pos, around }) => placesAround(pos, around))))
     check("becomes", Object.fromEntries(cells.map(({ sample }, index) => [sample.label, became[index]!])))
   })
 }
@@ -108,27 +109,44 @@ function planeFor(side: Side, base: number): { cell: (index: number) => Pos; fro
   return { cell: (index) => [along(index), base + 1 + across(index), 0], from: [START, base, dz], to: (count) => [END, top(count), dz] }
 }
 
-for (const family of HELD) {
-  test(`block: support removed on one side (${family})`, async ({ scene, player, step, check }) => {
-    const samples = calmOf(examplesOf(family)).flatMap(variantsOf)
-    const solid = solidFor(blocksOf(family))
-    let base = 0
-    const planes = SIDE_NAMES.map((side) => {
-      const plane = planeFor(side, base)
-      const cells = samples.map((sample, index): Cell => ({ pos: plane.cell(index), sample, around: surroundingsOf(sample, solid) }))
-      base = Math.max(...cells.map(({ pos }) => pos[1])) + 2
-      return { side, cells, clear: (player: Player) => fill(player, plane.from, plane.to(cells.length), "air") }
-    })
-    const all = planes.flatMap(({ cells }) => cells)
-    await scene.place(blocksIn(all))
-    const became = await watch({ player, step }, all, async () => {
+/** Six times the same samples, one plane for each side. `aroundOf` says what lies around a sample in the plane for `side`. */
+function onEachSide(samples: readonly Sample[], aroundOf: (sample: Sample, side: Side) => Surroundings) {
+  let base = 0
+  const planes = SIDE_NAMES.map((side) => {
+    const plane = planeFor(side, base)
+    const cells = samples.map((sample, index): Cell => ({ pos: plane.cell(index), sample, around: aroundOf(sample, side) }))
+    base = Math.max(...cells.map(({ pos }) => pos[1])) + 2
+    return { cells, clear: (player: Player) => fill(player, plane.from, plane.to(cells.length), "air") }
+  })
+  return {
+    cells: planes.flatMap(({ cells }) => cells),
+    async clear(player: Player): Promise<void> {
       for (const { clear } of planes) await clear(player)
-    })
-    const bySide = (index: number) => {
-      const sides = Map.groupBy(SIDE_NAMES, (_, side) => became[side * samples.length + index]!)
-      const [[usual], ...others] = [...sides].toSorted(([, a], [, b]) => b.length - a.length) as [[string, Side[]], ...[string, Side[]][]]
-      return others.length ? [...others.map(([change, names]) => `${names.join(" ")}: ${change}`), `else ${usual}`].join("; ") : usual
-    }
-    check("becomes", Object.fromEntries(samples.map(({ label }, index) => [label, bySide(index)])))
+    },
+    /** What `watch` saw, joined for each sample: `down: air after 0; else stays`. */
+    bySample: (became: readonly string[]): Record<string, string> => Object.fromEntries(samples.map(({ label }, index) => [label, joined((side) => became[SIDE_NAMES.indexOf(side) * samples.length + index]!)])),
+  }
+}
+
+function joined(textOf: (side: Side) => string): string {
+  const [[usual], ...others] = [...Map.groupBy(SIDE_NAMES, textOf)].toSorted(([, a], [, b]) => b.length - a.length) as [[string, Side[]], ...[string, Side[]][]]
+  return others.length ? [...others.map(([change, names]) => `${names.join(" ")}: ${change}`), `else ${usual}`].join("; ") : usual
+}
+
+for (const family of HELD) {
+  const samplesIn = () => calmOf(examplesOf(family)).flatMap(variantsOf)
+
+  test(`block: support removed on one side (${family})`, async ({ scene, player, step, check }) => {
+    const solid = solidFor(blocksOf(family))
+    const { cells, clear, bySample } = onEachSide(samplesIn(), (sample) => surroundingsOf(sample, solid))
+    await scene.place(blocksIn(cells))
+    check("becomes", bySample(await watch({ player, step }, cells, () => clear(player))))
+  })
+
+  test(`block: without support, news from one side (${family})`, async ({ scene, player, step, check }) => {
+    // It holds nothing, and taking it away is the news.
+    const { cells, clear, bySample } = onEachSide(samplesIn(), (_, side) => ({ [side]: "structure_void" }))
+    await scene.place(blocksIn(cells))
+    check("becomes", bySample(await watch({ player, step }, cells, () => clear(player))))
   })
 }
