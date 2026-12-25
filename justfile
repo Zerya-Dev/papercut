@@ -143,6 +143,11 @@ net-check: extract mpt-install
     @node mpt/src/cli.ts test joining chunks clicks broken-clients
     @node mpt/engines/papercut.check.ts
 
+# Do players of a real server get the chunks that vanilla makes?
+[group("check one part")]
+world-check *options: extract mpt-install
+    @node mpt/engines/generated-world.check.ts {{ options }}
+
 # The questions that the packet proxy answers, on small made-up captures
 [group("check one part")]
 proxy-test:
@@ -256,4 +261,4 @@ refusals-check:
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]
-behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4")
+behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check
