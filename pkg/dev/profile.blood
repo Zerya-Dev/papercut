@@ -1,0 +1,530 @@
+namespace dev
+
+const PROFILED: str = ".blood/profile/papercut"
+/// One sample stands for this much CPU time.
+const SAMPLES_PER_SECOND: u64 = 1000
+const ENOUGH_SAMPLES: u64 = 2000
+const MOST_RUNS: u64 = 20
+const LEAST_SHARE: f64 = 0.005
+
+const TICKS: str = "ticks"
+const MEASURING: str = "measuring"
+const NETWORK: str = "network thread"
+const READING: str = "reading the recording"
+
+/// What a function says about the stack it is in. The first that fits decides, from the bottom of the stack to its
+/// top. A star stands for the rest of a name.
+const KINDS: [(str, str); 6] = [
+    (MEASURING, "world.Meter* world.Cost* world.Engine.begin world.Engine.begin_tick world.Engine.begin_at world.Engine.end world.Engine.end_tick world.Engine.end_at driver.Live.look* driver.Live.remember_memory* driver.History*"),
+    (TICKS, "world.World.run_tick world.World.hashes world.World.take_outputs world.Engine.tick world.Engine.take_outputs driver.Live.deliver driver.Live.take_inputs"),
+    ("starting", "tool.load_blocks* world.Blocks.load* net.GameData* driver.Live.new* driver.Live.allow_control*"),
+    (READING, "tool.read_past* tool.read_contents* world.Entry.read world.Pack_for_Entry"),
+    (NETWORK, "net.Network.run"),
+    ("tools and waiting", "driver.Live.wait_for_tick"),
+]
+/// Reading an entry and running its tick both happen below this one, so it decides only when nothing above it does.
+const NEXT_ENTRY: str = "world.Replay.next"
+
+/// Repeats a recording, or looks at a running server. docs/profiling.md says what it leaves out.
+@derive(cli.Command)
+struct Question {
+    /// The newest one in .papercut if not given
+    @cli.Command(positional: true)
+    recording: Option<str>,
+    /// Where ticks ask for memory, instead of time
+    memory: bool,
+    /// The ways from a tick to functions with this in their name
+    @cli.Command(value_name: "NAME")
+    callers: Option<str>,
+    /// A running server instead of a recording. It must run the program from --build
+    @cli.Command(conflicts: "recording memory")
+    pid: Option<u64>,
+    /// How long to look at a running server
+    @cli.Command(default: "10")
+    seconds: u64,
+    /// Only build the program with symbols, and print its path
+    build: bool,
+    /// The most lines or ways to show
+    @cli.Command(default: "20")
+    limit: u64,
+    /// Print the result as JSON
+    json: bool,
+}
+
+struct Frame { name: str, file: str, line: u64, start: u64 }
+
+@derive(std.Json)
+struct Caller { function: str, place: str, share: f64 }
+
+@derive(std.Json)
+struct Function { function: str, place: str, own: f64, total: f64, line: Option<u64>, callers: Vec<Caller> }
+
+@derive(std.Json)
+struct Share { function: str, share: f64 }
+
+@derive(std.Json)
+struct Call { function: str, place: str }
+
+@derive(std.Json)
+struct Way { share: f64, calls: Vec<Call> }
+
+@derive(std.Json)
+struct Ways { functions: Vec<Share>, paths: Vec<Way> }
+
+@derive(std.Json)
+struct TimeReport {
+    source: str,
+    ticks: Option<u64>,
+    runs: u64,
+    samples: u64,
+    note: Option<str>,
+    @std.Json(rename: "nsPerTick") ns_per_tick: Option<f64>,
+    @std.Json(rename: "wholeRun") whole_run: Map<str, f64>,
+    functions: Vec<Function>,
+    callers: Option<Ways>,
+}
+
+fn profile(asked: Question) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    if asked.build {
+        build_profiled()?
+        say(std.sys.Fs.resolve(PROFILED)?)?
+        return 0
+    }
+    if asked.memory {
+        let report = memory_report(recording_of(asked.recording)?, asked.callers)?
+        if asked.json { say(std.json.encode(report))? } else { show_memory(report, asked.limit)? }
+    } else {
+        let report = time_report(asked)?
+        if asked.json { say(std.json.encode(report))? } else { show_time(report, asked)? }
+    }
+    0
+}
+
+fn build_profiled() needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let _ = output_of(["blood", "build", "--release", "--symbols", "papercut.main", "-o", PROFILED])?
+}
+
+fn recording_of(named: Option<str>) -> str needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if named is .Some(path) {
+        if !std.sys.Fs.exists(path)? { fail Trouble { message: "there is no recording $path" } }
+        return path.clone()
+    }
+    let newest: Option<(str, std.time.Timestamp)> = .None
+    for entry in try { std.sys.Fs.list(".papercut")? } catch { std.sys.IoError { .. } => [] } {
+        if !entry.name.ends_with(".rec") { continue }
+        let path = ".papercut/${entry.name}"
+        let modified = std.sys.Fs.stat(path)?.modified
+        if newest is .Some((_, latest)) && latest.ns >= modified.ns { continue }
+        newest = .Some((path, modified))
+    }
+    match newest {
+        .Some((path, _)) => path,
+        .None => { fail Trouble { message: "there is no recording in .papercut: start a server with `just run`, or name a recording" } },
+    }
+}
+
+/// `blood$$world_world.World.apply_<hash>$$<hash>` is `world.World.apply`.
+fn short_name(symbol: str) -> str {
+    let name = without_hash(without_hash(symbol, "$$", 32), "_#", 24)
+    let name = name.strip_prefix("blood$$") ?? name
+    let name = (name.split_once(":") ?? std.text.Pair { before: "", after: name }).after
+    let head = name.split(".")[0].clone()
+    let half = head.len() / 2
+    if head.len() % 2 == 1 && head[half..] == "_${head[..half]}" { name[half + 1..].clone() } else { name }
+}
+
+fn without_hash(name: str, before: str, least: u64) -> str {
+    let from = name.len()
+    while from > 0 && std.text.is_ascii_hexdigit(name.byte(from - 1)) { from -= 1 }
+    if from == 0 || name.len() - from < least || !before.contains(name[from - 1..from]) { return name.clone() }
+    name[..from - 1].clone()
+}
+
+/// The part of a path that is the same in every copy of the repository.
+fn short_path(path: str) -> str {
+    for folder in ["/app/", "/pkg/", "/std/"] {
+        let at = path.find(folder) ?? { continue }
+        return path[at + 1..].clone()
+    }
+    if path == "??" { "" } else { path.clone() }
+}
+
+struct Symbols { program: str, segments: Vec<Segment>, known: Map<u64, Vec<Frame>> }
+
+@derive(Copy)
+struct Segment { offset: u64, address: u64, len: u64 }
+
+fn symbols_of(program: str) -> Symbols needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let elf = std.sys.Fs.read(program)?
+    if std.bytes.rfind(elf, ".debug_line") is .None {
+        fail Trouble { message: "$program has no symbols: start the server with the program that `just profile --build` writes" }
+    }
+    let segments: Vec<Segment> = []
+    for i in 0..number_at(elf, 56, 2) {
+        let header = number_at(elf, 32, 8) + i * number_at(elf, 54, 2)
+        if number_at(elf, header, 4) != 1 { continue }
+        segments.push(Segment { offset: number_at(elf, header + 8, 8), address: number_at(elf, header + 16, 8), len: number_at(elf, header + 32, 8) })
+    }
+    Symbols { program: program.clone(), segments, known: Map.new() }
+}
+
+/// Of little-endian bytes.
+fn number_at(bytes: [u8], at: u64, width: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..width { value |= bytes[at + i].to_u64() << (8 * i) }
+    value
+}
+
+fn Symbols.address(symbols: Symbols, offset: u64) -> u64 {
+    for part in symbols.segments {
+        if offset >= part.offset && offset < part.offset + part.len { return offset - part.offset + part.address }
+    }
+    0
+}
+
+/// Each place becomes its functions, the innermost first, because the compiler puts small ones into others.
+fn Symbols.learn(mut symbols: Symbols, offsets: Vec<u64>)
+    needs { std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    let new = [offset for offset in offsets if !symbols.known.contains(offset)]
+    new.sort_u64()
+    new.dedup()
+    if new.is_empty() { return }
+    let command = std.sys.command("llvm-symbolizer")
+    command.args = ["--inlines", "--output-style=JSON", "--obj=${symbols.program}"]
+    for offset in new { command.args.push("0x${std.text.fmt_hex_u64(symbols.address(offset), 1)}") }
+    let done = std.sys.Process.run_status(command)?
+    if status_of(done.status) != 0 { fail Trouble { message: "llvm-symbolizer failed:\n${done.stderr}" } }
+    let answers = std.json.Cursor.new(done.stdout)
+    for offset in new {
+        let answer = answers.next_elem()? ?? { break }
+        let frames: Vec<Frame> = []
+        let inlined = answer.field("Symbol")?
+        while inlined.next_elem()? is .Some(symbol) {
+            frames.push(Frame {
+                name: short_name(symbol.field("FunctionName")?.as_str()?),
+                file: short_path(symbol.field("FileName")?.as_str()?),
+                line: symbol.field("Line")?.as_u64()?,
+                start: symbol.field("StartLine")?.as_u64()?,
+            })
+        }
+        symbols.known.insert(offset, frames)
+    }
+}
+
+/// Stacks, the innermost function first, and what the command printed.
+fn sample(mut symbols: Symbols, arguments: Vec<str>) -> (Vec<Vec<Frame>>, std.sys.Output)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    expect_perf()?
+    let data = std.fs_ops.TempFile.create("papercut-profile")?
+    defer data.remove()
+    let path = data.path()
+    let record = std.sys.command("perf")
+    record.args = ["record", "-q", "-e", "cpu-clock:u", "-F", "$SAMPLES_PER_SECOND", "--user-callchains", "--call-graph", "fp", "-o", path.clone()]
+    for argument in arguments { record.args.push(argument.clone()) }
+    let done = std.sys.Process.run_status(record)?
+    if status_of(done.status) > 1 { fail Trouble { message: "perf record failed:\n${done.stderr}${done.stdout}" } }
+    let printed = output_of(["perf", "script", "-i", path.clone(), "-F", "ip,sym,dso,dsoff"])?
+    let blocks = [calls_in(block) for block in printed.split("\n\n")]
+    let offsets: Vec<u64> = []
+    for calls in blocks {
+        for call in calls { if call.program == symbols.program { offsets.push(call.offset) } }
+    }
+    symbols.learn(offsets)?
+    let stacks: Vec<Vec<Frame>> = []
+    for calls in blocks {
+        let frames: Vec<Frame> = []
+        for call in calls {
+            if symbols.known.get_view(call.offset) is .Some(known) && call.program == symbols.program {
+                for frame in known[..] { frames.push(frame.clone()) }
+            } else if call.name != "[unknown]" {
+                frames.push(Frame { name: call.name.clone(), file: "", line: 0, start: 0 })
+            }
+        }
+        if !frames.is_empty() { stacks.push(frames) }
+    }
+    (stacks, done)
+}
+
+struct RawCall { name: str, program: str, offset: u64 }
+
+/// Lines like `55d0c1a2 world.tick (/path/papercut+0x1a2)`.
+fn calls_in(block: str) -> Vec<RawCall> {
+    let calls: Vec<RawCall> = []
+    for line in block.lines() {
+        let call = line.trim().split_once(" ") ?? { continue }
+        let place = call.after.trim_matches(")").rsplit_once(" (") ?? { continue }
+        let at = place.after.rfind("+0x") ?? place.after.len()
+        let digits = std.num.min(at + 3, place.after.len())
+        let offset = std.bytes.parse_u64(place.after, 16, mut digits) ?? 0
+        // Apart from the innermost, an address is where the call returns to, which can already be the next line.
+        let back = if calls.is_empty() || offset == 0 { 0 } else { 1 }
+        calls.push(RawCall { name: place.before.clone(), program: place.after[..at].clone(), offset: offset - back })
+    }
+    calls
+}
+
+fn kind_of(stack: Vec<Frame>) -> str {
+    let found = "the rest"
+    for i in 0..stack.len() {
+        let name = stack[stack.len() - 1 - i].name
+        if name == NEXT_ENTRY {
+            found = READING
+        } else if kind_named(name) is .Some(kind) {
+            // The clock is read in the middle of a tick, and must not look like a part of it.
+            let is_clock = kind == TICKS && stack.any({ frame => fits(frame.name, KINDS[0].1) })
+            return if is_clock { MEASURING } else { kind }
+        }
+    }
+    found
+}
+
+fn kind_named(function: str) -> Option<str> {
+    for (kind, names) in KINDS { if fits(function, names) { return .Some(kind.clone()) } }
+    .None
+}
+
+fn fits(function: str, names: str) -> bool {
+    names.split(" ").any({ name =>
+        if name.ends_with("*") { function.starts_with(name[..name.len() - 1]) } else { function == name }
+    })
+}
+
+/// Repeats the recording until there are enough samples of ticks. Without the clock, if the code still does the same.
+fn repeat(recording: str, mut symbols: Symbols) -> (Vec<Vec<Frame>>, u64, u64, Option<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    let stacks: Vec<Vec<Frame>> = []
+    let ticks: u64 = 0
+    let runs: u64 = 0
+    let in_ticks: u64 = 0
+    let note: Option<str> = .None
+    while runs < MOST_RUNS && in_ticks < ENOUGH_SAMPLES {
+        let command: Vec<str> = if note is .None { ["--", PROFILED, "diff", recording.clone()] } else { ["--", PROFILED, "profile", "--recording", recording.clone(), "--json"] }
+        let (found, done) = sample(mut symbols, command)?
+        if status_of(done.status) != 0 {
+            if note is .Some(_) { fail Trouble { message: "papercut profile failed:\n${done.stderr}" } }
+            note = .Some(first_line(done.stdout))
+            continue
+        }
+        ticks += if note is .None { ticks_in(done.stdout)? } else { std.json.Cursor.new(done.stdout).field("ticks")?.as_u64()? }
+        for stack in found { if kind_of(stack) == TICKS { in_ticks += 1 } }
+        stacks.append_move(move found)
+        runs += 1
+    }
+    (stacks, ticks, runs, note)
+}
+
+/// The number in "no difference in 123 ticks".
+fn ticks_in(diff: str) -> u64 fails { Trouble } {
+    let words = diff.split_whitespace()
+    for i in 1..words.len() {
+        if words[i].starts_with("tick") { return std.num.parse_u64(words[i - 1]) ?? { continue } }
+    }
+    fail Trouble { message: "papercut diff does not say how many ticks it ran: $diff" }
+}
+
+struct Counted { own: u64, all: u64, place: str, lines: Map<u64, u64>, callers: Map<str, u64>, called_at: Map<str, Map<str, u64>> }
+
+fn functions_of(stacks: Vec<Vec<Frame>>) -> Vec<Function> {
+    let counted: Map<str, Counted> = Map.new()
+    for stack in stacks {
+        let seen: Set<str> = Set.new()
+        for i in 0..stack.len() {
+            let frame = stack[i]
+            if seen.contains(frame.name) { continue }
+            seen.insert(frame.name.clone())
+            let caller = i + 1
+            while caller < stack.len() && stack[caller].name == frame.name { caller += 1 }
+            let nothing = Counted { own: 0, all: 0, place: place_of(frame, frame.start), lines: Map.new(), callers: Map.new(), called_at: Map.new() }
+            counted.with_value_mut(counted.ensure(frame.name.clone(), nothing), { mut function =>
+                function.all += 1
+                if i == 0 {
+                    function.own += 1
+                    count(mut function.lines, frame.line)
+                }
+                if caller < stack.len() {
+                    let above = stack[caller]
+                    count(mut function.callers, above.name.clone())
+                    let at = function.called_at.ensure(above.name.clone(), Map.new())
+                    function.called_at.with_value_mut(at, { mut places => count(mut places, place_of(above, above.line)) })
+                }
+            })
+        }
+    }
+    let total = stacks.len().to_f64()
+    let functions: Vec<Function> = []
+    for (name, function) in counted.entries() {
+        let callers: Vec<Caller> = []
+        for (above, times) in most_common(function.callers) {
+            let place = if function.called_at.get_view(above) is .Some(places) { most_common(places)[0].0.clone() } else { "" }
+            callers.push(Caller { function: above.clone(), place, share: times.to_f64() / function.all.to_f64() })
+        }
+        functions.push(Function {
+            function: name.clone(),
+            place: function.place.clone(),
+            own: function.own.to_f64() / total,
+            total: function.all.to_f64() / total,
+            line: if function.own > 0 && !function.place.is_empty() { .Some(most_common(function.lines)[0].0) } else { .None },
+            callers,
+        })
+    }
+    functions.sort_by({ a, b => b.own.cmp(a.own).then(b.total.cmp(a.total)).then(a.function.cmp(b.function)) })
+    functions
+}
+
+fn count<K: std.Eq + std.Hash>(mut counts: Map<K, u64>, move key: K) {
+    let _ = counts.update_or_insert(key, { => 1 }, { mut n => n += 1 })
+}
+
+fn most_common<K: std.Clone>(counts: Map<K, u64>) -> Vec<(K, u64)> {
+    let ordered = counts.entries()
+    ordered.sort_by({ a, b => b.1.cmp(a.1) })
+    ordered
+}
+
+fn place_of(frame: Frame, line: u64) -> str { if frame.file.is_empty() { "" } else { "${frame.file}:$line" } }
+
+fn ways_to(stacks: Vec<Vec<Frame>>, wanted: str) -> Ways fails { Trouble } {
+    let names: Map<str, u64> = Map.new()
+    // The frames of a way as one text, because lists of structs are no keys.
+    let ways: Map<str, u64> = Map.new()
+    for stack in stacks {
+        let from = stack.find_index({ frame => frame.name.lower().contains(wanted.lower()) }) ?? { continue }
+        count(mut names, stack[from].name.clone())
+        let calls: Vec<str> = []
+        for i in from..stack.len() {
+            calls.push("${stack[i].name}\t${place_of(stack[i], stack[i].line)}")
+            if kind_named(stack[i].name) is .Some(kind) && kind == TICKS { break }
+        }
+        count(mut ways, std.text.join(calls, "\n"))
+    }
+    if ways.is_empty() {
+        fail Trouble { message: "no function with $wanted in its name ran in the samples, so it took less than one of them" }
+    }
+    let total = stacks.len().to_f64()
+    Ways {
+        functions: [Share { function: name.clone(), share: times.to_f64() / total } for (name, times) in most_common(names)],
+        paths: [Way { share: times.to_f64() / total, calls: calls_of(way) } for (way, times) in most_common(ways)],
+    }
+}
+
+fn calls_of(way: str) -> Vec<Call> {
+    let calls: Vec<Call> = []
+    for line in way.lines() {
+        let parts = line.split("\t")
+        calls.push(Call { function: parts[0].clone(), place: parts[1].clone() })
+    }
+    calls
+}
+
+fn time_report(asked: Question) -> TimeReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    let source = ""
+    let ticks: Option<u64> = .None
+    let runs: u64 = 1
+    let note: Option<str> = .None
+    let stacks: Vec<Vec<Frame>> = []
+    if asked.pid is .Some(pid) {
+        source = "process $pid for ${asked.seconds} s"
+        let symbols = symbols_of(std.sys.Fs.resolve("/proc/$pid/exe")?)?
+        stacks = sample(mut symbols, ["-p", "$pid", "--", "sleep", "${asked.seconds}"])?.0
+    } else {
+        source = recording_of(asked.recording)?
+        build_profiled()?
+        let symbols = symbols_of(std.sys.Fs.resolve(PROFILED)?)?
+        let (found, repeated, times, difference) = repeat(source, mut symbols)?
+        stacks = found
+        ticks = .Some(repeated)
+        runs = times
+        note = difference
+    }
+    let kinds: Map<str, u64> = Map.new()
+    let inside: Vec<Vec<Frame>> = []
+    let everything = stacks.len()
+    for stack in move stacks {
+        let kind = kind_of(stack)
+        if kind == TICKS || (ticks is .None && kind == NETWORK) { inside.push(stack) }
+        count(mut kinds, kind)
+    }
+    if inside.is_empty() {
+        fail Trouble { message: "$everything samples and none of them in a tick: $source is too short or the server is idle" }
+    }
+    let whole_run: Map<str, f64> = Map.new()
+    for (kind, times) in most_common(kinds) { whole_run.insert(kind.clone(), times.to_f64() / everything.to_f64()) }
+    let ns = inside.len().to_f64() * 1000000000.0 / SAMPLES_PER_SECOND.to_f64()
+    TimeReport {
+        source,
+        ticks,
+        runs,
+        samples: inside.len(),
+        note,
+        ns_per_tick: if ticks is .Some(repeated) { .Some(ns / repeated.to_f64()) } else { .None },
+        whole_run,
+        functions: functions_of(inside),
+        callers: if asked.callers is .Some(wanted) { .Some(ways_to(inside, wanted)?) } else { .None },
+    }
+}
+
+fn percent(share: f64) -> str { "${std.text.fmt_f64_fixed(share * 100.0, 1)}%" }
+
+fn time_text(ns: f64) -> str {
+    if ns < 1000.0 { return "${std.text.fmt_f64_fixed(ns, 0)} ns" }
+    if ns < 1000000.0 { "${std.text.fmt_f64_fixed(ns / 1000.0, 1)} us" } else { "${std.text.fmt_f64_fixed(ns / 1000000.0, 2)} ms" }
+}
+
+fn show_time(report: TimeReport, asked: Question) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let how = if report.ticks is .Some(ticks) && report.ns_per_tick is .Some(ns) {
+        ", $ticks ticks in ${report.runs} runs, ${time_text(ns)} per tick"
+    } else { " and network" }
+    say("${report.source}: ${report.samples} samples of ticks$how")?
+    if report.note is .Some(note) {
+        say("the code does not do what it recorded ($note), so this runs with the clock and says how much that takes")?
+    }
+    let kinds = ["$kind ${percent(share)}" for (kind, share) in report.whole_run.entries()]
+    say("all of the CPU time: ${std.text.join(kinds, ", ")}")?
+    if report.samples < 200 {
+        let advice = if asked.pid is .Some(_) { "look longer, with --seconds" } else { "a longer recording says more" }
+        say("few samples, so the shares are rough: $advice")?
+    }
+    say("")?
+    if report.callers is .Some(ways) { show_ways(ways, asked.limit)? } else { show_functions(report, asked.limit)? }
+}
+
+fn show_ways(ways: Ways, limit: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for function in ways.functions { say("${function.function} is in ${percent(function.share)} of it")? }
+    for way in ways.paths[..std.num.min(limit, ways.paths.len())] {
+        say("\n${percent(way.share)}  ${way.calls[0].function}  ${way.calls[0].place}".trim_end())?
+        for call in way.calls[1..] { say("       from ${call.function}  ${call.place}".trim_end())? }
+    }
+    if ways.paths.len() > limit { say("\nand ${ways.paths.len() - limit} more ways to it, see --limit and --json")? }
+}
+
+fn show_functions(report: TimeReport, limit: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("${left("function", 34)}${right("itself", 8)}${right("per tick", 10)}${right("with calls", 12)}  ${left("where", 34)}called by")?
+    let rest: f64 = 0.0
+    let shown: u64 = 0
+    for f in report.functions {
+        if f.own < LEAST_SHARE || shown == limit {
+            rest += f.own
+            continue
+        }
+        shown += 1
+        let each = if report.ns_per_tick is .Some(ns) { time_text(ns * f.own) } else { "" }
+        let callers: Vec<str> = []
+        for caller in f.callers {
+            if callers.len() < 2 && caller.share >= 0.01 {
+                callers.push("${caller.function} ${std.text.fmt_f64_fixed(caller.share * 100.0, 0)}%")
+            }
+        }
+        let numbers = "${right(percent(f.own), 8)}${right(each, 10)}${right(percent(f.total), 12)}"
+        say("${left(f.function, 34)}$numbers  ${left(f.place, 34)}${std.text.join(callers, ", ")}".trim_end())?
+    }
+    if rest > 0.0005 { say("${left("smaller ones", 34)}${right(percent(rest), 8)}")? }
+}
+
+fn first_line(text: str) -> str { text.split("\n")[0].clone() }

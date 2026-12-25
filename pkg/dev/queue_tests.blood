@@ -1,0 +1,134 @@
+namespace dev
+
+fn until(is_so: () -> bool) needs { std.sys.Clock } {
+    let give_up = std.sys.Clock.now() + 20000000000
+    while !is_so() {
+        assert std.sys.Clock.now() < give_up
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// The number that a command writes into this file.
+fn pid_in(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let text = ""
+    until() { =>
+        text = std.sys.Fs.read_text(path) ?? ""
+        text.ends_with("\n")
+    }
+    text.trim().clone()
+}
+
+fn is_running(pid: str) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(std.num.parse_u64(pid) ?? 0, 0)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+/// Starts something that never ends by itself, behind a shell that looks at a signal only when that ends.
+fn stubborn(pid_file: str) -> Vec<str> {
+    ["bash", "-c", "trap 'exit 130' INT TERM; bash -c 'echo $$$$ > $pid_file; exec sleep 1000'; true"]
+}
+
+test "the third command waits for a slot, and says for whom" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { provide { std.sys.Stdio.Capture } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = folder.path()
+        let first = take_slot(path, 2)?
+        defer std.sys.Fs.close_quiet(move first)
+        let second = take_slot(path, 2)?
+        defer std.sys.Fs.close_quiet(move second)
+        std.sys.Fs.write_all(first, "{\"name\":\"ci\",\"place\":\"main\",\"pid\":7,\"started_ms\":${now_ms() - 120000}}")?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        scope {
+            let third = fork { take_slot(path, 2)? }
+            let expected = "waiting for one of 2 slots for heavy commands: ci in main, process 7, running for 2 min\n"
+            until() { => (std.sys.Stdio.Capture.stderr_text() ?? "") == expected }
+            std.sys.Fs.lock(first, .Unlock) ?? ()
+            match std.tasks.Task.join(move third) {
+                .Ok(slot) => std.sys.Fs.close_quiet(move slot),
+                .Err(e) => fail e,
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("waited 0 s\n")
+    } }
+}
+
+test "a command keeps its exit code and leaves nothing behind" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        assert supervise(["bash", "-c", "exit 3"])? == 3
+        assert supervise(["bash", "-c", "kill -9 $$$$"])? == 137
+        assert supervise(["cat"])? == 0
+        assert supervise(["bash", "-c", "[ $$$INSIDE = 1 ]"])? == 0
+        let left = folder.join("left")?
+        assert supervise(["bash", "-c", "sleep 1000 & echo $$! > $left"])? == 0
+        let pid = pid_in(left)
+        until() { => !is_running(pid) }
+    }
+}
+
+test "a signal ends all that the command runs" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { provide { std.sys.Signals.Test } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for signal in [std.sys.Signal.Int, .Term] {
+            let file = folder.join("pid-$signal")?
+            scope {
+                let running = fork { supervise(stubborn(file))? }
+                let pid = pid_in(file)
+                std.sys.Signals.Test.inject(signal)
+                until() { => !is_running(pid) }
+                assert std.tasks.Task.join(move running) is .Ok(130)
+            }
+        }
+    } }
+}
+
+test "a queue that is gone takes its command along" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let file = folder.join("pid")?
+        let child = std.sys.spawn_stdin(std.sys.argv_command(stubborn(file)))?
+        defer std.sys.PipeChild.abort(move child)
+        let guard = start_guard("${child.pid()}")?
+        let pid = pid_in(file)
+        assert is_running(pid)
+        // The end of its input is all that a guard sees of a queue that was killed.
+        let _ = std.sys.PipeChild.close_exit(move guard)?
+        until() { => !is_running(pid) }
+    }
+}
+
+test "who has a slot already, and GitHub, does not wait" {
+    let cases = [("PAPERCUT_SLOTS", "0"), (INSIDE, "1"), ("CI", "true")]
+    for (name, value) in cases {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Fs.Empty } {
+            std.sys.Env.Test.set(name, value)
+            assert queue("test", ["true"])? == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "a name without a command is refused" {
+    for (name, value) in [("PAPERCUT_SLOTS", "2"), ("CI", "true")] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Fs.Empty } {
+            std.sys.Env.Test.set(name, value)
+            let is_refused = try { queue("test", [])? == 255 } catch { Trouble { .. } => true, _ => ? }
+            assert is_refused
+        }
+    }
+}
+
+test "an empty PAPERCUT_SLOTS means the default" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("PAPERCUT_SLOTS", "")
+        assert queue("test", ["true"])? == 0
+        // It looked for a slot, which there is no folder for in this test.
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("no queue")
+    }
+}
