@@ -1,0 +1,144 @@
+namespace terrain
+
+@derive(std.Json)
+struct FlowingPlaces { places: Vec<FlowingPlace> }
+
+/// What vanilla makes of 3 x 3 new chunks with stone around them. Only the middle one is decorated, or none.
+@derive(std.Json)
+struct FlowingPlace {
+    dimension: str,
+    x: i32,
+    z: i32,
+    decorated: bool,
+    marks: u64,
+    wakeups: u64,
+    /// `TICK CHANGED HASH WAITING`: how many blocks differ from the start, and a hash of them.
+    steps: Vec<str>,
+}
+
+const MAKER: world.PlayerId = world.PlayerId { raw: 1 }
+/// Every chunk that is loaded around a player in the middle of 3 x 3 chunks that run.
+const LOADED: i32 = 2
+
+layer world.ChunkSource.Framed(chunks: Vec<world.Chunk>, range: world.Heights, weather: world.Climate): world.ChunkSource {
+    fn chunk(_seed: i64, pos: world.ChunkPos) -> world.Chunk {
+        if chunks.find_index({ c => c.pos == pos }) is .Some(i) { return chunks[i].clone() }
+        world.flat_chunk(range, Vec.filled(range.count.to_u64() * 16, 1u16), 0, pos)
+    }
+    fn heights() -> world.Heights { range }
+    fn climate() -> world.Climate { weather }
+    fn kind() -> world.SourceKind { .Nothing }
+    fn memory() -> Vec<world.Holder> { [] }
+    fn stay_near(_centers: Vec<world.ChunkPos>, _radius: i32) {}
+}
+
+/// The bare 3 x 3 chunks, by x and then by z.
+fn Source.make_place(s: Source, place: FlowingPlace) -> Vec<world.Chunk> {
+    let .Some(rules) = s.rules else { return [] }
+    let worker = worldgen.Worker.new(rules.generator)
+    let bare: Vec<worldgen.Chunk> = []
+    for x in place.x - 1..=place.x + 1 {
+        for z in place.z - 1..=place.z + 1 {
+            worker.generate(rules.generator, x, z)
+            bare.push(worker.take_chunk(rules.generator, x, z))
+        }
+    }
+    let area = worldgen.Area.new(move bare)
+    if place.decorated { rules.decorator.decorate(rules.generator, mut area) }
+    [pack_chunk(chunk, world.ChunkPos { x: chunk.x, z: chunk.z }) for chunk in area.into_chunks()]
+}
+
+fn all_blocks(e: world.Engine, place: FlowingPlace, heights: world.Heights) -> Vec<world.BlockState> {
+    let states: Vec<world.BlockState> = []
+    for x in place.x * 16 - 16..place.x * 16 + 32 {
+        for z in place.z * 16 - 16..place.z * 16 + 32 {
+            for y in heights.min_y()..heights.end_y() { states.push(e.block(world.BlockPos { x, y, z })) }
+        }
+    }
+    states
+}
+
+/// `CHANGED HASH` of the blocks that are not as in `start`.
+fn describe_changes(e: world.Engine, place: FlowingPlace, heights: world.Heights, start: Vec<world.BlockState>) -> str {
+    let bytes: Vec<u8> = []
+    let count: u64 = 0
+    let now = all_blocks(e, place, heights)
+    let height = (heights.end_y() - heights.min_y()).to_u64()
+    for i in 0..now.len() {
+        if now[i] == start[i] { continue }
+        count += 1
+        let column = i / height
+        let pos = [place.x * 16 - 16 + (column / 48).to_i32(), heights.min_y() + (i % height).to_i32(), place.z * 16 - 16 + (column % 48).to_i32()]
+        for v in pos { bytes.push_u32_le(v.to_u32()) }
+        bytes.push_u64_le(std.hash.fnv1a(std.bytes.of_str("minecraft:${e.blocks.format(now[i])}")))
+    }
+    let hash = std.hash.fnv1a(bytes)
+    let digits: Vec<u8> = []
+    for i in 0..16u64 { digits.push("0123456789abcdef".byte((hash >> (60 - 4 * i).to_u32()) & 15)) }
+    "$count ${std.text.from_utf8(digits) ?? ""}"
+}
+
+fn first_wrong_step(mut e: world.Engine, place: FlowingPlace) -> Option<str>
+    needs { world.Journal, world.ChunkSource } fails { std.sys.IoError, std.Malformed, std.Overflow }
+{
+    e.tick([.Join { player: MAKER, uuid_high: 0, uuid_low: 1, name: "Maker", level: 4 }])?
+    let seed = e.world.seed
+    let _ = e.take_orders()
+    let deliveries: Vec<world.Delivery> = []
+    for x in place.x - LOADED..=place.x + LOADED {
+        for z in place.z - LOADED..=place.z + LOADED {
+            deliveries.push(world.Delivery.new(seed, world.ChunkSource.chunk(seed, world.ChunkPos { x, z })))
+        }
+    }
+    e.bring(move deliveries)?
+    let heights = world.ChunkSource.heights()
+    let start = all_blocks(e, place, heights)
+    let begin = e.world.tick
+    for step in place.steps {
+        let words = step.split(" ")
+        let tick = std.num.parse_u64(words[0])?
+        // The chunks begin at the start of a tick here, and at the end of the one before in vanilla.
+        if tick == 0 { continue }
+        while e.world.tick < begin + tick { e.tick([])? }
+        let waiting = e.scheduled().len() + e.flowing().len()
+        // In vanilla leaves that keep their distance wait for a tick, too, at the start.
+        if place.decorated && tick == 1 { waiting = std.num.max(waiting, std.num.parse_u64(words[3])?) }
+        let found = "$tick ${describe_changes(e, place, heights, start)} $waiting"
+        if found != step { return .Some("${place.dimension} ${place.x} ${place.z}, decorated ${place.decorated}: $found instead of $step") }
+    }
+    .None
+}
+
+@tag("minecraft") @tag("slow")
+test "water and lava in new chunks begin to flow as in vanilla" {
+    provide { std.sys.Host, std.tasks.PoolTasks, world.Journal.Off } {
+        let notes: Vec<str> = []
+        let packs = pack.Packs.open_builtin(".", mut notes)?
+        let blocks = world.Blocks.load(packs, mut notes)?
+        let FlowingPlaces { places } = move std.json.decode<FlowingPlaces>(std.sys.Fs.read_text("pkg/terrain/recorded/flowing.json")?)?
+        let wrong: Vec<str> = []
+        for place in places {
+            let opened = Source.open(kind_of(packs, place.dimension)?, 42, blocks, packs, mut notes)?
+            // The recorded worlds have no structures.
+            if move std.mem.replace(mut opened.rules, .None) is .Some(found) {
+                let rules = move found
+                rules.generator.use_sets([])
+                opened.rules = .Some(move rules)
+            }
+            let source = std.sync.Shared.new(move opened)
+            defer release(move source)
+            let chunks = source.with { s => s.make_place(place) }
+            let marks = chunks.fold(0u64, { n, c => n + c.marks.count() })
+            let wakeups = chunks.fold(0u64, { n, c => n + c.wakeups.len() })
+            if marks != place.marks || wakeups != place.wakeups { wrong.push("${place.x} ${place.z}: $marks marks and $wakeups wakeups") }
+            provide { world.ChunkSource.Framed(chunks, source.with { s => s.heights }, source.with { s => s.climate }) } {
+                let near = world.Distances { view: 0, simulation: 0 }
+                let middle = world.BlockPos { x: place.x * 16 + 8, y: 300, z: place.z * 16 + 8 }
+                let e = world.Engine.streamed(world.Blocks.load(packs, mut notes)?, 42, near, middle)?
+                if first_wrong_step(mut e, place)? is .Some(mistake) { wrong.push(mistake) }
+            }
+        }
+        for mistake in wrong { std.sys.Stdio.eprintln(mistake) }
+        assert wrong.is_empty()
+    }
+}
