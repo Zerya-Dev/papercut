@@ -1,0 +1,100 @@
+namespace world
+
+/// Where a node is, and what clients learn about it: what it takes, whether the command may end there, who may use it
+/// and what may follow.
+@derive(Eq, Show)
+struct Known { path: str, says: str }
+
+fn list_nodes(tree: CommandTree, at: u64, path: str, mut nodes: Vec<Known>, mut lacks: Vec<str>) {
+    for (node, name) in tree.lacks { if node.to_u64() == at { lacks.push("$path$name") } }
+    for child in tree.nodes[at].children {
+        let node = tree.nodes[child.to_u64()]
+        let says = if node.kind is .Argument { takes, .. } { described(takes) } else { "word" }
+        if node.runs { says = "$says, runs" }
+        if node.level > 0 { says = "$says, level ${node.level}" }
+        if node.asks { says = "$says, asks" }
+        // Vanilla's report does not say that `run` goes back to the root.
+        if node.goes_to is .Some(goal) && goal != 0 { says = "$says, goes to ${tree.name_of(goal)}" }
+        let here = "$path${tree.name_of(child)}"
+        nodes.push(Known { path: here.clone(), says })
+        list_nodes(tree, child.to_u64(), "$here ", mut nodes, mut lacks)
+    }
+}
+
+fn CommandTree.name_of(tree: CommandTree, node: u32) -> str {
+    match tree.nodes[node.to_u64()].kind { .Word { text } => text.clone(), .Argument { name, .. } => "<$name>" }
+}
+
+fn described(takes: Argument) -> str {
+    match takes {
+        .BlockPos => "block_pos",
+        .BlockPredicate => "block_predicate",
+        .BlockState => "block_state",
+        .Dimension => "dimension",
+        .Entity { one, players } => "entity players_only=$players single_result=$one",
+        .EntityAnchor => "entity_anchor",
+        .EntityType => "resource registry=\"minecraft:entity_type\"",
+        .Function => "function",
+        .Gamemode => "gamemode",
+        .ResourceLocation => "resource_location",
+        .Rotation => "rotation",
+        .Swizzle => "swizzle",
+        .Time { least } => if least is .Some(value) { "time min=$value" } else { "time" },
+        .Vec3 { centered } => if centered { "vec3 auto_center=true" } else { "vec3" },
+    }
+}
+
+fn member(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+
+fn text_of(node: std.json.Value) -> str { (node.as_str() ?? "").clone() }
+
+/// The same from the report of Minecraft's data generator.
+fn list_reported(node: std.json.Value, path: str, mut nodes: Vec<Known>) {
+    let children = member(node, "children")
+    if children is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let child = values[i]
+            let argument = member(child, "argument")
+            let says = if argument.is_null() { "word" } else { short_name(text_of(member(argument, "type"))) }
+            if argument is .Object { keys: options, values: chosen } {
+                for k in 0..options.len() { if options[k] != "type" { says = "$says ${options[k]}=${chosen[k].encode()}" } }
+            }
+            if !member(child, "executable").is_null() { says = "$says, runs" }
+            let level = match text_of(member(member(member(child, "permissions"), "permission"), "level")) {
+                "moderators" => 1u64, "gamemasters" => 2, "admins" => 3, "owners" => 4, _ => 0,
+            }
+            if level > 0 { says = "$says, level $level" }
+            if text_of(member(member(child, "custom_suggestion"), "type")) == "minecraft:ask_server" { says = "$says, asks" }
+            if member(child, "redirect") is .List { items } { says = "$says, goes to ${text_of(items[0])}" }
+            let here = if argument.is_null() { "$path${keys[i]}" } else { "$path<${keys[i]}>" }
+            nodes.push(Known { path: here.clone(), says })
+            list_reported(child, "$here ", mut nodes)
+        }
+    }
+}
+
+@tag("minecraft")
+test "clients learn the same about our commands as from vanilla, and what is missing has a name" {
+    provide { std.sys.Host } {
+        let vanilla: Vec<Known> = []
+        list_reported(std.json.Value.parse_bytes(std.sys.Fs.read(".mc/generated/reports/commands.json")?)?, "", mut vanilla)
+        assert vanilla.len() > 1000
+        let ours: Vec<Known> = []
+        let lacks: Vec<str> = []
+        list_nodes(command_tree(), 0, "", mut ours, mut lacks)
+        let wrong = ["${known.path}: ${known.says}" for known in ours if !vanilla.contains(known)]
+        assert std.text.join(wrong, "\n") == ""
+        let places: Set<str> = Set.new()
+        for known in ours { let _ = places.insert(known.path.clone()) }
+        let forgotten: Vec<str> = []
+        for known in vanilla {
+            let end = known.path.rfind(" ") ?? { continue }
+            if places.contains(known.path[..end].clone()) && !places.contains(known.path) && !lacks.contains(known.path) {
+                forgotten.push(known.path.clone())
+            }
+        }
+        assert std.text.join(forgotten, "\n") == ""
+        let unknown = [path.clone() for path in lacks if !vanilla.any({ known => known.path == path })]
+        assert std.text.join(unknown, "\n") == ""
+    }
+}

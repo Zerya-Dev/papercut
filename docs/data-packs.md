@@ -1,7 +1,8 @@
 # Data packs
 
-Minecraft's own data packs leave out what its code knows about blocks. Papercut adds five kinds of files for that,
-below `data/<namespace>/papercut/`. `just build` writes the first three for all of vanilla, see [extractor.md](extractor.md).
+Minecraft's own data packs leave out what its code knows about blocks. Papercut adds six kinds of files for that,
+below `data/<namespace>/papercut/`. `just build` writes the first three and the names for all of vanilla, see
+[extractor.md](extractor.md).
 
 `"extracted_from_minecraft"` marks generated files. It means nothing to the server, and other packs do not need it.
 
@@ -110,6 +111,10 @@ Only for items that place a block.
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |
 
+## `names/entity_type.json`
+
+`values` lists the names of all kinds of entities, so that commands can tell when one is wrong.
+
 ## `block_family/<name>.json`
 
 What the blocks do. The code has a list of behaviours, and a family gives one of them to blocks, with its numbers.
@@ -181,7 +186,7 @@ are `float`, `panic`, `breed`, `tempt` (with `items`), `follow_parent`, `stroll`
 
 From the lowest: vanilla's pack, `packs/papercut`, and then the folders and zip files in `datapacks/` of the world, sorted
 by name (`just run --world FOLDER`, `world` if left out). For Mojang's own files the highest pack wins, as in
-Minecraft. For the four kinds above each **field** comes from the highest pack that has it, so this file is enough to let
+Minecraft. For the kinds above each **field** comes from the highest pack that has it, so this file is enough to let
 glowstone shine less:
 
 ```json

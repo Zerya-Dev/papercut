@@ -1,0 +1,139 @@
+namespace world
+
+/// Everything that commands are made of, also in the wrong places.
+const BITS: [str; 72] = [
+    "setblock", "fill", "tp", "teleport", "execute", "function", "time", "gamemode", "reload", "as", "at", "run", "if", "unless", "entity", "block",
+    "positioned", "rotated", "facing", "in", "align", "anchored", "eyes", "xyz", "overworld", "set", "add", "query", "day", "creative", "keep",
+    "stone", "lever[", "face=floor", "]", "#planks", "#", "@", "@a", "@e[", "@s", "@r[limit=", "@p[distance=", "sort=", "..", "..5", "type=", "!", "player", "name=",
+    "tag=", "=", ",", " ", " ", " ", " ", "~", "^", "~1", "^-.5", "0", "1", "-", ".", "9999999999999", "1.5e9", "\"", "\\", "'", ":", "{",
+]
+
+const COMMANDS: [str; 14] = [
+    "execute as @a[distance=..5,limit=2,sort=nearest] at @s run setblock ~ ~1 ~ stone keep", "execute if entity @e[name=!\"a b\",x=1,dx=2] run tp @s ^ ^1 ^",
+    "execute positioned 1 2 3 rotated as @p facing entity @n eyes align xz anchored eyes in overworld run function #both", "tp @a[gamemode=creative] 1 70 ~-1 ~90 0",
+    "execute unless block ~ ~ ~ #planks[a=b] unless block 1 2 3 lever[face=floor,powered=true]", "setblock 1 2 3 lever[ face = wall , facing = east ] destroy",
+    "fill 1 2 3 4 5 6 glass replace #planks", "fill ~ ~ ~ ~1 ~1 ~1 stone outline", "time set 1.5d", "time add 5s", "gamemode spectator @a", "tp Other @s",
+    "execute rotated 9 9 positioned ^9 ^ ^9 run setblock ^ ^9 ^ stone", "rotate @r[x=9,distance=..9] ~9 -9",
+]
+
+/// One of the commands or nothing, with up to three random changes. The same number gives the same text.
+fn random_command(number: u64) -> str {
+    let state = mix2(number, 1)
+    let text = if state % 8 == 0 { "" } else { COMMANDS[state % COMMANDS.len()].clone() }
+    for i in 0..(state >> 20) % 4 {
+        state = mix2(state, i)
+        let from = state % (text.len() + 1)
+        let to = std.num.min(from + (state >> 20) % 4, text.len())
+        if !text.is_char_boundary(from) || !text.is_char_boundary(to) { continue }
+        let rare = state >> 44 & 31
+        let bit = if rare == 0 { "ż€𝕊" } else if rare < 4 { std.text.repeat("9", if rare == 1 { 400 } else { rare * 9 }) } else { BITS[(state >> 30) % BITS.len()].clone() }
+        text = "${text[..from]}$bit${text[to..]}"
+    }
+    text
+}
+
+test "no text makes the server fail, and every mistake lies inside of the text" {
+    provide { Journal.Off } {
+        let e = with_files([("function/one.mcfunction", "time add 1")])?
+        let understood: u64 = 0
+        for number in 0u64..30000 {
+            let text = random_command(number)
+            try {
+                let _ = read_command(text, 4, e.blocks)?
+                understood += 1
+            } catch {
+                Confusion { key, at, .. } => {
+                    if at > text.len() || !text.is_char_boundary(at) { assert "$at $key" == text }
+                    assert !key.is_empty()
+                },
+                Missing { what } => { assert !what.is_empty() },
+            }
+            let offers = e.blocks.complete(text, 4)
+            assert offers.at <= text.len()
+        }
+        assert understood > 5000 && understood < 25000
+        for number in 0u64..2000 { e.tick([.Command { player: CLICKER, text: random_command(number) }])? }
+    }
+}
+
+test "a command inside of commands ends somewhere" {
+    let blocks = Blocks.sample()?
+    let deep = std.text.repeat("execute run ", 5000)
+    let answer = try { let _ = read_command("${deep}reload", 4, blocks)?; "" } catch { Missing { what } => what, Confusion { key, .. } => key }
+    assert answer == "more than 100 commands in one"
+    let wide = std.text.repeat("as @s ", 5000)
+    let _ = read_command("execute ${wide}run reload", 4, blocks)?
+}
+
+test "no number takes anybody out of the world" {
+    provide { Journal.Off } {
+        let e = with_files([])?
+        for nines in [18u64, 23, 40, 400] {
+            let huge = std.text.repeat("9", nines)
+            for text in [
+                "execute rotated $huge 0 run setblock ^ ^ ^2 stone", "execute rotated 0 -$huge run tp @s ^ ^ ^1", "tp @s ^$huge ^ ^$huge", "tp @s ~$huge ~-$huge ~",
+                "rotate @s $huge 0", "rotate @s ~ ~$huge", "execute positioned $huge ~ ~ positioned ~-$huge ~ ~ run setblock ~ 70 ~ stone",
+                "execute facing $huge $huge 0 run tp @s ^ ^ ^1", "execute if entity @a[x=$huge,dx=-$huge,distance=..$huge]", "setblock ^$huge ^ ^ stone",
+            ] {
+                e.tick([.Command { player: CLICKER, text: text.clone() }])?
+                let p = e.world.players[0]
+                assert p.x.abs() < HORIZONTAL_BOUND && p.y.abs() < VERTICAL_BOUND && p.z.abs() < HORIZONTAL_BOUND
+                assert p.yaw >= -180.0 && p.yaw <= 180.0 && p.pitch >= -90.0 && p.pitch <= 90.0
+            }
+        }
+        let _ = e.take_outputs()
+        assert after(mut e, "rotate @s 9999999999999999999 0")? == "Papercut has no number of more than 18 digits yet"
+        assert after(mut e, "setblock ^999999999999999999 ^ ^ stone")? == "failed argument.pos.outofworld"
+    }
+}
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "greet <pos>", also: "hello", level: 0)
+struct ForEverybody { pos: BlockPlace }
+
+test "a command for everybody leaves the words of others alone" {
+    for (text, is_it) in [("greet 1 2 3", true), ("hello 1 2 3", true), ("setblock 1 2 3 stone", false), ("greeting", false), ("", false)] {
+        let line = Line { text: text.clone(), level: 0 }
+        assert Syntax.begins<ForEverybody>(mut line) == is_it
+    }
+}
+
+test "nobody uses or sees a command above their level" {
+    provide { Journal.Off } {
+        let e = with_files([])?
+        e.tick([.Command { player: OTHER, text: "setblock 0 70 0 stone" }])?
+        assert e.take_outputs() == [.Mistake { player: OTHER, key: "command.unknown.command", words: [], command: "setblock 0 70 0 stone", at: 0 }]
+        assert e.blocks.complete("", 0).texts.is_empty()
+        assert command_tree().for_level(1).nodes.len() == 1
+        assert command_tree().for_level(2).nodes.len() == command_tree().nodes.len()
+    }
+}
+
+/// What may stand at the end of the text, and from where on.
+fn offered(e: Engine, text: str) -> str {
+    let offers = e.blocks.complete(text, 4)
+    offers.texts.sort()
+    "${offers.at}: ${std.text.join(offers.texts, " ")}"
+}
+
+test "the server knows how a command may go on" {
+    provide { Journal.Off } {
+        let e = with_files([("function/one.mcfunction", "time add 1"), ("function/broken.mcfunction", "x"), ("tags/function/both.json", r#"{"values":["one"]}"#)])?
+        assert offered(e, "f") == "0: fill function"
+        assert offered(e, "function ") == "9: #minecraft:both minecraft:one"
+        assert offered(e, "function o") == "9: minecraft:one"
+        assert offered(e, "function #") == "9: #minecraft:both"
+        assert offered(e, "execute as @s run function mine") == "27: minecraft:one"
+        assert offered(e, "time set mid") == "9: minecraft:midnight"
+        assert offered(e, "time set 5") == "0: "
+        assert offered(e, "setblock 1 2 3 sto") == "15: minecraft:stone minecraft:stone_button"
+        assert offered(e, "setblock 1 2 3 stone k") == "21: keep"
+        assert offered(e, "nothing ") == "0: "
+        // Two usages offer the same players and places here.
+        assert offered(e, "tp @s 1 70 1 facing") == "13: facing"
+        e.tick([.Complete { player: CLICKER, question: 5, text: "/time set no" }])?
+        assert e.take_outputs() == [.Completed { player: CLICKER, question: 5, at: 10, length: 2, texts: ["minecraft:noon"] }]
+        e.tick([.Complete { player: CLICKER, question: 6, text: "/execute if entity @s[name=\"ż𝕊\"] run time set no" }])?
+        assert e.take_outputs() == [.Completed { player: CLICKER, question: 6, at: 47, length: 2, texts: ["minecraft:noon"] }]
+    }
+}

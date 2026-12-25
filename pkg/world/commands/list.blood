@@ -1,0 +1,129 @@
+namespace world
+
+/// What a command does. `run` returns the number that `/execute store` and the callers of functions would get.
+trait Command {
+    fn run(c: Self, mut w: World, blocks: Blocks, source: Source) -> i64 from {} fails { Failure, Missing };
+}
+
+/// Every command of the server. A new one needs `@derive(Syntax)`, a `Command`, and its place here. A large one stands in a
+/// `Box`, because each command of a function takes as much room as the largest of them.
+@derive(CommandList, Eq, Show)
+enum AnyCommand {
+    Execute(std.Box<Execute>)
+    Fill(std.Box<Fill>)
+    Function(Function)
+    Gamemode(std.Box<Gamemode>)
+    Kill(std.Box<Kill>)
+    Reload(Reload)
+    Rotate(std.Box<Rotate>)
+    SetBlock(SetBlock)
+    Summon(Summon)
+    Teleport(std.Box<Teleport>)
+    Time(Time)
+}
+
+/// Passes on to the command that a variant holds.
+@deriver(derive_list)
+trait CommandList {
+    fn grow_all(mut tree: CommandTree, from: Vec<End>, mut ends: Vec<End>) from {};
+    fn read_any(mut line: Line, blocks: Blocks) -> Self from {} fails { Confusion, Missing };
+    fn run_any(c: Self, mut w: World, blocks: Blocks, source: Source) -> i64 from {} fails { Failure, Missing };
+}
+
+impl Syntax for AnyCommand {
+    fn grow(mut tree: CommandTree, from: Vec<End>, _name: str, mut ends: Vec<End>) { CommandList.grow_all<AnyCommand>(mut tree, from, mut ends) }
+    fn read(mut line: Line, blocks: Blocks) -> AnyCommand fails { Confusion, Missing } { CommandList.read_any(mut line, blocks)? }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_list(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (tree, from, ends) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (line, names) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (it, w, blocks, source) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let (syntax, command) = (quote { Syntax }, quote { Command })
+    let grown: Vec<std.meta.Expr> = []
+    let found = quote { fail Line.unknown($line) }
+    let runs: Vec<std.meta.MatchArm> = []
+    for v in s.variants() {
+        if v.fields.len() != 1 { return .Refuse { field: v.name.clone(), reason: "holds one command" } }
+        let held_type = v.fields[0].ty
+        let boxed = inside(s, held_type, "Box")
+        let ty = boxed ?? held_type
+        grown.push(quote { $(syntax).grow<$(ty)>(mut $tree, $from, "", mut $ends) })
+        let read = quote { $(syntax).read<$(ty)>(mut $line, $names)? }
+        if boxed.is_some() { read = quote { std.Box.new($read) } }
+        let fields: Vec<std.meta.FieldInit> = [std.meta.FieldInit { name: v.fields[0].name.clone(), value: read }]
+        let value = std.meta.positional_variant(mut b, s.target, v.name, fields)
+        found = quote { if $(syntax).begins<$(ty)>(mut $line) { $value } else { $found } }
+        let held = std.meta.local(mut b, "of_${v.fields[0].name}")
+        let pattern = std.meta.variant_bind_pat(mut b, s.target, v.name, "of_", v.fields)
+        if boxed.is_some() { held = quote { std.Box.view($held) } }
+        let run = quote { $(command).run<$(ty)>($held, mut $w, $blocks, $source)? }
+        runs.push(std.meta.arm(mut b, pattern, run))
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "grow_all", overflow: .Default, body: std.meta.block_stmts(mut b, grown) },
+        std.meta.ImplFn { name: "read_any", overflow: .Default, body: found },
+        std.meta.ImplFn { name: "run_any", overflow: .Default, body: quote { match $it { ..$runs } } },
+    ])
+}
+
+pub fn command_tree() -> CommandTree {
+    let tree = CommandTree {}
+    let ends: Vec<End> = []
+    CommandList.grow_all<AnyCommand>(mut tree, [ROOT], mut ends)
+    tree.may_end(ends)
+    tree
+}
+
+/// Reads a whole command, without its slash.
+fn read_command(text: str, level: u8, blocks: Blocks) -> AnyCommand fails { Confusion, Missing } {
+    let line = Line { text: text.clone(), level }
+    let command = CommandList.read_any<AnyCommand>(mut line, blocks)?
+    line.end()?
+    if line.lacking is .Some(what) { fail Missing { what: what.clone() } }
+    command
+}
+
+/// How the last word of an unfinished command may go on.
+pub fn Blocks.complete(blocks: Blocks, text: str, level: u8) -> Offers {
+    let line = Line { text: text.clone(), level, asks: true }
+    let _ = try { CommandList.read_any<AnyCommand>(mut line, blocks)?; true } catch { Confusion { .. } | Missing { .. } => false }
+    std.mem.take(mut line.offers)
+}
+
+fn World.complete(mut w: World, blocks: Blocks, i: u64, question: i32, text: str) {
+    let slash: u64 = if text.starts_with("/") { 1 } else { 0 }
+    let Offers { at, texts } = blocks.complete(text[slash..].clone(), w.players[i].level)
+    let from = at + slash
+    w.outputs.push(.Completed { player: w.players[i].id, question, at: java_len(text[..from]), length: java_len(text[from..]), texts })
+}
+
+/// As clients count, for whom characters beyond the first 65536 are two.
+fn java_len(text: str) -> u64 {
+    let len: u64 = 0
+    for c in text.chars() { len += if c >= 65536 { 2 } else { 1 } }
+    len
+}
+
+fn World.run_command(mut w: World, blocks: Blocks, functions: Functions, i: u64, text: str) {
+    w.run_text(blocks, functions, w.source_of(blocks, i), text)
+}
+
+fn World.run_text(mut w: World, blocks: Blocks, functions: Functions, source: Source, text: str) {
+    w.commands_left = MOST_COMMANDS
+    w.told_lacks.retain({ told => told.0 != source.asker || source.asker == .Nobody })
+    try {
+        let command = read_command(text, source.level, blocks)?
+        let _ = w.may_begin(command)
+        let _ = CommandList.run_any(command, mut w, blocks, source)?
+    } catch {
+        Confusion { key, words, at, .. } => if source.answers is .Player { id } {
+            w.outputs.push(.Mistake { player: id, key, words, command: text.clone(), at: std.num.min(at, text.len()) })
+        },
+        Failure { key, words } => w.reply(source.answers, key, words, true),
+        Missing { what } => w.say_lack(source, what),
+    }
+    w.finish_calls(blocks, functions)
+}

@@ -1,0 +1,397 @@
+namespace world
+
+/// `usage` is written as in the documentation of Minecraft:
+///
+///     word            stands there as it is
+///     <field>         the field of this name, read as its type says. A `Box` holds a whole command and stands at the end
+///     <field>...      one or more, into a `Vec`
+///     [word <field>]  may be left out, only at the end. The field has a default or is an `Option`
+///     ...             something else has to follow
+///
+/// The usage of an enum stands in front of those of its variants. A variant without a usage and without fields is its
+/// name. `also` is another name of the whole command, `level` who may use it or what the usage adds, and `lacks` lists
+/// what vanilla has here and Papercut does not, separated by commas: for a struct whole usages, for an enum what follows
+/// its own usage. A whole command always has a `level`, 0 for everybody.
+pub struct SyntaxAttrs { usage: str = "", also: str = "", level: u64 = 0, lacks: str = "" }
+
+/// A command or a part of one. One definition says how it is read, what clients know about it and who may use it.
+@deriver(derive_syntax, attrs: SyntaxAttrs)
+trait Syntax {
+    /// Adds it to the tree after `from`. An argument is called `name` there.
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>);
+    fn read(mut line: Line, blocks: Blocks) -> Self from {} fails { Confusion, Missing };
+    /// Whether the next word begins this command. Only for whole commands.
+    fn begins(mut line: Line) -> bool from {} { !line.is_done() }
+}
+
+/// One step of a usage. Usages that begin alike share their first steps, so the steps form a tree.
+struct Twig {
+    text: str, field: Option<std.meta.Field> = .None, repeats: bool = false, level: u64 = 0, next: Vec<u64> = [],
+    /// The usage that may end here.
+    end: Option<u64> = .None,
+    goes_on: bool = false,
+    is_lacking: bool = false,
+    is_any: bool = false,
+}
+
+struct Usage { variant: str, fields: Vec<std.meta.Field>, text: str, level: u64 }
+
+struct Header { usage: str, also: str, level: u64, lacks: str }
+
+priv struct Growth {
+    s: std.meta.Schema, header: Header, usages: Vec<Usage>, twigs: Vec<Twig>, ends_type: std.meta.Ty,
+    tree: std.meta.Expr, from: std.meta.Expr, ends: std.meta.Expr, line: std.meta.Expr, blocks: std.meta.Expr,
+}
+
+@budget(max_steps: 40000000)
+pub fn derive_syntax(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    try {
+        let attrs = std.meta.def_attrs(s, s.target)
+        let header = Header {
+            usage: std.meta.attr_str(attrs, "usage", "")?, also: std.meta.attr_str(attrs, "also", "")?,
+            level: std.meta.attr_int(attrs, "level", 0)?.to_u64(), lacks: std.meta.attr_str(attrs, "lacks", "")?,
+        }
+        let usages = usages_of(s, header)?
+        let twigs = grow_twigs(header, usages)?
+        let g = Growth {
+            s: s.clone(), header, usages, twigs, ends_type: std.meta.trait_fns(s)?[0].params[1].ty,
+            tree: std.meta.param(mut b, 0), from: std.meta.param(mut b, 1), ends: std.meta.param(mut b, 3),
+            line: std.meta.param(mut b, 0), blocks: std.meta.param(mut b, 1),
+        }
+        let fns: Vec<std.meta.ImplFn> = [
+            std.meta.ImplFn { name: "grow", overflow: .Default, body: grow_after(mut b, g, 0, g.from) },
+            std.meta.ImplFn { name: "read", overflow: .Default, body: read_next(mut b, g, 0, [])? },
+        ]
+        if !g.twigs[0].next.any({ n => g.twigs[n].field.is_some() }) { fns.push(std.meta.ImplFn { name: "begins", overflow: .Default, body: begins(mut b, g) }) }
+        std.meta.emit(b, fns)
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn refusal(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn usages_of(s: std.meta.Schema, header: Header) -> Vec<Usage> fails { std.meta.Refused } {
+    match std.meta.def_info(s, s.target).shape {
+        .Struct { fields, .. } => [Usage { variant: "", fields: fields.clone(), text: header.usage.clone(), level: 0 }],
+        .Enum { variants, .. } => {
+            let usages: Vec<Usage> = []
+            for v in variants {
+                let name = if v.fields.is_empty() { snake_name(v.name) } else { "" }
+                let text = std.meta.attr_str(v.attrs, "usage", name)?
+                if text.is_empty() { fail refusal(v.name, "has fields and no usage") }
+                let level = std.meta.attr_int(v.attrs, "level", 0)?.to_u64()
+                usages.push(Usage { variant: v.name.clone(), fields: v.fields.clone(), text: "${header.usage} $text".trim(), level })
+            }
+            usages
+        },
+        _ => fail refusal("", "the syntax of a command is a struct or an enum"),
+    }
+}
+
+/// `CreativeMode` becomes `creative_mode`.
+priv fn snake_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let letter = name.byte(i)
+        let is_upper = letter >= 'A' && letter <= 'Z'
+        if is_upper && i > 0 { out.push_byte('_') }
+        out.push_byte(if is_upper { letter + 32 } else { letter })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn grow_twigs(header: Header, usages: Vec<Usage>) -> Vec<Twig> fails { std.meta.Refused } {
+    let twigs: Vec<Twig> = [Twig { text: "" }]
+    for i in 0..usages.len() { add_usage(mut twigs, i, usages[i])? }
+    if !header.lacks.is_empty() {
+        for lack in std.text.split(header.lacks, ", ") {
+            let at: u64 = 0
+            let is_whole = usages.len() == 1 && usages[0].variant.is_empty()
+            for word in std.text.split(if is_whole { lack } else { "${header.usage} $lack".trim() }, " ") { at = lacking_twig(mut twigs, at, word)? }
+            if twigs[at].end.is_some() || !twigs[at].next.is_empty() { fail refusal("", "`lacks` names $lack, which a usage has") }
+            twigs[at].is_lacking = true
+        }
+    }
+    if header.level > 0 {
+        for n in twigs[0].next.clone() {
+            if twigs[n].field.is_some() { fail refusal("", "a command begins with its name") }
+            twigs[n].level = std.num.max(header.level, twigs[n].level)
+        }
+    }
+    twigs
+}
+
+priv fn add_usage(mut twigs: Vec<Twig>, i: u64, u: Usage) fails { std.meta.Refused } {
+    if u.text.is_empty() { fail refusal(u.variant, "needs a `usage`") }
+    let at: u64 = 0
+    let level = u.level
+    let used: Vec<str> = []
+    let open: u64 = 0
+    let was_closed = false
+    for word in std.text.split(u.text, " ") {
+        if twigs[at].goes_on { fail refusal(u.variant, "`...` stands only at the end of a usage") }
+        if was_closed { fail refusal(u.variant, "[ ] stands only at the end of a usage") }
+        if word == "..." {
+            twigs[at].goes_on = true
+            continue
+        }
+        let rest = word.clone()
+        if rest.starts_with("[") {
+            rest = rest[1..].clone()
+            open += 1
+            end_usage(mut twigs, at, i, u)?
+        }
+        while rest.ends_with("]") {
+            rest = rest[..rest.len() - 1].clone()
+            was_closed = true
+            open = if open > 0 { open - 1 } else { fail refusal(u.variant, "has a ] too many: ${u.text}") }
+        }
+        let repeats = rest.ends_with(">...")
+        if repeats { rest = rest[..rest.len() - 3].clone() }
+        let field: Option<std.meta.Field> = .None
+        if rest.starts_with("<") && rest.ends_with(">") {
+            rest = rest[1..rest.len() - 1].clone()
+            let k = u.fields.find_index({ f => f.name == rest }) ?? { fail refusal(u.variant, "the usage names <$rest>, which is no field") }
+            field = .Some(u.fields[k].clone())
+            if used.contains(rest) { fail refusal(rest, "stands twice in the usage") }
+            used.push(rest.clone())
+        }
+        if rest.is_empty() || rest.contains("<") || rest.contains("[") { fail refusal(u.variant, "cannot read `$word` in the usage") }
+        let is_new_word = field.is_none() && !twigs[at].next.any({ n => twigs[n].text == rest })
+        at = add_twig(mut twigs, at, Twig { text: rest, field, repeats })?
+        if is_new_word {
+            twigs[at].level = level
+            level = 0
+        }
+    }
+    if open > 0 { fail refusal(u.variant, "has a [ without its ]: ${u.text}") }
+    if level > 0 { fail refusal(u.variant, "has a level, but no word of its own that needs it") }
+    end_usage(mut twigs, at, i, u)?
+    for f in u.fields { if !used.contains(f.name) { fail refusal(f.name, "is not in the usage: ${u.text}") } }
+}
+
+priv fn end_usage(mut twigs: Vec<Twig>, at: u64, i: u64, u: Usage) fails { std.meta.Refused } {
+    if twigs[at].end is .Some(_) { fail refusal(u.variant, "another usage reads the same text: ${u.text}") }
+    twigs[at].end = .Some(i)
+}
+
+/// A `<word>` that is no field here stands for any text.
+priv fn lacking_twig(mut twigs: Vec<Twig>, at: u64, word: str) -> u64 fails { std.meta.Refused } {
+    let name = if word.starts_with("<") && word.ends_with(">") { word[1..word.len() - 1].clone() } else { word.clone() }
+    for n in twigs[at].next { if twigs[n].text == name && twigs[n].field.is_some() == (name != word) { return n } }
+    add_twig(mut twigs, at, Twig { text: word.clone(), is_any: name != word })?
+}
+
+/// The place of this step after `at`, which is an old one if another usage has the same step there.
+priv fn add_twig(mut twigs: Vec<Twig>, at: u64, move twig: Twig) -> u64 fails { std.meta.Refused } {
+    for n in twigs[at].next {
+        if twigs[n].text != twig.text || twigs[n].field.is_some() != twig.field.is_some() { continue }
+        if twig.field is .Some(new) && twigs[n].field is .Some(old) && new.ty.id != old.ty.id {
+            fail refusal(twig.text, "has two types at the same place")
+        }
+        return n
+    }
+    let place = twigs.len()
+    twigs.push(twig)
+    twigs[at].next.push(place)
+    place
+}
+
+/// The type inside of an `Option`, a `Box` or a `Vec`.
+priv fn inside(s: std.meta.Schema, ty: std.meta.Ty, outer: str) -> Option<std.meta.Ty> {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, args } => if args.len() == 1 && std.meta.def_info(s, def).name == outer { .Some(args[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// What a step reads at once, and what the usage collects.
+priv fn types_of(g: Growth, f: std.meta.Field, repeats: bool) -> (std.meta.Ty, std.meta.Ty) {
+    let whole = inside(g.s, f.ty, "Option") ?? f.ty
+    (if repeats { inside(g.s, whole, "Vec") ?? whole } else { whole }, whole)
+}
+
+priv fn level_lit(mut b: std.meta.Builder, level: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .U8 { value: level.to_u8() } })
+}
+
+/// The steps after `at`, whose places in the tree are in `from`.
+priv fn grow_after(mut b: std.meta.Builder, g: Growth, at: u64, from: std.meta.Expr) -> std.meta.Expr {
+    let (syntax, tree, ends) = (quote { Syntax }, g.tree, g.ends)
+    let steps: Vec<std.meta.Expr> = []
+    for n in g.twigs[at].next {
+        let t = g.twigs[n]
+        let (text, level) = (std.meta.str_lit(mut b, t.text), level_lit(mut b, t.level))
+        if !has_end(g, n) {
+            steps.push(quote { CommandTree.lack(mut $tree, $from, $text) })
+            continue
+        }
+        let here = std.meta.local(mut b, "at_$n")
+        let below: Vec<std.meta.Expr> = []
+        if t.field is .Some(f) {
+            let (ty, _) = types_of(g, f, t.repeats)
+            below.push(if inside(g.s, ty, "Box") is .Some(_) { quote { again(mut $tree, $from) } } else {
+                quote { $(syntax).grow<$(ty)>(mut $tree, $from, $text, mut $here) }
+            })
+        } else {
+            below.push(quote { CommandTree.word(mut $tree, $from, $text, $level, mut $here) })
+        }
+        if at == 0 && !g.header.also.is_empty() {
+            let also = std.meta.str_lit(mut b, g.header.also)
+            below.push(quote { CommandTree.also(mut $tree, $from, $also, $level, $here) })
+        }
+        if t.repeats { below.push(quote { CommandTree.go_to(mut $tree, $here, $from) }) }
+        if t.end is .Some(_) {
+            let runs = std.meta.bool_lit(mut b, !t.goes_on)
+            below.push(quote { add_ends(mut $ends, $here, $runs) })
+        }
+        below.push(grow_after(mut b, g, n, here))
+        let nothing = quote { [] }
+        let body = std.meta.block_stmts(mut b, below)
+        steps.push(std.meta.let_expr(mut b, "at_$n", g.ends_type, nothing, body))
+    }
+    std.meta.block_stmts(mut b, steps)
+}
+
+/// False for words that lead only to what Papercut lacks.
+priv fn has_end(g: Growth, at: u64) -> bool {
+    g.twigs[at].end.is_some() || g.twigs[at].next.any({ n => has_end(g, n) })
+}
+
+/// Goes on after the step `at`. The steps in `path` led there.
+priv fn read_after(mut b: std.meta.Builder, g: Growth, at: u64, path: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    let line = g.line
+    let t = g.twigs[at]
+    if t.is_lacking {
+        let word = std.meta.str_lit(mut b, t.text)
+        return quote { fail Line.lacks($line, $word) }
+    }
+    let ended = quote { fail Line.unknown($line) }
+    if t.end is .Some(i) {
+        let value = build(mut b, g, i, path)?
+        ended = if t.goes_on { quote { if Line.is_done($line) { $ended } else { $value } } } else { value }
+    }
+    if t.next.is_empty() { return ended }
+    let more = read_next(mut b, g, at, path)?
+    let leads_to_command = g.twigs[at].next.any({ n => if g.twigs[n].field is .Some(f) { inside(g.s, f.ty, "Box").is_some() } else { false } })
+    if leads_to_command { return quote { if Line.starts_over(mut $line)? { $more } else { $ended } } }
+    quote { if Line.goes_on(mut $line)? { $more } else { $ended } }
+}
+
+/// Words come first, as in vanilla.
+priv fn read_next(mut b: std.meta.Builder, g: Growth, at: u64, path: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    let line = g.line
+    let reads: Vec<std.meta.Expr> = []
+    for n in g.twigs[at].next { if g.twigs[n].field is .Some(f) { reads.push(read_field(mut b, g, n, f, path)?) } }
+    let found = if reads.is_empty() { quote { fail Line.unknown($line) } } else if reads.len() == 1 { reads[0] } else { read_one_of(mut b, g, reads) }
+    if g.twigs[at].next.any({ n => g.twigs[n].is_any }) {
+        if !reads.is_empty() { fail refusal("", "`lacks` names an argument beside another one") }
+        found = quote { fail Line.lacks_next(mut $line) }
+    }
+    let words = [n for n in g.twigs[at].next if g.twigs[n].field.is_none() && !g.twigs[n].is_any]
+    words.reverse()
+    for n in words {
+        let (text, level) = (std.meta.str_lit(mut b, g.twigs[n].text), level_lit(mut b, g.twigs[n].level))
+        let rest = read_after(mut b, g, n, path)?
+        let is_it = quote { Line.takes(mut $line, $text, $level) }
+        if at == 0 && !g.header.also.is_empty() {
+            let also = std.meta.str_lit(mut b, g.header.also)
+            is_it = quote { $is_it || Line.takes_also(mut $line, $also, $level) }
+        }
+        found = quote { if $is_it { $rest } else { $found } }
+    }
+    found
+}
+
+priv fn read_field(
+    mut b: std.meta.Builder, g: Growth, n: u64, f: std.meta.Field, path: Vec<u64>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let (syntax, line, blocks, repeats) = (quote { Syntax }, g.line, g.blocks, g.twigs[n].repeats)
+    let (ty, whole) = types_of(g, f, repeats)
+    let longer = path.clone()
+    longer.push(n)
+    let rest = read_after(mut b, g, n, longer)?
+    let one = if inside(g.s, ty, "Box") is .Some(command) {
+        quote { read_inside<$(command)>(mut $line, $blocks)? }
+    } else {
+        quote { $(syntax).read<$(ty)>(mut $line, $blocks)? }
+    }
+    if !repeats { return std.meta.let_expr(mut b, "got_$n", whole, one, rest) }
+    if !g.twigs[n].next.is_empty() { fail refusal(f.name, "`...` stands only at the end of a usage") }
+    let first = quote { [$one] }
+    let list = std.meta.local(mut b, "got_$n")
+    let more = quote { { while Line.starts_over(mut $line)? { add_one(mut $list, $one) }; $rest } }
+    std.meta.let_expr(mut b, "got_$n", whole, first, more)
+}
+
+priv fn read_one_of(mut b: std.meta.Builder, g: Growth, reads: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let line = g.line
+    let found = quote { fail Line.give_up(mut $line) }
+    for k in 0..reads.len() {
+        let read = reads[reads.len() - 1 - k]
+        found = quote {
+            try { read_to_end($read, mut $line)? } catch {
+                Confusion { key, words, at, kind } => { Line.try_again(mut $line, Confusion { key, words, at, kind }); $found },
+                _ => ?,
+            }
+        }
+    }
+    quote { { Line.begin_trial(mut $line); $found } }
+}
+
+/// The value of a usage whose steps in `path` were read.
+priv fn build(mut b: std.meta.Builder, g: Growth, i: u64, path: Vec<u64>) -> std.meta.Expr fails { std.meta.Refused } {
+    let u = g.usages[i]
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in u.fields {
+        let is_option = inside(g.s, f.ty, "Option") is .Some(_)
+        if path.find({ n => g.twigs[n].text == f.name && g.twigs[n].field.is_some() }) is .Some(n) {
+            let got = std.meta.local(mut b, "got_$n")
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: if is_option { quote { given($got) } } else { quote { copied($got) } } })
+        } else if is_option {
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: quote { left_out() } })
+        } else if f.default is .Required {
+            fail refusal(f.name, "may be left out, so it needs a default or an `Option`")
+        }
+    }
+    if u.variant.is_empty() { return std.meta.quote_record(mut b, g.s.target, inits) }
+    std.meta.push_expr(mut b, .EnumInit { ty: g.s.target, type_args: [], variant: u.variant.clone(), fields: inits })
+}
+
+priv fn begins(mut b: std.meta.Builder, g: Growth) -> std.meta.Expr {
+    let (line, level) = (g.line, level_lit(mut b, g.header.level))
+    let names = [g.twigs[n].text.clone() for n in g.twigs[0].next]
+    if !g.header.also.is_empty() { names.push(g.header.also.clone()) }
+    let found = quote { false }
+    for name in names {
+        let text = std.meta.str_lit(mut b, name)
+        found = quote { Line.is_next(mut $line, $text, $level) || $found }
+    }
+    found
+}
+
+fn add_ends(mut ends: Vec<End>, here: [End], runs: bool) { for end in here { ends.push(End { node: end.node, runs: end.runs && runs }) } }
+
+fn again(mut tree: CommandTree, from: [End]) { tree.go_to(from, [ROOT]) }
+
+fn add_one<T>(mut list: Vec<T>, move value: T) { list.push(value) }
+
+fn given<T: std.Clone>(value: T) -> Option<T> { .Some(value.clone()) }
+
+fn copied<T: std.Clone>(value: T) -> T { value.clone() }
+
+fn left_out<T>() -> Option<T> { .None }
+
+fn read_to_end<T>(move value: T, mut line: Line) -> T fails { Confusion } {
+    line.end()?
+    value
+}
+
+fn read_inside<T: Syntax>(mut line: Line, blocks: Blocks) -> std.Box<T> fails { Confusion, Missing } {
+    let around = line.inside()?
+    let command = Syntax.read<T>(mut line, blocks)?
+    line.end()?
+    line.begin = around.0
+    line.depth = around.1
+    std.Box.new(command)
+}

@@ -1,0 +1,140 @@
+namespace world
+
+/// A block of a command and which of its properties the command named.
+@derive(Eq, Show)
+struct GivenBlock { state: BlockState, named: Vec<(u64, u64)> }
+
+/// The blocks that a command looks for: one with some of its properties, or those of a tag.
+@derive(Eq, Show)
+struct BlockFilter {
+    /// By number of the block.
+    blocks: Vec<bool>,
+    named: Vec<(u64, u64)> = [],
+    /// Of a tag, whose blocks have different properties.
+    named_by_text: Vec<(str, str)> = [],
+}
+
+impl Syntax for GivenBlock {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .BlockState, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> GivenBlock fails { Confusion, Missing } {
+        if line.peek() == '#' { fail Confusion { key: "argument.block.tag.disallowed", at: line.at } }
+        let (number, named) = line.block(blocks)?
+        let block = blocks.blocks[number]
+        let state = BlockState { id: block.with_all(block.default, named) }
+        if !blocks.is_supported(state) { line.lacking = .Some(blocks.format(state)) }
+        GivenBlock { state, named }
+    }
+}
+
+impl Syntax for BlockFilter {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .BlockPredicate, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> BlockFilter fails { Confusion, Missing } {
+        if line.peek() != '#' {
+            let (number, named) = line.block(blocks)?
+            return BlockFilter { blocks: [i == number for i in 0..blocks.blocks.len()], named }
+        }
+        let at = line.at
+        line.at += 1
+        let tag = line.id()?
+        if blocks.tags.get(tag).is_none() { fail Confusion { key: "arguments.block.tag.unknown", words: [text_word(tag)], at } }
+        let named = line.properties(blocks, .None)?
+        BlockFilter { blocks: blocks.in_tag(tag), named_by_text: [(p.0.clone(), p.1.clone()) for p in named] }
+    }
+}
+
+fn BlockFilter.fits(filter: BlockFilter, blocks: Blocks, state: BlockState) -> bool {
+    let number = blocks.block_of(state)
+    if !filter.blocks[number.to_u64()] { return false }
+    let block = blocks.blocks[number.to_u64()]
+    let offset = (state.id - block.first).to_u64()
+    for (property, value) in filter.named {
+        let p = block.properties[property]
+        if offset / p.stride.to_u64() % p.values.len() != value { return false }
+    }
+    for (name, value) in filter.named_by_text {
+        if blocks.property(state, name) != .Some(value.clone()) { return false }
+    }
+    true
+}
+
+fn Block.with_all(block: Block, id: u16, named: [(u64, u64)]) -> u16 {
+    let changed = id
+    for (property, value) in named {
+        let p = block.properties[property]
+        let now = (changed - block.first) / p.stride % p.values.len().to_u16()
+        changed = changed - now * p.stride + value.to_u16() * p.stride
+    }
+    changed
+}
+
+/// The number of a block, and those of its properties and values that stand after it.
+fn Line.block(mut line: Line, blocks: Blocks) -> (u64, Vec<(u64, u64)>) fails { Confusion, Missing } {
+    let at = line.at
+    if line.asks { for name in blocks.by_name.keys_view() { line.offer(at, pack.full_id(name)) } }
+    let id = line.id()?
+    let number = blocks.by_name.lookup_str(short_name(id)) ?? fail Confusion { key: "argument.block.id.invalid", words: [text_word(id)], at }
+    let named = line.properties(blocks, .Some(number.to_u64()))?
+    (number.to_u64(), [(property, value) for (_, _, property, value) in named])
+}
+
+/// `[name=value,...]`, or nothing. For a known block also the numbers of both.
+fn Line.properties(mut line: Line, blocks: Blocks, number: Option<u64>) -> Vec<(str, str, u64, u64)> fails { Confusion, Missing } {
+    let found: Vec<(str, str, u64, u64)> = []
+    if line.skip('[') {
+        line.skip_spaces()
+        while !line.skip(']') {
+            if line.is_done() { fail Confusion { key: "argument.block.property.unclosed", at: line.at } }
+            let one = line.property(blocks, number, found)?
+            found.push(one)
+            line.skip_spaces()
+            if line.skip(',') { line.skip_spaces() } else if line.peek() != ']' {
+                fail Confusion { key: "argument.block.property.unclosed", at: line.at }
+            }
+        }
+    }
+    if line.peek() == '{' { fail Missing { what: "block data in {}" } }
+    found
+}
+
+fn Line.property(
+    mut line: Line, blocks: Blocks, number: Option<u64>, before: [(str, str, u64, u64)],
+) -> (str, str, u64, u64) fails { Confusion } {
+    let at = line.at
+    let title: Word = if number is .Some(n) { text_word(pack.full_id(blocks.blocks[n].name)) } else { text_word("minecraft:") }
+    let name = line.string()?
+    let property: u64 = if number is .Some(n) {
+        blocks.blocks[n].properties.find_index({ p => p.name == name }) ?? {
+            fail Confusion { key: "argument.block.property.unknown", words: [title, text_word(name)], at }
+        }
+    } else { 0 }
+    if before.any({ other => other.0 == name }) {
+        fail Confusion { key: "argument.block.property.duplicate", words: [text_word(name), title], at }
+    }
+    line.skip_spaces()
+    if !line.skip('=') {
+        let at = if number.is_some() { line.at } else { at }
+        fail Confusion { key: "argument.block.property.novalue", words: [text_word(name), title], at }
+    }
+    line.skip_spaces()
+    let value_at = line.at
+    let text = line.string()?
+    let value: u64 = if number is .Some(n) {
+        position(blocks.blocks[n].properties[property].values, text) ?? {
+            fail Confusion { key: "argument.block.property.invalid", words: [title, text_word(text), text_word(name)], at: value_at }
+        }
+    } else { 0 }
+    (name, text, property, value)
+}
+
+/// Puts the block of a command there, fitted to its neighbours except for what the command named. False if nothing changed.
+fn World.put_given(mut w: World, blocks: Blocks, pos: BlockPos, given: GivenBlock, loudness: Loudness) -> bool {
+    let state = w.fitted(blocks, pos, given.state)
+    state = if state == BlockState.AIR { given.state } else {
+        BlockState { id: blocks.blocks[blocks.block_of(state).to_u64()].with_all(state.id, given.named) }
+    }
+    let is_new = w.chunks.get(pos) != state
+    w.change(blocks, pos, state, loudness)
+    is_new
+}

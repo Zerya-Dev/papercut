@@ -1,0 +1,130 @@
+namespace world
+
+const HORIZONTAL_BOUND: f64 = 30000000.0
+const VERTICAL_BOUND: f64 = 20000000.0
+
+/// One number of a place. After a `~` it counts from where the command runs.
+@derive(Copy, Eq, Show)
+struct Axis { value: f64 = 0.0, is_relative: bool = false }
+
+/// Three numbers as they were written. With `^` they count to the left, up and ahead of whoever runs the command.
+@derive(Copy, Eq, Show)
+struct Place { x: Axis, y: Axis, z: Axis, is_ahead: bool = false }
+
+/// A place for blocks: whole numbers.
+@derive(Copy, Eq, Show)
+struct BlockPlace { place: Place }
+
+/// A place for entities. A whole number means the middle of the block, except for the height.
+@derive(Copy, Eq, Show)
+struct Position { place: Place }
+
+@derive(Copy, Eq, Show)
+struct Rotation { yaw: Axis, pitch: Axis }
+
+impl Syntax for BlockPlace {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .BlockPos, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> BlockPlace fails { Confusion, Missing } { BlockPlace { place: line.place(true)? } }
+}
+
+impl Syntax for Position {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Vec3 { centered: true }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> Position fails { Confusion, Missing } { Position { place: line.place(false)? } }
+}
+
+impl Syntax for Rotation {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Rotation, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> Rotation fails { Confusion, Missing } {
+        let start = line.at
+        let yaw = line.axis(false, 0.0)?
+        if line.peek() != ' ' { fail Confusion { key: "argument.rotation.incomplete", at: start } }
+        line.at += 1
+        Rotation { yaw, pitch: line.axis(false, 0.0)? }
+    }
+}
+
+fn Line.place(mut line: Line, for_block: bool) -> Place fails { Confusion, Missing } {
+    let start = line.at
+    let is_ahead = line.peek() == '^'
+    let axes = [Axis {}; 3]
+    for i in 0..3u64 {
+        if i > 0 {
+            if line.peek() != ' ' { fail Confusion { key: "argument.pos3d.incomplete", at: start } }
+            line.at += 1
+        }
+        axes[i] = if is_ahead { line.axis_ahead(start)? } else { line.axis(for_block, if for_block || i == 1 { 0.0 } else { 0.5 })? }
+    }
+    Place { x: axes[0], y: axes[1], z: axes[2], is_ahead }
+}
+
+/// `middle` is added to a number without a point.
+fn Line.axis(mut line: Line, whole: bool, middle: f64) -> Axis fails { Confusion, Missing } {
+    if line.is_done() {
+        fail Confusion { key: if whole { "argument.pos.missing.int" } else { "argument.pos.missing.double" }, at: line.at }
+    }
+    if line.peek() == '^' { fail Confusion { key: "argument.pos.mixed", at: line.at } }
+    let is_relative = line.skip('~')
+    // As in vanilla, two spaces in a row stand around a 0.
+    if line.is_done() || line.peek() == ' ' { return Axis { is_relative } }
+    let from = line.at
+    let value = if whole && !is_relative { line.whole_number()?.to_f64() } else { line.number()? }
+    if !is_relative && !line.text[from..line.at].contains(".") { value += middle }
+    Axis { value, is_relative }
+}
+
+fn Line.axis_ahead(mut line: Line, start: u64) -> Axis fails { Confusion, Missing } {
+    if line.is_done() { fail Confusion { key: "argument.pos.missing.double", at: line.at } }
+    if !line.skip('^') { fail Confusion { key: "argument.pos.mixed", at: start } }
+    if line.is_done() || line.peek() == ' ' { Axis {} } else { Axis { value: line.number()? } }
+}
+
+fn Axis.from(axis: Axis, base: f64) -> f64 { if axis.is_relative { base + axis.value } else { axis.value } }
+
+fn Place.seen_from(place: Place, s: Source) -> Spot {
+    if !place.is_ahead { return Spot { x: place.x.from(s.x), y: place.y.from(s.y), z: place.z.from(s.z) } }
+    let feet = s.anchored()
+    let (left, up, ahead) = (place.x.value, place.y.value, place.z.value)
+    let (turn_sine, turn_cosine) = (sine(angle_steps(s.yaw)), sine(angle_steps(s.yaw) + QUARTER))
+    let (rise_sine, rise_cosine) = (sine(-angle_steps(s.pitch)), sine(QUARTER - angle_steps(s.pitch)))
+    Spot {
+        x: feet.x - ahead * narrow(rise_cosine * turn_sine) + up * narrow(rise_sine * turn_sine) + left * turn_cosine,
+        y: feet.y + ahead * rise_sine + up * rise_cosine,
+        z: feet.z + ahead * narrow(rise_cosine * turn_cosine) - up * narrow(rise_sine * turn_cosine) + left * turn_sine,
+    }
+}
+
+/// Directions have 32 bits in vanilla, which shows in the last digit of its answers.
+fn narrow(value: f64) -> f64 { value.to_f32().to_f64() }
+
+fn BlockPlace.seen_from(place: BlockPlace, s: Source) -> BlockPos fails { Failure } { block_at(place.place.seen_from(s))? }
+
+fn Position.seen_from(position: Position, s: Source) -> Spot { position.place.seen_from(s) }
+
+fn Rotation.seen_from(rotation: Rotation, s: Source) -> (f32, f32) {
+    (rotation.yaw.from(s.yaw.to_f64()).to_f32(), rotation.pitch.from(s.pitch.to_f64()).to_f32())
+}
+
+fn block_at(spot: Spot) -> BlockPos fails { Failure } {
+    if !(spot.x.abs() <= HORIZONTAL_BOUND && spot.z.abs() <= HORIZONTAL_BOUND && spot.y.abs() <= VERTICAL_BOUND) {
+        fail Failure { key: "argument.pos.outofworld" }
+    }
+    let pos = BlockPos { x: spot.x.floor().to_i32(), y: spot.y.floor().to_i32(), z: spot.z.floor().to_i32() }
+    if !pos.in_world() { fail Failure { key: "argument.pos.outofworld" } }
+    pos
+}
+
+/// Entities may be far above and below the blocks.
+fn Spot.is_reachable(s: Spot) -> bool { s.x.abs() < HORIZONTAL_BOUND && s.z.abs() < HORIZONTAL_BOUND && s.y.abs() < VERTICAL_BOUND }
+
+fn wrap_degrees(angle: f64) -> f64 { angle - ((angle + 180.0) / 360.0).floor() * 360.0 }
+
+/// As in vanilla's answers: always six digits after the point.
+fn six_digits(value: f64) -> str {
+    let millionths = (value.abs() * 1000000.0 + 0.5).floor().to_u64()
+    let rest = "${millionths % 1000000 + 1000000}"
+    let sign = if value < 0.0 && millionths > 0 { "-" } else { "" }
+    "$sign${millionths / 1000000}.${rest[1..]}"
+}
+
+fn place_words(spot: Spot) -> Vec<Word> { [text_word(six_digits(spot.x)), text_word(six_digits(spot.y)), text_word(six_digits(spot.z))] }
