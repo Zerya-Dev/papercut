@@ -14,13 +14,16 @@ import net.minecraft.network.HashedStack;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
+import net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
 import net.minecraft.network.protocol.game.ClientboundOpenScreenPacket;
 import net.minecraft.network.protocol.game.ClientboundSetCursorItemPacket;
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket;
 import net.minecraft.network.protocol.game.ClientboundSetPlayerInventoryPacket;
+import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
+import net.minecraft.network.protocol.game.ServerboundSelectBundleItemPacket;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
 
@@ -120,6 +123,14 @@ final class Inventory {
                     set(window, p.getSlot(), p.getItem());
                 }
             }
+            case ClientboundContainerSetDataPacket p -> {
+                if (open != null && open.id == p.getContainerId()) {
+                    JsonObject probe = window(open, "value");
+                    probe.addProperty("index", p.getId());
+                    probe.addProperty("value", p.getValue());
+                    probes.accept(probe);
+                }
+            }
             case ClientboundSetPlayerInventoryPacket p -> carry(byInventoryIndex(p.slot()), p.contents());
             case ClientboundSetHeldSlotPacket p -> select(p.slot());
             case ClientboundSetCursorItemPacket p -> carry(CURSOR, p.contents());
@@ -189,6 +200,14 @@ final class Inventory {
             Int2ObjectMaps.emptyMap(), HashedStack.EMPTY);
     }
 
+    ServerboundContainerButtonClickPacket press(String windowName, int button) throws RequestError {
+        return new ServerboundContainerButtonClickPacket(byName(windowName).id, button);
+    }
+
+    ServerboundSelectBundleItemPacket choose(String windowName, String slot, int index) throws RequestError {
+        return new ServerboundSelectBundleItemPacket(numberOf(byName(windowName), slot), index);
+    }
+
     ServerboundContainerClosePacket close(String windowName) throws RequestError {
         Window window = byName(windowName);
         closed();
@@ -222,7 +241,7 @@ final class Inventory {
         if (slot.equals("outside")) {
             return BESIDE_THE_WINDOW;
         }
-        if (slot.matches("\\d+")) {
+        if (slot.matches("-?\\d+")) {
             return Integer.parseInt(slot);
         }
         int slots = window.id == 0 ? OWN_WINDOW.size() : window.slots.size();

@@ -349,6 +349,8 @@ final class TestPlayer {
             case "interact" -> play(new ServerboundInteractPacket(entity(action), InteractionHand.MAIN_HAND, Vec3.ZERO, sneaking));
             case "click" -> play(probes.inventory.click(action.get("window").getAsString(), action.get("slot").getAsString(),
                 action.get("button").getAsInt(), action.get("input").getAsString()));
+            case "press" -> play(probes.inventory.press(action.get("window").getAsString(), action.get("button").getAsInt()));
+            case "choose" -> play(probes.inventory.choose(action.get("window").getAsString(), action.get("slot").getAsString(), action.get("index").getAsInt()));
             case "close" -> play(probes.inventory.close(action.get("window").getAsString()));
             case "drop" -> play(new ServerboundPlayerActionPacket(action.get("all").getAsBoolean()
                 ? ServerboundPlayerActionPacket.Action.DROP_ALL_ITEMS

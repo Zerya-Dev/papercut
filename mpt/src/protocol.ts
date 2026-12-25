@@ -98,6 +98,10 @@ export type Action =
   // A test player may answer `unsupported` to the ones below.
   | { kind: "attack" | "interact"; entity: string }
   | { kind: "click"; window: string; slot: string; button: number; input: ClickInput }
+  /** A button of the window itself, such as the next page of a lectern. */
+  | { kind: "press"; window: string; button: number }
+  /** Which item of the bundle in `slot` the next right click takes out, or -1. */
+  | { kind: "choose"; window: string; slot: string; index: number }
   | { kind: "close"; window: string }
   | { kind: "drop"; all: boolean }
   | { kind: "swing" }
@@ -214,6 +218,8 @@ export type Probe =
   | { tick: number; kind: "gamemode"; mode: string }
   | { tick: number; kind: "window"; window: string; change: "open"; type: string; title: string }
   | { tick: number; kind: "window"; window: string; change: "slot"; slot: number; item?: string; count?: number }
+  /** A number that the window shows, such as the page of a lectern or how far a furnace is. */
+  | { tick: number; kind: "window"; window: string; change: "value"; index: number; value: number }
   | { tick: number; kind: "window"; window: string; change: "close" }
   /**
    * The server has handled a click, and its client no longer shows its own guess. `states` is what the player was told
