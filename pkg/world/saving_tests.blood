@@ -1,0 +1,104 @@
+namespace world
+
+/// What a file would have of the chunk.
+fn World.saved_chunk(w: World, pos: ChunkPos) -> Option<Chunk> {
+    let copy = w.copy_to_save(pos)?
+    let (marks, business) = w.at_rest(pos)
+    let running = w.business()
+    if running.remove(pos) is .Some(now) { business = now }
+    let sections: Vec<Section> = []
+    for i in 0..copy.sections.len() {
+        let states: Vec<u16> = []
+        copy.sections[i].unpack(mut states)
+        sections.push(Section { blocks: if states.is_empty() { Cells.filled(BlockState.AIR.id) } else { Cells.from_blocks(states) }, biomes: copy.biomes[i].clone() })
+    }
+    .Some(Chunk { pos, sections, marks, business, is_saved: true })
+}
+
+/// Goes on like `tick_loaded`, but these chunks come from the disk.
+fn Engine.tick_with(mut e: Engine, saved: [Chunk], inputs: [Input]) needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    let orders = e.take_orders()
+    let chunks: Vec<Delivery> = []
+    for pos in orders.wanted {
+        let from_disk = saved.find_index({ c => c.pos == pos })
+        chunks.push(Delivery.new(orders.seed, if from_disk is .Some(i) { saved[i].clone() } else { ChunkSource.chunk(orders.seed, pos) }))
+    }
+    e.bring(chunks)?
+    e.tick(inputs)?
+}
+
+const HOME: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+test "a chunk goes to the disk and comes back with its tick, and a recording repeats that" {
+    let button = at(2, 67, 2)
+    let (hashes, recording) = provide { Journal.Memory, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        e.be_saved()
+        e.tick([joining(CLICKER)])?
+        e.tick_with([], [])?
+        e.put(button.step(.Down), "stone")?
+        e.put(button, "stone_button[face=floor]")?
+        e.tick([click(button)])?
+        assert e.scheduled().len() == 1
+        assert e.world.copy_to_save(ChunkPos { x: 9, z: 9 }).is_none()
+        let running = e.world.saved_chunk(HOME).get()?
+        assert running.business.resting.len() == 1
+
+        e.tick([.Command { player: CLICKER, text: "tp @s 5000 200 0" }])?
+        e.tick([])?
+        assert e.world.is_resting(HOME) && e.scheduled().is_empty()
+        let resting = e.world.saved_chunk(HOME).get()?
+        assert resting.sections == running.sections && resting.business.resting[0].pos == button
+        let before = e.world.chunks.hash
+        e.release([HOME, ChunkPos { x: 1, z: 0 }])?
+        assert !e.world.is_resting(HOME) && e.world.chunks.hash != before
+
+        e.tick([.Command { player: CLICKER, text: "tp @s 0 200 0" }])?
+        e.tick_with([resting], [])?
+        assert !e.world.chunks.column(HOME).get()?.is_changed
+        e.tick([])?
+        assert e.scheduled().len() == 1
+        assert e.blocks.format(e.block(button)) == "stone_button[face=floor,facing=north,powered=true]"
+        for _ in 0..30u8 { e.tick([])? }
+        assert e.scheduled().is_empty()
+        assert e.blocks.format(e.block(button)) == "stone_button[face=floor,facing=north,powered=false]"
+        e.flush()?
+        (e.hashes(), JournalMemory.recorded())
+    }
+    provide { ChunkSource.Hills } {
+        let r = Replay.new(Blocks.sample()?, recording)?
+        assert r.finish(recording)? == .None
+        assert r.engine.hashes() == hashes
+    }
+}
+
+test "a moving block and what a comparator gives come from the disk" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        e.tick([joining(CLICKER)])?
+        let chunk = ChunkSource.chunk(5, HOME)
+        let block = Moving.new(at(4, 160, 4), e.blocks.parse("stone")?, .East, true, .Block, 0)
+        chunk.is_saved = true
+        chunk.business = Business { outputs: [(at(5, 160, 5).pack(), 7)], moving: [block] }
+        e.tick_with([chunk], [])?
+        assert e.world.chunks.output(at(5, 160, 5)) == 7
+        assert !e.world.chunks.column(HOME).get()?.is_changed
+        let business = e.world.business()
+        assert business.get_view(HOME).get()?.outputs == [(at(5, 160, 5).pack(), 7u8)]
+        e.put_player(CLICKER, 5000.0, 0.0)
+        e.world.follow_players()
+        assert e.world.chunks.output(at(5, 160, 5)) == 0 && e.world.business().is_empty()
+    }
+}
+
+test "a chunk that cannot be read stays a hole" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        e.tick([joining(CLICKER)])?
+        e.tick_with([Chunk { pos: HOME, sections: [], is_saved: true }], [])?
+        e.tick([])?
+        assert !e.world.chunks.is_loaded(HOME) && e.world.chunks.is_loaded(ChunkPos { x: 1, z: 0 })
+        assert !e.world.chunks.is_ready(ChunkPos { x: 1, z: 0 })
+        assert e.take_orders().wanted.is_empty()
+    }
+}

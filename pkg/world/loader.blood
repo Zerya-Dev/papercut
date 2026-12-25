@@ -17,8 +17,10 @@ struct LoaderState {
     viewers: Vec<Viewer> = [],
     /// The viewer who gets something next.
     turn: u64 = 0,
-    /// The chunks that are not finished, and whether a thread works on them.
-    wanted: Map<ChunkPos, bool> = Map.new(),
+    /// The chunks that are not finished, and the number of the job that works on each. An older job for the same chunk may
+    /// have read a file that was replaced since.
+    wanted: Map<ChunkPos, Option<u64>> = Map.new(),
+    jobs: u64 = 0,
     done: Map<ChunkPos, Delivery> = Map.new(),
     /// Where the viewers are now and the radius, until a thread told the source.
     moved: Option<(Vec<ChunkPos>, i32)> = .None,
@@ -43,9 +45,9 @@ pub fn Loader.new() -> Loader {
 pub fn Loader.run(l: Loader) needs { ChunkSource } {
     while true {
         l.tell_source()
-        while l.state.with({ mut s => s.next() }) is .Some((seed, pos)) {
+        while l.state.with({ mut s => s.next() }) is .Some((seed, pos, job)) {
             let delivery = Delivery.new(seed, ChunkSource.chunk(seed, pos))
-            l.state.with { mut s => s.finish(move delivery) }
+            l.state.with { mut s => s.finish(job, move delivery) }
             let _ = l.news.try_send(())
             l.tell_source()
         }
@@ -69,16 +71,17 @@ fn LoaderState.take_moved(mut s: LoaderState) -> Option<(Vec<ChunkPos>, i32)> {
     moved
 }
 
-fn LoaderState.next(mut s: LoaderState) -> Option<(i64, ChunkPos)> {
+fn LoaderState.next(mut s: LoaderState) -> Option<(i64, ChunkPos, u64)> {
     for _ in 0..s.viewers.len() {
         let i = s.turn % s.viewers.len()
         s.turn = i + 1
         while s.viewers[i].next < s.steps.len() {
             let pos = s.place(i, s.viewers[i].next)
             s.viewers[i].next += 1
-            if s.wanted.lookup(pos) == .Some(false) {
-                s.wanted.insert(pos, true)
-                return .Some((s.seed, pos))
+            if s.wanted.lookup(pos) is .Some(job) && job.is_none() {
+                s.jobs += 1
+                s.wanted.insert(pos, .Some(s.jobs))
+                return .Some((s.seed, pos, s.jobs))
             }
         }
     }
@@ -90,8 +93,10 @@ fn LoaderState.place(s: LoaderState, viewer: u64, step: u64) -> ChunkPos {
     ChunkPos { x: s.viewers[viewer].center.x + x, z: s.viewers[viewer].center.z + z }
 }
 
-fn LoaderState.finish(mut s: LoaderState, move delivery: Delivery) {
-    if delivery.seed != s.seed || s.wanted.remove(delivery.chunk.pos).is_none() { return }
+fn LoaderState.finish(mut s: LoaderState, job: u64, move delivery: Delivery) {
+    let is_awaited = s.wanted.lookup(delivery.chunk.pos) is .Some(now) && now == .Some(job)
+    if delivery.seed != s.seed || !is_awaited { return }
+    let _ = s.wanted.remove(delivery.chunk.pos)
     s.done.insert(delivery.chunk.pos, move delivery)
 }
 
@@ -118,7 +123,7 @@ fn LoaderState.order(mut s: LoaderState, orders: Orders) {
         let _ = s.wanted.remove(pos)
         let _ = s.done.remove(pos)
     }
-    for pos in orders.wanted { if !s.done.contains(pos) { s.wanted.insert(pos, false) } }
+    for pos in orders.wanted { if !s.done.contains(pos) { s.wanted.insert(pos, .None) } }
     for (id, center) in orders.centers {
         s.viewers.retain { v => v.id != id }
         if center is .Some(place) { s.viewers.push(Viewer { id, center: place }) }
