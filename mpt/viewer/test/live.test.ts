@@ -1,8 +1,8 @@
 import { expect, test } from "vitest"
-import type { RunFile, RunStep } from "../../src/protocol.ts"
+import type { Probe, RunFile, RunStep } from "../../src/protocol.ts"
 import { stepsIn } from "../fixtures/fake-runner.ts"
 import { fixtureRuns } from "../fixtures/runs.ts"
-import { withStep } from "../src/model/live.ts"
+import { withStep, withSteps } from "../src/model/live.ts"
 import { stepsOf } from "../src/model/steps.ts"
 
 const REF = { file: "a.test.ts", name: "a" }
@@ -17,6 +17,14 @@ test.each(fixtureRuns.map((run) => [`${run.test.name} on ${run.engine.engine}`, 
 
 const begin: RunStep = { kind: "begin", engine: fixtureRuns[0]!.engine, players: ["Tester"] }
 const tick = (tick: number): RunStep => ({ kind: "tick", tick, observed: {} })
+
+test("a running test shows its entities, also when many ticks come at once", () => {
+  const appear = { kind: "entity", entity: "cow", change: "appear", type: "cow", pos: [1, 1, 1], yaw: 0, pitch: 0 } as const
+  const noticed = (at: number, ...changes: object[]): RunStep => ({ kind: "tick", tick: at, observed: {}, probes: { Tester: changes.map((change) => ({ tick: at, ...change }) as Probe) } })
+  const steps = [begin, noticed(1, appear), tick(2), noticed(3, { kind: "entity", entity: "cow", change: "disappear" })]
+  expect(follow(steps)!.probes!.Tester).toHaveLength(2)
+  expect(withSteps(undefined, REF, "x", steps)!.probes).toEqual(follow(steps)!.probes)
+})
 
 test("steps without a beginning are not shown", () => {
   expect(follow([tick(1), tick(2)])).toBeUndefined()

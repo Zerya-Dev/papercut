@@ -127,7 +127,10 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - Slots of the player have the names of vanilla's command `item`: `hotbar.0`, `inventory.0`, `armor.feet`,
   `weapon.offhand`, `player.cursor`. Slots of a window count from 0 and leave out the player's own.
 - Items are written as in the command `give`: `diamond_sword[damage=5]`, without the prefix `minecraft:`.
-- The player has no physics. It is not pushed and does not fall, and velocities are not reported.
+- The player has no physics. It is not pushed and does not fall.
+- An entity that moves is told every few ticks. `steps` in such a `move` are the places in between, when the server sent
+  them. `ground` is only there when it changed, and `velocity` is what the server said last, not what one could work out.
+- `state` tells health, age and variant when they change. What nobody told has its usual value.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.
 
@@ -135,6 +138,9 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 
 - `spawn` adds an entity between two ticks, with nothing random: like `summon` with data, so a zombie is an adult without
   equipment. `data` is written as in that command.
+- With the capability `seeded-mobs`, `spawn` takes `seed`, a signed 64-bit integer in decimal. It is set as the last thing
+  of the birth, on the entity's own random numbers, like `setSeed` of Java's `Random`. What it does afterwards is then the
+  same on every server that draws the same numbers in the same order. The random numbers of the world stay as they are.
 - `give` puts items into a slot of the player, without a sound or a message, as the command `item replace` does.
 - `connect` handles logins and sends a new player the world without a tick of the game. The runner repeats it until `join`
   answers, and then steps one tick, because the server ignores a newcomer's hands until it has confirmed its position.
@@ -143,6 +149,19 @@ Everything here is optional. A player or driver that cannot do it says so, and a
   same folder with `MPT_RESTARTED=1` and a new `MPT_READY`. The server then keeps the world it finds, with its rules and
   time. Its ticks count from 0 again, and the runner adds them to the old ones. Nobody is in the world after a restart,
   and the server is not used for another test.
+
+## Inside entities
+
+With the capability `entities` a driver knows the request `entities`, without parameters, between two ticks. It changes
+nothing and answers `{ entities: [...] }`, everything but players by rising id. This finds out in which tick a mob takes
+another way, and why.
+
+- The fields are in `InnerEntity` in [`src/protocol.ts`](../src/protocol.ts). A field that a server cannot tell is left out.
+  `path` is `null` when there is none.
+- Doubles have all their digits. Floats are widened to a double first: 0.2 is `0.20000000298023224`.
+- `random` is the state of 48 bits after the last draw, not the seed that would lead to it.
+- The names of `goals` are those of vanilla in small letters, with `stroll` for every walk without an aim and
+  `look_around` for looking at nothing.
 
 ## Repeated tests
 

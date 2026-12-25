@@ -4,7 +4,7 @@ import { connect, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { Acted, Action, Event, Hello, Items, LostSight, Observed, Place, Pos, Probe, Ready, Received, Status, StepResult, TestStart, Welcome } from "./protocol.ts"
+import type { Acted, Action, Event, Hello, InnerEntity, Items, LostSight, Observed, Place, Pos, Probe, Ready, Received, Status, StepResult, TestStart, Welcome } from "./protocol.ts"
 import { PROTOCOL_VERSION } from "./protocol.ts"
 import { AIR, formatPos } from "./blocks.ts"
 import type { Engine } from "./engines.ts"
@@ -178,8 +178,13 @@ export class Session {
     return this.#probes.get(player)
   }
 
-  async spawn(type: string, pos: Place, data?: string): Promise<void> {
-    await this.#drive("spawn", { type, pos, ...(data !== undefined && { data }) })
+  async spawn(type: string, pos: Place, data?: string, seed?: string): Promise<void> {
+    await this.#drive("spawn", { type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }) })
+  }
+
+  /** What is inside every entity that is not a player, by rising id. */
+  async entities(): Promise<InnerEntity[]> {
+    return ((await this.#drive("entities", {})) as { entities: InnerEntity[] }).entities
   }
 
   async give(player: string, slot: string, item: string, count: number): Promise<void> {

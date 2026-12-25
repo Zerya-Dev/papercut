@@ -63,6 +63,8 @@ test("a server can say that it has no sounds", async () => {
 
 test.each<[string, Body]>([
   ["spawn", async ({ scene }) => void (await scene.spawn("cow", "0 1 0"))],
+  ["seeds of mobs", async ({ scene }) => void (await scene.spawn("cow", "0 1 0", "{}", { seed: "1" }))],
+  ["the inside of entities", async ({ server }) => void (await server.entities())],
   ["give", async ({ player }) => player.give("diamond", 1, { slot: "hotbar.0" })],
   ["restart", async ({ server }) => server.restart()],
   ["data packs", async ({ server }) => server.addPack("mine", {})],
@@ -70,6 +72,15 @@ test.each<[string, Body]>([
 ])("a driver that does not know %s is unsupported", async (_, body) => {
   const { stopped } = await play(body)
   expect(stopped).toMatchObject({ outcome: "unsupported" })
+})
+
+test("the places inside entities belong to the scene", async () => {
+  const cow = { id: 1026, type: "cow", pos: [3.5, 65, 1.5], path: { next: 0, nodes: [[3, 65, 1]] } }
+  const { file } = await play(async ({ server, check }) => check("cows", await server.entities("cow")), {}, (session) => {
+    session.hello.capabilities.push("entities")
+    session.entities = async () => [cow, { ...cow, type: "pig" }] as never
+  })
+  expect(file.checks[0]!.value).toEqual([{ ...cow, pos: [2.5, 1, 0.5], path: { next: 0, nodes: [[2, 1, 0]] } }])
 })
 
 test("a repeated test compares all values by distribution", async () => {
@@ -99,13 +110,15 @@ test("a view follows entities, windows and items", () => {
   const probes = [
     { kind: "entity", entity: "cow", change: "appear", type: "cow", pos: [1, 2, 3], yaw: 0, pitch: 0 },
     { kind: "entity", entity: "cow", change: "move", yaw: 90 },
+    { kind: "entity", entity: "cow", change: "move", head: 45, ground: true },
+    { kind: "entity", entity: "cow", change: "state", health: 9, baby: true },
     { kind: "entity", entity: "cow", change: "equip", slot: "saddle", item: "saddle", count: 1 },
     { kind: "inventory", slot: "hotbar.0", item: "wheat", count: 3 },
     { kind: "window", window: "window", change: "open", type: "generic_9x3", title: "Chest" },
     { kind: "window", window: "window", change: "slot", slot: 4, item: "stone", count: 2 },
   ] as const
   for (const probe of probes) view.apply({ tick: 1, ...probe } as unknown as Probe)
-  expect(view.entities.get("cow")).toMatchObject({ pos: [1, 2, 3], yaw: 90, equipment: { saddle: "saddle 1" } })
+  expect(view.entities.get("cow")).toMatchObject({ pos: [1, 2, 3], yaw: 90, head: 45, ground: true, health: 9, baby: true, equipment: { saddle: "saddle 1" } })
   expect(view.inventory.get("hotbar.0")).toBe("wheat 3")
   expect([...view.window!.items]).toEqual([[4, "stone 2"]])
   view.apply({ tick: 2, kind: "window", window: "window", change: "close" })

@@ -18,7 +18,8 @@ export type DriverRequest =
   | { id: number; method: "scene"; params: { blocks: { pos: Pos; state: string }[] } }
   | { id: number; method: "step"; params: { ticks: number; received: Record<string, number> } }
   // A driver may answer `unsupported` to the ones below.
-  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string } }
+  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string } }
+  | { id: number; method: "entities"; params: Record<string, never> }
   | { id: number; method: "give"; params: { player: string; slot: string; item: string; count: number } }
   | { id: number; method: "connect"; params: Record<string, never> }
   | { id: number; method: "stop"; params: Record<string, never> }
@@ -34,7 +35,7 @@ export interface Hello {
   engine: string
   engineVersion: string
   minecraft: string
-  /** Known values: `exact-step`, `command-step`, `run`, and `no-probe:sound` or another kind that this server never sends. */
+  /** Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, and `no-probe:sound` or another kind that this server never sends. */
   capabilities: string[]
   /** Engine-specific methods, for example `papercut:hash`. They never count towards the ranking. */
   extensions: string[]
@@ -207,9 +208,15 @@ export type Probe =
 export type Place = [x: number, y: number, z: number]
 
 export type EntityChange =
-  | { change: "appear"; type: string; pos: Place; yaw: number; pitch: number }
-  /** Only what changed. For the player itself, only when the server moved it. */
-  | { change: "move"; pos?: Place; yaw?: number; pitch?: number; head?: number }
+  | { change: "appear"; type: string; pos: Place; yaw: number; pitch: number; head?: number; velocity?: Place }
+  /**
+   * Only what changed. For the player itself, only when the server moved it. `steps` is the way since the last one, when
+   * the server told it: places with the ticks from one to the next. The last of them is `pos`.
+   */
+  | { change: "move"; pos?: Place; yaw?: number; pitch?: number; head?: number; ground?: boolean; steps?: MoveStep[] }
+  | { change: "velocity"; velocity: Place }
+  /** Only what changed. Without a word about it, an entity is grown up, and its variant and health are not known. */
+  | { change: "state"; health?: number; baby?: boolean; variant?: string }
   /** The slot `item` is what a dropped item or a frame holds. */
   | { change: "equip"; slot: string; item?: string; count?: number }
   | { change: "hurt"; by?: string; damage: string }
@@ -220,6 +227,41 @@ export type EntityChange =
   | { change: "event"; event: string }
   | { change: "taken"; by: string; count: number }
   | { change: "disappear" }
+
+export interface MoveStep {
+  ticks: number
+  pos: Place
+}
+
+// ---- Capability `entities`
+
+/** What a server knows about one entity between two ticks. What it cannot tell is left out. */
+export interface InnerEntity {
+  id: number
+  type: string
+  pos: Place
+  velocity?: Place
+  yaw?: number
+  pitch?: number
+  head?: number
+  body?: number
+  ground?: boolean
+  /** The way it has fallen. */
+  fall?: number
+  /** Its ticks until now. */
+  age?: number
+  health?: number
+  hurtTime?: number
+  cooldown?: number
+  deathTime?: number
+  idle?: number
+  /** What it is doing, the most important first: `stroll`, `panic`, `tempt` ... */
+  goals?: string[]
+  /** The cells of its way, and the index of the one it walks to. */
+  path?: { nodes: Pos[]; next: number } | null
+  /** The state of its random numbers in decimal. */
+  random?: string
+}
 
 // ---- Run file: what a run leaves behind. The viewer and the tools read it.
 
@@ -285,7 +327,7 @@ export type Operation = { source?: Source } & (
   /** With `until`, the runner stepped one tick at a time until the player saw these blocks, `ticks` times in total. */
   | { tick: number; kind: "step"; ticks: number; until?: { player: string; blocks: { pos: Pos; state: string }[] } }
   | { tick: number; kind: "join" | "leave"; player: string }
-  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string }
+  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string }
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
@@ -301,7 +343,7 @@ export type RunStep =
   | { kind: "operation"; index: number; operation: Operation }
   | { kind: "scene"; scene: RunFile["scene"] }
   /** This tick is over, and these are its events. All ticks of one `step` arrive together. */
-  | { kind: "tick"; tick: number; observed: Record<string, Event[]> }
+  | { kind: "tick"; tick: number; observed: Record<string, Event[]>; probes?: Record<string, Probe[]> }
   | { kind: "check"; index: number; check: RunFile["checks"][number]; equal?: boolean }
 
 export interface Difference {
