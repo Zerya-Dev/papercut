@@ -1,0 +1,121 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "effect", level: 2)
+enum EffectCommand {
+    @Syntax(usage: "give <targets> <effect> [<seconds> [<amplifier> [<hideParticles>]]]") Give {
+        targets: Entities, effect: GivenEffect, seconds: Seconds = Seconds { number: 30 }, amplifier: Amplifier = Amplifier { number: 0 },
+        hideParticles: Truth = Truth { is_true: false }
+    }
+    @Syntax(usage: "give <targets> <effect> infinite [<amplifier> [<hideParticles>]]") GiveForever {
+        targets: Entities, effect: GivenEffect, amplifier: Amplifier = Amplifier { number: 0 }, hideParticles: Truth = Truth { is_true: false }
+    }
+    @Syntax(usage: "clear [<targets> [<effect>]]") Clear { targets: Option<Entities>, effect: Option<GivenEffect> }
+}
+
+@derive(Copy, Eq, Show)
+struct GivenEffect { kind: EffectKind }
+
+@derive(Copy, Eq, Show)
+struct Seconds { number: i32 }
+
+@derive(Copy, Eq, Show)
+struct Amplifier { number: u8 }
+
+@derive(Copy, Eq, Show)
+struct Truth { is_true: bool }
+
+const ANY_EFFECT: str = "minecraft:mob_effect"
+const MOST_SECONDS: i32 = 1000000
+const TICKS_IN_SECOND: i32 = 20
+
+impl Syntax for GivenEffect {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ResourceOrTag { registry: ANY_EFFECT }, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> GivenEffect fails { Confusion, Missing } {
+        let is_tag = line.skip('#')
+        let id = line.id()?
+        for facts in EFFECTS { if !is_tag && id == pack.full_id(facts.name) { return GivenEffect { kind: facts.kind } } }
+        if is_tag || !blocks.effect_names.contains(id) {
+            let key = if is_tag { "argument.resource_tag.not_found" } else { "argument.resource.not_found" }
+            fail Confusion { key, words: [text_word(id), text_word(ANY_EFFECT)], at: line.at }
+        }
+        line.lacking = .Some("effect ${short_name(id)}")
+        GivenEffect { kind: .Haste }
+    }
+}
+
+impl Syntax for Seconds {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Integer { least: .Some(1), most: .Some(MOST_SECONDS) }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> Seconds fails { Confusion, Missing } { Seconds { number: line.whole_number_in(1, MOST_SECONDS)? } }
+}
+
+impl Syntax for Amplifier {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Integer { least: .Some(0), most: .Some(255) }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> Amplifier fails { Confusion, Missing } { Amplifier { number: line.whole_number_in(0, 255)?.to_u8() } }
+}
+
+impl Syntax for Truth {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Bool, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> Truth fails { Confusion, Missing } { Truth { is_true: line.truth()? } }
+}
+
+impl Command for EffectCommand {
+    fn run(c: EffectCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Give { targets, effect, seconds, amplifier, hideParticles } => {
+                let dose = Dose { amplifier: amplifier.number, left: seconds.number * TICKS_IN_SECOND, is_hidden: hideParticles.is_true }
+                w.give_to(blocks, targets.found(mut w, source)?, effect.kind, dose, source)?
+            },
+            .GiveForever { targets, effect, amplifier, hideParticles } => {
+                let dose = Dose { amplifier: amplifier.number, left: FOREVER, is_hidden: hideParticles.is_true }
+                w.give_to(blocks, targets.found(mut w, source)?, effect.kind, dose, source)?
+            },
+            .Clear { targets, effect } => {
+                let who: Few<Found> = if targets is .Some(some) { some.found(mut w, source)? } else { Few { first: .Some(w.runner(source)?) } }
+                w.clear_effects(blocks, who, if effect is .Some(one) { .Some(one.kind) } else { .None }, source)?
+            },
+        }
+    }
+}
+
+priv fn World.give_to(mut w: World, blocks: Blocks, who: Few<Found>, kind: EffectKind, dose: Dose, source: Source) -> i64 fails { Failure, Missing } {
+    for k in 0..who.len() { if who.at(k) is .Some(one) && one.entity is .Mob { .. } { fail Missing { what: "effects of mobs" } } }
+    let taken: Few<Found> = Few {}
+    for k in 0..who.len() {
+        let one = who.at(k) ?? continue
+        if w.player_of(one.entity) is .Some(i) && w.give_effect(i, kind, dose) { taken.add(one) }
+    }
+    w.tell_effects(blocks, who, taken, "give.success", "give.failed", [number_word(1)], source)?
+}
+
+priv fn World.clear_effects(mut w: World, blocks: Blocks, who: Few<Found>, kind: Option<EffectKind>, source: Source) -> i64 fails { Failure } {
+    let freed: Few<Found> = Few {}
+    let sum: i64 = 0
+    for k in 0..who.len() {
+        let one = who.at(k) ?? continue
+        let .Some(i) = w.player_of(one.entity) else { continue }
+        let before = sum
+        for facts in EFFECTS { if kind.is_none() || kind == .Some(facts.kind) { if w.end_effect(i, facts.kind) { sum += 1 } } }
+        if sum > before { freed.add(one) }
+    }
+    if kind.is_some() { return w.tell_effects(blocks, who, freed, "clear.specific.success", "clear.specific.failed", [], source)? }
+    if freed.len() == 0 { fail Failure { key: "commands.effect.clear.everything.failed" } }
+    w.answer(source, "commands.effect.clear.everything.success.${one_or_more(freed)}", [w.words_for(blocks, freed)])
+    sum
+}
+
+/// `lost` are the words before the names if nobody was changed.
+priv fn World.tell_effects(
+    mut w: World, blocks: Blocks, who: Few<Found>, changed: Few<Found>, done: str, failed: str, move lost: Vec<Word>, source: Source,
+) -> i64 fails { Failure } {
+    if changed.len() == 0 {
+        lost.push(w.words_for(blocks, who))
+        fail Failure { key: "commands.effect.$failed.${one_or_more(who)}", words: lost }
+    }
+    let sum = changed.len().to_i64()
+    w.answer(source, "commands.effect.$done.${one_or_more(changed)}", [number_word(sum), w.words_for(blocks, changed)])
+    sum
+}
+
+priv fn one_or_more(who: Few<Found>) -> str { if who.len() == 1 { "single" } else { "multiple" } }
