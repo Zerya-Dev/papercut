@@ -3,11 +3,12 @@
 A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
 
 - `app`: the program.
+- `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 
 - `blood guide` prints the syntax and core rules, `blood guide std` the standard library signatures,
   `blood guide list` all topics.
-- `just` lists the recipes. Run `just ci` after edits; `just doctor` says what is missing.
+- `just` lists the recipes. Run `just ci` once before you finish. `just doctor` says what is missing.
 
 ## Minecraft source and data
 
@@ -20,6 +21,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   here `LeverBlock.java` in the same folder. Its states: `jq '."minecraft:lever"' .mc/generated/reports/blocks.json`.
 - A registry: `jq '."minecraft:block_entity_type".entries' .mc/generated/reports/registries.json`.
   Data-driven ones (biomes, enchantments) are files in `.mc/generated/data/minecraft/`.
+- What none of these files say (light, fluids, sounds of a block state) is in `.papercut/minecraft`, after a `just build`.
 
 Minecraft is not open source. Read these files, but never commit them, copy code or data from them into the
 repo, or translate them line by line. `just guard` catches obvious cases only.

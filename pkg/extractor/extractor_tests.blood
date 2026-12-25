@@ -1,0 +1,173 @@
+namespace extractor
+
+/// Says why something was refused, or nothing.
+fn reason(refused: Result<(), Stopped>) -> str { match refused { .Ok(_) => "", .Err(Stopped { message }) => message.clone() } }
+
+test "Mojang's files are found by their path" {
+    for path in [
+        ".mc", ".mc/server.jar", "a/Server.JAR", "Main.class", "house.nbt", "x/net/minecraft/world/Level.java",
+        "data/minecraft/tags/x.txt", "pack/assets/minecraft/a.png", "generated/reports/anything.json", "blocks.json",
+        "x/Packets.json", ".papercut/minecraft/stamp",
+    ] { assert has_mojang_path(path) }
+    for path in [
+        ".mcx", ".minecraft-version", "docs/extractor.md", "pkg/world/data/vanilla.json", "my_blocks.json", "reports/list.txt",
+        "pkg/extractor/java/dev/papercut/extractor/Main.java",
+    ] { assert !has_mojang_path(path) }
+}
+
+test "Mojang's files are found by their content" {
+    for text in [r#"{"a":{"protocol_id" : 4}}"#, r#"{ "minecraft:stone": {} }"#, "{\"minecraft:x\":1,\"minecraft:y\" :\n {}}", "{\"$EXTRACT_MARK\":\"26.4.1\",\"data\":[]}"] {
+        assert has_mojang_content("some.json", text)
+    }
+    for text in [r#"{"a":"minecraft:stone"}"#, r#"{"minecraft:stone":1}"#, r#"["protocol_id"]"#, ""] {
+        assert !has_mojang_content("some.json", text)
+    }
+    assert has_mojang_content("A.java", "// copied\n  package  net.minecraft.world;\n")
+    assert has_mojang_content("A.txt", "package com.mojang;")
+    assert !has_mojang_content("A.java", "package net.minecrafty;\nimport net.minecraft.world.Level;")
+}
+
+/// A new repo with one file, and what the guard says about it.
+fn guard_file(name: [u8], content: str, mode: u32) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc }
+    fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno }
+{
+    let repo = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move repo)?
+    let init = std.sys.command("git")
+    init.args = ["init", "--quiet", repo.path().clone()]
+    let _ = std.sys.Process.run(init)?
+    let path = std.path.OsPath.from_str(repo.path()).join(name)
+    let file = std.sys.Fs.open_os(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, content)?
+    std.os.fchmod(file.borrow().raw_fd(), mode)?
+    try { std.text.join(mojang_files(repo.path())?, ", ") } catch {
+        Stopped { message } => message,
+        std.sys.IoError { kind, .. } => "$kind",
+    }
+}
+
+test "a name that is not UTF-8 hides nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let name: [u8] = [99, 97, 102, 233, 46, 106, 97, 118, 97]
+        assert guard_file(name, "package net.minecraft.world;", 0o644)? == "caf\u{fffd}.java"
+        assert guard_file(name, "package org.example;", 0o644)? == ""
+    }
+}
+
+test "a file that nobody can read stops the guard" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Root can read it and then sees what it is.
+        assert guard_file("A.java", "package net.minecraft.world;", 0)? != ""
+    }
+}
+
+test "the guard skips what is no file any more" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/other")?
+        std.sys.Fs.write("/repo/file", [1])?
+        for path in ["/repo/gone", "/repo/other", "/repo/file/gone"] {
+            assert read_listed(std.path.OsPath.from_str(path))?.is_empty()
+        }
+    }
+}
+
+test "a version cannot leave the cache folder" {
+    for version in ["26.4.1", "26.4-pre2", "25w14a_x"] { assert is_version(version) }
+    for version in ["", "latest", "../x", "26/../..", "26 4"] { assert !is_version(version) }
+}
+
+test "a download with another checksum is refused" {
+    let sha1 = Download { url: "https://example.org/a", checksum: .Sha1 { hex: "a9993e364706816aba3e25717850c26c9cd0d89d" } }
+    assert reason(try verify(sha1, "abc")) == ""
+    assert reason(try verify(sha1, "abd")).starts_with("wrong sha1 for https://example.org/a\n  expected a999")
+    let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert reason(try verify(Download { url: "", checksum: .Sha256 { hex } }, "abc")) == ""
+}
+
+test "an obfuscated version is refused" {
+    let server = r#""server":{"url":"https://example.org/server.jar","sha1":"12"}"#
+    let release = read_release("{\"downloads\":{$server},\"javaVersion\":{\"majorVersion\":25}}", "26.4.1")?
+    assert release.java == 25
+    assert release.server.url == "https://example.org/server.jar"
+    let refused = try { read_release("{\"downloads\":{$server,\"server_mappings\":{}}}", "1.21")?.java == 0 } catch {
+        Stopped { message } => message.contains("1.21 is obfuscated"),
+        _ => ?,
+    }
+    assert refused
+}
+
+test "only a record for this EULA counts" {
+    assert read_acceptance(r#"{"accepted_at": "2026-12-24", "eula_url": "https://aka.ms/MinecraftEULA"}"#) == .Some("2026-12-24")
+    assert read_acceptance(r#"{"accepted_at": "2026-12-24", "eula_url": "https://example.org"}"#) is .None
+    assert read_acceptance("") is .None
+}
+
+fn try_to_accept() -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    try {
+        accept_eula()?
+        "accepted"
+    } catch {
+        Stopped { message } => message,
+        std.sys.IoError { path, kind } => "$path: $kind",
+    }
+}
+
+test "nobody accepts the EULA without a terminal or by another answer" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        std.sys.Stdio.Capture.set_tty(false)
+        assert try_to_accept().contains("interactive terminal")
+        std.sys.Stdio.Capture.set_tty(true)
+        assert try_to_accept() == "not accepted, nothing was stored"
+        assert reason(try check_eula()).contains("just mc-eula")
+    }
+}
+
+test "the first number behind a mark is the version" {
+    assert number_after("openjdk version \"25.0.4\" 2026-08-18", "version \"") == 25
+    assert number_after("clang version 22.1.8", "version ") == 22
+    assert number_after("nothing", "version ") == 0
+}
+
+test "a diff tells names from ids" {
+    let old = read_packets(r#"{"play":{"serverbound":{"a":{"protocol_id":0},"b":{"protocol_id":1}}}}"#)?
+    let new = read_packets(r#"{"play":{"serverbound":{"b":{"protocol_id":0},"c":{"protocol_id":1}}}}"#)?
+    assert missing_names(old, new) == ["play/serverbound/a"]
+    assert missing_names(new, old) == ["play/serverbound/c"]
+    assert count_changed(old, new) == 1
+}
+
+test "the stamp changes with the extractor and the game" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$HOME/java")?
+        std.sys.Fs.write("$HOME/java/Main.java", [1])?
+        let first = stamp_of("/cache/26.4.1")?
+        assert stamp_of("/cache/26.4.1")? == first
+        assert stamp_of("/cache/26.5")? != first
+        std.sys.Fs.write("$HOME/java/Main.java", [2])?
+        assert stamp_of("/cache/26.4.1")? != first
+    }
+}
+
+test "an extract is fresh only as a whole" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/facts.old")?
+        for round in 0..2u8 {
+            std.sys.Fs.make_dir_all("/work")?
+            for name in ["a.json", "b.json"] { std.sys.Fs.write("/work/$name", [round])? }
+            publish("/work", "/facts", "one\n")?
+            assert is_fresh("/facts", "one\n")?
+            assert !is_fresh("/facts", "two\n")?
+            assert !std.sys.Fs.exists("/facts.old")?
+        }
+        std.sys.Fs.write("/facts/a.json", [7])?
+        assert !is_fresh("/facts", "one\n")?
+        std.sys.Fs.write("/facts/a.json", [1])?
+        assert is_fresh("/facts", "one\n")?
+        std.sys.Fs.remove("/facts/b.json")?
+        assert !is_fresh("/facts", "one\n")?
+    }
+}

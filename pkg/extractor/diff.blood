@@ -1,0 +1,134 @@
+namespace extractor
+
+const REPORTS_FOLDER: str = "generated/reports"
+
+/// Prints what changed between two versions: packets, registries, blocks and source files.
+fn diff(old: str, new: str)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { Stopped, std.sys.IoError }
+{
+    let from = cached(old)?
+    let to = cached(new)?
+    try {
+        say("Packets")?
+        let packets_before = read_packets(read_text("$from/$REPORTS_FOLDER/packets.json")?)?
+        let packets_after = read_packets(read_text("$to/$REPORTS_FOLDER/packets.json")?)?
+        say_names(packets_before, packets_after, "")?
+        say("  ${count_changed(packets_before, packets_after)} kept their name but have a new id")?
+        say("  changed protocol sources:")?
+        git_diff(old, new, "src/net/minecraft/network", ["--name-status", "--no-renames"])?
+
+        say("\nRegistries")?
+        let before = read_registries(read_text("$from/$REPORTS_FOLDER/registries.json")?)?
+        let after = read_registries(read_text("$to/$REPORTS_FOLDER/registries.json")?)?
+        say_names(before, after, "")?
+        for name in shared_names(before, after) {
+            let (.Some(a), .Some(b)) = (before.get_view_str(name), after.get_view_str(name)) else { continue }
+            say_names(a, b, "$name ")?
+            let count = count_changed(a, b)
+            if count > 0 { say("  ~ $name: $count entries have a new id")? }
+        }
+
+        say("\nBlocks")?
+        let (ids_before, properties_before) = read_blocks(read_text("$from/$REPORTS_FOLDER/blocks.json")?)?
+        let (ids_after, properties_after) = read_blocks(read_text("$to/$REPORTS_FOLDER/blocks.json")?)?
+        say_names(ids_before, ids_after, "")?
+        for name in shared_names(properties_before, properties_after) {
+            if properties_before.get_cloned_str(name) != properties_after.get_cloned_str(name) { say("  ~ $name: properties changed")? }
+        }
+        say("  ${count_changed(ids_before, ids_after)} blocks have new state ids")?
+    } catch {
+        std.json.Bad { .. } => { fail Stopped { message: "a report of $old or $new has another shape" } },
+        _ => ?,
+    }
+    say("\nSource (first 40 files)")?
+    git_diff(old, new, "src/net", ["--stat=140", "--stat-count=40"])?
+    say("\nFull diff: git diff --no-index $from/src/net $to/src/net")?
+}
+
+/// Every packet as `state/side/name` with its id.
+fn read_packets(report: str) -> Map<str, i64> fails { std.json.Bad } {
+    let packets: Map<str, i64> = Map.new()
+    let states = std.json.Cursor.new(report)
+    while states.next_field()? is .Some(state) {
+        let state_name = state.key_str()?
+        let sides = state.value
+        while sides.next_field()? is .Some(side) {
+            let folder = "$state_name/${side.key_str()?}"
+            let names = side.value
+            while names.next_field()? is .Some(packet) {
+                packets.insert("$folder/${packet.key_str()?}", packet.value.field("protocol_id")?.as_i64()?)
+            }
+        }
+    }
+    packets
+}
+
+fn read_registries(report: str) -> Map<str, Map<str, i64>> fails { std.json.Bad } {
+    let registries: Map<str, Map<str, i64>> = Map.new()
+    let root = std.json.Cursor.new(report)
+    while root.next_field()? is .Some(registry) {
+        let ids: Map<str, i64> = Map.new()
+        let entries = registry.value.field("entries")?
+        while entries.next_field()? is .Some(entry) {
+            ids.insert(entry.key_str()?, entry.value.field("protocol_id")?.as_i64()?)
+        }
+        registries.insert(registry.key_str()?, move ids)
+    }
+    registries
+}
+
+/// The first state id and the properties of every block.
+fn read_blocks(report: str) -> (Map<str, i64>, Map<str, str>) fails { std.json.Bad } {
+    let ids: Map<str, i64> = Map.new()
+    let properties: Map<str, str> = Map.new()
+    let root = std.json.Cursor.new(report)
+    while root.next_field()? is .Some(block) {
+        let name = block.key_str()?
+        ids.insert(name.clone(), block.value.field("states")?.index(0)?.field("id")?.as_i64()?)
+        let described = if block.value.get_field("properties")? is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "" }
+        properties.insert(name, described)
+    }
+    (ids, properties)
+}
+
+fn shared_names<T>(old: Map<str, T>, new: Map<str, T>) -> Vec<str> {
+    let names = [name.clone() for name in old.keys_view() if new.contains_str(name)]
+    names.sort()
+    names
+}
+
+fn missing_names<T>(from: Map<str, T>, other: Map<str, T>) -> Vec<str> {
+    let names = [name.clone() for name in from.keys_view() if !other.contains_str(name)]
+    names.sort()
+    names
+}
+
+/// Prints what was removed and added. Without a label it also says when that is nothing.
+fn say_names<T>(old: Map<str, T>, new: Map<str, T>, label: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let removed = missing_names(old, new)
+    let added = missing_names(new, old)
+    if label.is_empty() && removed.is_empty() && added.is_empty() { say("  none added or removed")? }
+    for name in removed { say("  - $label$name")? }
+    for name in added { say("  + $label$name")? }
+}
+
+fn count_changed(old: Map<str, i64>, new: Map<str, i64>) -> u64 {
+    let count: u64 = 0
+    for name in shared_names(old, new) { if old.get_cloned_str(name) != new.get_cloned_str(name) { count += 1 } }
+    count
+}
+
+fn git_diff(old: str, new: str, path: str, options: Vec<str>)
+    needs { std.sys.Env, std.sys.Process } fails { Stopped, std.sys.IoError }
+{
+    let command = std.sys.command("git")
+    command.args = ["--no-pager", "diff", "--no-index"]
+    command.args.append_cloned(options)
+    command.args.push("$old/$path")
+    command.args.push("$new/$path")
+    command.cwd = cache_folder()?
+    command.stdout = .Inherit
+    command.stderr = .Inherit
+    let _ = std.sys.Process.run_status(command)?
+}

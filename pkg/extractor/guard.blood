@@ -1,0 +1,109 @@
+namespace extractor
+
+const REPORTS: [str; 4] = ["blocks.json", "commands.json", "packets.json", "registries.json"]
+/// The key with which the Java part marks each file it writes.
+const EXTRACT_MARK: str = "extracted_from_minecraft"
+
+/// Fails if the repo holds files of Mojang. Untracked files count too, so that nobody stages one.
+fn guard() needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let bad = mojang_files(".")?
+    if !bad.is_empty() {
+        let list = std.text.join(bad, "\n  ")
+        fail Stopped { message: "these files look like Mojang content and must not be in the repo:\n  $list" }
+    }
+    say("ok: no Mojang content")?
+}
+
+/// Names may hold bytes that are not UTF-8, so they stay bytes until they are printed.
+fn mojang_files(repo: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let command = std.sys.command("git")
+    command.args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    command.cwd = repo.clone()
+    let listing = std.sys.run_bytes(command, 0)?
+    if listing.truncated || !(listing.status is .Code { code: 0 }) {
+        fail Stopped { message: "git cannot list the files of the repo" }
+    }
+    let bad: Vec<str> = []
+    let from: u64 = 0
+    while from < listing.stdout.len() {
+        let to = std.bytes.find_byte(listing.stdout, from, listing.stdout.len(), 0)
+        let name = std.path.OsPath.from_bytes(listing.stdout.view_of()[from..to])
+        from = to + 1
+        let shown = name.to_str_lossy()
+        if bad.contains(shown) { continue }
+        if has_mojang_path(shown) || has_mojang_content(shown, read_listed(std.path.OsPath.from_str(repo).join_path(name))?) {
+            bad.push(shown)
+        }
+    }
+    bad.sort()
+    bad
+}
+
+/// Nothing for what git lists but is no file: a deleted one, or the folder of another repo.
+fn read_listed(path: std.path.OsPath) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_os(path)? } catch {
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir, .. } => [],
+        _ => ?,
+    }
+}
+
+fn has_mojang_path(path: str) -> bool {
+    let p = "/${std.text.ascii_lower_str(path)}"
+    if p == "/.mc" || p.starts_with("/.mc/") || p.starts_with("/.papercut/") { return true }
+    if p.contains("/data/minecraft/") || p.contains("/assets/minecraft/") { return true }
+    if p.ends_with(".jar") || p.ends_with(".class") || p.ends_with(".nbt") { return true }
+    if p.ends_with(".java") { return p.contains("/net/minecraft/") }
+    if !p.ends_with(".json") { return false }
+    if p.contains("/reports/") { return true }
+    for name in REPORTS { if p.ends_with("/$name") { return true } }
+    false
+}
+
+fn has_mojang_content(path: str, content: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(content)
+    if std.text.ascii_lower_str(path).ends_with(".json") { return has_report(text) }
+    for line in text.lines_views() { if names_mojang_package(line) { return true } }
+    false
+}
+
+/// Our own extract, numbered entries, or objects under a name of the game.
+fn has_report(text: str) -> bool {
+    if text.contains("\"$EXTRACT_MARK\"") { return true }
+    let at = text.find("\"protocol_id\"") ?? text.len()
+    while at < text.len() {
+        let end = at + "\"protocol_id\"".len()
+        if follows(text, end, ":") { return true }
+        at = text.find_from("\"protocol_id\"", end) ?? text.len()
+    }
+    at = text.find("\"minecraft:") ?? text.len()
+    while at < text.len() {
+        let name = at + "\"minecraft:".len()
+        let end = text.skip_bytes(name) { b => is_word(b) }
+        if end > name && text.matches_at(end, "\"") && follows(text, end + 1, ":{") { return true }
+        at = text.find_from("\"minecraft:", name) ?? text.len()
+    }
+    false
+}
+
+/// Whether these signs come next, with any space between them.
+fn follows(text: str, from: u64, signs: str) -> bool {
+    let at = from
+    for i in 0..signs.len() {
+        at = text.skip_bytes(at) { b => std.text.is_ascii_space(b) }
+        if at == text.len() || text.byte(at) != signs.byte(i) { return false }
+        at += 1
+    }
+    true
+}
+
+fn names_mojang_package(line: str) -> bool {
+    let words = line.split_whitespace()
+    if words.len() < 2 || words[0] != "package" { return false }
+    for owner in ["net.minecraft", "com.mojang"] {
+        let name = words[1]
+        if name.starts_with(owner) && (name.len() == owner.len() || !is_word(name.byte(owner.len()))) { return true }
+    }
+    false
+}
+
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }

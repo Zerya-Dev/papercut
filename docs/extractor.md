@@ -1,6 +1,7 @@
 # The extractor
 
-`tools/mc` does the work behind `just setup`, `just mc-diff`, `just mc-eula`, `just guard` and `just doctor`.
+`pkg/extractor` does the work behind `just setup`, `just mc-diff`, `just mc-eula`, `just guard` and `just doctor`. It
+runs the JDK, git and curl, because Blood's own TLS is not audited yet.
 
 ## Cache
 
@@ -16,6 +17,20 @@ A cold build takes under a minute, needs Java 25 and downloads about 66 MB. An a
 downloads or the cache folder. In that case run `just setup` once outside it; later runs only create the link.
 
 To rebuild a version, for example after a Vineflower update, delete its folder and run `just setup`.
+
+## Facts from the code
+
+Mojang's data generator does not write everything that a server must know. `just build` and `just run` ask the game for
+the rest and put it in `.papercut/minecraft/`:
+
+- `block_states.json`: per state id if it is air or holds a fluid, its light, its closed faces and its sounds
+- `placing_items.json`: the block that each item places
+- `synced_registries.json`: the registries that clients get, in order
+
+`stamp` holds the version, the hash of `pkg/extractor` and the hash of each file. When one of them does not match, the
+next build extracts again.
+
+For a new kind of data, add a class to `pkg/extractor/java/dev/papercut/extractor/extractors/` and list it in `Main`.
 
 ## Update Minecraft
 
@@ -35,5 +50,5 @@ must not run it. The acceptance is stored in `${XDG_CACHE_HOME:-~/.cache}/paperc
 { "accepted_at": "<ISO 8601 date>", "eula_url": "https://aka.ms/MinecraftEULA" }
 ```
 
-Any tool that starts a Minecraft server must first run `tools/mc eula-check` and stop if it fails. It exits with 0
+Any tool that starts a Minecraft server must first run `just mc-eula-check` and stop if it fails. It exits with 0
 when the file is valid, and otherwise with 1 and the command the owner must run.

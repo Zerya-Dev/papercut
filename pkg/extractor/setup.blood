@@ -1,0 +1,186 @@
+namespace extractor
+
+const MANIFEST: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+const VINEFLOWER: str = "https://repo1.maven.org/maven2/org/vineflower/vineflower/1.12.0/vineflower-1.12.0.jar"
+const VINEFLOWER_SHA256: str = "1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d"
+const READ_ONLY: u32 = 0o444
+
+enum Checksum { Sha1 { hex: str }, Sha256 { hex: str } }
+
+struct Download { url: str, checksum: Checksum }
+
+struct Release { server: Download, java: u64 }
+
+fn cache_folder() -> str needs { std.sys.Env } fails { Stopped } {
+    let .Some(caches) = std.sys.cache_dir() else { fail Stopped { message: "HOME is not set" } }
+    "$caches/papercut/mc"
+}
+
+/// Links `.mc` to the pinned version.
+fn setup()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { Stopped, std.sys.IoError }
+{
+    let version = pinned_version()?
+    let target = cached(version)?
+    if std.sys.Fs.exists(LINK)? && std.sys.Fs.stat(LINK)?.kind != .Symlink {
+        fail Stopped { message: "$LINK is not a symlink, move it away" }
+    }
+    if (std.sys.Fs.read_link(LINK) ?? "") != target {
+        let temporary = "$LINK-${std.sys.Process.pid()}"
+        std.sys.Fs.symlink(target, temporary)?
+        std.sys.Fs.rename(temporary, LINK)?
+    }
+    say("Minecraft $version ready: $LINK -> $target")?
+}
+
+/// The folder of a version, built first if nobody did.
+fn cached(version: str) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { Stopped, std.sys.IoError }
+{
+    if !is_version(version) { fail Stopped { message: "not a Minecraft version: $version" } }
+    let cache = cache_folder()?
+    let done = "$cache/$version"
+    if std.sys.Fs.exists(done)? { return done }
+    std.sys.Fs.make_dir_all(cache)?
+    let held = lock("$cache/.$version.lock", "waiting for another setup of $version")?
+    defer std.sys.Fs.close_quiet(move held)
+    if std.sys.Fs.exists(done)? { return done }
+    let work = "$cache/.$version.partial"
+    std.sys.Fs.remove_tree(work)?
+    std.sys.Fs.make_dir_all(work)?
+    say("building Minecraft $version in $cache, about a minute")?
+    build(version, work)?
+    std.sys.Fs.rename(work, done)?
+    done
+}
+
+/// Only what cannot leave the cache folder.
+fn is_version(version: str) -> bool {
+    let end = version.skip_bytes(0) { b => std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '-' }
+    !version.is_empty() && std.text.is_ascii_digit(version.byte(0)) && end == version.len()
+}
+
+fn build(version: str, work: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError }
+{
+    let release = find_release(version)?
+    if java_version()? < release.java {
+        fail Stopped { message: "Minecraft $version needs Java ${release.java} or newer, run `just doctor`" }
+    }
+    let start = std.sys.Clock.now()
+    let bundler = "$work/bundler.jar"
+    let vineflower = "$work/vineflower.jar"
+    download(release.server, bundler)?
+    download(Download { url: VINEFLOWER, checksum: .Sha256 { hex: VINEFLOWER_SHA256 } }, vineflower)?
+    start = end_step("download", start)?
+
+    // The bundler also unpacks libraries/ and versions/ into its working directory.
+    let generate: Vec<str> = [
+        "-Xmx2g", "-DbundlerMainClass=net.minecraft.data.Main", "-jar", bundler.clone(), "--all", "--output", "generated",
+    ]
+    run_java("java", generate, work, "$work/generator.log")?
+    std.sys.Fs.rename("$work/versions/$version/server-$version.jar", "$work/server.jar")?
+    start = end_step("data generator", start)?
+
+    let decompile: Vec<str> = ["-Xmx3g", "-jar", vineflower.clone(), "--log-level=warn"]
+    for jar in jars_in("$work/libraries")? { decompile.push("--add-external=$jar") }
+    decompile.push("server.jar")
+    decompile.push("src")
+    run_java("java", decompile, work, "$work/decompile.log")?
+    let _ = end_step("decompile", start)?
+
+    for wanted in ["src/net/minecraft/SharedConstants.java", "generated/reports/packets.json"] {
+        if !std.sys.Fs.exists("$work/$wanted")? { fail Stopped { message: "the build finished without $wanted" } }
+    }
+    for leftover in ["versions", "logs", "generated/.cache", "bundler.jar", "vineflower.jar"] {
+        std.sys.Fs.remove_tree("$work/$leftover")?
+    }
+    for entry in std.fs_ops.walk_dir(work)? { if !entry.is_dir { protect(entry.path)? } }
+}
+
+/// Prints how long a step took and returns the time at its end.
+fn end_step(name: str, start: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let tenths = (now - start) / 100000000
+    say("  $name: ${tenths / 10}.${tenths % 10}s")?
+    now
+}
+
+fn protect(path: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    try { std.os.fchmod(file.borrow().raw_fd(), READ_ONLY)? } catch {
+        std.os.Errno { code } => { fail std.sys.io_of(code, path) },
+    }
+}
+
+fn find_release(version: str) -> Release needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let manifest = curl(MANIFEST, [])?
+    let listed = try { listed_release(manifest, version)? } catch {
+        std.json.Bad { .. } => { fail Stopped { message: "Mojang's manifest has another shape" } },
+    }
+    let .Some(about) = listed else { fail Stopped { message: "Mojang's manifest has no version $version" } }
+    let text = curl(about.url, [])?
+    verify(about, text)?
+    try { read_release(text, version)? } catch {
+        std.json.Bad { .. } => { fail Stopped { message: "Mojang's description of $version has another shape" } },
+        _ => ?,
+    }
+}
+
+fn listed_release(manifest: str, version: str) -> Option<Download> fails { std.json.Bad } {
+    let versions = std.json.Cursor.new(manifest).field("versions")?
+    while versions.next_elem()? is .Some(entry) {
+        if entry.field("id")?.as_str()? == version { return .Some(read_download(entry)?) }
+    }
+    .None
+}
+
+fn read_release(text: str, version: str) -> Release fails { Stopped, std.json.Bad } {
+    let root = std.json.Cursor.new(text)
+    let downloads = root.field("downloads")?
+    if downloads.get_field("server_mappings")? is .Some(_) {
+        fail Stopped { message: "$version is obfuscated; 26.1 is the first release that is not" }
+    }
+    Release {
+        server: read_download(downloads.field("server")?)?,
+        java: root.field("javaVersion")?.field("majorVersion")?.as_u64()?,
+    }
+}
+
+fn read_download(entry: std.json.Cursor) -> Download fails { std.json.Bad } {
+    Download { url: entry.field("url")?.as_str()?, checksum: .Sha1 { hex: entry.field("sha1")?.as_str()? } }
+}
+
+/// A file with a wrong checksum never gets the name `path`.
+fn download(what: Download, path: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let unchecked = "$path.unchecked"
+    let _ = curl(what.url, ["--output", unchecked.clone()])?
+    verify(what, std.sys.Fs.read(unchecked)?)?
+    std.sys.Fs.rename(unchecked, path)?
+}
+
+fn verify(what: Download, bytes: [u8]) fails { Stopped } {
+    let (name, expected, actual) = match what.checksum {
+        .Sha1 { hex } => ("sha1", hex.clone(), std.enc.hex_str(std.crypto.sha1(bytes))),
+        .Sha256 { hex } => ("sha256", hex.clone(), std.enc.hex_str(std.crypto.sha256(bytes))),
+    }
+    if actual != expected {
+        fail Stopped { message: "wrong $name for ${what.url}\n  expected $expected\n  got      $actual" }
+    }
+}
+
+/// Blood's own TLS is not audited yet, so curl does the downloads.
+fn curl(url: str, options: Vec<str>) -> str needs { std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let args: Vec<str> = [
+        "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--connect-timeout", "60",
+        "--speed-limit", "1", "--speed-time", "60",
+    ]
+    args.append_cloned(options)
+    args.push(url.clone())
+    let .Some(output) = output_of("curl", args)? else { fail Stopped { message: "curl is missing, run `just doctor`" } }
+    if output.status is .Code { code: 0 } { return output.stdout }
+    fail Stopped { message: "download failed: ${output.stderr.trim()}. In a sandbox, run this once outside it." }
+}

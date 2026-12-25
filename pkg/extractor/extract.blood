@@ -1,0 +1,87 @@
+namespace extractor
+
+/// What the server must know about Minecraft and Mojang's data generator does not write, see docs/extractor.md.
+const FACTS: str = ".papercut/minecraft"
+const STAMP: str = "stamp"
+const HOME: str = "pkg/extractor"
+const MAIN_CLASS: str = "dev.papercut.extractor.Main"
+
+/// Fills `FACTS`, unless they already come from this game and this extractor. Does nothing before `just setup`.
+fn extract()
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError }
+{
+    if !std.sys.Fs.exists("$LINK/server.jar")? { return }
+    let game = std.sys.Fs.resolve(LINK)?
+    let stamp = stamp_of(game)?
+    if is_fresh(FACTS, stamp)? { return }
+    std.sys.Fs.make_dir_all(".papercut")?
+    let held = lock("$FACTS.lock", "waiting for another extraction")?
+    defer std.sys.Fs.close_quiet(move held)
+    if is_fresh(FACTS, stamp)? { return }
+    say("extracting from Minecraft into $FACTS")?
+    let start = std.sys.Clock.now()
+    let work = "$FACTS.partial"
+    std.sys.Fs.remove_tree(work)?
+    std.sys.Fs.make_dir_all(work)?
+    ask_game(game, std.sys.Fs.resolve(work)?)?
+    publish(work, FACTS, stamp)?
+    let _ = end_step("done", start)?
+}
+
+/// Whether `folder` has this stamp and still holds exactly what was written with it.
+fn is_fresh(folder: str, stamp: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$folder/$STAMP")? { return false }
+    (std.sys.Fs.read_text("$folder/$STAMP") ?? "") == "$stamp${contents_of(folder)?}"
+}
+
+/// Stamps `work` and puts it in the place of `folder`, which is never there in part.
+fn publish(work: str, folder: str, stamp: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$work/$STAMP", "$stamp${contents_of(work)?}")?
+    let old = "$folder.old"
+    std.sys.Fs.remove_tree(old)?
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.rename(folder, old)? }
+    std.sys.Fs.rename(work, folder)?
+    std.sys.Fs.remove_tree(old)?
+}
+
+/// A line with the hash and the name of each file, except the stamp.
+fn contents_of(folder: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = ""
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name == STAMP { continue }
+        lines.push("${std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read("$folder/${entry.name}")?))} ${entry.name}\n")
+    }
+    lines
+}
+
+/// Another one for another game and after every change in this package.
+fn stamp_of(game: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.crypto.Sha256.new()
+    for entry in std.fs_ops.walk_dir(HOME)? {
+        if entry.is_dir { continue }
+        let bytes = std.sys.Fs.read(entry.path)?
+        hash.update("${entry.path} ${bytes.len()}\n")
+        hash.update(bytes)
+    }
+    "$game\n${std.enc.hex_str(hash.finish())}\n"
+}
+
+/// Compiles the Java part against the game and lets it write its files into `folder`.
+fn ask_game(game: str, folder: str) needs { std.sys.Fs, std.sys.Process } fails { Stopped, std.sys.IoError } {
+    let work = "$folder/java"
+    std.sys.Fs.make_dir_all("$work/classes")?
+    let jars = jars_in("$game/libraries")?
+    jars.push("$game/server.jar")
+    let class_path = std.text.join(jars, ":")
+    let compile: Vec<str> = ["-nowarn", "-Xlint:none", "-cp", class_path.clone(), "-d", "$work/classes"]
+    for entry in std.fs_ops.walk_dir(std.sys.Fs.resolve("$HOME/java")?)? {
+        if entry.path.ends_with(".java") { compile.push(entry.path.clone()) }
+    }
+    run_java("javac", compile, work, "$work/log")?
+    let run: Vec<str> = [
+        "-Xmx1G", "--enable-native-access=ALL-UNNAMED", "--sun-misc-unsafe-memory-access=allow",
+        "-cp", "$work/classes:$class_path", MAIN_CLASS, folder.clone(),
+    ]
+    run_java("java", run, work, "$work/log")?
+    std.sys.Fs.remove_tree(work)?
+}
