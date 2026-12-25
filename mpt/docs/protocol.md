@@ -209,6 +209,92 @@ Benchmarks need a server that runs as it does for people. This part is optional.
   good for differences. Where the player clicks is watched as well. An empty list ends it.
 - `watched` returns both since the last time: `{ changes, watched: [{ pos, state, at }] }`. `act` returns `at` too.
 
+## World generation
+
+`mpt worldgen` compares the chunks that a server would make, without a world and without players. It talks to a
+**generator**: a program that answers requests on stdin and stdout, in the same JSON lines as the test player. The process
+exits when its stdin closes, and logs go to stderr. Requests come one at a time.
+
+- `hello` with `protocol` answers like a driver, with `layers` instead of `capabilities`: the layers it can make.
+  `structureSets` are the structure sets that it can make completely, `*` for every one.
+- `world` with `seed`, `dimension`, `preset` and `packs` chooses the world for all later requests, and answers with its
+  `minY` and `height`. `seed` is a signed 64-bit integer in decimal. `packs` are folders with data packs on top of
+  vanilla's, the last one goes first. A dimension in a pack goes before the one of the preset.
+  `structures` are the structure sets that are on. Without it all are off. A set that is off changes no other start, and an
+  exclusion zone counts it as if it were on.
+- `hashes` with `chunks`, `layers` and `threads` answers with one list for each chunk, with a hash for each layer.
+- `look` with `chunk` and `layer` answers with the whole layer: `from`, `size`, `step` and `runs`. `runs` has a value and
+  how often it follows, in turns: `["minecraft:stone", 60, "minecraft:air", 4]`.
+- `look` with the layer `features` may also have `count`: then only the first so many features are placed.
+- `features` with `chunk` answers with what each feature of this layer changed, in their order: a list of `chunk`, `step`,
+  `index`, `feature`, `changed` and `blocks`. `index` is the global one within the step. `changed` counts the blocks that are not
+  the same as just before the feature, and `blocks` is their hash: sorted by x, z and y, for each one x, y, z with 4 bytes and
+  the 8 bytes of its state. A feature that changes nothing has a line, too. A structure whose start touches the chunk has its
+  line before the features of its step, with `structure` for `feature`. Its `index` is its place among all structures of the
+  step, in the order of the registry.
+- `time` with `chunks` and `threads` makes these chunks up to their heightmaps as the server does, without hashes, and
+  answers with `nanoseconds`. What an earlier request has made must not be used again.
+- `time-square` with `chunk`, `side` and `threads` makes a square of finished chunks from this corner, and answers with the
+  nanoseconds for `terrain` and `decoration`. The terrain has one more chunk on each side. Then the square is decorated in nine
+  phases: phase p has the chunks where x mod 3 + 3 (z mod 3) is p, never negative, and they may run at the same time. `hash` is
+  made of the blocks of the square like the layer `features`, outside of the measured time.
+
+In a world with structures there are two more layers, before the others. They are lines of text, and `look` answers with
+`lines`. The hash goes over the lines in UTF-8, with a line feed after each.
+
+- `starts` has the structures that start in this chunk, sorted by name, each with its pieces in the order in which they are
+  made. Boxes are the lowest x, y, z and then the highest. What a piece does not have is `-`.
+  - `start <structure> <box>`, with the box that decides which chunks it touches: with terrain adaptation it is 12 larger.
+  - `piece <type> <box> <template> <x> <y> <z> <rotation> <mirror>`. A list of templates is joined with `+`, a placed feature
+    is `feature:<name>`, and nothing is `empty`. The place is the one before the rotation. Without a template, the rotation is
+    the direction that the piece faces.
+  - `ground <delta> <projection>` and `junction <x> <ground y> <z>` for each junction follow a piece of a jigsaw.
+- `references` has the starts that touch this chunk, sorted by name, x and z: `<structure> <chunk x> <chunk z>`.
+
+The last two layers are text, too, and also there without structures. `block-entities` is for the same 3 x 3 chunks as `features`. It
+has a line for each block entity, sorted by x, z and y: `<x> <y> <z> <type> <loot table> <seed> <items>`. The items are
+`<slot>:<item>*<count>`, joined with `+`, in the order in which they are saved. Their components are not compared, and neither
+are mobs.
+
+`updates` is what waits in the same chunks until they are ready, sorted by x, z and y, and then by the text after them:
+`<x> <y> <z> mark` for a block that then looks at its neighbours, once for each time it was marked, and
+`<x> <y> <z> <block or fluid> <name> <priority>` for a scheduled tick. Vanilla forgets the delay of these ticks. The order in
+which they were scheduled is not compared.
+
+A server that cannot make one of these two yet leaves it out of `hello`.
+
+The other layers are boxes of values. They come in the order x, then z, then y from the bottom, with y changing fastest.
+`step` is 4 for `noise-biomes`, where one value stands for 4 x 4 x 4 blocks. These are the layers, in the order in which
+they are made:
+
+| layer | values | bytes in the hash |
+| --- | --- | --- |
+| `noise-biomes` | names, such as `minecraft:plains` | 8, the hash of the name |
+| `biomes` | the same for each block | 8 |
+| `density` | the final density: the bits of the 32-bit float as a signed number. NaN is `7fc00000` | 4 |
+| `substances` | what the noise and the aquifers say, before surface and carving: 0 air, 1 solid, 2 water, 3 lava. Plus 8 where a fluid has to be updated | 1 |
+| `carving-mask` | 1 where a cave or canyon is carved | 1 |
+| `terrain` | block states with all properties sorted by name, such as `minecraft:grass_block[snowy=false]` | 8 |
+| `fluid-updates` | how often the block is marked to be updated once the chunk is ready | 1 |
+| `heightmaps` | 4 values above each other for each column: `WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`. Each is the y of the highest matching block, or one below the world | 4 |
+| `features` | the block states of the 3 x 3 chunks around this one, 48 x 48 blocks wide, after all nine are decorated | 8 |
+
+Features reach into the chunks beside their own, so their result depends on the order of the chunks. Here the order is
+fixed: on fresh terrain, first the chunk with the lowest x and z, then along z, then the next x. Structures start afresh for
+each request, because placing one can move its pieces.
+
+`density` and `substances` have the height of the noise, which is less than that of the world in the Nether and the End. The
+others have the height of the world.
+
+The hash is FNV-1a with 64 bits, as 16 hexadecimal digits: it starts with `cbf29ce484222325`, and for each byte it becomes
+`(hash xor byte) * 100000001b3`. Numbers go in with their lowest byte first, and so do the 8 bytes of a name's hash.
+
+- The answer for a chunk must not depend on the chunks before it, or on the number of threads.
+- Two biomes can fit a place equally well. Vanilla then takes one or the other, depending on what it searched before. No
+  recorded chunk has such a place in it or in the chunks around it, and in a live comparison `mpt worldgen` leaves the chunk out.
+- Where two structures shape the same ground, vanilla adds them to the density in the order of a hash table, so the last bit
+  can change. A live comparison leaves such a chunk out when only the density differs, and counts it.
+
 ## Trust
 
 - The runner compares the scene seen by a player with the requested one before the first action. A difference is

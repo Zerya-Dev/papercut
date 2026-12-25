@@ -1,10 +1,10 @@
 import { messageOf } from "../failure.ts"
 import { say } from "./build.ts"
-import { become, buildDriver, buildPlayer, buildVanilla, player, vanilla } from "./programs.ts"
+import { become, buildDriver, buildPlayer, buildVanilla, generator, player, vanilla } from "./programs.ts"
 import { benchProxy, checkProxy, proxy, testProxy } from "./proxy.ts"
 
 const USAGE =
-  "usage: mpt/java/run vanilla <folder> | player | build [player] | build-vanilla | proxy <command> | proxy-check [folder] | proxy-test | proxy-bench <capture>"
+  "usage: mpt/java/run vanilla <folder> | player | generator | build [player] | build-vanilla | proxy <command> | proxy-check [folder] | proxy-test | proxy-bench <capture>"
 
 async function main([name, ...rest]: string[]): Promise<number> {
   const [argument] = rest
@@ -14,6 +14,7 @@ async function main([name, ...rest]: string[]): Promise<number> {
   if (name === "proxy-bench" && argument && rest.length === 1) return benchProxy(argument)
   if (name === "vanilla" && argument && rest.length === 1) return become(await vanilla(argument), argument)
   if (name === "player" && !rest.length) return become(await player())
+  if (name === "generator" && !rest.length) return become(await generator())
   if (name === "build-vanilla" && !rest.length) {
     await buildVanilla()
   } else if (name === "build" && !rest.length) {

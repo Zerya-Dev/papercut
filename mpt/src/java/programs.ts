@@ -49,7 +49,7 @@ chat-spam-threshold-seconds=0
 
 /** By default the JVM prints its own warnings on stdout, where the runner expects answers. */
 export const javaCommand = (build: string, ...options: string[]): string[] => [
-  "java", "-Xlog:disable", "-Xlog:all=error:stderr", ...options, "-XX:+UseSerialGC", "--enable-native-access=ALL-UNNAMED",
+  "java", "-Xlog:disable", "-Xlog:all=error:stderr", ...options, ...(options.some((option) => option.endsWith("GC")) ? [] : ["-XX:+UseSerialGC"]), "--enable-native-access=ALL-UNNAMED",
   "--sun-misc-unsafe-memory-access=allow", `-Dlog4j.configurationFile=${join(build, "log4j2.xml")}`,
 ]
 
@@ -131,6 +131,20 @@ export const buildDriver = (): Promise<string> => built("driver", assembleDriver
 export async function player(): Promise<string[]> {
   const build = await buildPlayer()
   return playerWith(build, `-XX:AOTCache=${join(build, "player.aot")}`)
+}
+
+async function assembleGenerator(target: string, { server, libraries }: Game): Promise<void> {
+  await compile("generator", classPath(server, ...libraries), target)
+}
+
+/** World generation without a server, so it needs no EULA. It uses many threads, like the server of a player. */
+export async function generator(): Promise<string[]> {
+  const server = await gameJar()
+  const build = await built("generator", assembleGenerator)
+  return [
+    ...javaCommand(build, "-Xmx3G", "-XX:+UseG1GC"),
+    "-cp", classPath(join(build, "mpt-generator.jar"), server, ...minecraft().libraries), "mpt.generator.Main",
+  ]
 }
 
 /** Builds the driver, with an AOT cache from one start of the server. */
