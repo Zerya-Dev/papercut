@@ -213,6 +213,7 @@ function kindOf(operation: Operation): StepKind {
   const kind = operation.kind === "act" ? operation.action.kind : operation.kind
   if (kind === "use-ahead") return "use"
   if (kind === "select") return "hold"
+  if (kind === "stop" || kind === "start") return "restart"
   return KNOWN.has(kind) ? (kind as StepKind) : "other"
 }
 
@@ -222,6 +223,8 @@ function titleOf(operation: Operation, views: ReadonlyMap<string, Timeline>): st
   if (operation.kind === "spawn") return `${operation.type} appears at ${operation.pos.join(" ")}`
   if (operation.kind === "give") return `${operation.player} gets ${operation.count} ${operation.item}`
   if (operation.kind === "restart") return "The server restarts"
+  if (operation.kind === "stop") return operation.killed ? "The server is killed" : "The server stops"
+  if (operation.kind === "start") return "The server starts again"
   if (operation.kind === "pack") return `The data pack ${operation.name} changes`
   if (operation.kind !== "act") return JSON.stringify(operation)
   const { player, action, tick } = operation

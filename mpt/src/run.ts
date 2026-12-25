@@ -166,6 +166,19 @@ export interface Context<Name extends string = string> {
   server: {
     /** Stops the server and starts it again with the same world. Afterwards nobody is in it. */
     restart(): Promise<void>
+    /**
+     * The first half of a restart: the server saves and ends, or is killed without a chance to save. Until `start` the test
+     * may look into the files of `world` and change them.
+     */
+    stop(options?: { kill?: boolean }): Promise<void>
+    start(): Promise<void>
+    /**
+     * Whether the server that would be next ends instead of starting on this world. It is tried beside the
+     * running server, if there is one, and is gone afterwards.
+     */
+    refuses(): Promise<boolean>
+    /** The folder of the world, in the format of vanilla. The test is unsupported if the server keeps it elsewhere. */
+    readonly world: string
     /** What a client shows in its list of servers. */
     status(): Promise<Status>
     /** People join, all at the same moment. How many ticks that takes means nothing. They leave when the test ends. */
@@ -443,6 +456,7 @@ export class Run {
   }
 
   #context(): Context {
+    const session = this.#session
     const players = Object.fromEntries(this.#names.map((name) => [name, this.#player(name)]))
     return {
       scene: {
@@ -457,7 +471,29 @@ export class Run {
       server: {
         restart: () => {
           const call = new Call()
-          return this.#do("the restart", () => this.#restart(call))
+          return this.#do("the restart", async () => {
+            this.#begin({ tick: session.tick, kind: "restart" }, call)
+            await this.#stop()
+            await this.#start()
+          })
+        },
+        stop: ({ kill = false } = {}) => {
+          const call = new Call()
+          return this.#do("the stop", async () => {
+            this.#begin({ tick: session.tick, kind: "stop", ...(kill && { killed: true }) }, call)
+            await this.#stop(kill)
+          })
+        },
+        start: () => {
+          const call = new Call()
+          return this.#do("the start", async () => {
+            this.#begin({ tick: session.tick, kind: "start" }, call)
+            await this.#start()
+          })
+        },
+        refuses: () => this.#do("the refusal", async () => (await this.#withoutClock(() => session.refusal())) !== undefined),
+        get world() {
+          return session.world
         },
         status: () => this.#do("the status", () => this.#session.status()),
         visit: (names) => {
@@ -633,13 +669,21 @@ export class Run {
     return number === 1 ? type : `${type}#${number}`
   }
 
-  async #restart(call: Call): Promise<void> {
-    this.#begin({ tick: this.#session.tick, kind: "restart" }, call)
-    // Starting a JVM has its own limit, and its time says nothing about the test.
-    this.#clock?.stop()
-    await this.#session.restart()
-    this.#clock?.start()
+  async #stop(kill = false): Promise<void> {
+    await this.#withoutClock(() => this.#session.stop({ kill }))
     this.#present.clear()
+  }
+
+  #start(): Promise<void> {
+    return this.#withoutClock(() => this.#session.start())
+  }
+
+  /** Starting a JVM has its own limit, and its time says nothing about the test. */
+  async #withoutClock<T>(work: () => Promise<T>): Promise<T> {
+    this.#clock?.stop()
+    const result = await work()
+    this.#clock?.start()
+    return result
   }
 
   async #visit(names: readonly string[], call: Call): Promise<Visitor[]> {

@@ -4,7 +4,6 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -36,8 +35,6 @@ public final class Driver {
     private static final int PROTOCOL = 1;
     private static final long TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long LOGIN_PAUSE_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
-
-    private static final Path SEED = Path.of("mpt-seed");
 
     private static Driver instance;
     private static volatile long seed;
@@ -72,7 +69,9 @@ public final class Driver {
     private Driver(MinecraftServer server) throws IOException {
         this.server = server;
         this.world = new World(server);
-        recallSeed();
+        if (World.RESTARTED) {
+            seed = server.getWorldGenSettings().options().seed();
+        }
         Path ready = Path.of(System.getenv(READY_VARIABLE)).toAbsolutePath();
         Path partial = ready.resolveSibling(ready.getFileName() + ".partial");
         Files.writeString(partial, new Gson().toJson(Map.of(
@@ -169,7 +168,7 @@ public final class Driver {
                 yield Map.of();
             }
             case "stop" -> {
-                rememberSeed();
+                world.keepSeed(seed);
                 server.halt(false);
                 yield Map.of();
             }
@@ -196,21 +195,6 @@ public final class Driver {
         server.getPlayerList().getPlayers().forEach(player -> player.connection.chunkSender.sendNextChunks(player));
     }
 
-    /** Vanilla keeps the seed that the world was made with, not the one of the last reset. */
-    private static void rememberSeed() {
-        try {
-            Files.writeString(SEED, Long.toString(seed));
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    private static void recallSeed() throws IOException {
-        if (World.RESTARTED) {
-            seed = Long.parseLong(Files.readString(SEED));
-        }
-    }
-
     private static Object hello(JsonObject params) throws RequestError {
         if (!params.has("protocol") || params.get("protocol").getAsInt() != PROTOCOL) {
             throw RequestError.invalid("this driver uses protocol version " + PROTOCOL);
@@ -221,7 +205,7 @@ public final class Driver {
             "engine", "vanilla",
             "engineVersion", version,
             "minecraft", version,
-            "capabilities", List.of("exact-step", "seeded-mobs", "entities"),
+            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "saves-world"),
             "extensions", List.of("vanilla:blocks"));
     }
 

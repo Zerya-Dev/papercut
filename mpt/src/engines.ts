@@ -43,6 +43,8 @@ export interface Engine {
   reference?: boolean
   /** For a server that records what it does, so that `mpt why` can ask what happened inside. */
   recording?: Recording
+  /** The servers that follow each other on the same world: each start of the server goes on to the next, and the last stays. */
+  chain?: Engine[]
 }
 
 /**
@@ -122,11 +124,20 @@ export function loadEngines(file = process.env.MPT_ENGINES): Map<string, Engine>
 /** The engines of this run, also when Vitest was started directly, for example by an editor. */
 export const chosenEngines = (): string[] => (process.env.MPT_ENGINE ?? "papercut").split(",")
 
+/** `vanilla+papercut` begins with vanilla, and Papercut goes on with its world after the first restart of a test. */
 export function findEngine(name: string): Engine {
   const engines = loadEngines()
-  const engine = engines.get(name)
-  if (!engine) throw new Failure("error", `unknown engine "${name}", known: ${[...engines.keys()].join(", ")}`)
-  return process.env.MPT_BENCH ? { ...engine, ...engine.measured } : engine
+  const chain = name.split("+").map((part) => {
+    const engine = engines.get(part)
+    if (!engine) throw new Failure("error", `unknown engine "${part}", known: ${[...engines.keys()].join(", ")}`)
+    return process.env.MPT_BENCH ? { ...engine, ...engine.measured } : engine
+  })
+  return chain.length === 1 ? chain[0]! : chained(name, chain)
+}
+
+function chained(name: string, chain: Engine[]): Engine {
+  const { server, player, cwd } = chain[0]!
+  return { name, server, player, cwd, chain, ...(chain.some(({ withoutDriver }) => withoutDriver) && { withoutDriver: true }) }
 }
 
 /** Something in `before` did not work. */
@@ -150,6 +161,7 @@ export interface PrepareOptions {
 
 /** Runs once before any test, so that a missing program is one message instead of one for each test. */
 export async function prepare(engine: Engine, options: PrepareOptions = {}): Promise<void> {
+  for (const part of new Set(engine.chain)) await prepare(part, options)
   await runBefore(engine, engine.before, options)
   if (options.signal?.aborted) return
   const missing = missingProgram(engine)

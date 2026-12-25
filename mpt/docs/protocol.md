@@ -20,6 +20,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - That file may also hold `"datapacks": "<path>"`, the folder with the data packs of the world. The runner then writes packs
   into it during a test, and the test lets the server read them with `/reload` or a restart. A `/reload` has ended when
   the tick with the command ends. Afterwards the server is not used for another test.
+- `MPT_WORLD=<path>` is the folder for the world, which does not exist yet. The capability `saves-world` says that the server
+  keeps its world there in vanilla's format, see "The same world on another server".
 - With `MPT_VIEW=<chunks>` the test needs more room than usual. The server then has at least this view distance and ticks
   everything that a player sees with it. A server that ignores it is noticed when the player joins.
 - With `MPT_COMPRESSION=<bytes>` it compresses packets from this size on. Without it, it compresses nothing. A server that
@@ -165,6 +167,18 @@ Everything here is optional. A player or driver that cannot do it says so, and a
   same folder with `MPT_RESTARTED=1` and a new `MPT_READY`. The server then keeps the world it finds, with its rules and
   time. Its ticks count from 0 again, and the runner adds them to the old ones. Nobody is in the world after a restart,
   and the server is not used for another test.
+
+## The same world on another server
+
+`mpt test -e vanilla+papercut` starts vanilla, and after the first restart of a test Papercut goes on with its world. The
+last server of such a chain stays. This needs `saves-world` on both sides, otherwise the test is `unsupported`:
+
+- After `stop` everything is in `MPT_WORLD`, also what `reset` has set: the seed, the rules, time, difficulty and mode.
+- With `MPT_RESTARTED=1` the server takes over what it finds there, whoever wrote it.
+- Nothing is saved by the clock until a test asks for it with the command `/save-on`, so that no test depends on real time.
+- A server that refuses a world ends before it writes `MPT_READY`, and leaves all files as they are. It should end with a
+  code other than 0 and the reason in the last line of its error output.
+- A test may kill the server and start it again. Then only what was saved before counts.
 
 ## Inside entities
 

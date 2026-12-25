@@ -57,6 +57,7 @@ const HELP = `mpt: one test suite for every Minecraft server
       Write the public comparison of servers as static files, from .mpt/runs by default. --before adds an
       earlier set, to show what broke and what got fixed since.
 
+  -e vanilla+papercut starts vanilla, and Papercut goes on with its world after the first restart of a test.
   -t takes a part of the name as plain text, not a pattern.
   --dir <folder>            Where to look for *.test.ts (default: mpt/tests).
 

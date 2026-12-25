@@ -19,6 +19,7 @@ export type Behaviour =
   | "kick" // disconnects a player at their first action
   | "unsupported" // has no exact steps
   | "slow-start" // never becomes ready
+  | "own-format" // does not say where its world is
 
 const DEFAULTS: Record<string, Record<string, string>> = {
   air: {},
@@ -61,6 +62,10 @@ export class World {
     if (this.#behaviour !== "dirty") for (const { pos } of [...this.#blocks.values()]) this.#set(pos, AIR, {})
     this.#due.clear()
     this.#held.clear()
+  }
+
+  get blocks(): { pos: Pos; state: string }[] {
+    return [...this.#blocks.values()].map(({ pos }) => ({ pos, state: this.#state(pos) }))
   }
 
   /** Throws on an unknown block or property, before anything is placed. */
