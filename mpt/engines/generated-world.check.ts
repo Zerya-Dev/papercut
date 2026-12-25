@@ -73,7 +73,13 @@ async function visit(dimension: string, chunks: Chunk[]): Promise<Column[]> {
     return seen
   } finally {
     const ended = once(server, "exit")
-    if (server.exitCode === null && server.kill("SIGINT")) await ended
+    if (server.exitCode === null && server.kill("SIGINT")) {
+      const [code] = await ended
+      if (code !== 0) {
+        console.error(`the server did not end by itself after Ctrl-C (${code ?? "killed"})`)
+        process.exitCode = 1
+      }
+    }
     await players.process.stop()
     rmSync(folder, { recursive: true })
   }
@@ -180,5 +186,5 @@ if (process.argv.includes("--record")) {
     }
     console.log(`${dimension}: ${here.length} chunks came to a player`)
   }
-  process.exitCode = wrong ? 1 : 0
+  if (wrong) process.exitCode = 1
 }
