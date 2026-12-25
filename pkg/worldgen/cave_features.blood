@@ -1,0 +1,186 @@
+namespace worldgen
+
+/// Writes a block unless it would take the place of one that features must leave alone.
+fn Decorator.write_unprotected(d: Decorator, mut a: Area, at: Pos, state: u16) {
+    if !d.has(d.names.protected, a.at(at)) { let _ = d.write(mut a, at, state) }
+}
+
+fn Decorator.monster_room(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let wide = a.random.below(2) + 3
+    let long = a.random.below(2) + 3
+    let doors: i32 = 0
+    for x in 0 - wide..wide + 1 {
+        for z in 0 - long..long + 1 {
+            if !d.facts_at(mut a, at.plus(x, -1, z)).is_solid || !d.facts_at(mut a, at.plus(x, 4, z)).is_solid { return false }
+            let is_wall = x.abs() == wide || z.abs() == long
+            if is_wall && d.is_air_at(mut a, at.plus(x, 0, z)) && d.is_air_at(mut a, at.plus(x, 1, z)) { doors += 1 }
+        }
+    }
+    if doors < 1 || doors > 5 { return false }
+    d.build_room(mut a, at, wide, long)
+    for _ in 0..2u64 { d.add_chest(mut a, at, wide - 1, long - 1) }
+    d.write_unprotected(mut a, at, d.names.spawner)
+    // The kind of monster. A chunk has no place for block entities yet.
+    if a.at(at) == d.names.spawner { let _ = a.random.below(4) }
+    true
+}
+
+fn Decorator.build_room(d: Decorator, mut a: Area, at: Pos, wide: i32, long: i32) {
+    for x in -wide..=wide {
+        for z in -long..=long {
+            let is_wall = x.abs() == wide || z.abs() == long
+            // From above: what a place becomes depends on what was below it before the room.
+            for y in 0..5i32 {
+                let place = at.plus(x, 3 - y, z)
+                if y < 4 && !is_wall { d.clear_room(mut a, place) } else { d.brick_room(mut a, place, y == 4) }
+            }
+        }
+    }
+}
+
+fn Decorator.clear_room(d: Decorator, mut a: Area, at: Pos) {
+    let old = a.at(at)
+    if !d.states.is_same_block(old, d.names.chest) && old != d.names.spawner { d.write_unprotected(mut a, at, d.names.cave_air) }
+}
+
+/// A block of the walls or the floor. Nothing holds one over a hollow, and gaps stay open.
+fn Decorator.brick_room(d: Decorator, mut a: Area, at: Pos, is_floor: bool) {
+    if !d.facts_at(mut a, at.up(-1)).is_solid {
+        let _ = d.write(mut a, at, d.names.cave_air)
+        return
+    }
+    let old = a.at(at)
+    if !d.fact(old).is_solid || d.states.is_same_block(old, d.names.chest) { return }
+    let is_mossy = is_floor && a.random.below(4) != 0
+    d.write_unprotected(mut a, at, if is_mossy { d.names.mossy_cobblestone } else { d.names.cobblestone })
+}
+
+fn Decorator.add_chest(d: Decorator, mut a: Area, from: Pos, wide: i32, long: i32) {
+    for _ in 0..3u64 {
+        let x = a.random.below(2 * wide + 1) - wide
+        let at = from.plus(x, 0, a.random.below(2 * long + 1) - long)
+        if !d.is_air_at(mut a, at) { continue }
+        let walls: i32 = 0
+        for side in AROUND { if d.facts_at(mut a, at.to(side)).is_solid { walls += 1 } }
+        if walls != 1 { continue }
+        let side = d.chest_side(mut a, at)
+        d.write_unprotected(mut a, at, d.states.with(d.names.chest, "facing", SIDE_NAMES[side]))
+        // The seed of the loot, with the same gap as the spawner.
+        if d.states.is_same_block(a.at(at), d.names.chest) { let _ = a.random.long() }
+        return
+    }
+}
+
+/// Where a chest looks: away from the only wall, else to a side that is free.
+fn Decorator.chest_side(d: Decorator, mut a: Area, at: Pos) -> u64 {
+    let beside = [a.at(at.to(side)) for side in AROUND]
+    let chest = beside.find_index { state => d.states.is_same_block(state, d.names.chest) }
+    // Walls after another chest do not count.
+    let walls = [AROUND[i] for i in 0..chest ?? 4 if d.fact(beside[i]).is_opaque]
+    if chest.is_some() && walls.len() < 2 { return NORTH }
+    if walls.len() == 1 { return opposite(walls[0]) }
+    for side in [NORTH, SOUTH, WEST] { if !d.facts_at(mut a, at.to(side)).is_opaque { return side } }
+    EAST
+}
+
+/// The chest that the server puts near the start of a world.
+fn Decorator.bonus_chest(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let xs = [(at.x >> 4) * 16 + i for i in 0..16i32]
+    let zs = [(at.z >> 4) * 16 + i for i in 0..16i32]
+    shuffle(mut xs, mut a.random)
+    shuffle(mut zs, mut a.random)
+    for x in xs {
+        for z in zs {
+            let place = Pos { x, y: a.height_of(MOTION_BLOCKING_NO_LEAVES, x, z), z }
+            let own = d.facts_at(mut a, place)
+            if !own.is_air && own.has_collision { continue }
+            let _ = d.write(mut a, place, d.names.chest)
+            let _ = a.random.long()
+            for side in AROUND {
+                let beside = place.to(side)
+                if has_side(d.facts_at(mut a, beside.up(-1)).sturdy_centre, UP) { let _ = d.write(mut a, beside, d.names.torch) }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// A tree above a cave, whose roots reach down into it.
+struct RootSystem {
+    tree: u32,
+    room: i32,
+    test_distance: i32,
+    most_deviation: i32,
+    radius: i32,
+    replaceable: u32,
+    roots: Provider,
+    tries: i32,
+    most_height: i32,
+    hanging_radius: i32,
+    hanging_span: i32,
+    hanging: Provider,
+    hanging_tries: i32,
+    most_water: i32,
+    fits: Predicate,
+}
+
+fn FeatureLoader.read_root_system(mut l: FeatureLoader, json: Json) -> RootSystem needs { std.sys.Fs } fails { pack.BadPack } {
+    RootSystem {
+        tree: l.placed_feature(json.get("feature")?)?, room: json.get("required_vertical_space_for_tree")?.int()?,
+        test_distance: json.int_or("level_test_distance", 0)?, most_deviation: json.int_or("max_level_deviation", 0)?,
+        radius: json.get("root_radius")?.int()?, replaceable: l.block_set(json.get("root_replaceable")?)?,
+        roots: l.provider(json.get("root_state_provider")?)?, tries: json.get("root_placement_attempts")?.int()?,
+        most_height: json.get("root_column_max_height")?.int()?, hanging_radius: json.get("hanging_root_radius")?.int()?,
+        hanging_span: json.get("hanging_roots_vertical_span")?.int()?, hanging: l.provider(json.get("hanging_root_state_provider")?)?,
+        hanging_tries: json.get("hanging_root_placement_attempts")?.int()?, most_water: json.get("allowed_vertical_water_for_tree")?.int()?,
+        fits: l.predicate(json.get("allowed_tree_position")?)?,
+    }
+}
+
+fn Decorator.has_tree_room(d: Decorator, mut a: Area, r: RootSystem, at: Pos) -> bool {
+    for j in 1..r.room + 1 {
+        let own = d.facts_at(mut a, at.up(j))
+        if !own.is_air && !(own.has_water && j + 1 <= r.most_water) { return false }
+    }
+    if r.test_distance <= 0 { return true }
+    for side in AROUND {
+        let place = at.steps(side, r.test_distance)
+        if d.is_air_at(mut a, place.up(0 - r.most_deviation)) || !d.is_air_at(mut a, place.up(r.most_deviation)) { return false }
+    }
+    true
+}
+
+fn Decorator.root_system(d: Decorator, mut a: Area, r: RootSystem, at: Pos) -> bool {
+    if !d.is_air_at(mut a, at) { return false }
+    let top: Option<i32> = .None
+    let highest = std.num.min(r.most_height, a.height_of(WORLD_SURFACE, at.x, at.z) - at.y)
+    for i in 1..highest + 1 {
+        let place = at.up(i)
+        if !d.holds(mut a, r.fits, place) || !d.has_tree_room(mut a, r, place) { continue }
+        let below = d.facts_at(mut a, place.up(-1))
+        if !below.is_solid || below.has_lava { return true }
+        if d.place(mut a, r.tree, place) {
+            top = .Some(place.y)
+            break
+        }
+    }
+    let .Some(tree_y) = top else { return true }
+    for y in at.y..tree_y - 1 {
+        for _ in 0..r.tries {
+            let x = draw_spread(mut a.random, r.radius)
+            let place = Pos { x: at.x + x, y, z: at.z + draw_spread(mut a.random, r.radius) }
+            if !d.has(r.replaceable, a.at(place)) { continue }
+            if d.provide(mut a, r.roots, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+        }
+    }
+    for _ in 0..r.hanging_tries {
+        let x = draw_spread(mut a.random, r.hanging_radius)
+        let y = draw_spread(mut a.random, r.hanging_span)
+        let place = at.plus(x, y, draw_spread(mut a.random, r.hanging_radius))
+        if !d.is_air_at(mut a, place) { continue }
+        let .Some(state) = d.provide(mut a, r.hanging, place) else { continue }
+        if d.survives(mut a, state, place) && has_side(d.facts_at(mut a, place.up(1)).sturdy, DOWN) { let _ = d.write(mut a, place, state) }
+    }
+    true
+}

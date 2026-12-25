@@ -1,0 +1,164 @@
+namespace worldgen
+
+/// What an iceberg draws before it writes anything.
+@derive(Copy)
+struct Iceberg { state: u16, is_snowy: bool, angle: f64, turn: (f64, f64), is_oval: bool, long: i32, short: i32, up: i32, down: i32, wide: i32, reach: i32 }
+
+fn half_up(size: f32) -> i32 { std.f32.ceil(size / 2.0).to_i32() }
+
+fn Iceberg.oval_radius(b: Iceberg, y: i32) -> i32 { half_up((1.0 - (y * y).to_f32() / b.up.to_f32()) * b.wide.to_f32()) }
+
+fn Iceberg.round_radius(b: Iceberg, mut random: StageRandom, y: i32) -> i32 {
+    let height = b.up.to_f32()
+    let k = 3.5 - random.float()
+    let size = (1.0 - (y * y).to_f32() / (height * k)) * b.wide.to_f32()
+    if b.up > 15 + random.below(5) {
+        let level = if y < 3 + random.below(6) { y / 2 } else { y }
+        size = (1.0 - level.to_f32() / (height * k * 0.4)) * b.wide.to_f32()
+    }
+    half_up(size)
+}
+
+fn Iceberg.steep_radius(b: Iceberg, mut random: StageRandom, depth: i32, height: i32) -> i32 {
+    let k = 1.0 + random.float() / 2.0
+    half_up((1.0 - depth.to_f32() / (height.to_f32() * k)) * b.wide.to_f32())
+}
+
+/// Below 0 inside of the oval, which is turned by an angle with this sine and cosine. It is no number if the oval has no size.
+fn oval_value(x: i32, z: i32, long: i32, short: i32, turn: (f64, f64)) -> f64 {
+    let (sin, cos) = turn
+    let along = (x.to_f64() * cos - z.to_f64() * sin) / long.to_f64()
+    let across = (x.to_f64() * sin + z.to_f64() * cos) / short.to_f64()
+    along * along + across * across - 1.0
+}
+
+fn Iceberg.draw(state: u16, mut random: StageRandom) -> Iceberg {
+    let is_snowy = random.double() > 0.7
+    let angle = random.double() * 2.0 * std.f64.PI
+    let long = 11 - random.below(5)
+    let short = 3 + random.below(3)
+    let is_oval = random.double() > 0.7
+    let up = if is_oval { random.below(6) + 6 } else { random.below(15) + 3 }
+    if !is_oval && random.double() > 0.9 { up += random.below(19) + 7 }
+    let down = std.num.min(up + random.below(11), 18)
+    let more = random.below(7)
+    let wide = std.num.min(up + more - random.below(5), 11)
+    Iceberg { state, is_snowy, angle, turn: sine_cosine(angle), is_oval, long, short, up, down, wide, reach: if is_oval { long } else { 11 } }
+}
+
+fn Decorator.iceberg(d: Decorator, mut a: Area, state: u16, from: Pos) -> bool {
+    let at = Pos { x: from.x, y: d.sea_level, z: from.z }
+    let b = Iceberg.draw(state, mut a.random)
+    for x in 0 - b.reach..b.reach {
+        for z in 0 - b.reach..b.reach {
+            for y in 0..b.up {
+                let radius = if b.is_oval { b.oval_radius(y) } else { b.round_radius(mut a.random, y) }
+                if b.is_oval || x < radius { d.iceberg_block(mut a, b, at, Pos { x, y, z }, b.up, radius, b.reach) }
+            }
+        }
+    }
+    d.smooth_iceberg(mut a, at, if b.is_oval { b.long } else { b.wide / 2 }, b.up)
+    for x in 0 - b.reach..b.reach {
+        for z in 0 - b.reach..b.reach {
+            for depth in 1..b.down {
+                let size = b.reach
+                if b.is_oval { size = std.f32.ceil(size.to_f32() * (1.0 - (depth * depth).to_f32() / (b.down * 8).to_f32())).to_i32() }
+                let radius = b.steep_radius(mut a.random, depth, b.down)
+                if x < radius { d.iceberg_block(mut a, b, at, Pos { x, y: 0 - depth, z }, b.down, radius, size) }
+            }
+        }
+    }
+    if a.random.double() > (if b.is_oval { 0.1 } else { 0.7 }) { d.cut_iceberg(mut a, b, at) }
+    true
+}
+
+fn Decorator.iceberg_block(d: Decorator, mut a: Area, b: Iceberg, from: Pos, step: Pos, height: i32, radius: i32, long: i32) {
+    let (x, y, z) = (step.x, step.y, step.z)
+    let value = if b.is_oval {
+        oval_value(x, z, long, if y > 0 && height - y <= 3 { b.short - 4 + height - y } else { b.short }, b.turn)
+    } else {
+        let rough = 10.0 * clamp_float(a.random.float(), 0.2, 0.8) / radius.to_f32()
+        (rough + (x * x).to_f32() + (z * z).to_f32() - (radius * radius).to_f32()).to_f64()
+    }
+    if !(value < 0.0) { return }
+    let limit = if b.is_oval { -0.5 } else { (-6 - a.random.below(3)).to_f64() }
+    if value > limit && a.random.double() > 0.9 { return }
+    let at = from.plus(x, y, z)
+    let own = a.at(at)
+    if !d.fact(own).is_air && !d.has(d.names.open_to_iceberg, own) { return }
+    let is_plain = b.is_oval && a.random.double() <= 0.05
+    let is_snowy = b.is_snowy && !d.is_water(own)
+    if is_snowy {
+        let edge = a.random.below(std.num.max(1, height / if b.is_oval { 3 } else { 2 }))
+        is_snowy = (height - y).to_f64() <= edge.to_f64() + height.to_f64() * 0.6
+    }
+    let _ = d.write(mut a, at, if is_snowy && !is_plain { d.names.snow_block } else { b.state })
+}
+
+/// Takes away what hangs in the air or sticks out.
+fn Decorator.smooth_iceberg(d: Decorator, mut a: Area, from: Pos, radius: i32, up: i32) {
+    for x in 0 - radius..radius + 1 {
+        for z in 0 - radius..radius + 1 {
+            for y in 0..up + 1 {
+                let at = from.plus(x, y, z)
+                let own = a.at(at)
+                let is_ice = d.has(d.names.iceberg_ice, own)
+                if !is_ice && !d.states.is_same_block(own, d.names.snow) { continue }
+                if d.is_air_at(mut a, at.up(-1)) {
+                    let _ = d.write(mut a, at, d.names.air)
+                    let _ = d.write(mut a, at.up(1), d.names.air)
+                    continue
+                }
+                if !is_ice { continue }
+                let open: i32 = 0
+                for side in AROUND { if !d.has(d.names.iceberg_ice, a.at(at.to(side))) { open += 1 } }
+                if open >= 3 { let _ = d.write(mut a, at, d.names.air) }
+            }
+        }
+    }
+}
+
+fn Iceberg.draw_centre(b: Iceberg, mut random: StageRandom) -> i32 {
+    let half = b.wide / 2
+    let place = random.below(std.num.max(half - 2, 1))
+    if random.bool() { half + 1 - random.below(std.num.max(b.wide - half - 1, 1)) } else { place }
+}
+
+fn Decorator.cut_iceberg(d: Decorator, mut a: Area, b: Iceberg, at: Pos) {
+    let sign_x: i32 = if a.random.bool() { -1 } else { 1 }
+    let sign_z: i32 = if a.random.bool() { -1 } else { 1 }
+    let x = b.draw_centre(mut a.random)
+    let z = b.draw_centre(mut a.random)
+    if b.is_oval {
+        x = a.random.below(std.num.max(b.long - 5, 1))
+        z = x
+    }
+    let centre = Pos { x: sign_x * x, y: 0, z: sign_z * z }
+    let turn = sine_cosine(if b.is_oval { b.angle + std.f64.PI / 2.0 } else { a.random.double() * 2.0 * std.f64.PI })
+    for y in 0..b.up - 3 {
+        let radius = b.round_radius(mut a.random, y)
+        d.carve_iceberg(mut a, b, at, y, centre, radius, turn)
+    }
+    // Each layer below the water draws anew how deep the cut goes.
+    let depth: i32 = 1
+    while depth < b.up - a.random.below(5) {
+        let radius = b.steep_radius(mut a.random, depth, b.up)
+        d.carve_iceberg(mut a, b, at, 0 - depth, centre, radius, turn)
+        depth += 1
+    }
+}
+
+/// Cuts an oval out of one layer, `y` blocks above the water.
+fn Decorator.carve_iceberg(d: Decorator, mut a: Area, b: Iceberg, from: Pos, y: i32, centre: Pos, radius: i32, turn: (f64, f64)) {
+    let long = radius + 1 + b.long / 3
+    let short = std.num.min(radius - 3, 3) + b.short / 2 - 1
+    for x in 0 - long..long {
+        for z in 0 - long..long {
+            if !(oval_value(x - centre.x, z - centre.z, long, short, turn) < 0.0) { continue }
+            let at = from.plus(x, y, z)
+            if !d.has(d.names.iceberg_ice, a.at(at)) { continue }
+            let _ = d.write(mut a, at, if y < 0 { d.names.water } else { d.names.air })
+            if y >= 0 && d.states.is_same_block(a.at(at.up(1)), d.names.snow) { let _ = d.write(mut a, at.up(1), d.names.air) }
+        }
+    }
+}
