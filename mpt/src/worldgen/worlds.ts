@@ -75,6 +75,10 @@ export const WORLDS: readonly RecordedWorld[] = [
       ["end", "the_end", 20, "end_cities"],
     ] as const
   ).map(([name, dimension, chunks, sets]) => withStructures(name, dimension, "42", chunks, sets)),
+  // With every structure, as players get them.
+  withStructures("all-in-overworld", "overworld", "42", 3, "abandoned_camp,ancient_cities,buried_treasures,desert_pyramids,igloos,jungle_temples,mineshafts,ocean_monuments,ocean_ruins,pillager_outposts,ruined_portals,shipwrecks,strongholds,swamp_huts,trail_ruins,trial_chambers,villages,woodland_mansions"),
+  withStructures("all-in-nether", "the_nether", "42", 5, "nether_complexes,nether_fossils,ruined_portals"),
+  withStructures("all-in-end", "the_end", "42", 4, "end_cities"),
   // Vanilla draws the random numbers for the mobs of a mansion and for the carpets beside it from the same source.
   { ...withStructures("mansions", "overworld", "42", 15, "woodland_mansions"), always: [[943641, -1681736]] },
   { ...withStructures("mansion-in-pale-garden", "overworld", "7169166928278201005", 3, "woodland_mansions"), always: [[-18533, -41662], [-18533, -41664], [-18531, -41662]] },
