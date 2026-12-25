@@ -1,0 +1,164 @@
+namespace save
+
+const ENOUGH: u64 = 1 << 24
+
+/// The fields of a chunk that stay when nothing in it changed.
+fn lasting(bytes: [u8]) -> nbt.Value fails { nbt.BadNbt } {
+    let fields = nbt.read_file(bytes, ENOUGH)?.fields
+    fields.remove("LastUpdate")
+    .Compound(fields)
+}
+
+const LOW: world.Heights = world.Heights { lowest: -1, count: 2 }
+const HERE: world.ChunkPos = world.ChunkPos { x: -1, z: 2 }
+
+fn sample_names() -> Names fails { pack.BadPack } { Names.new(world.Blocks.sample()?, ["desert", "plains"]) }
+
+fn as_file(text: str) -> Vec<u8> fails { nbt.BadText } {
+    let .Compound(fields) = nbt.Value.parse(text)? else { return [] }
+    nbt.write_file(nbt.Root { fields })
+}
+
+/// Has something that Papercut does not know in every place. Only the comparator at -16 0 32 and the piston are known.
+const OLD: str = r#"{DataVersion: 5141, xPos: -1, yPos: -1, zPos: 2, status: "minecraft:full", LastUpdate: 7L, InhabitedTime: 99L, stranger: [1, {a: 2}],
+  isLightOn: 1b, Heightmaps: {WORLD_SURFACE: [L; 5]}, structures: {starts: {}, References: {"minecraft:mineshaft": [L; 30064771076]}},
+  sections: [{Y: -2b, SkyLight: [B; 0]}, {Y: -1b, block_states: {palette: ["minecraft:stone"]}, biomes: {palette: ["minecraft:plains"]}, SkyLight: [B; 1], note: "x"},
+    {Y: 0b, block_states: {palette: ["minecraft:air", {id: "minecraft:comparator", properties: {facing: "east", mode: "subtract", powered: "true"}}, "lever"],
+      data: [L; DATA]}, biomes: {palette: ["minecraft:desert"]}}],
+  block_entities: [{id: "minecraft:comparator", x: -16, y: 0, z: 32, OutputSignal: 9, own: 1b}, {id: "minecraft:chest", x: -14, y: 0, z: 32, Items: [{Slot: 0b, id: "minecraft:egg", count: 3}]},
+    {id: "minecraft:piston", x: -13, y: 0, z: 32, blockState: "minecraft:stone", facing: 5, progress: 0.5f, extending: 1b, source: 0b}],
+  block_ticks: [{i: "minecraft:comparator", x: -16, y: 0, z: 32, t: 2, p: -1}, {i: "other:thing", x: -15, y: 0, z: 32, t: 3, p: 0}, {i: "minecraft:lever", x: 5, y: 0, z: 32, t: 1, p: 0}],
+  fluid_ticks: [{i: "minecraft:lava", x: -12, y: 0, z: 32, t: -3, p: 0}], PostProcessing: [[], [256s]]}"#
+
+/// Cells 0 to 2 are the comparator, a lever and a lever.
+fn old_file() -> Vec<u8> fails { nbt.BadText } {
+    as_file(OLD.replace("DATA", first_word("545L")))?
+}
+
+fn first_word(word: str) -> str { std.text.join([if i == 0 { word.clone() } else { "0L" } for i in 0..256u64], ",") }
+
+fn read_sample(n: Names, bytes: [u8]) -> world.Chunk fails { Unreadable } {
+    match n.read_chunk(bytes, HERE, LOW)? {
+        .Finished { chunk } => chunk,
+        .Unfinished => fail Unreadable { why: "unfinished" },
+    }
+}
+
+fn state_name(n: Names, chunk: world.Chunk, section: u64, cell: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    n.put_state(mut out, "", chunk.sections[section].blocks.get(cell))
+    let r = nbt.Reader.at(out.view_of(), 0)
+    try {
+        let kind = r.next()? ?? .End
+        r.value(kind, ENOUGH, nbt.DEEPEST)?.format()
+    } catch { nbt.BadNbt { why, .. } => why }
+}
+
+test "a chunk is read, and written as it was" {
+    let n = sample_names()?
+    let old = old_file()?
+    let chunk = read_sample(n, old)?
+    assert state_name(n, chunk, 0, 4095) == "\"minecraft:stone\""
+    assert state_name(n, chunk, 1, 0) == "{id: \"minecraft:comparator\", properties: {facing: \"east\", mode: \"subtract\", powered: \"true\"}}"
+    assert state_name(n, chunk, 1, 1) == "\"minecraft:lever\"" && state_name(n, chunk, 1, 3) == "\"minecraft:air\""
+    let comparator = world.BlockPos { x: -16, y: 0, z: 32 }
+    let b = chunk.business
+    assert b.outputs == [(comparator.pack(), 9)]
+    assert b.resting.len() == 1 && b.resting[0].rest == 2 && b.resting[0].priority == -1 && b.resting[0].pos == comparator
+    assert b.moving.len() == 1 && b.moving[0].facing == .East && b.moving[0].covered == 1 && b.moving[0].part == .Block
+    assert chunk.marks.count() == 1
+    let again = n.write_chunk(Picture { chunk, time: 8, has_same_blocks: true }, LOW, old)?
+    // Names without `minecraft:` got it.
+    let wanted = OLD.replace("DATA", first_word("545L")).replace("\"lever\"", "\"minecraft:lever\"")
+    assert lasting(again.view_of())? == lasting(as_file(wanted)?)?
+}
+
+test "after a change only what follows from blocks is gone, and what belonged to the block" {
+    let n = sample_names()?
+    let old = old_file()?
+    let chunk = read_sample(n, old)?
+    let chest = world.BlockPos { x: -14, y: 0, z: 32 }
+    let states: Vec<u16> = []
+    chunk.sections[1].blocks.unpack(mut states)
+    states[2] = n.block("minecraft:stone") ?? 0
+    chunk.sections[1].blocks = world.Cells.from_blocks(states)
+    chunk.business = world.Business.default()
+    let out = n.write_chunk(Picture { chunk, time: 8, replaced: [cell_number(chest, LOW)] }, LOW, old)?
+    let after = nbt.read_file(out.view_of(), ENOUGH)?.fields
+    assert !after.has("Heightmaps") && !after.has("isLightOn") && after.has("stranger") && after.has("structures")
+    assert after.whole("InhabitedTime") == .Some(99) && after.whole("LastUpdate") == .Some(8)
+    assert (after.get("block_entities") ?? { return }).format() == "[{id: \"minecraft:comparator\", x: -16, y: 0, z: 32, own: 1b, OutputSignal: 0}]"
+    assert (after.get("block_ticks") ?? { return }).format() == "[{i: \"other:thing\", x: -15, y: 0, z: 32, t: 3, p: 0}, {i: \"minecraft:lever\", x: 5, y: 0, z: 32, t: 1, p: 0}]"
+    let sections = (after.list("sections") ?? { return }).items()
+    assert sections.len() == 2 && sections[0].format().contains("note: \"x\"") && !sections[0].format().contains("SkyLight")
+}
+
+test "a new chunk has everything that vanilla wants" {
+    let n = sample_names()?
+    let marks = world.Marks.new()
+    marks.begin_section(1)
+    marks.add(1, 2, 3)
+    let air = world.Section { blocks: world.Cells.filled(0), biomes: world.Cells.filled(1) }
+    let chunk = world.Chunk { pos: HERE, sections: [air.clone(), air], marks, is_saved: true }
+    let out = n.write_chunk(Picture { chunk: chunk.clone(), time: 3 }, LOW, [])?
+    let place = "biomes: {palette: [\"minecraft:plains\"]}}"
+    let head = "DataVersion: 5141, xPos: -1, yPos: -1, zPos: 2, status: \"minecraft:full\", LastUpdate: 3L, InhabitedTime: 0L"
+    let sections = "{Y: -1b, block_states: {palette: [\"minecraft:air\"]}, $place, {Y: 0b, block_states: {palette: [\"minecraft:air\"]}, $place"
+    let rest = "block_entities: [], block_ticks: [], fluid_ticks: [], PostProcessing: [[], [801s]]"
+    assert nbt.Value.Compound(nbt.read_file(out.view_of(), ENOUGH)?.fields).format()
+        == "{$head, structures: {starts: {}, References: {}}, sections: [$sections], $rest}"
+    assert read_sample(n, out.view_of())? == chunk
+}
+
+test "sections with any number of different blocks" {
+    let n = sample_names()?
+    for count in [1u64, 2, 16, 17, 33, 256, 257, 1300] {
+        let states = [(i % count).to_u16() for i in 0..world.SECTION_CELLS]
+        let cells = world.Cells.from_blocks(states)
+        let (palette, words) = palette_of(cells, LEAST_BLOCK_BITS)
+        assert palette.len() == count && (count == 1 || words.len() == words_for(bits_for(count, LEAST_BLOCK_BITS)))
+        assert cells_of(palette, words, LEAST_BLOCK_BITS)? == cells
+    }
+    assert (try cells_of([1, 2], Vec.filled(255u64, 0u64), LEAST_BLOCK_BITS)).is_err()
+    assert (try cells_of([1, 2, 3], Vec.filled(256u64, 0x3333u64), LEAST_BLOCK_BITS)).is_err()
+    let _ = n
+}
+
+test "what Papercut cannot keep is refused" {
+    let n = sample_names()?
+    let cases = [
+        ("5141", "5140", "it has data version 5140, and Papercut reads only 5141"), ("minecraft:stone", "minecraft:dirt", "Papercut does not know the block minecraft:dirt"),
+        ("minecraft:desert", "minecraft:swamp", "Papercut does not know the biome minecraft:swamp"), ("545L,", "", "a section has 255 numbers and needs 256"),
+        ("545L", "546L", ""), ("545L", "547L", "a section has a number behind the end of its palette"), ("status", "state", "it does not say whether it is finished"),
+    ]
+    for (from, to, why) in cases {
+        let told: str = try {
+            let _ = read_sample(n, as_file(OLD.replace("DATA", first_word("545L")).replace(from, to))?)?
+            ""
+        } catch {
+            Unreadable { why } => why,
+            _ => ?
+        }
+        assert told.ends_with(why) && told.is_empty() == why.is_empty()
+    }
+}
+
+test "broken chunks never crash" {
+    let n = sample_names()?
+    let good = old_file()?
+    let random = std.rand.seeded(5)
+    let (read, refused) = (0u64, 0u64)
+    for _ in 0..3000u64 {
+        let file = good.clone()
+        // Most of the file is one row of words, so look at both of its ends.
+        for _ in 0..1 + random.below(3) {
+            let at = random.below(700)
+            file[if random.below(2) == 0 { at } else { file.len() - 1 - at }] = random.below(256).to_u8()
+        }
+        if (try read_sample(n, file)) is .Ok(chunk) {
+            read += 1
+            let _ = try n.write_chunk(Picture { chunk, time: 1 }, LOW, file)
+        } else { refused += 1 }
+    }
+    assert read > 300 && refused > 300
+}

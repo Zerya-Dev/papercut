@@ -1,0 +1,127 @@
+namespace save
+
+/// The version of the game whose worlds Papercut reads and writes.
+pub const DATA_VERSION: i32 = 5141
+
+/// What the numbers of the running server are called in files. Threads share it, and other packs need a new one.
+pub struct Names {
+    priv blocks: Vec<BlockName>,
+    priv by_name: Map<str, u16>,
+    /// By state.
+    priv block_of: Vec<u16>,
+    priv fluids: Vec<world.Fluid>,
+    priv biomes: Vec<str>,
+    priv by_biome: Map<str, u16>,
+}
+
+struct BlockName { name: str, first: u16, default: u16, properties: Vec<PropertyName> }
+
+struct PropertyName { name: str, values: Vec<str>, stride: u16 }
+
+/// `biomes` are the names in the order of the numbers that chunks have.
+pub fn Names.new(blocks: world.Blocks, biomes: [str]) -> Names {
+    let names = Names { blocks: [], by_name: Map.new(), block_of: [], fluids: [], biomes: [full_name(b) for b in biomes], by_biome: Map.new() }
+    for b in blocks.list() {
+        let name = full_name(b.name)
+        names.by_name.insert(name.clone(), names.blocks.len().to_u16())
+        names.blocks.push(BlockName {
+            name, first: b.first, default: b.default,
+            properties: [PropertyName { name: p.name.clone(), values: p.values.clone(), stride: p.stride } for p in b.properties],
+        })
+    }
+    for id in 0..blocks.len() {
+        let state = world.BlockState { id: id.to_u16() }
+        names.block_of.push(blocks.block_of(state))
+        names.fluids.push(blocks.facts(state).fluid)
+    }
+    for i in 0..names.biomes.len() { names.by_biome.insert(names.biomes[i].clone(), i.to_u16()) }
+    names
+}
+
+fn full_name(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
+
+fn Names.block(n: Names, name: str) -> Option<u16> { n.by_name.lookup_str(name) }
+
+fn Names.name_of(n: Names, state: u16) -> view str { n.blocks[n.block_of[state.to_u64()].to_u64()].name }
+
+fn Names.is_default(n: Names, state: u16) -> bool { n.blocks[n.block_of[state.to_u64()].to_u64()].default == state }
+
+/// As vanilla does it, a value that does not exist changes nothing.
+fn BlockName.with(b: BlockName, state: u16, name: str, value: str) -> u16 {
+    for p in b.properties {
+        if p.name != name { continue }
+        let .Some(wanted) = p.values.find_index({ v => v == value }) else { return state }
+        let now = (state - b.first) / p.stride % p.values.len().to_u16()
+        return state - now * p.stride + wanted.to_u16() * p.stride
+    }
+    state
+}
+
+/// The block state in front of the reader.
+fn Names.read_state(n: Names, mut r: nbt.Reader, kind: nbt.Kind) -> u16 fails { nbt.BadNbt, Unreadable } {
+    if kind == .Text { return n.default_state(r.text()?)? }
+    if kind != .Compound { fail Unreadable { why: "a block is neither a name nor a compound" } }
+    let state: Option<u16> = .None
+    let wanted: Vec<(str, str)> = []
+    while r.next()? is .Some(field) {
+        if field == .Text && (r.name_is("id") || r.name_is("")) {
+            state = .Some(n.default_state(r.text()?)?)
+        } else if field == .Compound && r.name_is("properties") {
+            while r.next()? is .Some(value) {
+                let name = r.name()?
+                if value == .Text { wanted.push((name, r.text()?)) } else { let _ = r.skip(value)? }
+            }
+        } else { let _ = r.skip(field)? }
+    }
+    let id = state ?? { fail Unreadable { why: "a block has no name" } }
+    let block = n.blocks[n.block_of[id.to_u64()].to_u64()]
+    for (name, value) in wanted { id = block.with(id, name, value) }
+    id
+}
+
+/// Vanilla makes air of an unknown block. Here that would destroy it.
+fn Names.default_state(n: Names, name: str) -> u16 fails { Unreadable } {
+    n.blocks[(n.block(full_name(name)) ?? { fail Unreadable { why: "Papercut does not know the block $name" } }).to_u64()].default
+}
+
+fn Names.read_biome(n: Names, mut r: nbt.Reader, kind: nbt.Kind) -> u16 fails { nbt.BadNbt, Unreadable } {
+    if kind != .Text { fail Unreadable { why: "a biome is not a name" } }
+    let name = r.text()?
+    n.by_biome.lookup_str(name) ?? { fail Unreadable { why: "Papercut does not know the biome $name" } }
+}
+
+/// Vanilla's biome for a section without one.
+fn Names.plains(n: Names) -> u16 { n.by_biome.lookup_str("minecraft:plains") ?? 0 }
+
+/// `{id, properties}`, or without a compound the name alone, which stands for the default state.
+fn Names.add_state(n: Names, mut out: std.bytes.Bytes, state: u16, is_wrapped: bool) {
+    let b = n.blocks[n.block_of[state.to_u64()].to_u64()]
+    if state == b.default {
+        if is_wrapped { nbt.put_text(mut out, "", b.name) } else { nbt.add_text(mut out, b.name) }
+    } else {
+        nbt.put_text(mut out, "id", b.name)
+        nbt.begin_compound(mut out, "properties")
+        for p in b.properties { nbt.put_text(mut out, p.name, p.values[((state - b.first) / p.stride).to_u64() % p.values.len()]) }
+        nbt.end_compound(mut out)
+    }
+    if is_wrapped { nbt.end_compound(mut out) }
+}
+
+fn Names.put_state(n: Names, mut out: std.bytes.Bytes, name: str, state: u16) {
+    if n.is_default(state) {
+        nbt.put_text(mut out, name, n.name_of(state))
+    } else {
+        nbt.begin_compound(mut out, name)
+        n.add_state(mut out, state, true)
+    }
+}
+
+fn Names.fluid_of(n: Names, state: u16) -> Option<str> {
+    match n.fluids[state.to_u64()] {
+        .None => .None,
+        .Water => .Some("minecraft:water"),
+        .FlowingWater => .Some("minecraft:flowing_water"),
+        .Lava => .Some("minecraft:lava"),
+        .FlowingLava => .Some("minecraft:flowing_lava"),
+    }
+}
