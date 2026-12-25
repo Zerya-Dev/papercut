@@ -20,159 +20,86 @@ pub fn Text.plain(text: str) -> Text { Text { says: .Words { text: text.clone() 
 /// How deep texts may be inside each other.
 priv const DEEPEST: u64 = 16
 
-/// Text without a style is a bare NBT string, any other a compound.
+/// Text without a style is a bare NBT text, any other a compound.
 impl Wire for Text {
     fn put(x: Text, mut out: std.bytes.Bytes) {
         if x.says is .Words { text } && x.color.is_empty() && !x.underlined && !x.italic && x.extra.is_empty() {
-            out.push_byte(NBT_STRING)
-            put_java_str(mut out, text)
+            out.push_byte(nbt.Kind.Text.tag())
+            nbt.add_text(mut out, text)
         } else {
-            out.push_byte(NBT_COMPOUND)
+            out.push_byte(nbt.Kind.Compound.tag())
             put_style(mut out, x)
         }
     }
     fn read(bytes: [u8], mut at: u64) -> Text fails { BadPacket } {
-        let tag = Wire.read<u8>(bytes, mut at)?
-        if tag == NBT_STRING { return Text { says: .Words { text: read_java_str(bytes, mut at)? } } }
-        if tag != NBT_COMPOUND { fail BadPacket { why: "text is neither a string nor a compound" } }
-        read_style(bytes, mut at, 0)?
+        try {
+            let r = nbt.Reader.at(bytes, at)
+            let read = match r.kind()? {
+                .Text => Text { says: .Words { text: r.text()? } },
+                .Compound => read_style(mut r, 0)?,
+                _ => fail r.bad("text is neither a string nor a compound"),
+            }
+            at = r.position()
+            read
+        } catch { nbt.BadNbt { why, .. } => fail BadPacket { why } }
     }
 }
 
 /// The fields of a compound and its end.
 priv fn put_style(mut out: std.bytes.Bytes, x: Text) {
     match x.says {
-        .Words { text } => put_named_str(mut out, "text", text),
+        .Words { text } => nbt.put_text(mut out, "text", text),
         .Number { number } => put_number(mut out, number),
-        .Float { number } => {
-            out.push_byte(NBT_FLOAT)
-            put_java_str(mut out, "")
-            Wire.put(number, mut out)
-        },
+        .Float { number } => nbt.put_float(mut out, "", number),
         .Key { key, with } => {
-            put_named_str(mut out, "translate", key)
+            nbt.put_text(mut out, "translate", key)
             put_texts(mut out, "with", with)
         },
     }
-    if !x.color.is_empty() { put_named_str(mut out, "color", x.color) }
-    for (name, is_on) in [("underlined", x.underlined), ("italic", x.italic)] {
-        if is_on {
-            out.push_byte(NBT_BYTE)
-            put_java_str(mut out, name)
-            out.push_byte(1)
-        }
-    }
+    if !x.color.is_empty() { nbt.put_text(mut out, "color", x.color) }
+    if x.underlined { nbt.put_bool(mut out, "underlined", true) }
+    if x.italic { nbt.put_bool(mut out, "italic", true) }
     put_texts(mut out, "extra", x.extra)
-    out.push_byte(NBT_END)
-}
-
-priv fn put_named_str(mut out: std.bytes.Bytes, name: str, value: str) {
-    out.push_byte(NBT_STRING)
-    put_java_str(mut out, name)
-    put_java_str(mut out, value)
+    nbt.end_compound(mut out)
 }
 
 /// In a list of compounds, a value that is none stands in a compound under an empty name.
 priv fn put_number(mut out: std.bytes.Bytes, number: i64) {
-    let is_long = number < -2147483648 || number > 2147483647
-    out.push_byte(if is_long { NBT_LONG } else { NBT_INT })
-    put_java_str(mut out, "")
-    if is_long { Wire.put(number, mut out) } else { Wire.put(number.to_i32(), mut out) }
+    if number < -2147483648 || number > 2147483647 { nbt.put_long(mut out, "", number) } else { nbt.put_int(mut out, "", number.to_i32()) }
 }
 
 priv fn put_texts(mut out: std.bytes.Bytes, name: str, texts: Vec<Text>) {
     if texts.is_empty() { return }
-    out.push_byte(NBT_LIST)
-    put_java_str(mut out, name)
-    out.push_byte(NBT_COMPOUND)
-    Wire.put(texts.len().to_i32(), mut out)
+    nbt.begin_list(mut out, name, .Compound, texts.len())
     for text in texts { put_style(mut out, text) }
 }
 
 /// Knows the fields that `put_style` writes and refuses all others.
-priv fn read_style(bytes: [u8], mut at: u64, depth: u64) -> Text fails { BadPacket } {
-    if depth > DEEPEST { fail BadPacket { why: "text is nested too deeply" } }
+priv fn read_style(mut r: nbt.Reader, depth: u64) -> Text fails { nbt.BadNbt } {
+    if depth > DEEPEST { fail r.bad("text is nested too deeply") }
     let read = Text { says: .Words { text: "" } }
     let with: Vec<Text> = []
-    loop {
-        let tag = Wire.read<u8>(bytes, mut at)?
-        if tag == NBT_END { break }
-        let name = read_java_str(bytes, mut at)?
-        match name {
-            "text" if tag == NBT_STRING => { read.says = .Words { text: read_java_str(bytes, mut at)? } },
-            "translate" if tag == NBT_STRING => { read.says = .Key { key: read_java_str(bytes, mut at)?, with: [] } },
-            "" if tag == NBT_INT => { read.says = .Number { number: Wire.read<i32>(bytes, mut at)?.to_i64() } },
-            "" if tag == NBT_FLOAT => { read.says = .Float { number: Wire.read<f32>(bytes, mut at)? } },
-            "" if tag == NBT_LONG => { read.says = .Number { number: Wire.read<i64>(bytes, mut at)? } },
-            "color" if tag == NBT_STRING => { read.color = read_java_str(bytes, mut at)? },
-            "underlined" if tag == NBT_BYTE => { read.underlined = Wire.read<bool>(bytes, mut at)? },
-            "italic" if tag == NBT_BYTE => { read.italic = Wire.read<bool>(bytes, mut at)? },
-            "with" if tag == NBT_LIST => { with = read_texts(bytes, mut at, depth + 1)? },
-            "extra" if tag == NBT_LIST => { read.extra = read_texts(bytes, mut at, depth + 1)? },
-            _ => { fail BadPacket { why: "text has an unknown field" } },
+    while r.next()? is .Some(kind) {
+        match r.name()? {
+            "text" if kind == .Text => { read.says = .Words { text: r.text()? } },
+            "translate" if kind == .Text => { read.says = .Key { key: r.text()?, with: [] } },
+            "" if kind == .Int => { read.says = .Number { number: r.int()?.to_i64() } },
+            "" if kind == .Float => { read.says = .Float { number: r.float()? } },
+            "" if kind == .Long => { read.says = .Number { number: r.long()? } },
+            "color" if kind == .Text => { read.color = r.text()? },
+            "underlined" if kind == .Byte => { read.underlined = r.bool()? },
+            "italic" if kind == .Byte => { read.italic = r.bool()? },
+            "with" if kind == .List => { with = read_texts(mut r, depth + 1)? },
+            "extra" if kind == .List => { read.extra = read_texts(mut r, depth + 1)? },
+            _ => { fail r.bad("text has an unknown field") },
         }
-        continue
     }
     if read.says is .Key { key, .. } { read.says = .Key { key: key.clone(), with } }
     read
 }
 
-priv fn read_texts(bytes: [u8], mut at: u64, depth: u64) -> Vec<Text> fails { BadPacket } {
-    if Wire.read<u8>(bytes, mut at)? != NBT_COMPOUND { fail BadPacket { why: "text is not a compound" } }
+priv fn read_texts(mut r: nbt.Reader, depth: u64) -> Vec<Text> fails { nbt.BadNbt } {
     let all: Vec<Text> = []
-    for _ in 0..Wire.read<i32>(bytes, mut at)? { all.push(read_style(bytes, mut at, depth)?) }
+    for _ in 0..r.list(.Compound)? { all.push(read_style(mut r, depth)?) }
     all
-}
-
-/// Java's modified UTF-8 with its length in front.
-priv fn put_java_str(mut out: std.bytes.Bytes, text: str) {
-    let at = out.len()
-    out.push_u16_be(0)
-    for c in text.chars() {
-        if out.len() - at > 65000 { break }
-        if c > 65535 {
-            put_three_bytes(mut out, 55296 + ((c - 65536) >> 10))
-            put_three_bytes(mut out, 56320 + ((c - 65536) & 1023))
-        } else if c > 2047 {
-            put_three_bytes(mut out, c)
-        } else if c > 127 || c == 0 {
-            out.push_byte((192 | (c >> 6)).to_u8())
-            out.push_byte((128 | (c & 63)).to_u8())
-        } else {
-            out.push_byte(c.to_u8())
-        }
-    }
-    out.put_u16_be(at, (out.len() - at - 2).to_u16())
-}
-
-priv fn put_three_bytes(mut out: std.bytes.Bytes, unit: u32) {
-    out.push_byte((224 | (unit >> 12)).to_u8())
-    out.push_byte((128 | ((unit >> 6) & 63)).to_u8())
-    out.push_byte((128 | (unit & 63)).to_u8())
-}
-
-priv fn read_java_str(bytes: [u8], mut at: u64) -> str fails { BadPacket } {
-    let count = Wire.read<u16>(bytes, mut at)?.to_u64()
-    let raw = take(bytes, mut at, count)?
-    let text = ""
-    let next: u64 = 0
-    while next < raw.len() {
-        let c = read_unit(raw, mut next)?
-        if c >= 55296 && c < 57344 {
-            let low = read_unit(raw, mut next)?
-            if c >= 56320 || low < 56320 || low >= 57344 { fail BadPacket { why: "text has half a character" } }
-            c = 65536 + ((c - 55296) << 10) + (low - 56320)
-        }
-        std.text.push_scalar(mut text, c)
-    }
-    text
-}
-
-/// One UTF-16 unit, which has 1 to 3 bytes.
-priv fn read_unit(raw: [u8], mut at: u64) -> u32 fails { BadPacket } {
-    let first = take(raw, mut at, 1)?[0].to_u32()
-    if first < 128 { return first }
-    let second = take(raw, mut at, 1)?[0].to_u32() & 63
-    if first < 224 { return ((first & 31) << 6) | second }
-    ((first & 15) << 12) | (second << 6) | (take(raw, mut at, 1)?[0].to_u32() & 63)
 }

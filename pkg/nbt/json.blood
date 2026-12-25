@@ -1,0 +1,85 @@
+namespace nbt
+
+/// The kind that a JSON value gets. Clients read every kind of number where they expect one, and a byte where they expect
+/// yes or no. `null` is `End`, which means that there is no field.
+fn kind_of_json(value: std.json.Value) -> Kind {
+    match value {
+        .Null => .End,
+        .Bool(_) => .Byte,
+        .Number(_) => match value.as_i64() {
+            .Some(whole) => if whole >= -2147483648 && whole <= 2147483647 { .Int } else { .Long },
+            .None => .Double,
+        },
+        .Str(_) => .Text,
+        .List(_) => .List,
+        .Object { .. } => .Compound,
+    }
+}
+
+pub fn put_json(mut out: std.bytes.Bytes, name: str, value: std.json.Value) {
+    let kind = kind_of_json(value)
+    if kind == .End { return }
+    put_name(mut out, kind, name)
+    add_json(mut out, kind, value)
+}
+
+/// The kind and then the value, as in packets.
+pub fn add_json_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+    let kind = kind_of_json(value)
+    out.push_byte(kind.tag())
+    add_json(mut out, kind, value)
+}
+
+fn add_json(mut out: std.bytes.Bytes, kind: Kind, json: std.json.Value) {
+    match json {
+        .Null => (),
+        .Bool(value) => out.push_byte(if value { 1 } else { 0 }),
+        .Number(_) => match kind {
+            .Int => out.push_u32_be((json.as_i64() ?? 0).to_u32()),
+            .Long => out.push_u64_be((json.as_i64() ?? 0).to_u64()),
+            _ => out.push_u64_be((json.as_f64() ?? 0.0).to_bits()),
+        },
+        .Str(value) => add_text(mut out, value),
+        .List(items) => add_json_list(mut out, items),
+        .Object { keys, values } => {
+            for i in 0..keys.len() { put_json(mut out, keys[i], values[i]) }
+            end_compound(mut out)
+        },
+    }
+}
+
+/// Different numbers become the widest kind of them.
+fn add_json_list(mut out: std.bytes.Bytes, items: buf<std.json.Value>) {
+    let kind = if items.len() == 0 { Kind.End } else { kind_of_json(items[0]) }
+    for i in 0..items.len() { kind = common_kind(kind, kind_of_json(items[i])) }
+    add_list(mut out, kind, items.len())
+    for i in 0..items.len() {
+        if kind == .Compound && kind_of_json(items[i]) != .Compound {
+            put_json(mut out, "", items[i])
+            end_compound(mut out)
+        } else { add_json(mut out, kind, items[i]) }
+    }
+}
+
+fn common_kind(a: Kind, b: Kind) -> Kind {
+    if a == b { return a }
+    let are_numbers = a is .Int | .Long | .Double && b is .Int | .Long | .Double
+    if !are_numbers { .Compound } else if a.tag() > b.tag() { a } else { b }
+}
+
+/// Where a list has a null in it, which NBT cannot say.
+pub fn find_null(value: std.json.Value, place: str) -> Option<str> {
+    match value {
+        .List(items) => for i in 0..items.len() {
+            let here = "$place[$i]"
+            if items[i] is .Null { return .Some(here) }
+            if find_null(items[i], here) is .Some(found) { return .Some(found) }
+        },
+        .Object { keys, values } => for i in 0..keys.len() {
+            let here = if place.is_empty() { keys[i].clone() } else { "$place.${keys[i]}" }
+            if find_null(values[i], here) is .Some(found) { return .Some(found) }
+        },
+        _ => {},
+    }
+    .None
+}
