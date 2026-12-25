@@ -1,0 +1,557 @@
+namespace entity
+
+/// How long a wish to look somewhere holds. Goals act in every second tick.
+const LOOK_TICKS: i32 = 2
+const HEAD_SPEED: f32 = 10.0
+const HEAD_LIMIT: f32 = 75.0
+const MOST_PITCH: f32 = 40.0
+/// How far the head may go before the body follows at once, and the ticks after which it follows slowly.
+const STEADY_ANGLE: f32 = 15.0
+const PATIENCE: i32 = 10
+
+const PATH_RANGE: f32 = 16.0
+/// Ticks between two checks whether a mob gets on, and between two new paths because of changed blocks.
+const STUCK_TICKS: i64 = 100
+const RETHINK_TICKS: i64 = 20
+
+const FLOAT_DEPTH: f64 = 0.4
+const TEMPT_SPEED: f32 = 95.0
+const NEAR_ENOUGH: f64 = 2.5
+/// In passes over the goals, of which there is one in 2 ticks.
+const TEMPT_PAUSE: i32 = 50
+const STROLL_CHANCE: i32 = 60
+const STROLL_IDLE: i32 = 100
+const LOOK_CHANCE: f32 = 0.02
+
+/// A player as mobs see it.
+@derive(Copy)
+pub struct Person {
+    pub id: i32,
+    pub at: Spot,
+    pub eye_height: f64,
+    pub height: f64,
+    pub is_sneaking: bool = false,
+    /// Mobs do not know about spectators.
+    pub is_spectator: bool = false,
+    /// What is in the hands, as places in `Rules.items`.
+    pub main: u16 = 0,
+    pub off: u16 = 0,
+}
+
+/// What one goal remembers while it runs, or for its next start.
+@derive(Copy)
+struct Memo { timer: i32 = 0, who: i32 = 0, place: Spot = Spot {} }
+
+@derive(Copy)
+struct LookWish { at: Spot, speed: f32, ticks: i32 }
+
+/// `Jumping` keeps the speed and does not steer.
+@derive(Copy, Eq)
+enum Gait { Rest, Go, Jumping }
+
+/// What a mob has in mind. Its angles are in `Body`.
+pub struct Mind {
+    pub path: Option<Path> = .None,
+    /// Which goals run, one bit for each in the order of `Kind.goals`.
+    pub running: u16 = 0,
+    pub head: f32 = 0.0,
+    pub body: f32 = 0.0,
+    priv memos: [Memo; 12] = [Memo {}; 12],
+    priv gait: Gait = .Rest,
+    priv goal: Spot = Spot {},
+    priv factor: f64 = 0.0,
+    priv path_factor: f64 = 0.0,
+    /// What the move control set: the speed, which is also how hard the mob pushes forwards.
+    priv speed: f32 = 0.0,
+    priv forward: f32 = 0.0,
+    priv look: Option<LookWish> = .None,
+    priv wants_jump: bool = false,
+    priv jumps: bool = false,
+    /// 0 at first, however it looks, as in vanilla.
+    priv steady_head: f32 = 0.0,
+    priv steady_ticks: i32 = 0,
+    priv pace: Pace = Pace {},
+}
+
+/// Whether a mob gets on with its path.
+struct Pace {
+    checked: i64 = 0, checked_at: Spot = Spot {}, leg: Leg = Leg {}, seen: i64 = 0, searched: i64 = 0, is_outdated: bool = false,
+}
+
+/// The way to one cell. `since` moves on with each cell, so that a path has one sum of time for all of them.
+@derive(Copy)
+struct Leg { cell: Cell = Cell { x: 0, y: 0, z: 0 }, since: i64 = 0, last_tick: Option<i64> = .None }
+
+/// What a mob cannot change about itself while it thinks.
+@derive(Copy)
+struct Thinker { kind: view Kind, id: i32, water: f64, lava: f64 }
+
+/// The goals that run, as the kind of the mob calls them.
+pub fn Mind.goal_names(m: Mind, kind: Kind) -> Vec<str> { [kind.goals[i].name.clone() for i in 0..kind.goals.len() if m.runs(i)] }
+
+pub fn Mind.is_walking(m: Mind) -> bool { if m.path is .Some(path) { !path.is_done() } else { false } }
+
+/// Drops what it was about to do. The head stays as it is.
+fn Mind.forget(mut m: Mind) {
+    m.path = .None
+    m.running = 0
+    m.memos = [Memo {}; 12]
+    m.gait = .Rest
+}
+
+fn bit(i: u64) -> u16 { 1u16 << i.to_u16() }
+
+fn Mind.runs(m: Mind, i: u64) -> bool { m.running & (bit(i)) != 0 }
+
+/// Goals, path and controls: decides how the mob will move in this tick.
+fn Scene.think<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, mut body: Body, t: Thinker, mut f: Finder) {
+    l.idle += 1
+    let goals: [Goal] = t.kind.goals
+    if (l.age + t.id) % 2 == 0 || l.age <= 1 {
+        for i in 0..goals.len() {
+            if m.runs(i) && !s.goes_on(mut m, l, body, goals[i], i, t) { m.stop(goals[i], i) }
+        }
+        // Who had to make room still holds the rest of what it needs, until the next pass.
+        let holding = m.running
+        for i in 0..goals.len() {
+            if m.runs(i) || !is_free_for(goals, holding, goals[i]) { continue }
+            if !s.can_start(mut m, mut l, body, goals[i], i, t, mut f) { continue }
+            for k in 0..goals.len() { if m.runs(k) && goals[k].needs & goals[i].needs != 0 { m.stop(goals[k], k) } }
+            m.running |= bit(i)
+            holding |= bit(i)
+            s.start(mut m, mut l, body, goals[i], i, t, mut f)
+        }
+        for i in 0..goals.len() { if m.runs(i) { s.act(mut m, mut l, body, goals[i], i, t, mut f) } }
+    } else {
+        for i in 0..goals.len() { if m.runs(i) && goals[i].acts_every_tick { s.act(mut m, mut l, body, goals[i], i, t, mut f) } }
+    }
+    s.follow_path(mut m, body, t, mut f)
+    s.steer(mut m, l, mut body, t)
+    s.turn_head(mut m, mut body, t)
+    m.jumps = m.wants_jump
+    m.wants_jump = false
+}
+
+/// Whether everything that this goal needs is unused, or used by a less important one.
+fn is_free_for(goals: [Goal], holding: u16, wanted: Goal) -> bool {
+    for i in 0..goals.len() {
+        if holding & bit(i) != 0 && goals[i].needs & wanted.needs != 0 && goals[i].priority <= wanted.priority { return false }
+    }
+    true
+}
+
+fn Scene.can_start<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, body: Body, goal: Goal, i: u64, t: Thinker, mut f: Finder) -> bool {
+    match goal.task {
+        .Float => t.water > FLOAT_DEPTH || t.lava > 0.0,
+        .Panic => {
+            if l.fear <= 0 { return false }
+            let .Some(place) = s.random_place(mut l, body, t, 5, 4, false, mut f) else { return false }
+            m.memos[i].place = place
+            true
+        },
+        // An adult that nobody fed does neither.
+        .Breed | .FollowParent => false,
+        .Tempt { items } => {
+            if m.memos[i].timer > 0 {
+                m.memos[i].timer -= 1
+                return false
+            }
+            s.is_tempted(mut m, l, body, items, i)
+        },
+        .Stroll => {
+            if l.idle >= STROLL_IDLE || l.random.below(STROLL_CHANCE) != 0 { return false }
+            let .Some(place) = s.place_to_stroll(mut l, body, t, mut f) else { return false }
+            m.memos[i].place = place
+            true
+        },
+        .LookAtPlayer { range } => {
+            if l.random.float() >= LOOK_CHANCE { return false }
+            let .Some(who) = s.player_to_look_at(body, t, range) else { return false }
+            m.memos[i].who = who
+            true
+        },
+        .LookAround => l.random.float() < LOOK_CHANCE,
+    }
+}
+
+fn Scene.goes_on<T: Terrain>(s: Scene<T>, mut m: Mind, l: Life, body: Body, goal: Goal, i: u64, t: Thinker) -> bool {
+    match goal.task {
+        .Float => t.water > FLOAT_DEPTH || t.lava > 0.0,
+        .Panic | .Stroll => m.is_walking(),
+        .Breed | .FollowParent => false,
+        .Tempt { items } => s.is_tempted(mut m, l, body, items, i),
+        .LookAtPlayer { range } => {
+            let .Some(who) = s.person(m.memos[i].who) else { return false }
+            who.at.minus(body.at).square() <= range * range && m.memos[i].timer > 0
+        },
+        .LookAround => m.memos[i].timer >= 0,
+    }
+}
+
+fn Scene.start<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, body: Body, goal: Goal, i: u64, t: Thinker, mut f: Finder) {
+    match goal.task {
+        .Panic | .Stroll => s.go_to(mut m, body, t, m.memos[i].place, goal.speed, false, mut f),
+        .LookAtPlayer { .. } => m.memos[i].timer = (40 + l.random.below(40) + 1) / 2,
+        .LookAround => {
+            let angle = 6.283185307179586 * l.random.double()
+            m.memos[i].place = Spot { x: angle.cos(), z: angle.sin() }
+            m.memos[i].timer = 20 + l.random.below(20)
+        },
+        .Float | .Breed | .FollowParent | .Tempt { .. } => {},
+    }
+}
+
+fn Mind.stop(mut m: Mind, goal: Goal, i: u64) {
+    m.running &= ~(bit(i))
+    match goal.task {
+        .Tempt { .. } => {
+            m.path = .None
+            m.memos[i].timer = TEMPT_PAUSE
+        },
+        .Panic | .Stroll => m.path = .None,
+        _ => {},
+    }
+}
+
+fn Scene.act<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, body: Body, goal: Goal, i: u64, t: Thinker, mut f: Finder) {
+    match goal.task {
+        .Float => if l.random.float() < 0.8 { m.wants_jump = true },
+        .Tempt { .. } => {
+            let .Some(who) = s.person(m.memos[i].who) else { return }
+            m.look = .Some(LookWish { at: who.eyes(), speed: TEMPT_SPEED, ticks: LOOK_TICKS })
+            if who.at.minus(body.at).square() < NEAR_ENOUGH * NEAR_ENOUGH {
+                m.path = .None
+            } else {
+                s.go_to(mut m, body, t, who.at, goal.speed, true, mut f)
+            }
+        },
+        .LookAtPlayer { .. } => {
+            let .Some(who) = s.person(m.memos[i].who) else { return }
+            m.look = .Some(LookWish { at: who.eyes(), speed: HEAD_SPEED, ticks: LOOK_TICKS })
+            m.memos[i].timer -= 1
+        },
+        .LookAround => {
+            m.memos[i].timer -= 1
+            let way = m.memos[i].place
+            let at = Spot { x: body.at.x + way.x, y: body.at.y + t.kind.eye_height, z: body.at.z + way.z }
+            m.look = .Some(LookWish { at, speed: HEAD_SPEED, ticks: LOOK_TICKS })
+        },
+        .Panic | .Stroll | .Breed | .FollowParent => {},
+    }
+}
+
+fn Person.eyes(p: Person) -> Spot { Spot { y: p.at.y + p.eye_height, ..p.at } }
+
+fn Person.holds(p: Person, items: [u16]) -> bool { items.any({ item => item == p.main || item == p.off }) }
+
+fn Scene.person<T>(s: Scene<T>, id: i32) -> Option<Person> {
+    for p in s.everybody() { if p.id == id && !p.is_spectator { return .Some(p) } }
+    .None
+}
+
+/// Mobs see less far when somebody sneaks, but never less than 2 blocks.
+fn Person.is_seen_within(p: Person, square: f64, range: f64) -> bool {
+    let limit = std.num.max(if p.is_sneaking { range * 0.8 } else { range }, 2.0)
+    square <= limit * limit
+}
+
+/// Looks for the nearest player with the right food, whom the goal then follows.
+fn Scene.is_tempted<T: Terrain>(s: Scene<T>, mut m: Mind, l: Life, body: Body, items: [u16], i: u64) -> bool {
+    let best: Option<f64> = .None
+    for p in s.everybody() {
+        if p.is_spectator || !p.holds(items) { continue }
+        let square = p.at.minus(body.at).square()
+        if !p.is_seen_within(square, l.value(.TemptRange)) { continue }
+        if best is .Some(nearest) && square >= nearest { continue }
+        best = .Some(square)
+        m.memos[i].who = p.id
+    }
+    best.is_some()
+}
+
+fn Scene.player_to_look_at<T: Terrain>(s: Scene<T>, body: Body, t: Thinker, range: f64) -> Option<i32> {
+    let eyes = Spot { y: body.at.y + t.kind.eye_height, ..body.at }
+    let best: Option<(f64, i32)> = .None
+    for p in s.everybody() {
+        if p.is_spectator || !p.is_seen_within(p.at.minus(body.at).square(), range) { continue }
+        let square = p.at.minus(eyes).square()
+        if best is .Some((nearest, _)) && square >= nearest { continue }
+        if s.sees(eyes, p.eyes()) { best = .Some((square, p.id)) }
+    }
+    match best { .Some((_, id)) => .Some(id), .None => .None }
+}
+
+/// The point that a wish wants, on every tick.
+fn Scene.turn_head<T: Terrain>(s: Scene<T>, mut m: Mind, mut body: Body, t: Thinker) {
+    body.pitch = 0.0
+    if m.look is .Some(wish) {
+        let circle = s.rules.circle
+        let way = wish.at.minus(Spot { y: body.at.y + t.kind.eye_height, ..body.at })
+        let across = way.flat_square().sqrt()
+        if way.x.abs() > SAME_WAY || way.z.abs() > SAME_WAY { m.head = turned(m.head, circle.yaw(way.x, way.z), wish.speed) }
+        if way.y.abs() > SAME_WAY || across > SAME_WAY { body.pitch = turned(0.0, circle.pitch(way.y, across), MOST_PITCH) }
+        m.look = if wish.ticks > 1 { .Some(LookWish { ticks: wish.ticks - 1, ..wish }) } else { .None }
+    } else {
+        m.head = turned(m.head, m.body, HEAD_SPEED)
+    }
+    if m.is_walking() { m.head = kept_near(m.head, m.body, HEAD_LIMIT) }
+}
+
+/// The body follows the way, or slowly the head. Clients work it out for themselves in the same way.
+fn Mind.turn_body(mut m: Mind, body: Body, before: Spot) {
+    if body.at.minus(before).flat_square() > 0.00000025 {
+        m.body = body.yaw
+        m.head = kept_near(m.head, m.body, HEAD_LIMIT)
+        m.steady_head = m.head
+        m.steady_ticks = 0
+        return
+    }
+    let is_steady = (m.head - m.steady_head).abs() <= STEADY_ANGLE
+    if !is_steady { m.steady_head = m.head }
+    m.steady_ticks = if is_steady { m.steady_ticks + 1 } else { 0 }
+    let limit: Option<f32> = if !is_steady { .Some(HEAD_LIMIT) } else if m.steady_ticks > PATIENCE {
+        let share = std.num.clamp((m.steady_ticks - PATIENCE).to_f32() / PATIENCE.to_f32(), 0.0, 1.0)
+        .Some(HEAD_LIMIT * (1.0 - share))
+    } else { .None }
+    if limit is .Some(most) { m.body = kept_near(m.body, m.head, most) }
+}
+
+/// The move control: turns towards the next point of the path and says how fast to go.
+fn Scene.steer<T: Terrain>(s: Scene<T>, mut m: Mind, l: Life, mut body: Body, t: Thinker) {
+    match m.gait {
+        .Rest => m.forward = 0.0,
+        .Go => {
+            m.gait = .Rest
+            let way = m.goal.minus(body.at)
+            if way.square() < 0.00000025 {
+                m.forward = 0.0
+                return
+            }
+            body.yaw = full_turn(turned(body.yaw, s.rules.circle.yaw(way.x, way.z), 90.0))
+            m.set_speed((m.factor * l.value(.MovementSpeed)).to_f32())
+            let is_near = way.flat_square() < std.num.max(1.0, body.half * 2.0)
+            if way.y > body.step && is_near || s.is_in_shape(body) {
+                m.wants_jump = true
+                m.gait = .Jumping
+            }
+        },
+        .Jumping => {
+            m.set_speed((m.factor * l.value(.MovementSpeed)).to_f32())
+            if body.on_ground || t.water > 0.0 || t.lava > 0.0 { m.gait = .Rest }
+        },
+    }
+}
+
+fn Mind.set_speed(mut m: Mind, speed: f32) {
+    m.speed = speed
+    m.forward = speed
+}
+
+fn full_turn(yaw: f32) -> f32 { if yaw < 0.0 { yaw + 360.0 } else if yaw > 360.0 { yaw - 360.0 } else { yaw } }
+
+/// Whether the feet are below the top of the block in which they are.
+fn Scene.is_in_shape<T: Terrain>(s: Scene<T>, body: Body) -> bool {
+    let c = body.at.cell()
+    let facts = s.facts_at(c)
+    if facts.post == .Fence || facts.step == .OpenDoor || facts.step == .ClosedDoor { return false }
+    let top: f64 = 0.0
+    for part in s.rules.ground.solid(s.state(c.x, c.y, c.z)) { top = std.num.max(top, part.high.y) }
+    top > 0.0 && body.at.y < c.y.to_f64() + top
+}
+
+/// The height from which a mob counts its cells. Rounded, because slabs and paths are lower than their cell.
+fn walking_spot(body: Body) -> Spot { Spot { y: (body.at.y + 0.5).floor(), ..body.at } }
+
+fn Scene.follow_path<T: Terrain>(s: Scene<T>, mut m: Mind, body: Body, t: Thinker, mut f: Finder) {
+    if m.pace.is_outdated { s.search_again(mut m, body, t, mut f) }
+    let .Some(path) = std.mem.take(mut m.path) else { return }
+    if !path.is_done() {
+        if body.on_ground || t.water > 0.0 || t.lava > 0.0 {
+            s.walk_on(mut m, mut path, body, t)
+        } else {
+            let c = path.nodes[path.next]
+            let here = body.at.cell()
+            if walking_spot(body).y > c.y.to_f64() && here.x == c.x && here.z == c.z { path.next += 1 }
+        }
+    }
+    if !path.is_done() {
+        let c = path.nodes[path.next]
+        m.goal = Spot { y: s.floor_of(c), ..c.floor_middle() }
+        m.factor = m.path_factor
+        if m.gait != .Jumping { m.gait = .Go }
+    }
+    m.path = .Some(move path)
+}
+
+/// Goes on to the next cell where the mob is near enough, and gives the path up when it does not get on.
+fn Scene.walk_on<T: Terrain>(s: Scene<T>, mut m: Mind, mut path: Path, body: Body, t: Thinker) {
+    let at = walking_spot(body)
+    let c = path.nodes[path.next]
+    let middle = c.floor_middle()
+    let width = body.half * 2.0
+    let reach = if width > 0.75 { (width.to_f32() / 2.0).to_f64() } else { (0.75f32 - width.to_f32() / 2.0).to_f64() }
+    let is_near = (body.at.x - middle.x).abs() < reach && (body.at.z - middle.z).abs() < reach && (body.at.y - middle.y).abs() < 1.0
+    if is_near || s.cuts_corner(path, at, t) { path.next += 1 }
+    if s.tick - m.pace.checked > STUCK_TICKS {
+        let v = if m.speed >= 1.0 { m.speed } else { m.speed * m.speed }
+        let least = (v * 100.0 * 0.25).to_f64()
+        let is_stuck = at.minus(m.pace.checked_at).square() < least * least
+        m.pace.checked = s.tick
+        m.pace.checked_at = at
+        if is_stuck {
+            path.next = path.nodes.len()
+            return
+        }
+    }
+    if path.is_done() { return }
+    let cell = path.nodes[path.next]
+    if cell != m.pace.leg.cell {
+        let since = m.pace.leg.since + s.tick - m.pace.seen
+        let distance = at.minus(cell.floor_middle()).square().sqrt()
+        let has_limit = m.speed > 0.0 && distance > 0.0
+        let last_tick: Option<i64> = if has_limit { .Some(since + (distance / m.speed.to_f64() * 20.0 * 3.0).floor().to_i64()) } else { .None }
+        m.pace.leg = Leg { cell, since, last_tick }
+    }
+    m.pace.seen = s.tick
+    if m.pace.leg.last_tick is .Some(last) && s.tick > last {
+        m.pace.leg = Leg { cell, since: s.tick }
+        path.next = path.nodes.len()
+    }
+}
+
+/// Whether the next cell but one is already the better way.
+fn Scene.cuts_corner<T: Terrain>(s: Scene<T>, path: Path, at: Spot, t: Thinker) -> bool {
+    if path.next + 1 >= path.nodes.len() { return false }
+    let (c, next) = (path.nodes[path.next], path.nodes[path.next + 1])
+    match s.step_at(c) { .BesideFire | .BesideDamage | .OpenDoor => return false, _ => {} }
+    let to_cell = c.floor_middle().minus(at)
+    let square = to_cell.square()
+    if square >= 4.0 { return false }
+    let to_next = next.floor_middle().minus(at)
+    if to_next.square() >= square && square >= 0.5 { return false }
+    to_cell.x * to_next.x + to_cell.y * to_next.y + to_cell.z * to_next.z < 0.0
+}
+
+/// Makes the way to `place` the path, or keeps the old one if it leads there. Whoever asks for a place while the mob is
+/// in the air loses the path, whoever asks for somebody `is_following` keeps it.
+fn Scene.go_to<T: Terrain>(
+    s: Scene<T>, mut m: Mind, body: Body, t: Thinker, place: Spot, factor: f64, is_following: bool, mut f: Finder,
+) {
+    if !(body.on_ground || t.water > 0.0 || t.lava > 0.0) {
+        if !is_following { m.path = .None }
+        return
+    }
+    let target = s.reachable(place.cell())
+    let is_known = if m.path is .Some(path) { !path.is_done() && path.target == target } else { false }
+    if !is_known {
+        let path = s.find_path(mut f, s.walker(body, t), target, PATH_RANGE)
+        m.pace.leg = Leg { since: m.pace.seen }
+        m.pace.searched = s.tick
+        let is_same = if m.path is .Some(old) { old.nodes == path.nodes } else { false }
+        if !is_same { m.path = .Some(move path) }
+    }
+    m.path_factor = factor
+    m.pace.checked = s.tick
+    m.pace.checked_at = walking_spot(body)
+}
+
+/// A new path to the same target, because a block on the way changed. At most once in 20 ticks.
+fn Scene.search_again<T: Terrain>(s: Scene<T>, mut m: Mind, body: Body, t: Thinker, mut f: Finder) {
+    m.pace.is_outdated = true
+    if s.tick - m.pace.searched <= RETHINK_TICKS { return }
+    m.pace.is_outdated = false
+    let target = if m.path is .Some(path) { path.target } else { return }
+    m.path = .None
+    m.pace.searched = s.tick
+    if body.on_ground || t.water > 0.0 || t.lava > 0.0 { m.path = .Some(s.find_path(mut f, s.walker(body, t), target, PATH_RANGE)) }
+}
+
+/// Whether a changed block may be in the way that is still ahead.
+fn Mind.minds_change(m: Mind, body: Body, changed: Cell) -> bool {
+    let .Some(path) = m.path else { return false }
+    if path.is_done() || path.nodes.is_empty() { return false }
+    let end = path.nodes[path.nodes.len() - 1].floor_middle()
+    let middle = Spot { x: (end.x + body.at.x) / 2.0, y: (end.y + body.at.y) / 2.0, z: (end.z + body.at.z) / 2.0 }
+    let left = (path.nodes.len() - path.next).to_f64()
+    changed.middle().minus(middle).square() < left * left
+}
+
+fn Scene.walker<T: Terrain>(s: Scene<T>, body: Body, t: Thinker) -> Walker {
+    let c = body.at.cell()
+    if t.water > 0.0 {
+        while s.facts_at(c).water > 0 { c = c.plus(0, 1, 0) }
+        c = c.plus(0, -1, 0)
+    } else if body.on_ground {
+        c = Cell { y: whole(body.at.y + 0.5), ..c }
+    } else {
+        let (lowest, _) = s.heights()
+        c = Cell { y: whole(body.at.y + 1.0), ..c }
+        while c.y > lowest && s.facts_at(c.plus(0, -1, 0)).step.is_passable() { c = c.plus(0, -1, 0) }
+    }
+    let on_rail = s.facts_at(c).step == .Rail || s.facts_at(c.plus(0, -1, 0)).step == .Rail
+    Walker { half: body.half, height: body.height, costs: t.kind.costs, start: c, at: body.at, on_rail }
+}
+
+/// The cell where one stands who wants to go to this one: on the ground below it, or on top of the blocks.
+fn Scene.reachable<T: Terrain>(s: Scene<T>, wanted: Cell) -> Cell {
+    let (lowest, end) = s.heights()
+    let c = wanted
+    if s.state(c.x, c.y, c.z) == 0 {
+        while c.y > lowest && s.state(c.x, c.y - 1, c.z) == 0 { c = c.plus(0, -1, 0) }
+        if c.y > lowest { return c }
+        c = wanted
+        while c.y < end && s.state(c.x, c.y, c.z) == 0 { c = c.plus(0, 1, 0) }
+        return c
+    }
+    while c.y < end && s.is_filled(c) { c = c.plus(0, 1, 0) }
+    c
+}
+
+fn Scene.is_filled<T: Terrain>(s: Scene<T>, c: Cell) -> bool { s.rules.ground.is_solid(s.state(c.x, c.y, c.z)) }
+
+fn Scene.place_to_stroll<T: Terrain>(s: Scene<T>, mut l: Life, body: Body, t: Thinker, mut f: Finder) -> Option<Spot> {
+    if t.water > 0.0 {
+        if s.random_place(mut l, body, t, 15, 7, true, mut f) is .Some(place) { return .Some(place) }
+        return s.random_place(mut l, body, t, 10, 7, false, mut f)
+    }
+    let is_on_land = l.random.float() >= 0.001
+    s.random_place(mut l, body, t, 10, 7, is_on_land, mut f)
+}
+
+/// The best of ten cells at most `far` and `high` away. `on_land` also takes cells in the ground, and goes up from them.
+fn Scene.random_place<T: Terrain>(
+    s: Scene<T>, mut l: Life, body: Body, t: Thinker, far: i32, high: i32, on_land: bool, mut f: Finder,
+) -> Option<Spot> {
+    let walker = s.walker(body, t)
+    f.begin()
+    let (lowest, end) = s.heights()
+    let best: Option<Cell> = .None
+    let most: f32 = 0.0
+    for _ in 0..10u8 {
+        let x = l.random.below(2 * far + 1) - far
+        let y = l.random.below(2 * high + 1) - high
+        let z = l.random.below(2 * far + 1) - far
+        let c = Spot { x: body.at.x + x.to_f64(), y: body.at.y + y.to_f64(), z: body.at.z + z.to_f64() }.cell()
+        if c.y < lowest || c.y >= end { continue }
+        if !s.facts_at(c.plus(0, -1, 0)).is_firm { continue }
+        if on_land {
+            while c.y < end && s.is_filled(c) { c = c.plus(0, 1, 0) }
+            if s.facts_at(c).water > 0 { continue }
+        }
+        let (_, cost) = s.step_for(mut f, walker, c)
+        if cost != 0.0 { continue }
+        let worth = s.worth(c)
+        if best.is_none() || worth > most {
+            best = .Some(c)
+            most = worth
+        }
+    }
+    match best { .Some(c) => .Some(c.floor_middle()), .None => .None }
+}
+
+/// How much an animal likes this cell: grass most, then light.
+fn Scene.worth<T: Terrain>(s: Scene<T>, c: Cell) -> f32 {
+    if s.facts_at(c.plus(0, -1, 0)).is_grass { return 10.0 }
+    let light = s.light(c.x, c.y, c.z).to_f32() / 15.0
+    light / (4.0 - 3.0 * light) - 0.5
+}
