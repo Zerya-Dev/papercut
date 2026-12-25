@@ -1,0 +1,135 @@
+namespace world
+
+/// An entry of one of our own registries. A field in a higher pack wins over the same field below, so a pack can change
+/// one fact of a block with a file of one line.
+struct Sheet {
+    id: str,
+    /// The files that it came from, the lowest pack first.
+    places: Vec<str>,
+    fields: Map<str, Field> = Map.new(),
+    hash: u64 = 0,
+}
+
+/// `place` counts in `Sheet.places`.
+struct Field { value: std.json.Value, place: u64 }
+
+fn Sheet.read(packs: pack.Packs, registry: str, id: str) -> Sheet needs { std.sys.Fs } fails { pack.BadPack } {
+    let sheet = Sheet { id: id.clone(), places: [] }
+    for file in packs.read_all(registry, id)? {
+        let doc = file.json()?
+        let root = doc.root()
+        if !root.is_object() { fail file.bad("it is no object") }
+        let fields = root.fields()
+        while fields.next(root) is .Some(field) {
+            sheet.fields.insert(field.key_str(), Field { value: field.value.to_value(), place: sheet.places.len() })
+        }
+        sheet.places.push(file.place.clone())
+        sheet.hash = mix2(sheet.hash, std.hash.xxh64(file.text, 0))
+    }
+    if sheet.places.is_empty() { fail pack.BadPack { place: "", why: "no pack has the $registry $id" } }
+    sheet
+}
+
+fn Sheet.get(sheet: Sheet, field: str) -> Option<view std.json.Value> {
+    match sheet.fields.get_view_str(field) { .Some(found) => .Some(found.value), .None => .None }
+}
+
+fn Sheet.bad(sheet: Sheet, field: str, why: str) -> pack.BadPack {
+    let at = match sheet.fields.get_view_str(field) { .Some(found) => found.place, .None => sheet.places.len() - 1 }
+    pack.BadPack { place: sheet.places[at].clone(), why: "$field: $why" }
+}
+
+fn Sheet.bool(sheet: Sheet, field: str, default: bool) -> bool fails { pack.BadPack } {
+    let .Some(value) = sheet.get(field) else { return default }
+    value.as_bool() ?? fail sheet.bad(field, "it is neither true nor false")
+}
+
+fn Sheet.number(sheet: Sheet, field: str, default: f64) -> f64 fails { pack.BadPack } {
+    let .Some(value) = sheet.get(field) else { return default }
+    value.as_f64() ?? fail sheet.bad(field, "it is no number")
+}
+
+fn Sheet.count(sheet: Sheet, field: str) -> Option<u64> fails { pack.BadPack } {
+    let .Some(value) = sheet.get(field) else { return .None }
+    .Some(value.as_u64() ?? fail sheet.bad(field, "it is no whole number from 0 up"))
+}
+
+fn Sheet.text(sheet: Sheet, field: str, default: str) -> str fails { pack.BadPack } {
+    let .Some(value) = sheet.get(field) else { return default.clone() }
+    value.as_str() ?? fail sheet.bad(field, "it is no text")
+}
+
+/// One text or a list of them.
+fn Sheet.texts(sheet: Sheet, field: str) -> Vec<str> fails { pack.BadPack } {
+    let .Some(value) = sheet.get(field) else { return [] }
+    if value.as_str() is .Some(one) { return [one] }
+    text_list(value) ?? fail sheet.bad(field, "it is no list of texts")
+}
+
+fn text_list(value: std.json.Value) -> Option<Vec<str>> {
+    let texts: Vec<str> = []
+    match value {
+        .List { items } => for i in 0..items.len() { texts.push(items[i].as_str() ?? { return .None }) },
+        _ => { return .None }
+    }
+    .Some(texts)
+}
+
+/// A fact for each state of a block, or nothing if no pack has it. It is one value for all states, or an object with a
+/// value for each combination of some properties, like `{"lit=true": 15, "lit=false": 0}`.
+fn Sheet.fact<T: Copy>(sheet: Sheet, block: Block, field: str, read: std.json.Value -> Option<T>) -> Option<Vec<T>>
+    fails { pack.BadPack }
+{
+    let .Some(value) = sheet.get(field) else { return .None }
+    match value {
+        .Object { keys, values } => {
+            let read_values: Vec<T> = []
+            let names: Vec<str> = []
+            for i in 0..keys.len() {
+                read_values.push(read(values[i]) ?? fail sheet.bad(field, "the value of '${keys[i]}' is wrong"))
+                names.push(keys[i].clone())
+            }
+            let chosen = try { block.choose(names)? } catch { BadState { message } => fail sheet.bad(field, message) }
+            let by_state: Vec<T> = []
+            for i in chosen { by_state.push(read_values[i].clone()) }
+            .Some(by_state)
+        }
+        _ => .Some(Vec.filled(block.count.to_u64(), read(value) ?? fail sheet.bad(field, "its value is wrong"))),
+    }
+}
+
+/// For each state the number of the variant it belongs to. The variants have to name the same properties in the same
+/// order, and every combination of their values.
+fn Block.choose(block: Block, keys: [str]) -> Vec<u64> fails { BadState } {
+    let used: Vec<u64> = []
+    let combinations: u64 = 1
+    for part in std.text.split(if keys.is_empty() { "" } else { keys[0].clone() }, ",") {
+        let (property, _) = block.find_value(part)?
+        if used.contains(property) { fail BadState { message: "'${keys[0]}' has a property twice" } }
+        used.push(property)
+        combinations *= block.properties[property].values.len()
+    }
+    let variants: Vec<Option<u64>> = Vec.filled(combinations, .None)
+    for i in 0..keys.len() {
+        let parts = std.text.split(keys[i], ",")
+        let at: u64 = 0
+        for p in 0..parts.len() {
+            let (property, value) = block.find_value(parts[p])?
+            if parts.len() != used.len() || property != used[p] {
+                fail BadState { message: "'${keys[i]}' has other properties than '${keys[0]}'" }
+            }
+            at = at * block.properties[property].values.len() + value
+        }
+        variants[at] = .Some(i)
+    }
+    let chosen: Vec<u64> = []
+    for state in 0..block.count.to_u64() {
+        let at: u64 = 0
+        for p in used {
+            let property = block.properties[p]
+            at = at * property.values.len() + state / property.stride.to_u64() % property.values.len()
+        }
+        chosen.push(variants[at] ?? fail BadState { message: "no variant fits ${block.format(state)}" })
+    }
+    chosen
+}

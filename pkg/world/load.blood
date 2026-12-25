@@ -1,0 +1,213 @@
+namespace world
+
+const BLOCKS: str = "papercut/block"
+const SHAPES: str = "papercut/block_shape"
+const ITEMS: str = "papercut/item"
+/// State ids have two bytes.
+const MAX_STATES: u64 = 65536
+const MAX_ITEMS: u64 = 65536
+/// Sorts after every state.
+const NOT_FOR_CLIENTS: u64 = 1000000
+
+/// The facts of a shape file for the blocks that have the same properties.
+struct KnownShape { id: str, block: u64, facts: ShapeFacts }
+
+/// What `Blocks.load` reads.
+pub const REGISTRIES: [str; 2] = ["papercut", "tags/block"]
+
+/// Reads every block with its facts, its shapes and what it does. Notes are for faults that do no harm.
+pub fn Blocks.load(packs: pack.Packs, mut notes: Vec<str>) -> Blocks needs { std.sys.Fs } fails { pack.BadPack } {
+    let blocks = Blocks { fingerprint: 0 }
+    let sheets = blocks.number_blocks(packs)?
+    if blocks.blocks.is_empty() || blocks.blocks[0].name != "air" {
+        fail pack.BadPack { place: "", why: "no pack has the block minecraft:air as state 0" }
+    }
+    let numbers: Map<str, u32> = Map.with_capacity(sheets.len())
+    for i in 0..sheets.len() { numbers.insert(sheets[i].id.clone(), i.to_u32()) }
+    let families = read_families(packs)?
+    for family in families { blocks.sign(family.sheet) }
+    let chosen = match_families(families, sheets, numbers)?
+    for i in 0..sheets.len() {
+        let block = blocks.blocks[i]
+        blocks.kinds.push(match chosen[i] {
+            .Some(family) => read_kind(block, i.to_u16(), families[family])?,
+            .None => Kind { block: i.to_u16(), first: block.first, default: BlockState { id: block.default } },
+        })
+    }
+    if blocks.kinds[0].behavior != .Air { fail pack.BadPack { place: "", why: "minecraft:air needs the behavior air" } }
+    blocks.read_all_facts(packs, sheets)?
+    blocks.read_looks(sheets)?
+    blocks.tags = packs.tags("block", numbers, .Drop, mut notes)?
+    blocks.mark_replaceable()
+    blocks.link_items(packs, numbers)?
+    for i in 0..blocks.kinds.len() {
+        match blocks.kinds[i].behavior {
+            .PistonHead => blocks.head_kind = i.to_u16(),
+            .MovingPiston => blocks.moving_kind = i.to_u16(),
+            _ => {}
+        }
+    }
+    blocks.room = blocks.measure()
+    blocks
+}
+
+fn Blocks.sign(mut blocks: Blocks, sheet: Sheet) { blocks.fingerprint = mix2(blocks.fingerprint, sheet.hash) }
+
+/// Reads the names, properties and state numbers. The sheets come back in the order of the blocks: first those that
+/// clients know with their own numbers, then the blocks of other packs.
+fn Blocks.number_blocks(mut blocks: Blocks, packs: pack.Packs) -> Vec<Sheet> needs { std.sys.Fs } fails { pack.BadPack } {
+    let found: Vec<(u64, Sheet)> = []
+    for id in packs.list(BLOCKS) {
+        let sheet = Sheet.read(packs, BLOCKS, id)?
+        found.push((sheet.count("first_state")? ?? NOT_FOR_CLIENTS, move sheet))
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let sheets: Vec<Sheet> = []
+    for (first, sheet) in move found {
+        blocks.sign(sheet)
+        let count = blocks.block_of.len()
+        if first != count && first != NOT_FOR_CLIENTS { fail sheet.bad("first_state", "the block before ends at state $count") }
+        let block = read_block(sheet, count)?
+        if first != NOT_FOR_CLIENTS { blocks.client_states = count + block.count.to_u64() }
+        let number = blocks.blocks.len().to_u16()
+        for _ in 0..block.count { blocks.block_of.push(number) }
+        blocks.by_name.insert(block.name.clone(), number)
+        blocks.matter.push(read_matter(sheet)?)
+        blocks.blocks.push(move block)
+        sheets.push(move sheet)
+    }
+    sheets
+}
+
+fn read_block(sheet: Sheet, first: u64) -> Block fails { pack.BadPack } {
+    let properties = read_properties(sheet)?
+    let count = properties.fold(1u64, { n, p => n * p.values.len() })
+    if first + count > MAX_STATES { fail sheet.bad("first_state", "there is no room for its states, all blocks together have at most $MAX_STATES") }
+    let default = first
+    for p in properties {
+        let value = read_default(sheet, p.name)?
+        let at = position(p.values, value) ?? fail sheet.bad("default_state", "${p.name} cannot be '$value'")
+        default += at * p.stride.to_u64()
+    }
+    Block { name: short_name(sheet.id), first: first.to_u16(), count: count.to_u16(), default: default.to_u16(), properties }
+}
+
+fn read_default(sheet: Sheet, property: str) -> str fails { pack.BadPack } {
+    let .Some(values) = sheet.get("default_state") else { fail sheet.bad("default_state", "it is missing") }
+    let .Some(value) = values.get_view(property) else { fail sheet.bad("default_state", "it has no $property") }
+    value.as_str() ?? fail sheet.bad("default_state", "$property is no text")
+}
+
+/// Sorted by name, and the last one changes fastest.
+fn read_properties(sheet: Sheet) -> Vec<NamedProperty> fails { pack.BadPack } {
+    let properties: Vec<NamedProperty> = []
+    let .Some(all) = sheet.get("properties") else { return properties }
+    match all {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let texts = text_list(values[i]) ?? []
+            if texts.is_empty() { fail sheet.bad("properties", "${keys[i]} has no list of values") }
+            for at in 0..texts.len() {
+                if position(texts, texts[at]) != .Some(at) { fail sheet.bad("properties", "${keys[i]} has a value twice") }
+            }
+            properties.push(NamedProperty { name: keys[i].clone(), values: texts, stride: 1 })
+        },
+        _ => fail sheet.bad("properties", "it is no object"),
+    }
+    properties.sort_by { a, b => a.name.cmp(b.name) }
+    let stride: u64 = 1
+    for i in 0..properties.len() {
+        let last = properties.len() - 1 - i
+        properties[last].stride = stride.to_u16()
+        stride *= properties[last].values.len()
+        if stride >= MAX_STATES { fail sheet.bad("properties", "they make too many states") }
+    }
+    properties
+}
+
+fn Blocks.read_all_facts(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet]) needs { std.sys.Fs } fails { pack.BadPack } {
+    let instruments: Vec<str> = []
+    for i in 0..sheets.len() {
+        if blocks.kinds[i].behavior != .NoteBlock { continue }
+        for p in blocks.blocks[i].properties { if p.name == "instrument" { instruments = p.values.clone() } }
+    }
+    let known: Vec<KnownShape> = []
+    for i in 0..sheets.len() {
+        let id = pack.full_id(sheets[i].text("shape", "minecraft:cube")?)
+        let at = known.find_index({ k => k.id == id && blocks.blocks[k.block].has_properties_of(blocks.blocks[i]) }) ?? {
+            let sheet = try { Sheet.read(packs, SHAPES, id)? } catch {
+                pack.BadPack { place, why } => fail (if place.is_empty() { sheets[i].bad("shape", why) } else { pack.BadPack { place, why } })
+            }
+            blocks.sign(sheet)
+            known.push(KnownShape { id, block: i, facts: read_shape(sheet, blocks.blocks[i], mut blocks.shapes)? })
+            known.len() - 1
+        }
+        let facts = read_facts(sheets[i], blocks.blocks[i], known[at].facts, blocks.shapes, instruments, mut blocks.sound_sets)?
+        let first = facts[0].collision
+        blocks.kinds[i].reshapes = std.slice.any(facts, { f => f.collision != first })
+        blocks.facts.append_move(move facts)
+    }
+}
+
+/// What clients see: the state itself if they know it, and otherwise the one that the pack names.
+fn Blocks.read_looks(mut blocks: Blocks, sheets: [Sheet]) fails { pack.BadPack } {
+    for i in 0..sheets.len() {
+        let block = blocks.blocks[i]
+        let looks = sheets[i].fact(block, "looks_like", { value => blocks.read_look(value) })?
+        if looks.is_none() && block.first.to_u64() >= blocks.client_states {
+            fail sheets[i].bad("looks_like", "it is missing, and Minecraft does not know this block")
+        }
+        for at in 0..block.count.to_u64() { blocks.shown.push(value_at(looks, at, block.first + at.to_u16())) }
+    }
+}
+
+fn Blocks.read_look(blocks: Blocks, value: std.json.Value) -> Option<u16> {
+    let text = value.as_str() ?? { return .None }
+    let state = try { blocks.parse(short_name(text))? } catch { BadState { .. } => return .None }
+    if state.id.to_u64() < blocks.client_states { .Some(state.id) } else { .None }
+}
+
+fn Block.has_properties_of(block: Block, other: Block) -> bool {
+    if block.properties.len() != other.properties.len() { return false }
+    for i in 0..block.properties.len() {
+        if block.properties[i].name != other.properties[i].name || block.properties[i].values != other.properties[i].values {
+            return false
+        }
+    }
+    true
+}
+
+fn Blocks.mark_replaceable(mut blocks: Blocks) {
+    let replaceable = blocks.in_tag("minecraft:replaceable")
+    for i in 0..blocks.facts.len() {
+        if replaceable[blocks.block_of[i].to_u64()] { blocks.facts[i].flags |= IS_REPLACEABLE }
+    }
+}
+
+/// Items know their block, and the form that it has on a wall.
+fn Blocks.link_items(mut blocks: Blocks, packs: pack.Packs, numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
+    for id in packs.list(ITEMS) {
+        let sheet = Sheet.read(packs, ITEMS, id)?
+        blocks.sign(sheet)
+        let placed = find_block(numbers, sheet, "places", sheet.text("places", "")?)?.to_u64()
+        let item = sheet.count("id")? ?? fail sheet.bad("id", "it is missing")
+        if item >= MAX_ITEMS { fail sheet.bad("id", "it is above ${MAX_ITEMS - 1}") }
+        if item >= blocks.placed_by.len() { blocks.placed_by.append_move(Vec.filled(item + 1 - blocks.placed_by.len(), 0u16)) }
+        blocks.placed_by[item] = blocks.blocks[placed].default
+        let wall = sheet.text("wall", "")?
+        if !wall.is_empty() { blocks.kinds[placed].wall_kind = find_block(numbers, sheet, "wall", wall)? }
+    }
+}
+
+/// The name of the item that places each block, both without the namespace of Minecraft.
+pub fn items_that_place(packs: pack.Packs) -> Map<str, str> needs { std.sys.Fs } fails { pack.BadPack } {
+    let items: Map<str, str> = Map.new()
+    for id in packs.list(ITEMS) {
+        let placed = Sheet.read(packs, ITEMS, id)?.text("places", "")?
+        items.insert(short_name(pack.full_id(placed)), short_name(id))
+    }
+    items
+}
+
+fn find_block(numbers: Map<str, u32>, sheet: Sheet, field: str, id: str) -> u16 fails { pack.BadPack } {
+    (numbers.get_cloned_str(pack.full_id(id)) ?? fail sheet.bad(field, "there is no block $id")).to_u16()
+}
