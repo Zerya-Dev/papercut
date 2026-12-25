@@ -1,6 +1,91 @@
 namespace save
 
-/// After this the disk has the old file or the new one, whatever happens.
-fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_durable(path, bytes, .Stable)? }
+/// What a file of the world will be. `path` counts from the folder of the world.
+@derive(Eq, Show, bind.Pack)
+pub struct NewFile { path: str, bytes: Vec<u8> }
+
+const PLAYER_FILES: str = "players/data/"
+
+/// After this the disk has the old file or the new one, whatever happens. Always the same name for the part that is not
+/// complete, so that crashes do not fill the folder.
+fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    write_part(part, bytes)?
+    std.sys.Fs.rename(part, path)?
+    sync_folder(folder_of(path))?
+}
+
+fn write_part(part: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(part, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn folder_of(path: str) -> str { path[..path.rfind("/") ?? 0].clone() }
 
 fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+/// These files keep the one before under another name, as in vanilla.
+fn keeps_old(path: str) -> bool { path == LEVEL || path.starts_with(PLAYER_FILES) }
+
+/// Puts a file into the folder of a world. A second time changes nothing.
+fn put_file(folder: str, file: NewFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$folder/${file.path}"
+    let is_there = std.sys.Fs.exists(path)?
+    if is_there && std.sys.Fs.read(path)? == file.bytes { return }
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    if !is_there || !keeps_old(file.path) { return replace_file(path, file.bytes)? }
+    let part = "$path.part"
+    write_part(part, file.bytes)?
+    std.sys.Fs.rename(path, "${path}_old")?
+    std.sys.Fs.rename(part, path)?
+    sync_folder(folder_of(path))?
+}
+
+/// Copies the folder of a world but not its lock, which means nothing there. Under its name there is all of it or nothing.
+/// `from` has no links in it.
+fn copy_folder(from: str, to: str, mut notes: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let part = "$to.part"
+    if std.sys.Fs.exists(part)? { std.sys.Fs.remove_tree(part)? }
+    copy_all(from, part, [from.clone()], mut notes)?
+    std.sys.Fs.rename(part, to)?
+    sync_folder(folder_of(to))?
+}
+
+/// Links are followed, or Papercut would write into the copy, too. `within` are the folders around, without links.
+fn copy_all(from: str, to: str, within: [str], mut notes: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name == LOCK { continue }
+        let (named, copy) = ("$from/${entry.name}", "$to/${entry.name}")
+        let source = named.clone()
+        let kind = entry.kind
+        if kind == .Symlink {
+            source = std.sys.Fs.resolve(named)?
+            if !std.sys.Fs.exists(source)? {
+                notes.push("The link $named leads to nothing, so the copy does not have it")
+                continue
+            }
+            kind = std.sys.Fs.stat(source)?.kind
+            for outer in within {
+                if outer == source || outer.starts_with(if source.ends_with("/") { source.clone() } else { "$source/" }) { fail Refused { why: "$named is a link to a folder that it lies in itself, so the world cannot be copied. Nothing was changed" } }
+            }
+        }
+        match kind {
+            .Dir => {
+                let inner = within.to_vec()
+                inner.push(source.clone())
+                copy_all(source, copy, inner, mut notes)?
+            },
+            .File => {
+                let _ = std.sys.Fs.copy_file(source, copy)?
+                let fd = std.sys.Fs.open(copy, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.sync(fd, .Stable)?
+            },
+            _ => notes.push("$named is no file and no folder, so the copy does not have it"),
+        }
+    }
+    sync_folder(to)?
+}

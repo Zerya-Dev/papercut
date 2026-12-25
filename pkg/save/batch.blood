@@ -1,0 +1,167 @@
+// Everything that is saved together. It lies in one file first, so that a crash never leaves a chest from one moment and
+// the player who emptied it from another.
+namespace save
+
+@derive(Eq, Show)
+struct Batch {
+    /// Hashes of level.dat before and after it. Another program that wrote the world in between has changed that file.
+    before: u64,
+    after: u64,
+    /// Folders that go before anything else happens.
+    gone: Vec<str> = [],
+    files: Vec<NewFile> = [],
+    /// Folders of region files, from the folder of the world.
+    regions: Vec<(str, Vec<Put>)> = [],
+}
+
+const BATCH_FOLDER: str = "papercut"
+const BATCH_FILE: str = "papercut/unfinished.save"
+
+/// What could not be written to its place, by folder and by path. The file of the moment stays until all of it is there, so it
+/// is safe, and whoever reads the world asks here first.
+@derive(std.Default)
+struct Held { puts: Map<(str, world.ChunkPos), Put> = Map.new(), files: Map<str, NewFile> = Map.new(), why: str = "" }
+
+fn Held.is_empty(h: Held) -> bool { h.puts.is_empty() && h.files.is_empty() }
+
+/// What is held stays in the next moment, unless that one has something newer.
+fn Batch.add_held(mut b: Batch, held: Held) {
+    let newer: Set<(str, world.ChunkPos)> = Set.new()
+    for (place, puts) in b.regions { for put in puts { let _ = newer.insert((place.clone(), put.pos)) } }
+    for ((place, pos), put) in held.puts.entries() {
+        if newer.contains((place.clone(), pos)) { continue }
+        match b.regions.find_index({ one => one.0 == place }) {
+            .Some(i) => b.regions[i].1.push(put.clone()),
+            .None => b.regions.push((place.clone(), [put.clone()])),
+        }
+    }
+    let files: Set<str> = Set.new()
+    for file in b.files { let _ = files.insert(file.path.clone()) }
+    for (path, file) in held.files.entries() { if !files.contains(path.clone()) { b.files.push(file.clone()) } }
+}
+
+fn hash_of_file(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.hash.xxh64(std.sys.Fs.read(path)?, 0) } else { 0 }
+}
+
+/// Once this returns, `finish_batch` can do the rest at any time.
+fn write_batch(folder: str, batch: Batch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/$BATCH_FOLDER")?
+    try { write_journal("$folder/$BATCH_FILE", batch)? } catch {
+        e => {
+            // On a full disk this is what others need.
+            std.sys.Fs.remove("$folder/$BATCH_FILE.part") ?? ()
+            fail e
+        }
+    }
+}
+
+/// Puts everything of the batch to its place. If it stops in the middle, it can start again from the beginning. A file that
+/// cannot be written does not keep the others from it. Regions or files first makes no difference: until the file of the
+/// batch is gone, the next start does all of it again.
+fn finish_batch(folder: str, batch: Batch) -> Held needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = Held.default()
+    for place in batch.gone { clear_folder("$folder/$place")? }
+    for (place, puts) in batch.regions {
+        for same in by_region(puts) {
+            try { finish_region("$folder/$place", same)? } catch {
+                std.sys.IoError { path, kind } => {
+                    held.why = "$path: $kind"
+                    for put in same { held.puts.insert((place.clone(), put.pos), put.clone()) }
+                },
+            }
+        }
+    }
+    for file in batch.files {
+        try { put_file(folder, file)? } catch {
+            std.sys.IoError { path, kind } => {
+                held.why = "$path: $kind"
+                held.files.insert(file.path.clone(), file.clone())
+            },
+        }
+    }
+    if held.is_empty() { std.sys.Fs.remove("$folder/$BATCH_FILE")? }
+    held
+}
+
+fn Batch.hash_of_level(b: Batch) -> Option<u64> {
+    for file in b.files { if file.path == LEVEL { return .Some(std.hash.xxh64(file.bytes, 0)) } }
+    .None
+}
+
+fn clear_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? } }
+
+fn finish_region(path: str, puts: [Put]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if puts.is_empty() { return }
+    std.sys.Fs.make_dir_all(path)?
+    write_region(path, puts)?
+}
+
+fn by_region(puts: [Put]) -> Vec<Vec<Put>> {
+    let found: Map<world.ChunkPos, Vec<Put>> = Map.new()
+    for put in puts {
+        let group = region_of(put.pos)
+        if !found.modify(group, { mut same => same.push(put.clone()) }) { found.insert(group, [put.clone()]) }
+    }
+    [move same for (_, same) in move found.into_entries()]
+}
+
+fn region_of(pos: world.ChunkPos) -> world.ChunkPos { world.ChunkPos { x: pos.x >> 5, z: pos.z >> 5 } }
+
+/// What an earlier server left in the middle.
+@derive(Copy, Eq, Show)
+enum Leftover { None, Batch, Foreign }
+
+/// Whoever cannot read what is there must not go on: some regions may be new already and the others old.
+fn find_leftover(folder: str) -> Leftover needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = "$folder/$BATCH_FILE"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let (before, after) = try { check_journal(path)? } catch {
+        Unreadable { why } => fail Refused {
+            why: "$path is what the last server was saving when it stopped, and it cannot be read: $why. Some chunks may be new already and others old. Put back a copy of the world, or move that file elsewhere to go on without it",
+        },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+    let now = hash_of_file("$folder/$LEVEL")?
+    if now == 0 || now == before || now == after { return .Batch }
+    // Nobody wrote a broken file on purpose, and the moment has a good one.
+    if read_state("$folder/$LEVEL")? is .Ok(_) { .Foreign } else { .Batch }
+}
+
+/// As `finish_batch`, but never with more than one region in memory.
+fn finish_leftover(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let path = "$folder/$BATCH_FILE"
+    try { finish_journal(folder, path)? } catch {
+        Unreadable { why } => fail Refused { why: "$path cannot be read any more: $why" },
+        std.sys.IoError { path: file, kind } => fail Refused {
+            why: "$file cannot be written: $kind. What was to be saved there is still in $path, so nothing is lost, and the world opens as soon as that file can be written",
+        },
+    }
+    std.sys.Fs.remove(path)?
+}
+
+fn finish_journal(folder: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = JournalReader.new(fd)?
+    let same: Vec<Put> = []
+    let current = ""
+    loop {
+        let entry = r.next(fd)?
+        let is_more = if entry is .Put { folder: place, put } { !same.is_empty() && place == current && region_of(put.pos) == region_of(same[0].pos) } else { false }
+        if !is_more {
+            finish_region("$folder/$current", same)?
+            same.clear()
+        }
+        match move entry {
+            .Begin { .. } => (),
+            .Gone(place) => clear_folder("$folder/$place")?,
+            .Put { folder: place, put } => {
+                current = place
+                same.push(put)
+            },
+            .File(file) => put_file(folder, file)?,
+            .End => return,
+        }
+    }
+}

@@ -1,0 +1,279 @@
+namespace save
+
+const NOW: std.time.Timestamp = std.time.Timestamp { ns: 1798237672000000000 }
+
+fn some_level() -> Level {
+    let state = world.GameState { age: 70, day_time: 13000, difficulty: .Hard, mode: .Survival, drops_items: false, spawn: world.BlockPos { x: 8, y: 70, z: -9 } }
+    Level.new("some", -5, OVERWORLD, flat_overworld([("minecraft:stone", 3), ("minecraft:grass_block", 1)], "minecraft:desert"), false, [], state)
+}
+
+fn start_some_world() -> Level needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let level = some_level()
+    begin_folder("w", mut level)?
+    level
+}
+
+/// Every file with its content.
+fn picture_of(folder: str) -> Map<str, u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Map<str, u64> = Map.new()
+    for entry in std.sys.Fs.list(folder)? {
+        let path = "$folder/${entry.name}"
+        if entry.kind == .Dir { for (name, hash) in picture_of(path)?.entries() { found.insert(name.clone(), hash) } } else { found.insert(path.clone(), hash_of_file(path)?) }
+    }
+    found
+}
+
+fn refusal() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let _ = open_folder("w", NOW)?
+        "opened"
+    } catch {
+        Refused { why } => why,
+        _ => ?
+    }
+}
+
+/// Writes something else into a field of a file.
+fn change_state(path: str, field: [str], value: nbt.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(root) = move read_state(path)? else { return }
+    put_deep(mut root, field, value)
+    std.sys.Fs.write(path, pack_file(root))?
+}
+
+fn put_deep(mut c: nbt.Compound, field: [str], value: nbt.Value) {
+    if field.len() == 1 { return c.set(field[0], value.clone()) }
+    let inner = c.copy_of(field[0])
+    put_deep(mut inner, field[1..], value)
+    c.set(field[0], .Compound(inner))
+}
+
+test "a new world comes back as it began" {
+    provide { std.sys.MemFs } {
+        assert open_folder("w", NOW)?.is_none()
+        let _ = start_some_world()?
+        let found = open_folder("w", NOW)?.get()?
+        assert found.notes.is_empty()
+        assert found.level.seed() == -5 && found.level.is_own() && found.level.spawn_dimension() == OVERWORLD
+        assert found.level.state() == some_level().state()
+        assert found.level.state().spawn == (world.BlockPos { x: 8, y: 70, z: -9 })
+        let ground = found.level.ground(OVERWORLD, nbt.Compound.new())?
+        assert ground == .Flat { layers: [("minecraft:stone", 3), ("minecraft:grass_block", 1)], biome: "minecraft:desert" }
+        assert found.level.ground(OVERWORLD, flat_overworld([("minecraft:stone", 3), ("minecraft:grass_block", 1)], "minecraft:desert"))? == .Normal
+    }
+}
+
+test "only what the game changes is other in the files" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        change_state("w/$LEVEL", ["Data", "my:field"], .Long(7))?
+        let level = open_folder("w", NOW)?.get()?.level
+        let before = level.data()
+        let was = level.state()
+        let now = world.GameState { age: 90, day_time: 14000, loot: [item.SequenceState { name: "minecraft:blocks/oak_leaves", low: 1, high: 18446744073709551615 }], ..was.clone() }
+        level.follow(was, now, 1234)
+        assert [file.path.clone() for file in level.take_changes()] == [LEVEL, CLOCKS, SEQUENCES]
+        assert level.state() == now && level.take_changes().is_empty()
+        let after = level.data()
+        assert after.whole("my:field") == .Some(7) && after.whole("LastPlayed") == .Some(1234)
+        after.set("Time", .Long(70))
+        after.set("LastPlayed", .Long(0))
+        assert after == before
+    }
+}
+
+test "a world that Papercut does not understand is refused and stays as it is" {
+    let cases: [(str, Vec<str>, nbt.Value, str)] = [
+        (LEVEL, ["Data", "DataVersion"], .Int(4000), "level.dat has data version 4000"),
+        (LEVEL, ["Data", "DataVersion"], .of("none"), "level.dat has no data version"),
+        (LEVEL, ["Data", "version"], .Int(19132), "storage version 19132"),
+        (LEVEL, ["Data", "Version", "Series"], .of("ccpreview"), "series ccpreview"),
+        (SETTINGS, ["DataVersion"], .Int(6000), "$SETTINGS has data version 6000"),
+        (RULES, ["DataVersion"], .Int(6000), "$RULES has data version 6000"),
+    ]
+    for (path, field, value, wanted) in cases {
+        provide { std.sys.MemFs } {
+            let _ = start_some_world()?
+            put_file("w", NewFile { path: RULES, bytes: pack_file(root_of(nbt.Compound.new())) })?
+            change_state("w/$path", field, value)?
+            let before = picture_of("w")?
+            let why = refusal()?
+            assert why.contains(wanted)
+            assert picture_of("w")? == before
+        }
+    }
+}
+
+test "broken files are put aside, and the ones before them count" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        let level = some_level()
+        level.follow(level.state(), world.GameState { age: 100, ..level.state() }, 1)
+        for file in level.take_changes() { put_file("w", file)? }
+        std.sys.Fs.write("w/$LEVEL", [1, 2, 3])?
+        let found = open_folder("w", NOW)?.get()?
+        assert found.notes.len() == 2
+        assert found.level.state().age == 70
+        let mark = stamp_of(NOW)
+        assert std.sys.Fs.read("w/level.dat_corrupted_$mark")? == [1, 2, 3]
+        assert open_folder("w", NOW)?.get()?.notes.is_empty()
+        std.sys.Fs.write("w/$LEVEL", [1, 2, 3])?
+        std.sys.Fs.write("w/${LEVEL}_old", [1])?
+        let before = picture_of("w")?
+        let why = refusal()?
+        assert why.contains("level.dat_old neither") && picture_of("w")? == before
+    }
+}
+
+test "no world goes on without a file that is there but cannot be read" {
+    for path in [RULES, CLOCKS, SEQUENCES, SETTINGS] {
+        provide { std.sys.MemFs } {
+            let _ = start_some_world()?
+            std.sys.Fs.make_dir_all("w/data/minecraft")?
+            std.sys.Fs.write("w/$path", [7])?
+            let before = picture_of("w")?
+            assert refusal()?.contains("$path cannot be read") && picture_of("w")? == before
+        }
+    }
+    for part in ["dimensions", "players", "data"] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("w/$part")?
+            assert refusal()?.contains("no level.dat")
+        }
+    }
+}
+
+/// A world of vanilla with one region.
+fn start_foreign_world() needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let _ = start_some_world()?
+    std.sys.Fs.make_dir_all("w/$REGIONS")?
+    std.sys.Fs.write("w/$REGIONS/r.0.0.mca", [5, 6])?
+    std.sys.Fs.write("w/$LOCK", SNOWMAN.to_vec())?
+    change_state("w/$LEVEL", ["Data", "ServerBrands"], .List(nbt.List.of([.of("vanilla")])))?
+}
+
+const REGIONS: str = "dimensions/minecraft/overworld/region"
+
+fn copies_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.contains("-before-papercut")] }
+
+test "a world of somebody else is copied once, before anything is written" {
+    provide { std.sys.MemFs } {
+        start_foreign_world()?
+        let before = std.sys.Fs.read("w/$LEVEL")?
+        for copy in ["w-before-papercut", "w-before-papercut-2"] {
+            assert open_folder("w", NOW)?.get()?.notes.len() == 1
+            assert std.sys.Fs.read("$copy/$LEVEL")? == before
+            assert !std.sys.Fs.exists("$copy/$LOCK")?
+            assert std.sys.Fs.read("$copy/$REGIONS/r.0.0.mca")? == [5, 6]
+            assert std.sys.Fs.read("w/$LEVEL")? == before
+            // Whoever starts again without having saved anything does not fill the disk.
+            for _ in 0..3u8 { assert open_folder("w", NOW)?.get()?.notes.is_empty() }
+            // Vanilla has been here since then.
+            change_state("w/$LEVEL", ["Data", "Time"], .Long(99))?
+            before = std.sys.Fs.read("w/$LEVEL")?
+        }
+        assert copies_in(".")?.len() == 2
+        std.sys.Fs.remove("w/$LEVEL")?
+        assert refusal()?.contains("dimensions but no level.dat")
+    }
+}
+
+test "the copy lies beside the folder, however somebody names that" {
+    for name in ["w/", "./w", "w/.", "link"] {
+        provide { std.sys.MemFs } {
+            start_foreign_world()?
+            std.sys.Fs.symlink("w", "link")?
+            assert open_folder(name, NOW)?.get()?.notes.len() == 1
+            assert std.sys.Fs.read("w-before-papercut/$REGIONS/r.0.0.mca")? == [5, 6]
+            assert copies_in("w")?.is_empty()
+        }
+    }
+}
+
+test "a copy has what links lead to, and no link makes it endless" {
+    provide { std.sys.MemFs } {
+        start_foreign_world()?
+        std.sys.Fs.make_dir_all("large/disk")?
+        std.sys.Fs.write("large/disk/r.1.0.mca", [7])?
+        std.sys.Fs.symlink("../large/disk", "w/elsewhere")?
+        std.sys.Fs.symlink("../large/disk/r.1.0.mca", "w/one")?
+        std.sys.Fs.symlink("nowhere", "w/dangling")?
+        let notes = open_folder("w", NOW)?.get()?.notes
+        assert notes.len() == 2 && notes[0].contains("w/dangling leads to nothing")
+        assert std.sys.Fs.read("w-before-papercut/elsewhere/r.1.0.mca")? == [7] && std.sys.Fs.read("w-before-papercut/one")? == [7]
+        assert std.sys.Fs.stat("w-before-papercut/elsewhere")?.kind == .Dir
+    }
+    for target in ["..", ".", "../w", "../large"] {
+        provide { std.sys.MemFs } {
+            start_foreign_world()?
+            std.sys.Fs.make_dir_all("large")?
+            std.sys.Fs.symlink("../w", "large/back")?
+            std.sys.Fs.symlink(target, "w/loop")?
+            let before = std.sys.Fs.list("w")?.len()
+            assert refusal()?.contains("is a link to a folder that it lies in itself")
+            assert std.sys.Fs.list("w")?.len() == before && !std.sys.Fs.exists("w-before-papercut.part")? && !std.sys.Fs.exists("w-before-papercut")?
+        }
+    }
+}
+
+test "a world with a file that nobody may write is copied" {
+    provide { std.sys.Host } {
+        let place = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move place)?
+        let (world, note) = ("${place.path()}/w", "datapacks/note.txt")
+        let level = some_level()
+        begin_folder(world, mut level)?
+        std.sys.Fs.make_dir_all("$world/datapacks")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$world/$note"), .Truncate, 292)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, [5, 6])?
+        change_state("$world/$LEVEL", ["Data", "ServerBrands"], .List(nbt.List.of([.of("vanilla")])))?
+        assert open_folder(world, NOW)?.get()?.notes.len() == 1
+        assert std.sys.Fs.read("$world-before-papercut/$note")? == [5, 6]
+    }
+}
+
+test "a copy that does not fit leaves nothing" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        start_foreign_world()?
+        std.sys.Fs.write("w/large", Vec.filled(100000u64, 1u8))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 100 })
+        assert refusal()?.contains("Nothing was changed")
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+        assert !std.sys.Fs.exists("w-before-papercut.part")? && !std.sys.Fs.exists("w-before-papercut")?
+        assert open_folder("w", NOW)?.is_some()
+    } }
+}
+
+test "a refused world does not even get a lock" {
+    provide { std.sys.MemFs, FileLock.Free } {
+        let _ = start_some_world()?
+        change_state("w/$LEVEL", ["Data", "DataVersion"], .Int(4000))?
+        let before = picture_of("w")?
+        let why = try {
+            std.sys.Fs.close_quiet(lock_folder("w")?)
+            ""
+        } catch { Refused { why } => why, _ => ? }
+        assert why.contains("data version 4000") && picture_of("w")? == before
+    }
+}
+
+/// Stops while a new world gets its folder.
+layer std.sim.CutSweepTarget.Beginning: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } { std.sys.Fs.make_dir_all("w")? }
+    fn run() fails { std.sys.IoError } { let _ = start_some_world() ?? some_level() }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let found = try { open_folder("w", NOW)? } catch { Refused { .. } => return false, _ => ? }
+        if found is .Some(world) { return world.level.seed() == -5 && world.level.is_own() }
+        // There is nothing yet, so the next server begins again.
+        let _ = start_some_world() ?? { return false }
+        true
+    }
+}
+
+test "a machine that stops during the very first start leaves a folder that opens" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } { provide { std.sim.CutSweepTarget.Beginning } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed() && sweep.edges() > 10
+    } } }
+}

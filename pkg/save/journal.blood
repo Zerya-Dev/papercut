@@ -1,0 +1,129 @@
+// The file that a moment lies in before it goes to its places. It has one entry after the other, so that nobody needs more
+// than one of them in memory, however large the moment is. Numbers are little endian.
+namespace save
+
+const JOURNAL_MARK: u64 = 0x3265766173637270
+/// The kind, the length of the path, two numbers, the length of the data and a hash of everything up to the end of the entry
+/// before and of this one.
+const ENTRY_HEAD: u64 = 37
+const NO_DATA: u64 = std.u64.MAX
+const JOURNAL_PIECE: u64 = 4194304
+
+/// `Begin` is the first one and `End` the last. `Put` entries for one region file follow each other.
+@derive(Eq, Show)
+enum Entry {
+    Begin { before: u64, after: u64 }
+    Gone { place: str }
+    Put { folder: str, put: Put }
+    File { file: NewFile }
+    End
+}
+
+struct JournalWriter { bytes: std.bytes.Bytes, hash: u64 = JOURNAL_MARK }
+
+fn write_journal(path: str, batch: Batch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .Truncate)?
+    {
+        defer std.sys.Fs.close_quiet(move fd)
+        let w = JournalWriter.new()
+        w.add(fd, 1, "", batch.before, batch.after, [], false)?
+        for place in batch.gone { w.add(fd, 2, place, 0, 0, [], false)? }
+        for (folder, puts) in batch.regions { for same in by_region(puts) { for put in same { w.add_put(fd, folder, put)? } } }
+        for file in batch.files { w.add(fd, 4, file.path, 0, 0, file.bytes, true)? }
+        w.finish(fd)?
+    }
+    std.sys.Fs.rename(part, path)?
+    sync_folder(folder_of(path))?
+}
+
+fn JournalWriter.new() -> JournalWriter {
+    let w = JournalWriter { bytes: std.bytes.Bytes.new() }
+    w.bytes.push_u64_le(JOURNAL_MARK)
+    w
+}
+
+fn JournalWriter.add_put(mut w: JournalWriter, fd: std.os.Fd, folder: str, put: Put) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = put.pos.x.to_u32().to_u64() << 32 | put.pos.z.to_u32().to_u64()
+    let how = put.seconds.to_u64() << 8 | put.form.number().to_u64()
+    if put.data is .Some(data) { w.add(fd, 3, folder, place, how, data, true)? } else { w.add(fd, 3, folder, place, how, [], false)? }
+}
+
+fn JournalWriter.add(mut w: JournalWriter, fd: std.os.Fd, kind: u8, path: str, first: u64, second: u64, data: [u8], has_data: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let from = w.bytes.len()
+    w.bytes.push_byte(kind)
+    w.bytes.push_u32_le(path.len().to_u32())
+    w.bytes.push_u64_le(first)
+    w.bytes.push_u64_le(second)
+    w.bytes.push_u64_le(if has_data { data.len() } else { NO_DATA })
+    w.hash = std.hash.xxh64(w.bytes.view_of()[from..], w.hash)
+    w.hash = std.hash.xxh64(data, std.hash.xxh64(path, w.hash))
+    w.bytes.push_u64_le(w.hash)
+    w.bytes.push_bytes(path)
+    w.bytes.push_bytes(data)
+    if w.bytes.len() >= JOURNAL_PIECE { w.flush(fd)? }
+}
+
+fn JournalWriter.flush(mut w: JournalWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, w.bytes.view_of())?
+    w.bytes.clear()
+}
+
+fn JournalWriter.finish(mut w: JournalWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.add(fd, 5, "", 0, 0, [], false)?
+    w.flush(fd)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+struct JournalReader { at: u64, size: u64, hash: u64 = JOURNAL_MARK }
+
+fn JournalReader.new(fd: std.os.Fd) -> JournalReader needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let r = JournalReader { at: 0, size: std.sys.Fs.size(fd)? }
+    let mark = r.take(fd, 8)?
+    if std.bytes.load_u64_le(mark, 0) != JOURNAL_MARK { fail Unreadable { why: "it is not in the form of this version of Papercut" } }
+    r
+}
+
+fn JournalReader.take(mut r: JournalReader, fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    if count > r.size - r.at { fail Unreadable { why: "it is cut short" } }
+    let bytes = std.bytes.Bytes.new()
+    if read_fully(fd, r.at, count, mut bytes)? < count { fail Unreadable { why: "it is cut short" } }
+    r.at += count
+    bytes.into_vec()
+}
+
+fn JournalReader.next(mut r: JournalReader, fd: std.os.Fd) -> Entry needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let at = r.at
+    let head = r.take(fd, ENTRY_HEAD)?
+    let (length, size) = (std.bytes.load_u32_le(head, 1).to_u64(), std.bytes.load_u64_le(head, 21))
+    let (first, second) = (std.bytes.load_u64_le(head, 5), std.bytes.load_u64_le(head, 13))
+    let path = r.take(fd, length)?
+    let data: Option<Vec<u8>> = if size == NO_DATA { .None } else { .Some(r.take(fd, size)?) }
+    r.hash = std.hash.xxh64(data ?? [], std.hash.xxh64(path, std.hash.xxh64(head[0..29], r.hash)))
+    if r.hash != std.bytes.load_u64_le(head, 29) { fail Unreadable { why: "the entry at $at is broken" } }
+    let place = std.text.from_utf8_lossy(path)
+    match head[0] {
+        1 => .Begin { before: first, after: second },
+        2 => .Gone(place),
+        3 => {
+            let form = Form.of((second & 255).to_u8()) ?? { fail Unreadable { why: "the entry at $at is packed in an unknown way" } }
+            let pos = world.ChunkPos { x: (first >> 32).to_u32().to_i32(), z: (first & 0xffffffff).to_u32().to_i32() }
+            .Put { folder: place, put: Put { pos, form, data, seconds: (second >> 8).to_u32() } }
+        },
+        4 => .File(NewFile { path: place, bytes: data ?? [] }),
+        5 => .End,
+        _ => fail Unreadable { why: "the entry at $at is of an unknown kind" },
+    }
+}
+
+/// Reads all of it, and returns the hashes of level.dat before and after the moment.
+fn check_journal(path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = JournalReader.new(fd)?
+    let .Begin { before, after } = r.next(fd)? else { fail Unreadable { why: "it has no beginning" } }
+    while r.next(fd)? != .End {}
+    (before, after)
+}

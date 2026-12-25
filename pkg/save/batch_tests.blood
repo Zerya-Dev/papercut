@@ -1,0 +1,212 @@
+namespace save
+
+/// A moment that touches files of every kind. `number` is in all of them.
+fn moment(number: i64) -> Batch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let level = some_level()
+    level.follow(level.state(), world.GameState { age: number, ..level.state() }, 0)
+    let main = NewFile { path: LEVEL, bytes: pack_file(level.main) }
+    let chunks: Vec<Put> = [put_of(at_chunk(x, 0), number.to_u8(), 3000 * number.to_u64()) for x in [0i32, 1, 40]]
+    Batch {
+        before: hash_of_file("w/$LEVEL")?, after: std.hash.xxh64(main.bytes, 0),
+        files: [NewFile { path: "${PLAYER_FILES}a.dat", bytes: [number.to_u8()] }, main],
+        regions: [("d/region", chunks), ("d/entities", [put_of(at_chunk(0, 0), number.to_u8(), 5)])],
+    }
+}
+
+/// The numbers that all the files say, or nothing if one of them is broken.
+fn numbers() -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(level) = move read_state("w/$LEVEL")? else { return [] }
+    let found: Vec<i64> = [Level { main: level, settings: nbt.Compound.new() }.state().age]
+    found.push(std.sys.Fs.read("w/${PLAYER_FILES}a.dat")?[0].to_i64())
+    for (folder, x) in [("w/d/region", 0i32), ("w/d/region", 1), ("w/d/region", 40), ("w/d/entities", 0)] {
+        let record = try { read_record(folder, at_chunk(x, 0))? } catch { Unreadable { .. } => return [], _ => ? }
+        let .Some((_, data)) = record else { return [] }
+        found.push(data[0].to_i64())
+    }
+    found
+}
+
+fn save_moment(number: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let batch = moment(number)?
+    write_batch("w", batch)?
+    let _ = finish_batch("w", batch)?
+}
+
+fn is_whole() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { open_folder("w", NOW)? } catch { Refused { .. } => return false, _ => ? }
+    if folder.is_none() { return false }
+    let all = numbers()?
+    !all.is_empty() && std.slice.all(all, { number => number == all[0] })
+}
+
+/// Stops while a moment is saved.
+layer std.sim.CutSweepTarget.Saving: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let _ = start_some_world() ?? some_level()
+        save_moment(1)?
+    }
+    fn run() fails { std.sys.IoError } { save_moment(2)? }
+    fn verify() -> bool fails { std.sys.IoError } { is_whole()? }
+}
+
+/// Stops again while the next server finishes what the last one left.
+layer std.sim.CutSweepTarget.Finishing: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let _ = start_some_world() ?? some_level()
+        save_moment(1)?
+        write_batch("w", moment(2)?)?
+    }
+    fn run() fails { std.sys.IoError } { let _ = is_whole()? }
+    fn verify() -> bool fails { std.sys.IoError } { is_whole()? && numbers()?[0] == 2 }
+}
+
+test "whenever the machine stops, the whole world is from one moment" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        provide { std.sim.CutSweepTarget.Saving } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.first_bad() == (0, false)
+            assert sweep.passed() && sweep.edges() > 20
+        }
+    } }
+}
+
+test "a machine that stops again while the next server finishes a moment loses nothing" {
+    provide { std.sim.SimDisk() } { provide { std.sys.SimFs } {
+        provide { std.sim.CutSweepTarget.Finishing } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.first_bad() == (0, false)
+            assert sweep.passed() && sweep.edges() > 20
+        }
+    } }
+}
+
+test "a full disk leaves the world as it was, and later the moment is saved" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            let _ = start_some_world()?
+            save_moment(1)?
+            let batch = moment(2)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 100 })
+            let is_written = try {
+                write_batch("w", batch)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            assert !is_written && numbers()? == [1, 1, 1, 1, 1, 1]
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+            assert find_leftover("w")? == .None
+            write_batch("w", batch)?
+            assert finish_batch("w", batch)?.is_empty() && numbers()? == [2, 2, 2, 2, 2, 2]
+        }
+    }
+}
+
+test "a disk that gets full while a moment is finished loses nothing" {
+    let stops: u64 = 0
+    for space in [0u64, 4096, 8192, 12288, 16384, 24576, 32768, 65536] {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                let _ = start_some_world()?
+                save_moment(1)?
+                let batch = moment(2)?
+                write_batch("w", batch)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space })
+                let is_done = try { finish_batch("w", batch)?.is_empty() } catch { std.sys.IoError { .. } => false }
+                if !is_done { stops += 1 }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: std.u64.MAX })
+                assert open_folder("w", NOW)?.is_some()
+                assert numbers()? == [2, 2, 2, 2, 2, 2]
+            }
+        }
+    }
+    assert stops > 1 && stops < 8
+}
+
+test "nobody finishes a moment over the work of another program" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        save_moment(1)?
+        write_batch("w", moment(2)?)?
+        change_state("w/$LEVEL", ["Data", "Time"], .Long(9))?
+        let found = open_folder("w", NOW)?.get()?
+        assert found.notes.len() == 1 && found.level.state().age == 9
+        assert !std.sys.Fs.exists("w/$BATCH_FILE")? && std.sys.Fs.exists("w/$BATCH_FOLDER/unfinished_${stamp_of(NOW)}.save")?
+    }
+}
+
+test "a level.dat that nobody can read comes back with the moment" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        save_moment(1)?
+        write_batch("w", moment(2)?)?
+        std.sys.Fs.write("w/$LEVEL", [1, 2, 3])?
+        assert open_folder("w", NOW)?.is_some() && numbers()? == [2, 2, 2, 2, 2, 2]
+        assert std.sys.Fs.read("w/${LEVEL}_old")? == [1, 2, 3]
+    }
+}
+
+test "a moment of more than 32 MB is finished by the next server, one region after the other" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        save_moment(1)?
+        let batch = moment(2)?
+        // They touch three regions, and each is larger than what one packed value may have.
+        for x in [2i32, 3, 41, 70] { batch.regions[0].1.push(put_of(at_chunk(x, 1), x.to_u8(), 9000000)) }
+        batch.files.insert(0, NewFile { path: "large", bytes: Vec.filled(20000000u64, 7u8) }) ?? ()
+        write_batch("w", batch)?
+        assert std.sys.Fs.read("w/$BATCH_FILE")?.len() > 56000000
+        assert find_leftover("w")? == .Batch
+        assert open_folder("w", NOW)?.get()?.notes.len() == 1
+        assert numbers()? == [2, 2, 2, 2, 2, 2] && std.sys.Fs.read("w/large")?.len() == 20000000
+        for x in [2i32, 3, 41, 70] {
+            let (_, data) = read_record("w/d/region", at_chunk(x, 1))?.get()?
+            assert data.len() == 9000000 && data[8999999] == x.to_u8()
+        }
+        assert !std.sys.Fs.exists("w/$BATCH_FILE")?
+    }
+}
+
+test "what a journal says comes back, and a broken one stops the start" {
+    provide { std.sys.MemFs } {
+        let _ = start_some_world()?
+        save_moment(1)?
+        let batch = moment(2)?
+        batch.gone = ["a", "b"]
+        batch.regions[1].1.push(Put { pos: at_chunk(-1, -40), form: .Lz4, data: .None, seconds: 4294967295 })
+        write_batch("w", batch)?
+        let path = "w/$BATCH_FILE"
+        {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let r = JournalReader.new(fd)?
+            let read = Batch { before: 0, after: 0 }
+            loop {
+                match r.next(fd)? {
+                    .Begin { before, after } => {
+                        read.before = before
+                        read.after = after
+                    },
+                    .Gone(place) => read.gone.push(place),
+                    .Put { folder, put } => {
+                        if read.regions.is_empty() || read.regions[read.regions.len() - 1].0 != folder { read.regions.push((folder.clone(), [])) }
+                        read.regions[read.regions.len() - 1].1.push(put)
+                    },
+                    .File(file) => read.files.push(file),
+                    .End => break,
+                }
+            }
+            assert read == batch
+        }
+        let good = std.sys.Fs.read(path)?
+        let before = picture_of("w")?
+        for (at, length) in [(0u64, good.len()), (30, good.len()), (good.len() - 60, good.len()), (good.len() / 2, good.len()), (0, good.len() - 1), (0, good.len() / 2), (0, 100), (0, 8), (0, 0)] {
+            let bad = good[..length].to_vec()
+            if length == good.len() { bad[at] ^= 1 }
+            std.sys.Fs.write(path, bad)?
+            let why = refusal()?
+            assert why.contains("cannot be read") && why.contains(path)
+            assert std.sys.Fs.read(path)? == bad
+        }
+        std.sys.Fs.write(path, good)?
+        assert picture_of("w")? == before && open_folder("w", NOW)?.is_some() && numbers()? == [2, 2, 2, 2, 2, 2]
+    }
+}

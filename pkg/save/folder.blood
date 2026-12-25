@@ -1,0 +1,117 @@
+namespace save
+
+/// A world that was found in a folder, and what its owner should know about it.
+pub struct Folder { pub level: Level, pub notes: Vec<str> }
+
+pub service FileLock {
+    /// Whether nobody else has the file. Then it is locked until it is closed.
+    fn lock(file: std.os.BorrowedFd) -> bool
+}
+
+pub extern service FileLockCalls { fn lock(file: i32) -> i32 = "papercut_lock_file"; }
+
+/// The kind of lock that Java takes, so that vanilla and Papercut see each other.
+pub layer FileLock.System: FileLock needs { FileLockCalls } {
+    fn lock(file: std.os.BorrowedFd) -> bool { FileLockCalls.lock(file.raw_fd()) == 0 }
+}
+
+/// For files that are only in memory.
+pub layer FileLock.Free: FileLock { fn lock(_file: std.os.BorrowedFd) -> bool { true } }
+
+const LOCK: str = "session.lock"
+const SNOWMAN: [u8; 3] = [0xe2, 0x98, 0x83]
+
+/// Takes the folder for this server. Vanilla does not start on it meanwhile, and nobody starts on a folder of vanilla.
+pub fn lock_folder(folder: str) -> std.os.Fd needs { std.sys.Fs, FileLock } fails { std.sys.IoError, Refused } {
+    // A world that is refused stays as it is, so nobody puts a lock into it.
+    if !std.sys.Fs.exists("$folder/$LOCK")? { let _ = read_level(folder, "")? }
+    std.sys.Fs.make_dir_all(folder)?
+    let fd = std.sys.Fs.open("$folder/$LOCK", .ReadWriteCreate)?
+    let is_free = FileLock.lock(fd.borrow())
+    if !is_free {
+        std.sys.Fs.close_quiet(move fd)
+        fail Refused { why: "another server is using the world in $folder" }
+    }
+    try { if std.sys.Fs.size(fd)? == 0 { std.sys.Fs.write_all(fd, SNOWMAN)? } } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    fd
+}
+
+/// Opens the world in the folder, or returns nothing if there is none. The folder has to be locked. A world that is refused
+/// stays as it is, to the last byte.
+pub fn open_folder(folder: str, now: std.time.Timestamp) -> Option<Folder> needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let stamp = stamp_of(now)
+    let notes: Vec<str> = []
+    let leftover = find_leftover(folder)?
+    if leftover == .Batch {
+        // It was saved completely, but not every file has it yet.
+        finish_leftover(folder)?
+        notes.push("Finished what the last server was saving when it stopped")
+    }
+    let found = read_level(folder, stamp)?
+    if leftover == .Foreign {
+        let to = "$folder/$BATCH_FOLDER/unfinished_$stamp.save"
+        std.sys.Fs.rename("$folder/$BATCH_FILE", to)?
+        notes.push("Another program has changed the world since Papercut stopped while saving. What was not saved yet is in $to, and if chunks do not fit together, this is why")
+    }
+    let .Some((level, repairs)) = move found else {
+        for part in ["dimensions", "players", "data"] {
+            if std.sys.Fs.exists("$folder/$part")? { fail Refused { why: "$folder has the folder $part but no $LEVEL, so nobody knows what world it is from" } }
+        }
+        return .None
+    }
+    let is_new = false
+    if !level.is_own() {
+        is_new = !is_copied(folder)?
+        if is_new { notes.push("Papercut has not used this world before. It is copied to ${copy_world(folder, mut notes)?} as it was") }
+    }
+    for r in repairs { notes.push(r.text()) }
+    repair(repairs)?
+    if is_new { put_file(folder, NewFile { path: COPIED, bytes: std.bytes.of_str("${hash_of_file("$folder/$LEVEL")?}") })? }
+    .Some(Folder { level, notes })
+}
+
+/// Which level.dat the last copy was made of. Until Papercut saves for the first time, a second start finds the same one.
+const COPIED: str = "papercut/copied"
+
+fn is_copied(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$folder/$COPIED"
+    std.sys.Fs.exists(path)? && std.text.from_utf8_lossy(std.sys.Fs.read(path)?) == "${hash_of_file("$folder/$LEVEL")?}"
+}
+
+/// Returns where the copy is.
+fn copy_world(folder: str, mut notes: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    // Beside the folder itself, also if its name is `.` or a link.
+    let from = std.sys.Fs.resolve(folder)?
+    let copy = name_of_copy(from)?
+    try { copy_folder(from, copy, mut notes)? } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Fs.remove_tree("$copy.part") ?? ()
+            fail Refused { why: "$folder is a world that Papercut has not used before, and copying it to $copy first did not work: $path $kind. Nothing was changed" }
+        },
+        Refused { why } => {
+            std.sys.Fs.remove_tree("$copy.part") ?? ()
+            fail Refused { why }
+        },
+    }
+    copy
+}
+
+/// Puts a new world into the folder, as one moment. So a server that stops here leaves a whole world or none.
+pub fn begin_folder(folder: str, mut level: Level) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let batch = Batch { before: 0, after: 0, files: level.take_changes() }
+    batch.after = batch.hash_of_level() ?? 0
+    write_batch(folder, batch)?
+    finish_leftover(folder)?
+}
+
+fn Repair.text(r: Repair) -> str {
+    match r {
+        .Rename { from, to } => "$from cannot be read. It is now $to",
+        .Copy { from, to } => "$to comes from $from",
+    }
+}
