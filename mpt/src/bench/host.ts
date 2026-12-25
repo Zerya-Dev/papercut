@@ -102,7 +102,7 @@ async function startUnchanged(engine: Engine, file: string): Promise<Host> {
   try {
     await terminal.next(new RegExp(description.ready), START_TIMEOUT, "sign that the server is ready")
     const startMs = performance.now() - started
-    for (const [rule, value] of Object.entries(GAME_RULES)) terminal.run(`gamerule ${rule} ${value}`)
+    for (const [rule, value] of Object.entries({ ...GAME_RULES, random_tick_speed: 3 })) terminal.run(`gamerule ${rule} ${value}`)
     terminal.run("setworldspawn 0 66 0")
     terminal.run("time set noon")
     terminal.run("difficulty easy")
