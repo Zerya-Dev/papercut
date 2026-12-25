@@ -18,7 +18,7 @@ Copy the file that is closest to yours and change it.
 | `version`, `minecraft` | The build, and the Minecraft version it speaks |
 | `internal` | `true` for a server that MPT needs for itself. The viewer does not compare servers with it |
 | `eula` | Whether starting it runs Mojang's server. MPT then checks first that the owner of the machine accepted the EULA |
-| `downloads` | Files to download once: `url`, `to`, `sha256` (or `sha1`) and `executable`. A checksum is required |
+| `downloads` | Files to download once: `url`, `to`, `sha256` (or `sha1`), `executable` and `bytes`, the size that the viewer tells. A checksum is required |
 | `prepare` | A command that runs once in the folder with the downloads |
 | `start` | The command that starts the server. It runs in a new, empty work folder |
 | `benchStart` | The same for `mpt bench`, if `start` was chosen to be ready soon and not to be fast later |
