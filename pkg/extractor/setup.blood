@@ -16,13 +16,14 @@ fn cache_folder() -> str needs { std.sys.Env } fails { Stopped } {
     "$caches/papercut/mc"
 }
 
-/// Links `.mc` to the pinned version.
-fn setup()
+/// Links `.mc` to the pinned version. Without the source it builds a folder of its own, unless the whole one is there.
+fn setup(with_source: bool)
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { Stopped, std.sys.IoError }
 {
     let version = pinned_version()?
-    let target = cached(version)?
+    let is_whole = with_source || std.sys.Fs.exists("${cache_folder()?}/$version")?
+    let target = cached(version, is_whole)?
     if std.sys.Fs.exists(LINK)? && std.sys.Fs.stat(LINK)?.kind != .Symlink {
         fail Stopped { message: "$LINK is not a symlink, move it away" }
     }
@@ -35,23 +36,24 @@ fn setup()
 }
 
 /// The folder of a version, built first if nobody did.
-fn cached(version: str) -> str
+fn cached(version: str, with_source: bool) -> str
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { Stopped, std.sys.IoError }
 {
     if !is_version(version) { fail Stopped { message: "not a Minecraft version: $version" } }
     let cache = cache_folder()?
-    let done = "$cache/$version"
+    let name = if with_source { version.clone() } else { "$version-without-source" }
+    let done = "$cache/$name"
     if std.sys.Fs.exists(done)? { return done }
     std.sys.Fs.make_dir_all(cache)?
-    let held = lock("$cache/.$version.lock", "waiting for another setup of $version")?
+    let held = lock("$cache/.$name.lock", "waiting for another setup of $version")?
     defer std.sys.Fs.close_quiet(move held)
     if std.sys.Fs.exists(done)? { return done }
-    let work = "$cache/.$version.partial"
+    let work = "$cache/.$name.partial"
     std.sys.Fs.remove_tree(work)?
     std.sys.Fs.make_dir_all(work)?
     say("building Minecraft $version in $cache, about a minute")?
-    build(version, work)?
+    build(version, work, with_source)?
     std.sys.Fs.rename(work, done)?
     done
 }
@@ -62,7 +64,7 @@ fn is_version(version: str) -> bool {
     !version.is_empty() && std.text.is_ascii_digit(version.byte(0)) && end == version.len()
 }
 
-fn build(version: str, work: str)
+fn build(version: str, work: str, with_source: bool)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { Stopped, std.sys.IoError }
 {
     let release = find_release(version)?
@@ -73,7 +75,7 @@ fn build(version: str, work: str)
     let bundler = "$work/bundler.jar"
     let vineflower = "$work/vineflower.jar"
     download(release.server, bundler)?
-    download(Download { url: VINEFLOWER, checksum: .Sha256 { hex: VINEFLOWER_SHA256 } }, vineflower)?
+    if with_source { download(Download { url: VINEFLOWER, checksum: .Sha256 { hex: VINEFLOWER_SHA256 } }, vineflower)? }
     start = end_step("download", start)?
 
     // The bundler also unpacks libraries/ and versions/ into its working directory.
@@ -84,14 +86,22 @@ fn build(version: str, work: str)
     std.sys.Fs.rename("$work/versions/$version/server-$version.jar", "$work/server.jar")?
     start = end_step("data generator", start)?
 
-    let decompile: Vec<str> = ["-Xmx3g", "-jar", vineflower.clone(), "--log-level=warn"]
-    for jar in jars_in("$work/libraries")? { decompile.push("--add-external=$jar") }
-    decompile.push("server.jar")
-    decompile.push("src")
-    run_java("java", decompile, work, "$work/decompile.log")?
-    let _ = end_step("decompile", start)?
+    if with_source {
+        let decompile: Vec<str> = ["-Xmx3g", "-jar", vineflower.clone(), "--log-level=warn"]
+        for jar in jars_in("$work/libraries")? { decompile.push("--add-external=$jar") }
+        decompile.push("server.jar")
+        decompile.push("src")
+        run_java("java", decompile, work, "$work/decompile.log")?
+        let _ = end_step("decompile", start)?
+    } else {
+        std.sys.Fs.make_dir_all("$work/src")?
+        let files: Vec<str> = ["--extract", "--file", "../server.jar", "version.json", "data", "assets"]
+        run_java("jar", files, "$work/src", "$work/unpack.log")?
+        let _ = end_step("unpack", start)?
+    }
 
-    for wanted in ["src/net/minecraft/SharedConstants.java", "generated/reports/packets.json"] {
+    let of_source = if with_source { "src/net/minecraft/SharedConstants.java" } else { "src/version.json" }
+    for wanted in [of_source, "generated/reports/packets.json"] {
         if !std.sys.Fs.exists("$work/$wanted")? { fail Stopped { message: "the build finished without $wanted" } }
     }
     for leftover in ["versions", "logs", "generated/.cache", "bundler.jar", "vineflower.jar"] {

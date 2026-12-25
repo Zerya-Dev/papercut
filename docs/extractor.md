@@ -16,6 +16,9 @@ Each version is built once in `${XDG_CACHE_HOME:-~/.cache}/papercut/mc/<version>
 A cold build takes under a minute, needs Java 25 and downloads about 66 MB. An agent sandbox may block the
 downloads or the cache folder. In that case run `just setup` once outside it; later runs only create the link.
 
+`just setup --without-source` leaves out the decompiled Java, for CI: it downloads less, and everything but reading the
+source and `just mc-diff` works. Its folder is `<version>-without-source/`.
+
 To rebuild a version, for example after a Vineflower update, delete its folder and run `just setup`.
 
 ## Facts from the code
