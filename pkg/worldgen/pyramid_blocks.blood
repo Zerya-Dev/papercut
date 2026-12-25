@@ -1,0 +1,216 @@
+namespace worldgen
+
+/// What a desert pyramid is built of, for a pyramid to the north.
+@derive(Copy)
+struct PyramidBlocks {
+    sandstone: u16,
+    cut: u16,
+    chiseled: u16,
+    orange: u16,
+    blue: u16,
+    air: u16,
+    sand: u16,
+    suspicious: u16,
+    slab: u16,
+    tnt: u16,
+    plate: u16,
+    /// Stairs by the side that they face.
+    stairs: [u16; 4],
+}
+
+/// Where the axes of the square stand that the pyramid covers.
+const PYRAMID_MIDDLE: i32 = 10
+
+/// The middle of the cellar.
+const CELLAR: (i32, i32) = (16, 13)
+
+fn FeatureLoader.pyramid_blocks(mut l: FeatureLoader) -> PyramidBlocks {
+    PyramidBlocks {
+        sandstone: l.kept_state("sandstone"), cut: l.kept_state("cut_sandstone"), chiseled: l.kept_state("chiseled_sandstone"),
+        orange: l.kept_state("orange_terracotta"), blue: l.kept_state("blue_terracotta"), air: l.kept_state("air"), sand: l.kept_state("sand"),
+        suspicious: l.kept_state("suspicious_sand"), slab: l.kept_state("sandstone_slab"), tnt: l.kept_state("tnt"),
+        plate: l.kept_state("stone_pressure_plate"), stairs: l.kept_stairs("sandstone_stairs"),
+    }
+}
+
+fn Decorator.build_pyramid(d: Decorator, mut a: Area, p: Pen) {
+    let own = d.structures.lone.pyramid
+    let loose = if a.world_random.bool() { 15i32 } else { 16 }
+    // The feet come first: under the shaft they go on where its walls end.
+    for x in 0..21i32 { for z in 0..21i32 { d.draw_foot(mut a, p, x, -5, z, own.sandstone) } }
+    d.draw_by_rule(mut a, p, -14, 10) { (x: i32, y: i32, z: i32) -> Option<u16> => if x == loose && y == -1 && z == 17 { .Some(own.sand) } else { own.at(x, y, z) } }
+    // Vanilla's order of the draws.
+    for x in -2..=2i32 {
+        for z in -2..=2i32 {
+            let state = if a.world_random.float() < 0.33 { own.sandstone } else { own.sand }
+            d.draw(mut a, p, CELLAR.0 + x, 0, CELLAR.1 + z, state)
+        }
+    }
+    // The order counts: each chest draws the seed of its loot.
+    for (x, z) in [(0i32, -2i32), (2, 0), (0, 2), (-2, 0)] { d.put_chest(mut a, p, PYRAMID_MIDDLE + x, -11, PYRAMID_MIDDLE + z) }
+    d.hide_treasures(mut a, p, own)
+}
+
+/// Fills the cellar with sand. TODO: what is in the suspicious sand, once chunks keep block entities.
+fn Decorator.hide_treasures(d: Decorator, mut a: Area, p: Pen, own: PyramidBlocks) {
+    let source = rng.Random.legacy(a.world_seed)
+    let places = source.places()
+    let corner = p.place(CELLAR.0 - 2, 0, CELLAR.1 - 2)
+    let above = places.at(corner.x, corner.y, corner.z)
+    let (x, z) = (above.below(5), above.below(5))
+    d.draw(mut a, p, CELLAR.0 - 2 + x, 0, CELLAR.1 - 2 + z, own.suspicious)
+    // By y, then z, then x: the shuffle starts from this order.
+    let sand: Vec<(i32, i32, i32)> = []
+    for y in -3..=-1i32 {
+        for x in -3..=3i32 {
+            for z in -3..=3i32 {
+                let at = p.place(CELLAR.0 + x, y, CELLAR.1 + z)
+                if is_cellar_sand(x, y, z) { sand.push((at.y, at.z, at.x)) }
+            }
+        }
+    }
+    sand.sort()
+    let (low, high) = (p.box.low, p.box.high)
+    let random = StageRandom.new(places.at((low.0 + high.0 + 1) >> 1, (low.1 + high.1 + 1) >> 1, (low.2 + high.2 + 1) >> 1))
+    shuffle(mut sand, mut random)
+    let count = 5 + random.below(3).to_u64()
+    for i in 0..sand.len() {
+        let at = Pos { x: sand[i].2, y: sand[i].0, z: sand[i].1 }
+        if p.has(at) { let _ = d.write(mut a, at, if i < count { own.suspicious } else { own.sand }) }
+    }
+}
+
+/// What the pyramid has at a place, or nothing where the desert stays.
+fn PyramidBlocks.at(s: PyramidBlocks, x: i32, y: i32, z: i32) -> Option<u16> {
+    let is_east = x > PYRAMID_MIDDLE
+    let side = if is_east { 20 - x } else { x }
+    if y <= 0 { return s.foundation(x, y, z) }
+    if side <= 4 && z <= 4 { return s.tower(side, y, z, is_east) }
+    if z <= 4 && s.gate(side, y, z) is .Some(state) { return .Some(state) }
+    if y <= 4 && s.hall(side, y, z, is_east) is .Some(state) { return .Some(state) }
+    if y >= 5 && y <= 7 && z >= 9 && z <= 11 && (side == 5 || side == 6) { return .Some(s.balcony(side, y, z)) }
+    let edge = std.num.min(side, std.num.min(z, 20 - z))
+    if y > 9 || edge < y { .None } else { .Some(if edge == y { s.sandstone } else { s.air }) }
+}
+
+fn PyramidBlocks.stairs_across(s: PyramidBlocks, faces_east: bool) -> u16 { s.stairs[if faces_east { 1u64 } else { 3u64 }] }
+
+/// A tower in a front corner, with the way up to the pyramid's side.
+fn PyramidBlocks.tower(s: PyramidBlocks, side: i32, y: i32, z: i32, is_east: bool) -> Option<u16> {
+    let reach = std.num.max((side - 2).abs(), (z - 2).abs())
+    if y > 10 { return .None }
+    if y == 10 {
+        if reach < 2 { return .Some(s.sandstone) }
+        if side == 2 { return .Some(s.stairs[if z == 0 { 0u64 } else { 2u64 }]) }
+        return if z == 2 { .Some(s.stairs_across((side == 0) != is_east)) } else { .None }
+    }
+    if reach < 2 && y < 9 { return .Some(s.tower_room(side, y, z, is_east)) }
+    if side == 4 && z == 2 && y <= 2 { return .Some(s.air) }
+    if side == 2 && z == 4 && y >= 3 && y <= 6 { return .Some(if y == 3 { s.stairs[0] } else { s.air }) }
+    let is_front = z == 0 && side >= 1 && side <= 3
+    let is_flank = side == 0 && z >= 1 && z <= 3
+    .Some(if y >= 2 && y <= 8 && (is_front || is_flank) { s.ornament(if is_front { side == 2 } else { z == 2 }, y) } else { s.sandstone })
+}
+
+/// Steps lead from the tunnel around the corner to the back of the tower.
+fn PyramidBlocks.tower_room(s: PyramidBlocks, side: i32, y: i32, z: i32, is_east: bool) -> u16 {
+    if y > 2 || side == 3 || z == 1 { return s.air }
+    if z == 3 { return s.sandstone }
+    if side == 1 { return if y == 1 { s.sandstone } else { s.slab } }
+    if y == 1 { s.stairs_across(is_east) } else { s.air }
+}
+
+/// The pattern on the towers: bands across at the top, below them rings and stripes in turn.
+fn PyramidBlocks.ornament(s: PyramidBlocks, is_middle: bool, y: i32) -> u16 {
+    match y {
+        8 => s.cut,
+        7 => s.orange,
+        4 | 6 => if is_middle { s.chiseled } else { s.orange },
+        _ => if is_middle { s.orange } else { s.cut },
+    }
+}
+
+/// The way in between the towers, and the tunnels from it to both of them.
+fn PyramidBlocks.gate(s: PyramidBlocks, side: i32, y: i32, z: i32) -> Option<u16> {
+    if side < 8 { return if y > 3 || z < 1 || z > 3 { .None } else { .Some(if z == 2 && y < 3 { s.air } else { s.sandstone }) } }
+    if side > 8 && y <= 3 { return .Some(if z == 1 && (side == 9 || y == 3) { s.cut } else { s.air }) }
+    if side == 8 && z == 2 && y <= 2 { return .Some(s.air) }
+    if z == 0 && y >= 4 && y <= 6 {
+        if side == 8 { return .Some(if y == 6 { s.air } else { s.cut }) }
+        return .Some(if y != 5 { s.cut } else if side == PYRAMID_MIDDLE { s.chiseled } else { s.orange })
+    }
+    if y <= 4 { .Some(s.sandstone) } else { .None }
+}
+
+/// The lowest four layers behind the towers.
+fn PyramidBlocks.hall(s: PyramidBlocks, side: i32, y: i32, z: i32, is_east: bool) -> Option<u16> {
+    let is_block = side >= 1 && side <= 4 && z >= 5 && z <= 11
+    if y == 4 {
+        if side == 2 && z == 5 { return .Some(s.stairs[0]) }
+        if side >= 9 && z >= 9 && z <= 11 { return .Some(s.air) }
+        return if is_block || side >= 5 && z >= 5 && z <= 15 { .Some(s.sandstone) } else { .None }
+    }
+    if side == 8 && (z == 8 || z == 12) { return .Some(s.cut) }
+    if side == 4 && z >= 5 && z <= 17 && (y == 3 || z % 2 == 1) { return .Some([s.cut, s.chiseled, s.sandstone][y.to_u64() - 1]) }
+    // The aisle in the east is one block nearer to the middle.
+    let is_aisle = y < 3 && z >= 5 && z <= 16 && (side == 4 || side == (if is_east { 5 } else { 3 }))
+    if is_aisle { .Some(s.air) } else if is_block { .Some(s.sandstone) } else { .None }
+}
+
+fn PyramidBlocks.balcony(s: PyramidBlocks, side: i32, y: i32, z: i32) -> u16 {
+    if side == 5 { return if z == PYRAMID_MIDDLE && y < 7 { s.air } else { s.cut } }
+    if y == 7 || y == 6 && z != PYRAMID_MIDDLE { s.sandstone } else { s.air }
+}
+
+/// All below the floor of the hall, and the floor itself.
+fn PyramidBlocks.foundation(s: PyramidBlocks, x: i32, y: i32, z: i32) -> Option<u16> {
+    let (across, along) = ((x - PYRAMID_MIDDLE).abs(), (z - PYRAMID_MIDDLE).abs())
+    let (cellar_x, cellar_z) = (x - CELLAR.0, z - CELLAR.1)
+    if y == 0 && s.mosaic(across, along) is .Some(state) { return .Some(state) }
+    if y < 0 && s.shaft(across, y, along) is .Some(state) { return .Some(state) }
+    if y < -4 { return .None }
+    if y == -4 { return .Some(s.mosaic(cellar_x.abs(), cellar_z.abs()) ?? s.sandstone) }
+    if z == 17 && s.buried_stairs(x, y) is .Some(state) { return .Some(state) }
+    let reach = std.num.max(cellar_x.abs(), cellar_z.abs())
+    if y == 0 { return if reach < 3 { .None } else { .Some(s.sandstone) } }
+    if is_cellar_sand(cellar_x, y, cellar_z) { return .None }
+    let is_niche = reach == 4 && cellar_z != 4 && (cellar_x == 0 || cellar_z == 0) && y < -1
+    .Some(if reach == 3 || is_niche { if y == -2 { s.chiseled } else { s.cut } } else { s.sandstone })
+}
+
+/// A blue stone with orange rays around it.
+fn PyramidBlocks.mosaic(s: PyramidBlocks, across: i32, along: i32) -> Option<u16> {
+    if across + along == 0 { return .Some(s.blue) }
+    let (near, far) = (std.num.min(across, along), std.num.max(across, along))
+    if near == 1 && far == 1 || near == 0 && (far == 2 || far == 3) { .Some(s.orange) } else { .None }
+}
+
+/// The trap under the hall, with a niche in each wall.
+fn PyramidBlocks.shaft(s: PyramidBlocks, across: i32, y: i32, along: i32) -> Option<u16> {
+    let reach = std.num.max(across, along)
+    let is_niche = std.num.min(across, along) == 0 && (y == -10 || y == -11)
+    if reach > 3 || reach == 3 && !is_niche { return .None }
+    if reach >= 2 { return .Some(if is_niche && reach == 2 { s.air } else if y > -9 { s.sandstone } else if y == -10 { s.chiseled } else { s.cut }) }
+    match y {
+        -11 => .Some(if reach == 0 { s.plate } else { s.air }),
+        -12 | -14 => .Some(s.cut),
+        -13 => .Some(s.tnt),
+        _ => .Some(s.air),
+    }
+}
+
+/// Stairs that go down to the cellar behind its back wall, under a layer of sand.
+fn PyramidBlocks.buried_stairs(s: PyramidBlocks, x: i32, y: i32) -> Option<u16> {
+    if y == 0 { return if x >= 12 && x <= 16 { .Some(s.sand) } else { .None } }
+    match x + y {
+        12 => .Some(s.stairs[3]),
+        13 => .Some(s.sand),
+        _ => .None,
+    }
+}
+
+/// Whether sand fills this place of the cellar, counted from its middle: the room and a niche in each wall.
+fn is_cellar_sand(x: i32, y: i32, z: i32) -> bool {
+    let reach = std.num.max(x.abs(), z.abs())
+    y < 0 && y > -4 && (reach < 3 || reach == 3 && y < -1 && (x == 0 || z == 0))
+}

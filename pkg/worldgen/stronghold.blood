@@ -1,0 +1,255 @@
+namespace worldgen
+
+/// A part of a stronghold.
+@derive(Copy)
+struct HoldPart {
+    kind: HoldKind,
+    door: HoldDoor,
+    /// The direction away from the door: 0 north, 1 east, 2 south, 3 west.
+    facing: i32,
+    depth: i32,
+}
+
+@derive(Copy, Eq)
+enum HoldDoor { Open, Wooden, Grate, Iron }
+
+@derive(Copy)
+enum HoldKind {
+    Start,
+    Straight { has_left: bool, has_right: bool },
+    Prison,
+    LeftTurn,
+    RightTurn,
+    Room { content: i32 },
+    Stairs,
+    Winding,
+    FiveWays { left_low: bool, left_high: bool, right_low: bool, right_high: bool },
+    Chest,
+    Library { is_tall: bool },
+    Portal,
+    /// Closes a way that leads nowhere.
+    End { length: i32 },
+}
+
+/// How a kind of part is chosen and where its box lies from the block in front of the door.
+@derive(Copy)
+struct HoldShape {
+    weight: i32,
+    /// 0 means without a limit.
+    most: i32,
+    side: i32,
+    down: i32,
+    wide: i32,
+    tall: i32,
+    deep: i32,
+}
+
+const HOLD_SHAPES: [HoldShape; 11] = [
+    HoldShape { weight: 40, most: 0, side: -1, down: -1, wide: 5, tall: 5, deep: 7 },
+    HoldShape { weight: 5, most: 5, side: -1, down: -1, wide: 9, tall: 5, deep: 11 },
+    HoldShape { weight: 20, most: 0, side: -1, down: -1, wide: 5, tall: 5, deep: 5 },
+    HoldShape { weight: 20, most: 0, side: -1, down: -1, wide: 5, tall: 5, deep: 5 },
+    HoldShape { weight: 10, most: 6, side: -4, down: -1, wide: 11, tall: 7, deep: 11 },
+    HoldShape { weight: 5, most: 5, side: -1, down: -7, wide: 5, tall: 11, deep: 8 },
+    HoldShape { weight: 5, most: 5, side: -1, down: -7, wide: 5, tall: 11, deep: 5 },
+    HoldShape { weight: 5, most: 4, side: -4, down: -3, wide: 10, tall: 9, deep: 11 },
+    HoldShape { weight: 5, most: 4, side: -1, down: -1, wide: 5, tall: 5, deep: 7 },
+    HoldShape { weight: 10, most: 2, side: -4, down: -1, wide: 14, tall: 11, deep: 15 },
+    HoldShape { weight: 20, most: 1, side: -4, down: -1, wide: 11, tall: 8, deep: 16 },
+]
+const FIVE_WAYS: u64 = 7
+const LIBRARY: u64 = 9
+const PORTAL_ROOM_KIND: u64 = 10
+const LOW_LIBRARY: i32 = 6
+
+const MOST_HOLD_DEPTH: i32 = 50
+const HOLD_REACH: i32 = 112
+const HOLD_HEIGHT: i32 = 64
+const LOWEST_HOLD: i32 = 10
+const HOLD_TRIES: u8 = 5
+
+struct HoldPlan {
+    pieces: Vec<Piece>,
+    random: StageRandom,
+    /// The kinds that can still be chosen.
+    open: Vec<u64>,
+    counts: [i32; 11] = [0; 11],
+    last: Option<u64> = .None,
+    /// Parts whose ways are not made yet.
+    waiting: Vec<u64> = [],
+}
+
+fn HoldPart.name(part: HoldPart) -> str {
+    match part.kind {
+        .Start => "shstart",
+        .Straight { .. } => "shs",
+        .Prison => "shph",
+        .LeftTurn => "shlt",
+        .RightTurn => "shrt",
+        .Room { .. } => "shrc",
+        .Stairs => "shssd",
+        .Winding => "shsd",
+        .FiveWays { .. } => "sh5c",
+        .Chest => "shcc",
+        .Library { .. } => "shli",
+        .Portal => "shpr",
+        .End { .. } => "shfc",
+    }.clone()
+}
+
+/// Builds plans until one has a portal.
+@overflow(wrap)
+fn Worker.lay_out_stronghold(mut w: Worker, g: Generator, structure: u32, chunk: (i32, i32), mut random: StageRandom) -> Option<Vec<Piece>> {
+    if !w.is_allowed(g, structure, (chunk.0 * 16, 0, chunk.1 * 16)) { return .None }
+    let attempt: i64 = 0
+    while true {
+        random.seed_large(g.seeds.seed + attempt, chunk.0, chunk.1)
+        let plan = HoldPlan { pieces: [], random, open: [kind for kind in 0..HOLD_SHAPES.len()] }
+        plan.build(chunk)
+        let up = sink_below_sea(box_around(plan.pieces), g.dimension.heights, mut plan.random)
+        if plan.counts[PORTAL_ROOM_KIND] > 0 { return .Some([piece.raised(up) for piece in plan.pieces]) }
+        attempt += 1
+    }
+    .None
+}
+
+/// How far something moves up so that it ends at least 10 blocks below the sea.
+fn sink_below_sea(box: Box, heights: Heights, mut random: StageRandom) -> i32 {
+    let (limit, top) = (heights.sea_level - 10, box.high.1 - box.low.1 + 1 + heights.lowest + 1)
+    if top < limit { top += random.below(limit - top) }
+    top - box.high.1
+}
+
+fn HoldPlan.build(mut plan: HoldPlan, chunk: (i32, i32)) {
+    let facing = plan.random.below(4)
+    let (x, z) = (chunk.0 * 16 + 2, chunk.1 * 16 + 2)
+    let start = HoldPart { kind: .Start, door: .Open, facing, depth: 0 }
+    plan.pieces.push(Piece { box: Box { low: (x, HOLD_HEIGHT, z), high: (x + 4, HOLD_HEIGHT + 10, z + 4) }, kind: .Hold { part: start } })
+    plan.follow(0)
+    while !plan.waiting.is_empty() {
+        let next = plan.random.below(plan.waiting.len().to_i32()).to_u64()
+        plan.follow(plan.waiting.remove(next) ?? 0)
+    }
+}
+
+fn HoldPlan.add(mut plan: HoldPlan, box: Box, part: HoldPart) {
+    plan.waiting.push(plan.pieces.len())
+    plan.pieces.push(Piece { box, kind: .Hold { part } })
+}
+
+/// Makes all ways that lead out of a part.
+fn HoldPlan.follow(mut plan: HoldPlan, number: u64) {
+    let box = plan.pieces[number].box
+    let .Hold { part } = plan.pieces[number].kind else { return }
+    let part = part
+    let is_along_x = part.facing % 2 == 1
+    let (left, right) = if is_along_x { (0i32, 2i32) } else { (3i32, 1i32) }
+    // For each way the side, how far along it and how far up.
+    let ways: Vec<(i32, i32, i32)> = []
+    match part.kind {
+        .Start | .Winding | .Stairs | .Prison | .Chest => ways.push((part.facing, 1, 1)),
+        .Straight { has_left, has_right } => {
+            ways.push((part.facing, 1, 1))
+            if has_left { ways.push((left, 2, 1)) }
+            if has_right { ways.push((right, 2, 1)) }
+        },
+        .LeftTurn => ways.push((if part.facing < 2 { left } else { right }, 1, 1)),
+        .RightTurn => ways.push((if part.facing < 2 { right } else { left }, 1, 1)),
+        .Room { .. } => for side in [part.facing, left, right] { ways.push((side, 4, 1)) },
+        .FiveWays { left_low, left_high, right_low, right_high } => {
+            ways.push((part.facing, 5, 1))
+            let (low, high) = if part.facing == 0 || part.facing == 3 { (5i32, 3i32) } else { (3i32, 5i32) }
+            if left_low { ways.push((left, 1, low)) }
+            if left_high { ways.push((left, 7, high)) }
+            if right_low { ways.push((right, 1, low)) }
+            if right_high { ways.push((right, 7, high)) }
+        },
+        .Library { .. } | .Portal | .End { .. } => {},
+    }
+    for (side, along, up) in ways { plan.lead(beside(box, side, along, box.low.1 + up), side, part.depth) }
+}
+
+/// Makes one way out of a part with this depth.
+fn HoldPlan.lead(mut plan: HoldPlan, door: (i32, i32, i32), facing: i32, depth: i32) {
+    let first = plan.pieces[0].box.low
+    if depth > MOST_HOLD_DEPTH || (door.0 - first.0).abs() > HOLD_REACH || (door.2 - first.2).abs() > HOLD_REACH { return }
+    if !std.slice.any(plan.open, { kind => HOLD_SHAPES[kind].most > 0 }) { return }
+    if plan.pieces.len() == 1 && plan.make(FIVE_WAYS, door, facing, depth + 1) { return }
+    for _ in 0..HOLD_TRIES { if plan.choose(door, facing, depth + 1) { return } }
+    plan.close(door, facing, depth + 1)
+}
+
+fn HoldPlan.choose(mut plan: HoldPlan, door: (i32, i32, i32), facing: i32, depth: i32) -> bool {
+    let total: i32 = 0
+    for kind in plan.open { total += HOLD_SHAPES[kind].weight }
+    let rest = plan.random.below(total)
+    for i in 0..plan.open.len() {
+        let kind = plan.open[i]
+        rest -= HOLD_SHAPES[kind].weight
+        if rest >= 0 { continue }
+        if kind == LIBRARY && depth <= 4 || kind == PORTAL_ROOM_KIND && depth <= 5 || plan.last == .Some(kind) { return false }
+        if !plan.make(kind, door, facing, depth) { continue }
+        plan.counts[kind] = plan.counts[kind] + 1
+        plan.last = .Some(kind)
+        if plan.counts[kind] == HOLD_SHAPES[kind].most { let _ = plan.open.remove(i) ?? 0 }
+        return true
+    }
+    false
+}
+
+fn HoldPlan.is_free(plan: HoldPlan, box: Box) -> bool { box.low.1 > LOWEST_HOLD && !std.slice.any(plan.pieces, { piece => piece.box.touches(box) }) }
+
+/// Adds a part of a kind if there is room for it.
+fn HoldPlan.make(mut plan: HoldPlan, kind: u64, at: (i32, i32, i32), facing: i32, depth: i32) -> bool {
+    let shape = HOLD_SHAPES[kind]
+    let across = (shape.side, shape.side + shape.wide - 1)
+    let (box, is_tall) = (box_ahead(at, facing, across, (shape.down, shape.down + shape.tall - 1), shape.deep), true)
+    if !plan.is_free(box) {
+        if kind != LIBRARY { return false }
+        is_tall = false
+        box = box_ahead(at, facing, across, (shape.down, shape.down + LOW_LIBRARY - 1), shape.deep)
+        if !plan.is_free(box) { return false }
+    }
+    let door: HoldDoor = if kind == PORTAL_ROOM_KIND { .Open } else {
+        match plan.random.below(5) { 0 | 1 => .Open, 2 => .Wooden, 3 => .Grate, _ => .Iron }
+    }
+    let kind: HoldKind = match kind {
+        0 => {
+            let has_left = plan.random.below(2) == 0
+            .Straight { has_left, has_right: plan.random.below(2) == 0 }
+        },
+        1 => .Prison,
+        2 => .LeftTurn,
+        3 => .RightTurn,
+        4 => .Room { content: plan.random.below(5) },
+        5 => .Stairs,
+        6 => .Winding,
+        FIVE_WAYS => {
+            let (left_low, left_high, right_low) = (plan.random.bool(), plan.random.bool(), plan.random.bool())
+            .FiveWays { left_low, left_high, right_low, right_high: plan.random.below(3) > 0 }
+        },
+        8 => .Chest,
+        LIBRARY => .Library { is_tall },
+        _ => .Portal,
+    }
+    plan.add(box, HoldPart { kind, door, facing, depth })
+    true
+}
+
+/// Puts a wall into a way that is blocked by another part.
+fn HoldPlan.close(mut plan: HoldPlan, door: (i32, i32, i32), facing: i32, depth: i32) {
+    let box = box_ahead(door, facing, (-1, 3), (-1, 3), 4)
+    let other = plan.pieces.find { piece => piece.box.touches(box) }
+    let blocking = match other { .None => return, .Some(piece) => piece.box }
+    if blocking.low.1 != box.low.1 { return }
+    let gap = match facing {
+        0 => door.2 - blocking.high.2,
+        1 => blocking.low.0 - door.0,
+        2 => blocking.low.2 - door.2,
+        _ => door.0 - blocking.high.0,
+    }
+    if gap < 1 || box.low.1 <= 1 { return }
+    // The wall reaches one block into the other part.
+    let length = std.num.min(gap, 2) + 1
+    plan.add(box_ahead(door, facing, (-1, 3), (-1, 3), length), HoldPart { kind: .End { length }, door: .Open, facing, depth })
+}

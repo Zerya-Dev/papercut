@@ -28,7 +28,7 @@ fn Box.has(b: Box, at: (i32, i32, i32)) -> bool { b.touches(Box { low: at, high:
 /// A part of a structure in the world.
 struct Piece { box: Box, kind: PieceKind }
 
-enum PieceKind { Jigsaw { part: JigsawPart } }
+enum PieceKind { Jigsaw { part: JigsawPart }, Template { part: TemplatePart }, Shaft { part: ShaftPart }, Hold { part: HoldPart }, Lone { part: LonePart }, Fort { part: FortPart }, Monument { part: MonumentPart } }
 
 struct JigsawPart {
     /// The number of the element in `Pools`.
@@ -51,6 +51,8 @@ struct StructureStart {
     chunk: (i32, i32),
     /// Around all pieces, with some room where the ground adapts.
     box: Box,
+    /// The middle of the floor of the first piece. Processors measure distances from here.
+    middle: (i32, i32, i32),
     pieces: Vec<Piece>,
 }
 
@@ -66,6 +68,8 @@ struct Structure {
     step: u32,
     adaptation: Adaptation,
     kind: StructureKind,
+    /// Whether the dimension has one of its biomes. If not, the numbers in `kind` belong to nothing.
+    is_here: bool = false,
 }
 
 /// How a structure is laid out.
@@ -73,6 +77,13 @@ enum StructureKind {
     /// TODO: until every type is there, these structures are left out.
     Unknown,
     Jigsaw { jigsaw: Jigsaw },
+    Small { layout: SmallLayout },
+    Shaft { is_mesa: bool },
+    Stronghold,
+    Lone { kind: LoneKind },
+    Fortress,
+    /// The biomes that may lie around it.
+    Monument { waters: Vec<bool> },
 }
 
 const STRUCTURE_STEPS: [str; 11] = [
@@ -114,6 +125,8 @@ struct Structures {
     list: Vec<Structure> = [],
     sets: Vec<StructureSet> = [],
     pools: Pools = Pools {},
+    /// The templates of all parts. Small structures keep numbers of them.
+    outlines: Vec<Outline> = [],
     /// What is missing in the packs.
     notes: Vec<str> = [],
 }
@@ -160,19 +173,18 @@ fn Structures.load(packs: pack.Packs, biomes: Biomes, source: BiomeSource, heigh
     let possible = source.possible(biomes.ids.len())
     let found = Structures {}
     let (loader, checker) = (PoolLoader.start(packs), PoolLoader.start(packs))
+    let waters = Vec.filled(biomes.ids.len(), false)
+    if tags.get("minecraft:required_ocean_monument_surrounding") is .Some(members) { for member in members { waters[member.to_u64()] = true } }
     let numbers: Map<str, u32> = Map.new()
     for id in packs.list(STRUCTURE_FOLDER) {
         let file = packs.read(STRUCTURE_FOLDER, id)?
         let doc = file.json()?
         numbers.insert(id.clone(), found.list.len().to_u32())
         let json = Json.of(file, doc)
-        let kind: StructureKind = match json.get("type")?.id()? {
-            "minecraft:jigsaw" => .Jigsaw { jigsaw: checker.read_jigsaw(json, heights)? },
-            _ => .Unknown,
-        }
-        let structure = Structure.read(id, json, biomes, tags, move kind)?
+        let structure = Structure.read(id, json, biomes, tags, .Unknown)?
         // Structures of other dimensions are only checked. Their templates would double the time to load.
-        if structure.can_begin(possible) && structure.kind is .Jigsaw { .. } { structure.kind = .Jigsaw { jigsaw: loader.read_jigsaw(json, heights)? } }
+        structure.is_here = structure.can_begin(possible)
+        structure.kind = if structure.is_here { loader.read_kind(json, heights, waters)? } else { checker.read_kind(json, heights, waters)? }
         found.list.push(structure)
     }
     let set_ids = packs.list(SET_FOLDER)
@@ -186,8 +198,30 @@ fn Structures.load(packs: pack.Packs, biomes: Biomes, source: BiomeSource, heigh
     check_zones(found.sets)?
     loader.load_all()?
     found.pools = std.mem.replace(mut loader.found, Pools {})
+    found.outlines = std.mem.take(mut loader.outlines)
     found.notes = loader.notes.clone()
     found
+}
+
+fn PoolLoader.read_kind(mut l: PoolLoader, json: Json, heights: Heights, waters: Vec<bool>) -> StructureKind needs { std.sys.Fs } fails { pack.BadPack } {
+    match json.get("type")?.id()? {
+        "minecraft:jigsaw" => .Jigsaw { jigsaw: l.read_jigsaw(json, heights)? },
+        "minecraft:mineshaft" => read_shaft(json)?,
+        "minecraft:stronghold" => .Stronghold,
+        "minecraft:buried_treasure" => .Lone { kind: .Treasure },
+        "minecraft:swamp_hut" => .Lone { kind: .Hut },
+        "minecraft:desert_pyramid" => .Lone { kind: .Pyramid },
+        "minecraft:jungle_temple" => .Lone { kind: .Temple },
+        "minecraft:fortress" => .Fortress,
+        "minecraft:ocean_monument" => .Monument { waters: waters.clone() },
+        "minecraft:igloo" => .Small { layout: l.read_igloo() },
+        "minecraft:shipwreck" => .Small { layout: l.read_shipwreck(json)? },
+        "minecraft:ocean_ruin" => .Small { layout: l.read_ocean_ruin(json)? },
+        "minecraft:nether_fossil" => .Small { layout: l.read_fossil(json, heights)? },
+        "minecraft:end_city" => .Small { layout: l.read_city() },
+        "minecraft:ruined_portal" => .Small { layout: l.read_portal(json)? },
+        _ => .Unknown,
+    }
 }
 
 fn Structure.can_begin(s: Structure, possible: Vec<bool>) -> bool {

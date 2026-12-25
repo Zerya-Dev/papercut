@@ -1,0 +1,88 @@
+namespace worldgen
+
+/// One line for each structure that vanilla placed alone: dimension, seed, structure, chunk x and z, changed
+/// blocks, ticks and marks, each with a hash, then how many chunks it touches and a hash of the next number of each source.
+const RECORDED_PLACED: str = "pkg/worldgen/data/placed_structures.txt"
+
+/// The structure in all chunks that it touches, by x and then by z, and what a line of the recording says after the place.
+fn place_alone(g: Generator, d: Decorator, blocks: Blocks, names: Vec<u64>, start: StructureStart) -> (str, str) {
+    let (low_x, low_z, high_x, high_z) = (start.box.low.0 >> 4, start.box.low.2 >> 4, start.box.high.0 >> 4, start.box.high.2 >> 4)
+    let size = std.num.max(high_x - low_x, high_z - low_z) + 3
+    let grid = TestGrid { x: low_x - 1, z: low_z - 1, size, chunks: [], is_whole: true }
+    let w = Worker.new(g)
+    for i in 0..size * size {
+        let (x, z) = (grid.x + i / size, grid.z + i % size)
+        w.generate(g, x, z)
+        let chunk = w.take_chunk(g, x, z)
+        chunk.starts = [start.clone()]
+        grid.chunks.push(move chunk)
+    }
+    let before = grid.chunks.clone()
+    let step = g.dimension.structures.list[start.structure.to_u64()].step.to_u64()
+    let (count, numbers) = (0u64, "")
+    for x in low_x..=high_x {
+        for z in low_z..=high_z {
+            let area = Area.new([grid.chunks[place].clone() for place in grid.around(x, z)])
+            let seed = area.begin(g)
+            d.place_structure(mut area, seed, step, start.structure)
+            count += 1
+            numbers.push("$x,$z ${area.random.long()}\n")
+            grid.put(x, z, area.into_chunks())
+        }
+    }
+    forget_empty_sections(mut grid.chunks, before, d.facts)
+    let effect = effect_of(before, grid.chunks, blocks, names)
+    ("${std.text.join(effect.words, " ")} $count ${hash_bytes(std.bytes.of_str(numbers))}", "${effect.first}\n$numbers")
+}
+
+/// The recordings leave out the sections that are nothing but air before and after, although vanilla stores its cave air there.
+fn forget_empty_sections(mut chunks: Vec<Chunk>, before: Vec<Chunk>, facts: Vec<BlockFacts>) {
+    for number in 0..chunks.len() {
+        let height = chunks[number].room.height.to_u64()
+        for section in 0..height / 16 {
+            let rows: Vec<u64> = []
+            for column in 0..256u64 { for y in 0..16u64 { rows.push(column * height + section * 16 + y) } }
+            let is_empty = std.slice.all(rows, { row => facts[chunks[number].blocks[row].to_u64()].is_air && facts[before[number].blocks[row].to_u64()].is_air })
+            if is_empty { for row in rows { chunks[number].blocks[row] = before[number].blocks[row] } }
+        }
+    }
+}
+
+/// TODO: nothing builds them yet, or only a part of them. The mansion has no layout either.
+const UNBUILT: [str; 1] = ["mansion"]
+
+@tag("minecraft")
+@tag("slow")
+test "structures alone in the world as in vanilla" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+        let lines = [line.clone() for line in std.sys.Fs.read_text(RECORDED_PLACED)?.lines() if !std.slice.any(UNBUILT, { name => line.contains(" $name ") })]
+        let (right, wrong, missing) = (0u64, 0u64, 0u64)
+        for (dimension, seed) in [("overworld", 42i64), ("overworld", 7), ("the_nether", 42), ("the_nether", 7), ("the_end", 42), ("the_end", 7)] {
+            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:$dimension")?, seed)
+            let d = Decorator.load(packs, blocks, g.dimension)?
+            for line in lines {
+                if !line.starts_with("$dimension $seed ") { continue }
+                let words = line.split(" ")
+                let (x, z) = (std.num.parse_i64(words[3])?.to_i32(), std.num.parse_i64(words[4])?.to_i32())
+                let number = g.dimension.structures.list.find_index { s => s.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such structure" }
+                let w = Worker.new(g)
+                let .Some(start) = w.try_start(g, number.to_u32(), x, z) else {
+                    missing += 1
+                    continue
+                }
+                g.use_sets([set.id.clone() for set in g.dimension.structures.sets if std.slice.any(set.choices, { choice => choice.structure == number.to_u32() })])
+                let (found, details) = place_alone(g, d, blocks, names, start)
+                let wanted = std.text.join([words[i].clone() for i in 5..words.len()], " ")
+                if found == wanted { right += 1 } else {
+                    wrong += 1
+                    std.sys.Stdio.eprintln("WRONG ${words[2]} in $x $z:\n  $found, not\n  $wanted\n$details")
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("$right right, $wrong wrong, $missing without a layout")
+        assert right == lines.len() && wrong == 0
+    }
+}

@@ -1,0 +1,194 @@
+namespace worldgen
+
+/// An ocean monument. It counts as one piece, whose rooms nobody else sees.
+struct MonumentPart {
+    /// The direction away from the entrance: 0 north, 1 east, 2 south, 3 west.
+    facing: i32,
+    /// In the order in which they are built.
+    rooms: Vec<MonumentRoom>,
+    /// For each cell the sides where it is open, one bit each.
+    open: Vec<u8>,
+    is_left_wing_hall: bool,
+}
+
+@derive(Copy)
+struct MonumentRoom { kind: RoomKind, cell: u64 }
+
+@derive(Copy)
+enum RoomKind {
+    Entry,
+    Core,
+    /// Two cells wide and two high.
+    HighAcross,
+    /// Two cells deep and two high.
+    HighAlong,
+    Along,
+    Across,
+    High,
+    Sponges,
+    Plain { design: i32 },
+}
+
+/// How many cells a room takes: across, up and away from the entrance.
+fn RoomKind.cells(kind: RoomKind) -> (u64, u64, u64) {
+    match kind {
+        .Core => (2, 2, 2),
+        .HighAcross => (2, 2, 1),
+        .HighAlong => (1, 2, 2),
+        .Along => (1, 1, 2),
+        .Across => (2, 1, 1),
+        .High => (1, 2, 1),
+        .Entry | .Sponges | .Plain { .. } => (1, 1, 1),
+    }
+}
+
+/// A cell has the number 25 y + 5 z + x. The two lower levels have 5 x 4 cells, the third one 3 x 2.
+const ROW: u64 = 5
+const LEVEL: u64 = 25
+const ROOF_CELL: u64 = 75
+const LEFT_WING_CELL: u64 = 76
+const RIGHT_WING_CELL: u64 = 77
+const CELLS: u64 = 78
+const ENTRANCE_CELL: u64 = 2
+
+/// The sides of a cell. The last bit leads to the opposite one.
+const DOWNWARD: u64 = 0
+const UPWARD: u64 = 1
+const FORWARD: u64 = 2
+const BACKWARD: u64 = 3
+const LEFTWARD: u64 = 4
+const RIGHTWARD: u64 = 5
+
+/// Cells beyond the grid and where they are fixed to it.
+const OUTER_CELLS: [(u64, u64, u64); 3] = [(52, UPWARD, ROOF_CELL), (25, BACKWARD, LEFT_WING_CELL), (29, BACKWARD, RIGHT_WING_CELL)]
+
+const MONUMENT_LOW: i32 = 39
+const MONUMENT_SIZE: (i32, i32, i32) = (58, 23, 58)
+const MONUMENT_REACH: i32 = 29
+
+fn has_cell(x: i32, y: i32, z: i32) -> bool {
+    match y { 0 | 1 => x >= 0 && x < 5 && z >= 0 && z < 4, 2 => x >= 1 && x < 4 && z >= 0 && z < 2, _ => false }
+}
+
+fn cell_beside(cell: u64, side: u64) -> Option<u64> {
+    for (inner, way, outer) in OUTER_CELLS {
+        if cell == inner && side == way { return .Some(outer) }
+        if cell == outer { return if side == way ^ 1 { .Some(inner) } else { .None } }
+    }
+    let (x, y, z) = ((cell % ROW).to_i32(), (cell / LEVEL).to_i32(), (cell % LEVEL / ROW).to_i32())
+    let step = if side & 1 == 0 { -1i32 } else { 1 }
+    let (x, y, z) = match side / 2 { 0 => (x, y + step, z), 1 => (x, y, z - step), _ => (x + step, y, z) }
+    if has_cell(x, y, z) { .Some((y * 25 + z * 5 + x).to_u64()) } else { .None }
+}
+
+/// The cells while rooms are made of them.
+struct CellPlan { open: Vec<u8>, is_taken: Vec<bool> }
+
+fn CellPlan.new() -> CellPlan {
+    let plan = CellPlan { open: Vec.filled(CELLS, 0), is_taken: Vec.filled(CELLS, false) }
+    for cell in 0..CELLS { for side in 0..6u64 { if plan.exists(cell) && cell_beside(cell, side).is_some() { plan.open[cell] |= 1 << side.to_u8() } } }
+    for (_inner, _way, outer) in OUTER_CELLS { plan.is_taken[outer] = true }
+    plan
+}
+
+fn CellPlan.exists(_p: CellPlan, cell: u64) -> bool { cell >= ROOF_CELL || has_cell((cell % ROW).to_i32(), (cell / LEVEL).to_i32(), (cell % LEVEL / ROW).to_i32()) }
+
+fn CellPlan.is_open(p: CellPlan, cell: u64, side: u64) -> bool { p.open[cell] >> side.to_u8() & 1 == 1 }
+
+/// Whether a cell is connected with the one behind a side even without that side.
+fn CellPlan.has_way_around(p: CellPlan, from: u64, side: u64, to: u64) -> bool {
+    let (seen, waiting): (Vec<bool>, Vec<u64>) = (Vec.filled(CELLS, false), [from])
+    seen[from] = true
+    while !waiting.is_empty() {
+        let cell = waiting.pop() ?? break
+        for way in 0..6u64 {
+            if !p.is_open(cell, way) || cell == from && way == side { continue }
+            let next = cell_beside(cell, way) ?? continue
+            if next == to { return true }
+            if !seen[next] {
+                seen[next] = true
+                waiting.push(next)
+            }
+        }
+    }
+    false
+}
+
+/// Closes up to two sides of each cell, but never the only way between two cells.
+fn CellPlan.close_some(mut p: CellPlan, cells: Vec<u64>, mut random: StageRandom) {
+    for cell in cells {
+        let closed: i32 = 0
+        for _ in 0..5u8 {
+            if closed == 2 { break }
+            let side = random.below(6).to_u64()
+            if !p.is_open(cell, side) { continue }
+            let other = cell_beside(cell, side) ?? continue
+            if !p.has_way_around(cell, side, other) { continue }
+            p.open[cell] ^= 1 << side.to_u8()
+            p.open[other] ^= 1 << (side ^ 1).to_u8()
+            closed += 1
+        }
+    }
+}
+
+/// The cell behind an open side, if no room has it yet.
+fn CellPlan.free(p: CellPlan, cell: u64, side: u64) -> Option<u64> {
+    if !p.is_open(cell, side) { return .None }
+    let other = cell_beside(cell, side) ?? return .None
+    if p.is_taken[other] { .None } else { .Some(other) }
+}
+
+/// The first kind of room that fits. Large ones come first.
+fn CellPlan.kind_at(p: CellPlan, cell: u64, mut random: StageRandom) -> RoomKind {
+    let (up, ahead, right) = (p.free(cell, UPWARD), p.free(cell, FORWARD), p.free(cell, RIGHTWARD))
+    if up.is_some() {
+        if right is .Some(beside) { if p.free(beside, UPWARD).is_some() { return .HighAcross } }
+        if ahead is .Some(beside) { if p.free(beside, UPWARD).is_some() { return .HighAlong } }
+    }
+    if ahead.is_some() { return .Along }
+    if right.is_some() { return .Across }
+    if up.is_some() { return .High }
+    if p.open[cell] & 62 == 0 { return .Sponges }
+    .Plain { design: random.below(3) }
+}
+
+fn CellPlan.add(mut p: CellPlan, mut rooms: Vec<MonumentRoom>, cell: u64, kind: RoomKind) {
+    let (wide, high, deep) = kind.cells()
+    for x in 0..wide { for y in 0..high { for z in 0..deep { p.is_taken[cell + y * LEVEL + z * ROW + x] = true } } }
+    rooms.push(MonumentRoom { kind, cell })
+}
+
+fn Worker.lay_out_monument(mut w: Worker, g: Generator, structure: u32, waters: Vec<bool>, chunk: (i32, i32), mut random: StageRandom) -> Option<Vec<Piece>> {
+    let (x, z) = (chunk.0 * 16, chunk.1 * 16)
+    if !w.is_allowed_in_column(g, structure, x + 8, z + 8) { return .None }
+    let y = w.highest(g, x + 8, z + 8, true)
+    if !w.is_allowed(g, structure, (x + 8, y, z + 8)) || !w.is_within(g, waters, (x + 9, g.dimension.heights.sea_level, z + 9), MONUMENT_REACH) { return .None }
+
+    let facing = random.below(4)
+    let (plan, rooms): (CellPlan, Vec<MonumentRoom>) = (CellPlan.new(), [])
+    plan.add(mut rooms, ENTRANCE_CELL, .Entry)
+    plan.add(mut rooms, 2 * ROW + random.below(4).to_u64(), .Core)
+    let cells = [cell for cell in 0..ROOF_CELL if plan.exists(cell)]
+    shuffle(mut cells, mut random)
+    plan.close_some(cells, mut random)
+    for cell in cells {
+        if plan.is_taken[cell] { continue }
+        let kind = plan.kind_at(cell, mut random)
+        plan.add(mut rooms, cell, kind)
+    }
+    let low = (x - MONUMENT_REACH, MONUMENT_LOW, z - MONUMENT_REACH)
+    let high = (low.0 + MONUMENT_SIZE.0 - 1, low.1 + MONUMENT_SIZE.1 - 1, low.2 + MONUMENT_SIZE.2 - 1)
+    .Some([Piece { box: Box { low, high }, kind: .Monument { part: MonumentPart { facing, rooms, is_left_wing_hall: random.int() & 1 == 0, open: plan.open.clone() } } }])
+}
+
+/// Whether all biomes in a cube around a place are among the chosen ones.
+fn Worker.is_within(mut w: Worker, g: Generator, chosen: Vec<bool>, middle: (i32, i32, i32), reach: i32) -> bool {
+    g.cells(mut w.evaluator, Grid { x: Line.around(middle.0, reach), y: Line.around(middle.1, reach), z: Line.around(middle.2, reach) }, .Single, mut w.cell)
+    std.slice.all(w.cell, { biome => chosen[biome.to_u64()] })
+}
+
+/// The cells of biomes within some distance.
+fn Line.around(at: i32, reach: i32) -> Line {
+    let from = (at - reach) >> 2
+    Line { from: from << 2, count: (((at + reach) >> 2) - from + 1).to_u64(), step: 4 }
+}
