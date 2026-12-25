@@ -36,4 +36,8 @@ export async function fill(player: Player, from: Pos, to: Pos, block: string, fi
   }
 }
 
+/** What a player still sees at places that should be empty by now. */
+export const leftAt = (player: Player, places: readonly Pos[]): string =>
+  [...new Set(places.map((pos) => player.block(at(pos))))].filter((state) => state !== "air").sort().join(" ") || "nothing"
+
 export type Doing = Pick<Context, "scene" | "player" | "step" | "check">

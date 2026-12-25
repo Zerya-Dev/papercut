@@ -96,9 +96,9 @@ type Click = [pos: Pos, options: { face: "up" | "down" | "north" | "south" | "we
  * place the player reaches nine cells, 3 blocks apart, or 4 from north to south for those that need room there.
  */
 export async function clickCells<Entry>(
-  { scene, player, step }: Doing,
+  { scene, player, step, check }: Doing,
   entries: readonly Entry[],
-  { room = 3, above = 2.6, look = LOOK, sneaks = false, risesFirst = false, blocks, hold, click, self }: {
+  { room = 3, above = 2.6, look = LOOK, sneaks = false, risesFirst = false, hasControl = false, blocks, hold, click, self }: {
     room?: 3 | 4
     /** How high the feet are over the cells. From 2.6 the corners of a room of 4 can be clicked, but not the blocks below them. */
     above?: number
@@ -106,6 +106,8 @@ export async function clickCells<Entry>(
     sneaks?: boolean
     /** For blocks two high: leaves the cell free that the player starts in, and flies straight up from there. */
     risesFirst?: boolean
+    /** For blocks on which a click may do nothing: one more cell, in which it must place a stone on a stone. */
+    hasControl?: boolean
     blocks: (entry: Entry, pos: Pos) => Blocks
     hold: (entry: Entry) => string
     click: (entry: Entry, pos: Pos) => Click
@@ -119,11 +121,19 @@ export async function clickCells<Entry>(
     return { pos: plus(middle, [((inside % 3) - 1) * 3, 0, (Math.floor(inside / 3) - 1) * room]), stop: plus(middle, [0.5, above, 0.5]) }
   }
   let next = 0
-  const cells = entries.map((entry) => {
+  const nextCell = () => {
     if (risesFirst && at(cellAt(next).pos) === UNDER_START) next++
-    return { entry, ...cellAt(next++) }
+    return cellAt(next++)
+  }
+  const cells = entries.map((entry) => {
+    const cell = nextCell()
+    return { ...cell, placed: blocks(entry, cell.pos), item: hold(entry), click: click(entry, cell.pos), name: self(entry) }
   })
-  const placed: Blocks = Object.assign({}, ...cells.map(({ entry, pos }) => blocks(entry, pos)))
+  if (hasControl) {
+    const cell = nextCell()
+    cells.push({ ...cell, placed: { [at(cell.pos)]: "stone" }, item: "stone", click: [cell.pos, { face: "up", at: "0.4 1 0.4" }], name: "stone" })
+  }
+  const placed: Blocks = Object.assign({}, ...cells.map((cell) => cell.placed))
   await scene.place(placed)
   if (sneaks) await player.sneak(true)
   const describe = describer(player, placed)
@@ -138,14 +148,14 @@ export async function clickCells<Entry>(
     const { stop } = group[0]!
     await flyTo({ player, step }, from, stop, look)
     from = stop
-    for (const { entry, pos } of group) {
-      const [clicked, options] = click(entry, pos)
-      await player.hold(hold(entry))
+    for (const { item, click: [clicked, options] } of group) {
+      await player.hold(item)
       await player.use(at(clicked), options)
     }
     await step()
-    became.push(...group.map(({ entry, pos }) => describe(pos, self(entry))))
+    became.push(...group.map(({ pos, name }) => describe(pos, name)))
   }
+  if (hasControl) check("a stone clicked with a stone", became.pop())
   return became
 }
 

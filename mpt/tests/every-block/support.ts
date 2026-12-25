@@ -1,5 +1,5 @@
 import { type BlockKind, withProperties } from "mpt"
-import { type Side, SIDE_NAMES } from "./cells.ts"
+import { plus, type Pos, type Side, SIDE_NAMES, SIDES } from "./cells.ts"
 import { type Sample, usualOf } from "./families.ts"
 
 /** What lies on each side of a block, so that nothing about it changes by itself. */
@@ -52,6 +52,9 @@ function partnerOf(state: string): Surroundings {
   }
   return name === "big_dripleaf_stem" ? { up: `big_dripleaf[facing=${facing}]` } : {}
 }
+
+/** Where the surroundings of a block at `pos` are. */
+export const placesAround = (pos: Pos, around: Surroundings): Pos[] => (Object.keys(around) as Side[]).map((side) => plus(pos, SIDES[side]))
 
 /** `solid` is the block for all sides where nothing special is needed. */
 export function surroundingsOf({ state }: Sample, solid: string): Surroundings {
