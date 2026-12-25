@@ -40,8 +40,9 @@ per tick as vanilla. The numbers of a server that fails are shown with the reaso
 - What other programs use is measured with every round. A run with a few busy rounds leaves them out. If more than a
   quarter of the rounds were busy, the result says that it is not one, and `calm` is false in the file.
 
-The quick mode has 8 rounds of a few seconds and sees only differences above 25 percent. Java has not finished
-compiling after 3 seconds, so it is a check during work and unfair to Java servers. `--full` has 20 rounds with a
+The quick mode has 2 rounds of a few seconds: enough to see the numbers and how much they move, too few to say which
+server is better. `--rounds 8` or more says that too, for differences above 25 percent. Java has not finished compiling
+after 3 seconds, so it is a check during work and unfair to Java servers. `--full` has 20 rounds with a
 minute to warm up and a minute to measure, for a machine that does nothing else, and sees 5 percent.
 
 ## A whole night
@@ -57,6 +58,6 @@ about 5 hours. Keep the machine from going to sleep, and do not change the serve
   round, with a new round to warm up. It refuses if a server or a scene changed.
 - A round of a server that fails is played again. If it fails again, that server misses this round, and the round is
   not compared. A server that misses three rounds in a row takes no further part.
-- Fewer than 8 common rounds give no answer.
+- Fewer than 8 common rounds give numbers, but no verdict.
 
 Every run is a file in `.mpt/bench`. Its shape is `BenchFile` in [`src/bench/result.ts`](../src/bench/result.ts).

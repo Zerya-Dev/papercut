@@ -1,4 +1,5 @@
 import type { Outcome } from "../../src/protocol.ts"
+import type { BenchJob } from "./bench.ts"
 import type { Job, JobUpdate } from "./job.ts"
 import type { TestList } from "./runner.ts"
 
@@ -12,8 +13,12 @@ import type { TestList } from "./runner.ts"
 // GET  /api/packet?capture=&n=        one packet with its fields, as the recorder wrote it
 // GET  /api/packet-bytes?capture=&n=  the same as hexadecimal digits
 // POST /api/record               NetworkRequest, runs the test through the proxy as a job
-// POST /api/job                  RunRequest, answers 409 while another job runs
+// POST /api/job                  JobRequest, answers 409 while another job runs
 // POST /api/job/stop
+// GET  /api/benches              Benches
+// GET  /api/bench?id=            BenchFile, as it is on disk
+// POST /api/bench                BenchWish or "continue", answers 409 while another benchmark runs
+// POST /api/bench/stop
 // GET  /api/assets?version=      AssetStatus
 // GET  /api/assets.zip?version=  blockstates, models and textures of that version
 // POST /api/assets/download      { version }, the person's consent
@@ -68,4 +73,7 @@ export type ServerEvent =
   | { kind: "runs" }
   | { kind: "job"; job: Job | null }
   | { kind: "job-update"; update: JobUpdate }
+  /** The files in `.mpt/bench` changed. */
+  | { kind: "benches" }
+  | { kind: "bench"; job: BenchJob | null }
   | { kind: "assets"; version: string; status: AssetStatus }

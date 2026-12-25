@@ -25,6 +25,12 @@ export class Camera {
   pitch = 0.6
   distance = 10
   readonly target = vec3.create()
+  /** What a person did with it in one scene counts for all scenes that share it. */
+  isMoved = false
+  /** In a long scene it goes with what changes. The person may turn and zoom, and it still does. */
+  isFollowing = false
+  /** The test that it was set up for. */
+  framed: string | undefined
   /** Called when something may have changed. */
   readonly viewers = new Set<() => void>()
 

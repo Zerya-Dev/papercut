@@ -56,6 +56,12 @@ test("says who is better in what, and that a server which does less does not cou
   expect(text).not.toContain("NOT A RESULT")
 })
 
+test("says once that a short run gives no verdict", () => {
+  const short = file(true)
+  short.scenes[0]!.comparisons = []
+  expect(describe({ ...short, rounds: 2 }).match(/too few/g)).toHaveLength(1)
+})
+
 test("marks numbers from a busy machine", () => {
   expect(describe(file(false))).toContain("NOT A RESULT: other programs used 0.2 to 0.2 of the 8 cores.")
 })

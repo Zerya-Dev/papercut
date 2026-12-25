@@ -45,7 +45,8 @@ const HELP = `mpt: one test suite for every Minecraft server
   mpt bench [file...] [-t name] [-e engine]... [--full] [--rounds n]
       Measure servers from outside while they run by their own clock (default: vanilla and papercut). Each is
       compared with the first one. A scene counts only for a server that does the same as vanilla in it.
-      Quick by default and only good for large differences; --full takes hours and needs an idle machine.
+      Quick by default, with 2 rounds: numbers without a verdict, which needs --rounds 8 or more. --full takes
+      hours and needs an idle machine.
   mpt bench --continue      Go on with the newest bench that was stopped, after its last whole round.
   mpt flint [part of a path...] [-e engine]...
       Run the tests of Flint, another suite. "mpt flint record" finds out which of them vanilla passes.

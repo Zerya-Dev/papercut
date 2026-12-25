@@ -1,6 +1,8 @@
+import type { BenchFile } from "../../src/bench/result.ts"
 import type { About, AssetStatus, RunEntry, ServerEvent, Tests } from "../shared/api.ts"
+import type { Benches, BenchWish } from "../shared/bench.ts"
 import type { Network, NetworkRequest } from "../shared/network.ts"
-import type { RunRequest } from "../shared/runner.ts"
+import type { JobRequest } from "../shared/runner.ts"
 
 async function get(path: string, query: Record<string, string> = {}): Promise<Response> {
   const response = await fetch(`${path}?${new URLSearchParams(query)}`)
@@ -27,8 +29,12 @@ export const client = {
   packet: async (capture: string, n: number): Promise<unknown> => (await get("/api/packet", { capture, n: String(n) })).json(),
   packetBytes: async (capture: string, n: number): Promise<string> => (await get("/api/packet-bytes", { capture, n: String(n) })).text(),
   record: (request: NetworkRequest) => post("/api/record", request),
-  start: (request: RunRequest) => post("/api/job", request),
+  start: (request: JobRequest) => post("/api/job", request),
   stop: () => post("/api/job/stop", {}),
+  benches: async (): Promise<Benches> => (await get("/api/benches")).json(),
+  bench: async (id: string): Promise<BenchFile> => (await get("/api/bench", { id })).json(),
+  startBench: (wish: BenchWish | "continue") => post("/api/bench", wish),
+  stopBench: () => post("/api/bench/stop", {}),
 
   /**
    * The browser connects again by itself when the server comes back. A hidden page lets go of its connection, because a

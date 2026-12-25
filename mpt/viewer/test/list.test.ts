@@ -2,6 +2,8 @@ import { describe, expect, test } from "vitest"
 import type { Outcome } from "../../src/protocol.ts"
 import type { RunEntry } from "../shared/api.ts"
 import { catalog } from "../src/model/catalog.ts"
+import { readAddress, writeAddress } from "../src/address.ts"
+import { listChoices, serverChoices } from "../src/model/choices.ts"
 import { countKinds, families, type Filter, type Kind, NO_FILTER, sections } from "../src/model/list.ts"
 import { readName } from "../src/model/name.ts"
 
@@ -34,7 +36,7 @@ const RUNS = [
   run(NAMES[7]!, "vanilla", "pass"),
 ]
 const all = catalog(tests, RUNS)
-const show = (filter: Partial<Filter> = {}) => sections(all, { ...NO_FILTER, ...filter }).map(({ id, tests }) => [id, tests.length])
+const show = (filter: Partial<Filter> = {}, servers = ["papercut"]) => sections(all, { ...NO_FILTER, ...filter }, servers).map(({ id, tests }) => [id, tests.length])
 const kinds = (...names: Kind[]) => ({ kinds: new Set(names) })
 
 describe("a name", () => {
@@ -56,24 +58,21 @@ describe("the list", () => {
   })
 
   test("folds tests that differ only in the bracket", () => {
-    const walker = sections(all, NO_FILTER).find(({ subject }) => subject === "walker")!
+    const walker = sections(all, NO_FILTER, ["papercut"]).find(({ subject }) => subject === "walker")!
     expect(families(walker.tests).map((family) => family.map(({ variant }) => variant))).toEqual([["east", "north"]])
     expect(families(catalog(tests, []).tests).map(({ length }) => length)).toEqual([2, 1, 2, 2, 1, 1])
   })
 
   test("puts what broke just now before what has failed for longer", () => {
     const runs = [run(NAMES[1]!, "papercut", "fail"), run(NAMES[7]!, "papercut", "fail", { before: "pass" })]
-    expect(sections(catalog(tests, runs), NO_FILTER)[0]!.tests.map(({ name }) => name)).toEqual([NAMES[7], NAMES[1]])
+    expect(sections(catalog(tests, runs), NO_FILTER, ["papercut"])[0]!.tests.map(({ name }) => name)).toEqual([NAMES[7], NAMES[1]])
   })
 
-  test("compares all servers when asked", () => {
-    expect(show({ compare: true })).toEqual([["failed", 2], ["changed", 1], ["subject comparator", 3], ["subject piston order", 1], ["subject walker", 2]])
+  test("puts a test with a problem on any of the servers first", () => {
+    expect(show({}, ["papercut", "vanilla", "pumpkin"])).toEqual([["failed", 2], ["changed", 1], ["subject comparator", 2], ["subject piston order", 1], ["subject walker", 2], ["unsupported", 1]])
   })
 
-  test("shows another server", () => {
-    expect(show({ engine: "pumpkin", ...kinds("failed") })).toEqual([["failed", 1]])
-    expect(show({ engine: "gone" })).toEqual(show())
-  })
+  test("shows another server", () => expect(show(kinds("failed"), ["pumpkin"])).toEqual([["failed", 1]]))
 
   test("finds subjects, files and blocks, also those that are only in the scene", () => {
     expect(show({ text: "WALKER five" })).toEqual([["subject walker", 2]])
@@ -84,7 +83,26 @@ describe("the list", () => {
   })
 
   test("counts and filters by kind", () => {
-    expect(Object.fromEntries(countKinds(all, NO_FILTER))).toEqual({ failed: 1, changed: 1, passed: 3, unsupported: 1, "not-run": 3 })
+    expect(Object.fromEntries(countKinds(all, ["papercut"]))).toEqual({ failed: 1, changed: 1, passed: 3, unsupported: 1, "not-run": 3 })
     expect(show(kinds("changed", "unsupported"))).toEqual([["changed", 1], ["unsupported", 1]])
   })
+})
+
+test("one result on one server can be shown alone, also from a link", () => {
+  expect(show({ result: { server: "pumpkin", state: "fail" } }, ["papercut", "pumpkin"])).toEqual([["failed", 1]])
+  expect(show({ result: { server: "vanilla", state: "fail" } }, ["papercut", "vanilla"])).toEqual([])
+  const filter = { ...NO_FILTER, result: { server: "pumpkin", state: "setup-failed" as const } }
+  expect(readAddress(writeAddress({ view: "changes", isRecording: false, filter })).filter).toEqual(filter)
+  expect(readAddress("?result=nonsense&on=pumpkin").filter).toEqual(NO_FILTER)
+})
+
+test("tests can run on one of the servers, or only those that failed there", () => {
+  const names = (servers: string[]) => listChoices(all, servers).map((choice) => [choice.name, choice.servers.join(), choice.tests?.map(({ name }) => NAMES.indexOf(name))])
+  expect(names(["papercut", "pumpkin"])).toEqual([
+    ["On both", "papercut,pumpkin", undefined], ["Only on papercut", "papercut", undefined], ["Only on pumpkin", "pumpkin", undefined],
+    ["The test that failed on papercut", "papercut", [1]], ["The test that failed on pumpkin", "pumpkin", [0]],
+  ])
+  expect(names(["papercut"])).toEqual([["All tests", "papercut", undefined], ["The test that failed on papercut", "papercut", [1]]])
+  expect(names(["vanilla"])).toEqual([])
+  expect(serverChoices(["papercut"])).toEqual([])
 })

@@ -1,9 +1,8 @@
 import type { SceneActions } from "../actions.ts"
-import { blockName, contrast, describeChange } from "../model/block.ts"
+import { blockName } from "../model/block.ts"
 import type { Opened } from "../model/opened.ts"
-import { comparedChanges } from "../model/steps.ts"
-import { AIR, effectTick } from "../model/world.ts"
-import type { AppState, Store, View } from "../state.ts"
+import { effectTick } from "../model/world.ts"
+import { type AppState, pageServers, type Store, type View } from "../state.ts"
 import { h, render } from "./dom.ts"
 import { describeOperation } from "./tick-panel.ts"
 import { show, STATE_WORDS } from "./words.ts"
@@ -12,7 +11,11 @@ import { show, STATE_WORDS } from "./words.ts"
 export function tabs(store: Store, setView: (view: View) => void, panels: [View, string, HTMLElement][]): HTMLElement {
   const bar = h("div", { class: "tab-bar", role: "tablist" }, panels.map(([view, name], index) =>
     h("button", { role: "tab", "data-key": `view ${view}`, title: `${name} (${index + 1})`, onclick: () => setView(view) }, name)))
-  store.listen(({ view }, changed) => {
+  store.listen((state, changed) => {
+    if (!changed("view", "main", "others", "tests", "runs")) return
+    const { view } = state
+    const table = panels.findIndex(([id]) => id === "servers")
+    if (table >= 0) (bar.children[table] as HTMLElement).hidden = view !== "servers" && pageServers(state).length < 2
     if (!changed("view")) return
     const chosen = panels.some(([id]) => id === view) ? view : panels[0]![0]
     panels.forEach(([id, , panel], index) => {
@@ -28,42 +31,6 @@ export function tabs(store: Store, setView: (view: View) => void, panels: [View,
     })
   })
   return h("section", { class: "tabs" }, bar, h("div", { class: "tab-body" }, panels.map(([, , panel]) => panel)))
-}
-
-const MOST_ROWS = 400
-
-/** Everything that should have been seen, next to what was seen. */
-export function expectedView(store: Store, actions: SceneActions): HTMLElement {
-  const view = h("div", { class: "panel" })
-  store.listen(({ opened, tick, view: open }, changed) => {
-    if (open !== "expected" || !changed("opened", "tick", "view")) return
-    render(view, opened && expectedRows(opened, tick, actions))
-  })
-  return view
-}
-
-function expectedRows({ run, actual, expected }: Opened, now: number, actions: SceneActions): Node {
-  const checks = run.comparison?.expectedChecks ?? []
-  if (!expected && checks.length === 0) return h("p", { class: "note" }, "There is no expected result to compare with.")
-  const rows = expected ? [...new Set([...expected.changeTicks, ...actual.changeTicks])].sort((a, b) => a - b)
-    .flatMap((tick) => comparedChanges(actual, expected, tick).map((change) => ({ ...change, tick }))) : []
-  const line = (tick: number, where: string, wrong: boolean, wanted: string, got: string, key?: string) => {
-    const sides = wrong && wanted && got ? contrast(wanted, got) : { expected: wanted, actual: got }
-    return h("tr", { class: `${wrong ? "wrong" : ""}${tick === now ? " now" : ""}`, "data-key": `expected ${tick} ${where}`, onclick: () => {
-      actions.seek(tick)
-      if (key) actions.select(key)
-    } }, h("td", { class: "number" }, tick), h("td", { class: "position" }, where), h("td", {}, h("code", {}, sides.expected || "no change")), h("td", {}, h("code", {}, wrong ? sides.actual || "no change" : "same")))
-  }
-  return h("table", { class: "lines-table" },
-    h("thead", {}, h("tr", {}, ["Tick", "Where", "Expected", "Got"].map((name) => h("th", { scope: "col" }, name)))),
-    h("tbody", {},
-      checks.map(({ name, value }) => {
-        const found = run.checks.find((check) => check.name === name)
-        const same = found && JSON.stringify(found.value) === JSON.stringify(value)
-        return line(found?.tick ?? run.lastTick, name, !same, show(value), found ? show(found.value) : "nothing")
-      }),
-      rows.slice(0, MOST_ROWS).map(({ tick, key, equal, before, expected: wanted, actual: got }) =>
-        line(tick, key, !equal, equal ? `${blockName(before === AIR ? wanted! : before)} ${describeChange(before, wanted!)}` : (wanted ?? ""), got ?? "", key))))
 }
 
 /** What the test did and what the server said, in order. */

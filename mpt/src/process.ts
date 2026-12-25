@@ -28,6 +28,8 @@ export interface Command {
   env?: Record<string, string>
   /** A folder to remove once the process is gone. */
   remove?: string
+  /** Gets what the command writes to its error output, as it comes. */
+  onOutput?(text: string): void
 }
 
 /** A process that never outlives this one, together with everything it started. */
@@ -45,7 +47,7 @@ export class Supervised {
   readonly #log: string[] = []
   #hasEnded = false
 
-  constructor({ command, cwd, env, remove }: Command) {
+  constructor({ command, cwd, env, remove, onOutput }: Command) {
     this.#command = command.join(" ")
     this.#shell = spawn("bash", ["-c", SUPERVISOR, "mpt-supervisor", ...command], {
       cwd,
@@ -59,6 +61,7 @@ export class Supervised {
     this.stdin.on("error", () => {})
     this.#control.on("error", () => {})
     this.#keep(this.#shell.stderr!)
+    if (onOutput) this.#shell.stderr!.on("data", onOutput)
     this.#gone = new Promise((resolve) => {
       this.#shell.once("exit", resolve)
       this.#shell.once("error", () => resolve(0))

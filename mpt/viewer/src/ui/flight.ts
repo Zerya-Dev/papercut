@@ -4,17 +4,18 @@ import { FLIGHT_KEYS, glide, heading, nextSpeed, START_SPEED } from "../model/fl
 import type { Store } from "../state.ts"
 import { h, render } from "./dom.ts"
 import type { SceneView } from "./scene.ts"
+import { icon } from "./words.ts"
 
 const TURN = 0.0022
 /** Some browsers report a jump of the mouse when they catch it. */
 const WIDEST_MOVE = 300
 const LONGEST_FRAME = 0.1
 
-/** The scene on the whole screen with a camera that flies as a spectator does, and the timeline below. */
-export function flight(store: Store, actions: SceneActions, scene: SceneView, stage: HTMLElement): { toggle(): void } {
+/** The scenes in `surface` on the whole screen with a camera that flies as a spectator does, and the timeline below. */
+export function flight(store: Store, actions: SceneActions, scene: SceneView, surface: HTMLElement, stage: HTMLElement): { toggle(): void } {
   const { camera } = scene
   const hint = h("p", { class: "fly-hint", hidden: true })
-  const button = h("button", { class: "fly", title: "Fly through the scene in full screen (V)", onclick: () => toggle() }, "Fullscreen")
+  const button = h("button", { class: "fly", title: "Full screen (V)", "aria-label": "Full screen", onclick: () => toggle() }, icon("fullscreen"))
   const held = new Set<string>()
   let clock = 0
   let last = 0
@@ -57,7 +58,7 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, st
     isMouseFree = false
     showHint()
     // Without the lock, for example right after the last one, dragging still turns the camera.
-    await Promise.resolve(scene.element.requestPointerLock()).catch(() => {})
+    await Promise.resolve(surface.requestPointerLock()).catch(() => {})
     if (!camera.isFlying) document.exitPointerLock()
   }
 
@@ -92,7 +93,7 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, st
     else keys[event.code]!()
   }
   const onMove = (event: PointerEvent) => {
-    const isLooking = document.pointerLockElement === scene.element || (event.buttons === 1 && scene.element.contains(event.target as Node))
+    const isLooking = document.pointerLockElement === surface || (event.buttons === 1 && surface.contains(event.target as Node))
     if (!isLooking || Math.abs(event.movementX) > WIDEST_MOVE || Math.abs(event.movementY) > WIDEST_MOVE) return
     camera.look(-event.movementX * TURN, event.movementY * TURN)
     scene.redraw()
@@ -103,12 +104,12 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, st
     showHint()
   }
   const onClick = (event: MouseEvent) => {
-    if (event.target === button) return
-    if (document.pointerLockElement !== scene.element) void lockMouse()
+    if ((event.target as Element).closest("button, header")) return
+    if (document.pointerLockElement !== surface) void lockMouse()
   }
   const onLock = () => {
     const wasHeld = isMouseHeld
-    isMouseHeld = document.pointerLockElement === scene.element
+    isMouseHeld = document.pointerLockElement === surface
     if (wasHeld && !isMouseHeld && !isMouseFree) leave()
   }
   const onScreen = () => {
@@ -123,8 +124,8 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, st
     document[how]("pointermove", onMove as EventListener)
     document[how]("pointerlockchange", onLock)
     document[how]("fullscreenchange", onScreen)
-    scene.element[how]("wheel", onWheel as EventListener, { passive: false })
-    scene.element[how]("click", onClick as EventListener)
+    surface[how]("wheel", onWheel as EventListener, { passive: false })
+    surface[how]("click", onClick as EventListener)
   }
 
   async function start() {
@@ -167,6 +168,6 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, st
     if (middle && followed) behind = behind.map((way, axis) => way + middle[axis]! - followed![axis]!) as Pos
     followed = middle
   })
-  scene.element.append(button, hint)
+  surface.append(button, hint)
   return { toggle }
 }

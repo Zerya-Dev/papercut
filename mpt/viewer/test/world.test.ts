@@ -3,7 +3,7 @@ import type { Event, RunFile } from "../../src/protocol.ts"
 import { fixtureRuns } from "../fixtures/runs.ts"
 import { describeChange, parseBlock } from "../src/model/block.ts"
 import { mismatches, signals } from "../src/model/signal.ts"
-import { changesAt, compareEvents, differences, effectTick, jump, lastTickOf, stateAt, timeline, windowFrom, worldAt } from "../src/model/world.ts"
+import { changesAt, compareEvents, differences, effectTick, jump, lastTickOf, stateAt, timeline, worldAt } from "../src/model/world.ts"
 
 const block = (tick: number, pos: [number, number, number], state: string): Event => ({ tick, kind: "block", pos, state })
 const fixture = (engine: string, name: string): RunFile => fixtureRuns.find((run) => run.engine.engine === engine && run.test.name.includes(name))!
@@ -127,14 +127,4 @@ test("block states are read and changes described", () => {
   expect(parseBlock("stone")).toEqual({ name: "stone", props: {} })
   expect(describeChange("lever[face=floor,powered=true]", "lever[face=floor,powered=false]")).toBe("powered true → false")
   expect(describeChange("air", "stone")).toBe("air → stone")
-})
-
-test("a long run is shown through a window that rests until the tick leaves it", () => {
-  expect(windowFrom(0, 50, 100)).toBe(0)
-  expect(windowFrom(0, 1000, 1000)).toBe(761)
-  expect(windowFrom(761, 1003, 1003)).toBe(764)
-  expect(windowFrom(764, 900, 1003)).toBe(764)
-  expect(windowFrom(764, 763, 1003)).toBe(583)
-  expect(windowFrom(0, 240, 1003)).toBe(180)
-  expect(windowFrom(764, 0, 1003)).toBe(0)
 })

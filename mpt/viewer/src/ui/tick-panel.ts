@@ -1,8 +1,10 @@
 import type { Action, Event, Operation } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
 import { blockName, describeChange, parseBlock } from "../model/block.ts"
+import { judgeChecks } from "../model/checks.ts"
 import { blockBefore, type Opened } from "../model/opened.ts"
 import { describeProbe } from "../model/probe.ts"
+import { RECORDING } from "../model/servers.ts"
 import { comparedChanges } from "../model/steps.ts"
 import { AIR, byPosition, compareEvents, effectTick, type JudgedEvent, keyOf, stateAt, type Timeline } from "../model/world.ts"
 import type { AppState, Store } from "../state.ts"
@@ -17,47 +19,41 @@ const MOST_ROWS = 60
 export function tickPanel(store: Store, actions: SceneActions): HTMLElement {
   const panel = h("div", { class: "tick-panel" })
   store.listen((state, changed) => {
-    if (state.view === "changes" && changed("opened", "tick", "side", "selected", "view")) render(panel, state.opened && content(state, state.opened, actions))
+    if (state.view === "changes" && changed("opened", "tick", "selected", "view")) render(panel, state.opened && content(state, state.opened, actions))
   })
   return panel
 }
 
-function content({ tick, side, selected }: AppState, opened: Opened, actions: SceneActions): Node[] {
+function content({ tick, selected }: AppState, opened: Opened, actions: SceneActions): Node[] {
   const { run, player, actual, expected } = opened
   const operations = run.operations.filter((operation) => shownAt(operation, opened) === tick)
-  const checks = run.checks.filter((check) => check.tick === tick)
+  const checks = judgeChecks(run).filter(({ got }) => got?.tick === tick)
   const probes = (run.probes?.[player] ?? []).filter((probe) => probe.tick === tick)
-  const [events, elsewhere] = judged(opened, tick, side)
-  const shown = side === "actual" || !expected ? actual : expected
-  const seen = side === "actual" ? `${player || "No player"} saw` : `Expected for ${player}`
+  const [events, elsewhere] = judged(opened, tick)
   return [
-    selected !== undefined && selection(selected, opened, tick, side, actions),
+    selected !== undefined && selection(selected, opened, tick, actions),
     operations.length > 0 && group("Actions before this tick", operations.map((operation) => h("li", {}, describeOperation(operation, opened)))),
-    group(seen, eventRows(events, shown, opened, tick, actions, side === "actual" ? "not expected" : "not seen"), "Nothing changed."),
-    elsewhere.length > 0 && group(side === "actual" ? "Expected, but not seen" : "Seen, but not expected",
-      eventRows(elsewhere, side === "actual" ? expected! : actual, opened, tick, actions), undefined, "problem"),
+    group(`${player || "No player"} saw`, eventRows(events, actual, opened, tick, actions, "not in the recording"), "Nothing changed."),
+    elsewhere.length > 0 && group(`Only in ${RECORDING}`,
+      eventRows(elsewhere, expected!, opened, tick, actions), undefined, "problem"),
     probes.length > 0 && group(`Other things ${player} saw`, [
       ...probes.slice(0, MOST_ROWS).map((probe) => h("li", {}, describeProbe(probe))),
       ...(probes.length > MOST_ROWS ? [h("li", { class: "note" }, `and ${count(probes.length - MOST_ROWS, "more")}`)] : []),
     ]),
-    checks.length > 0 && group("Checked by the test", checks.map(({ name, value }) => {
-      const wanted = run.comparison?.expectedChecks?.find((check) => check.name === name)
-      const same = !wanted || JSON.stringify(wanted.value) === JSON.stringify(value)
-      return h("li", {}, `${name}: `, h("code", {}, show(value)), " ", !same && h("span", { class: "tag" }, `expected ${show(wanted.value)}`))
-    })),
+    checks.length > 0 && group("Checked by the test", checks.map(({ name, got, wanted, state }) =>
+      h("li", {}, `${name}: `, h("code", {}, show(got!.value)), " ", state === "fail" && h("span", { class: "tag" }, wanted ? `${RECORDING}: ${show(wanted.value)}` : "not in the recording")))),
   ].filter((node) => node instanceof Node)
 }
 
-/** The events of the chosen side, and those that only the other side has. */
-function judged({ actual, expected }: Opened, tick: number, side: AppState["side"]): [JudgedEvent[], JudgedEvent[]] {
+/** What was seen, and what only the recording has. */
+function judged({ actual, expected }: Opened, tick: number): [JudgedEvent[], JudgedEvent[]] {
   const seen = actual.events.get(tick) ?? []
   if (!expected || tick === 0) return [seen.map((event) => ({ event, verdict: "same" as const })), []]
   const wrong = new Set(comparedChanges(actual, expected, tick).filter(({ equal }) => !equal).map(({ key }) => key))
   // Messages and blocks that are only sent again are not compared.
   const all = compareEvents(expected.events.get(tick) ?? [], seen).map((entry): JudgedEvent =>
     (entry.verdict === "extra" && !(entry.event.kind === "block" && wrong.has(keyOf(entry.event.pos))) ? { ...entry, verdict: "same" } : entry))
-  const other = side === "actual" ? "missing" : "extra"
-  return [all.filter(({ verdict }) => verdict !== other), all.filter(({ verdict }) => verdict === other)]
+  return [all.filter(({ verdict }) => verdict !== "missing"), all.filter(({ verdict }) => verdict === "missing")]
 }
 
 function eventRows(events: JudgedEvent[], timeline: Timeline, opened: Opened, tick: number, actions: SceneActions, tag?: string): Node[] {
@@ -94,14 +90,13 @@ function group(title: string, rows: Node[], empty?: string, className?: string):
     h("h3", {}, title), rows.length > 0 ? h("ul", {}, rows) : h("p", { class: "note" }, empty))
 }
 
-function selection(key: string, { actual, expected }: Opened, tick: number, side: AppState["side"], actions: SceneActions): HTMLElement {
+function selection(key: string, { actual, expected }: Opened, tick: number, actions: SceneActions): HTMLElement {
   const seen = stateAt(actual, key, tick)
   const wanted = expected ? stateAt(expected, key, tick) : seen
-  const [shown, other] = side === "expected" ? [wanted, seen] : [seen, wanted]
   return h("div", { class: "group selection" },
-    h("h3", {}, blockTitle(shown, key), h("button", { class: "quiet", "data-key": "unselect", onclick: () => actions.select(undefined) }, "Close")),
-    h("dl", {}, Object.entries(parseBlock(shown).props).flatMap(([name, value]) => [h("dt", {}, name), h("dd", {}, value)])),
-    shown !== other && h("p", { class: "problem" }, side === "expected" ? "Seen instead: " : "Expected: ", h("code", {}, other)))
+    h("h3", {}, blockTitle(seen, key), h("button", { class: "quiet", "data-key": "unselect", onclick: () => actions.select(undefined) }, "Close")),
+    h("dl", {}, Object.entries(parseBlock(seen).props).flatMap(([name, value]) => [h("dt", {}, name), h("dd", {}, value)])),
+    seen !== wanted && h("p", { class: "problem" }, `${RECORDING}: `, h("code", {}, wanted)))
 }
 
 function blockTitle(state: string, key: string): HTMLElement {

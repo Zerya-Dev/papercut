@@ -1,7 +1,7 @@
 import type { Outcome } from "../../../src/protocol.ts"
 import type { About, Commit, RunEntry, RunSummary, Tests } from "../../shared/api.ts"
 import type { Job, JobTest } from "../../shared/job.ts"
-import { RECORDED } from "../../shared/network.ts"
+import { plainName, RECORDED } from "../../shared/network.ts"
 import type { TestRef } from "../../shared/runner.ts"
 import { lastOf } from "./once.ts"
 import { type TestName, readName } from "./name.ts"
@@ -55,7 +55,7 @@ export const catalog = lastOf((tests: Tests | undefined, entries: readonly RunEn
   runs.forEach(add)
   // A recording of packets is not another result of the test, but some tests have no other.
   const lonely = recordings.filter((run) => !known.has(keyOfTest(run)))
-  for (const run of lonely) add({ ...run, engine: run.engine.slice(0, -RECORDED.length) })
+  for (const run of lonely) add({ ...run, engine: plainName(run.engine) })
 
   const nodes = [...known].map(([key, { test, listed, runs }]): TestNode => {
     const name = readName(test)

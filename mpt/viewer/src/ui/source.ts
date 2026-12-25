@@ -1,7 +1,7 @@
 import type { TestRef } from "../../shared/runner.ts"
 import type { Actions } from "../actions.ts"
 import { catalog } from "../model/catalog.ts"
-import type { Store } from "../state.ts"
+import { type Store, stepsShown } from "../state.ts"
 import { currentStep } from "../model/opened.ts"
 import { h, render } from "./dom.ts"
 import { reveal } from "./steps.ts"
@@ -30,9 +30,10 @@ export function sourceView(store: Store, actions: Pick<Actions, "openInEditor">,
       if (turn === shown) render(view, h("p", { class: "problem" }, `${test.file} cannot be read: ${(error as Error).message}`))
     }
   })
-  store.listen(({ opened, tick, step, test, tests, runs, about }, changed) => {
+  store.listen((state, changed) => {
+    const { tick, step, test, tests, runs, about } = state
     if (!test || !changed("opened", "tick", "step", "test", "tests", "about")) return
-    const line = (opened && currentStep(opened, tick, step)?.source?.line) ?? catalog(tests, runs).find(test)?.line ?? 1
+    const line = currentStep(stepsShown(state), tick, step)?.source?.line ?? catalog(tests, runs).find(test)?.line ?? 1
     render(bar, sourceBar(`${test.file}:${line}`, line, about.editor, actions))
   })
   return h("div", { class: "source" }, bar, h("div", { class: "source-scroll" }, view))
@@ -59,8 +60,8 @@ export function followStep(store: Store, view: HTMLElement) {
   })
 }
 
-export function markStep({ state: { opened, tick, step } }: Store, view: HTMLElement) {
-  const line = opened && currentStep(opened, tick, step)?.source?.line
+export function markStep({ state }: Store, view: HTMLElement) {
+  const line = currentStep(stepsShown(state), state.tick, state.step)?.source?.line
   view.querySelector(".line.now")?.classList.remove("now")
   const row = line !== undefined && view.querySelectorAll(".line")[line - 1]
   if (row) row.classList.add("now")

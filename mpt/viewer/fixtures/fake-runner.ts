@@ -2,10 +2,17 @@ import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
 import type { RunFile, RunStep } from "../../src/protocol.ts"
-import type { RunProgress, RunRequest, TestInfo, TestRunner } from "../shared/runner.ts"
+import type { Need, RunProgress, RunRequest, TestInfo, TestRunner } from "../shared/runner.ts"
 import { fixtureRun, runId } from "./runs.ts"
 
 const SOURCES = join(import.meta.dirname, "source")
+
+const NEEDS: Record<string, Need> = {
+  papercut: { state: "ready", text: "Ready. It is built again if its code changed." },
+  vanilla: { state: "ready", text: "Ready." },
+  "demo-engine": { state: "prepares", text: "First it downloads the server, 12 MB and builds its driver." },
+  "broken-engine": { state: "prepares", text: "First it builds the server." },
+}
 
 /** Behaves like the real runner from the outside: it takes its time, writes run files and reports what it does. */
 export function fakeRunner(runs: string, pace = 400): TestRunner {
@@ -22,8 +29,16 @@ export function fakeRunner(runs: string, pace = 400): TestRunner {
       .filter((test) => (!request.file || test.file === request.file) && (!request.name || test.name === request.name))
       .map(({ file, name }) => ({ file, name }))
     yield { kind: "queued", tests: chosen }
-    yield { kind: "log", text: `starting ${request.engine}` }
+    yield { kind: "phase", name: `Building ${request.engine}` }
+    yield { kind: "log", text: "compiling 3 files\n" }
     await wait(pace, undefined, { signal })
+    if (request.engine === "broken-engine") {
+      yield { kind: "log", text: "error: line 7: a word is missing\n" }
+      throw new Error("Building broken-engine failed, so no test ran. The output says why.")
+    }
+    yield { kind: "phase", name: `Starting ${request.engine}` }
+    await wait(pace, undefined, { signal })
+    yield { kind: "phase", name: "Running the tests" }
     for (const test of chosen) {
       yield { kind: "started", test }
       await wait(pace, undefined, { signal })
@@ -37,7 +52,7 @@ export function fakeRunner(runs: string, pace = 400): TestRunner {
     }
   }
 
-  return { list: async () => ({ engines: ["papercut", "vanilla", "demo-engine"], tests: await tests() }), source, run }
+  return { list: async () => ({ engines: ["papercut", "vanilla", "demo-engine", "broken-engine"], needs: NEEDS, tests: await tests() }), source, run }
 }
 
 /** What the real runner would have told while this run was made. */

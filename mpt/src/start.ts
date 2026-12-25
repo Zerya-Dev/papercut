@@ -25,6 +25,8 @@ export interface Request {
   pool?: PoolRunnerInitializer
   /** Each worker has one server for each engine. */
   workers?: number
+  /** The caller has already called `prepare` for each engine. */
+  isPrepared?: boolean
 }
 
 export async function runTests(request: Request, reporter: Reporter, signal?: AbortSignal): Promise<void> {
@@ -51,7 +53,7 @@ export async function collectTests<T>(from: string, read: (modules: TestModule[]
   return read(testModules)
 }
 
-export async function open({ mode, engines, runs = 1, from, files, name, exact, confirm, pool, workers }: Request, reporter: Reporter) {
+export async function open({ mode, engines, runs = 1, from, files, name, exact, confirm, pool, workers, isPrepared }: Request, reporter: Reporter) {
   if (!existsSync(from)) throw new Failure("error", `${from} does not exist`)
   const { root, include } = scenesOf(from)
   const project = projectOf(root)
@@ -62,6 +64,7 @@ export async function open({ mode, engines, runs = 1, from, files, name, exact, 
     MPT_PROJECT: project,
     MPT_FILTERED: name?.toString() ?? "",
     MPT_CONFIRM: confirm ? "1" : "",
+    MPT_PREPARED: isPrepared ? "1" : "",
   })
   const instance = await createVitest(
     "test",

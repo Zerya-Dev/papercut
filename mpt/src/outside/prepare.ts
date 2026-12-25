@@ -18,8 +18,9 @@ function build(): void {
   // Everyone builds in a folder of their own, and the first one to finish wins.
   const work = mkdtempSync(`${target}.partial-`)
   try {
-    for (const { url, to, sha256, sha1, executable } of description.downloads ?? []) {
+    for (const { url, to, sha256, sha1, executable, bytes } of description.downloads ?? []) {
       const [algorithm, expected] = sha256 ? ["sha256", sha256] : ["sha1", sha1]
+      console.error(`downloading ${url}${bytes ? `, ${Math.round(bytes / 1e6)} MB` : ""}`)
       const data = download(url)
       const actual = createHash(algorithm!).update(data).digest("hex")
       if (actual !== expected) {

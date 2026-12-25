@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import type { BenchRunner } from "./bench/runner.ts"
 import type { Captures } from "./captures.ts"
 import { Failure } from "./failure.ts"
 import { projectOf } from "./files.ts"
@@ -10,7 +11,7 @@ import { EXTENSIONS } from "./schematic/load.ts"
 
 /** What mpt/viewer offers. It is loaded only here, so nothing else needs its dependencies. */
 interface ViewerModule {
-  startViewer(options: { runs: string; runner?: Runner; packets?: Captures; project?: string }): Promise<{ url: string }>
+  startViewer(options: { runs: string; runner?: Runner; benches?: BenchRunner; packets?: Captures; project?: string }): Promise<{ url: string }>
 }
 
 /** Shows a folder with runs, or a schematic file. */
@@ -27,8 +28,9 @@ export async function view(target?: string): Promise<undefined> {
   }
   const { Runner } = await import("./runner.ts")
   const { Captures } = await import("./captures.ts")
+  const { BenchRunner } = await import("./bench/runner.ts")
   const runs = resolve(target ?? join(projectOf(process.cwd()), ".mpt"))
   const runner = new Runner()
-  const { url } = await startViewer({ runs, runner, packets: new Captures(), project: runner.project })
+  const { url } = await startViewer({ runs, runner, benches: new BenchRunner(), packets: new Captures(), project: runner.project })
   console.log(`viewer: ${url}`)
 }

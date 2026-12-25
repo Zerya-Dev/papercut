@@ -1,8 +1,9 @@
 import type { SceneActions } from "./actions.ts"
 import { currentStep } from "./model/opened.ts"
 import type { Step } from "./model/steps.ts"
+import { MOVE, moved, wholeOf, ZOOM, zoomedAround } from "./model/range.ts"
 import { jump } from "./model/world.ts"
-import type { Store } from "./state.ts"
+import { type Store, stepsShown } from "./state.ts"
 
 export interface Playback {
   actions: SceneActions
@@ -13,7 +14,7 @@ export interface Playback {
 export function playback(store: Store, setPlayer: (player: string) => void = () => {}): Playback {
   const seekWhilePlaying = (tick: number) => {
     const { opened } = store.state
-    if (opened) store.set({ tick: Math.min(Math.max(tick, 0), opened.lastTick), step: undefined, before: undefined })
+    if (opened) store.set({ tick: Math.min(Math.max(tick, 0), opened.lastTick), step: undefined })
   }
   const pause = () => {
     if (store.state.playing) store.set({ playing: false })
@@ -47,8 +48,8 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
     const { opened } = store.state
     if (!opened) return
     pause()
-    if (player !== undefined && player !== opened.player) setPlayer(player)
-    store.set({ step: id, tick: Math.min(tick, opened.lastTick), before: undefined, selected: key })
+    if (player !== undefined && player !== opened.player && opened.players.includes(player)) setPlayer(player)
+    store.set({ step: id, tick: Math.min(tick, opened.lastTick), selected: key })
   }
   const actions: SceneActions = {
     setPlayer,
@@ -56,12 +57,9 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
     moveStep(direction) {
       const { opened, tick, step } = store.state
       if (!opened) return
-      const next = opened.steps[opened.steps.indexOf(currentStep(opened, tick, step)!) + direction]
+      const steps = stepsShown(store.state)
+      const next = steps[steps.indexOf(currentStep(steps, tick, step)!) + direction]
       if (next) openStep(next)
-    },
-    showBefore(before) {
-      const { tick } = store.state
-      store.set({ before: before ? Math.max(0, tick - 1) : undefined })
     },
     seek,
     jump(direction) {
@@ -78,14 +76,14 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
     setSpeed(speed) {
       store.set({ speed })
     },
-    setSide(side) {
-      if (store.state.opened?.expected) store.set({ side })
-    },
     select(key) {
       store.set({ selected: key })
     },
     hover(key) {
       store.set({ hovered: key })
+    },
+    showRange(range) {
+      store.set({ range })
     },
   }
   return { actions, pause }
@@ -93,7 +91,20 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
 
 /** Keys that work wherever a scene is shown. */
 export function sceneKeys(store: Store, actions: SceneActions, scene: { turn(yaw: number, pitch: number): void; zoom(factor: number): void; frame(): void }): Record<string, () => void> {
+  const move = (by: number) => {
+    const { opened, range } = store.state
+    if (opened) actions.showRange(moved(range, by * range.ticks, opened.lastTick))
+  }
+  const zoom = (factor: number) => {
+    const { opened, range, tick } = store.state
+    if (opened) actions.showRange(zoomedAround(range, factor, tick, opened.lastTick))
+  }
   return {
+    "[": () => move(-MOVE),
+    "]": () => move(MOVE),
+    "{": () => zoom(1 / ZOOM),
+    "}": () => zoom(ZOOM),
+    0: () => store.state.opened && actions.showRange(wholeOf(store.state.opened.lastTick)),
     " ": () => actions.play(!store.state.playing),
     ArrowLeft: () => actions.seek(store.state.tick - 1),
     ArrowRight: () => actions.seek(store.state.tick + 1),
@@ -104,8 +115,6 @@ export function sceneKeys(store: Store, actions: SceneActions, scene: { turn(yaw
     x: () => store.state.opened?.difference && actions.seek(store.state.opened.difference.tick),
     ArrowUp: () => actions.moveStep(-1),
     ArrowDown: () => actions.moveStep(1),
-    c: () => actions.showBefore(store.state.before === undefined),
-    e: () => actions.setSide(store.state.side === "actual" ? "expected" : "actual"),
     w: () => scene.turn(0, 1),
     s: () => scene.turn(0, -1),
     a: () => scene.turn(-1, 0),
@@ -118,10 +127,10 @@ export function sceneKeys(store: Store, actions: SceneActions, scene: { turn(yaw
 }
 
 /** Runs the handler of a key, unless the person is typing or presses a button. */
-export function listenToKeys(keys: Record<string, () => void>, blocked: () => boolean) {
+export function listenToKeys(keys: Record<string, () => void>, blocked: (key: string) => boolean) {
   addEventListener("keydown", (event) => {
     const target = event.target as HTMLElement
-    if (event.ctrlKey || event.metaKey || event.altKey || blocked()) return
+    if (event.ctrlKey || event.metaKey || event.altKey || blocked(event.key)) return
     if (target.matches("input:not([type=range], [type=checkbox]), select, textarea")) {
       // The browser empties a search field with this key, and tells nobody when the field has lost the focus.
       const isFilled = target instanceof HTMLInputElement && target.type === "search" && target.value !== ""

@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process"
 import { existsSync, globSync } from "node:fs"
-import { once } from "node:events"
 import { availableParallelism, cpus, loadavg, totalmem } from "node:os"
 import { basename, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -15,10 +13,12 @@ import { runTests } from "../start.ts"
 import { Supervised } from "../process.ts"
 import { type Bench, collectBenches } from "./bench.ts"
 import { conclude, isSameWork } from "./conclude.ts"
+import { COLD_ROUNDS, duration, FULL, guessRound, LEAST_ROUNDS, QUICK } from "./estimate.ts"
 import { type Host, startHost } from "./host.ts"
-import { type Duration, Live, type Sample } from "./live.ts"
+import { Live, type Sample } from "./live.ts"
+import { lockMachine } from "./lock.ts"
 import { type BenchFile, describe, type Scene } from "./result.ts"
-import { FEWEST_ROUNDS, middle } from "./stats.ts"
+import { middle } from "./stats.ts"
 import { findUnfinished, fingerprint, pathOf, save } from "./store.ts"
 
 export interface BenchRequest {
@@ -27,27 +27,17 @@ export interface BenchRequest {
   files: string[]
   /** A part of the name. */
   name?: string | undefined
+  /** Whole names. Without them, every scene that fits the rest. */
+  names?: string[] | undefined
   full: boolean
   rounds?: number | undefined
   from?: string | undefined
 }
 
-interface Mode extends Duration {
-  rounds: number
-  least: number
-}
-
-const QUICK: Mode = { rounds: FEWEST_ROUNDS, warmUpSeconds: 3, seconds: 4, least: 0.25 }
-const FULL: Mode = { rounds: 20, warmUpSeconds: 60, seconds: 60, least: 0.05 }
-/** The first round is thrown away: the disk and the test players are still cold. */
-const COLD_ROUNDS = 1
 /** On a busy machine a scene may start only in part. Such a round is played again, whatever its speed was. */
 const RETAKES = 2
 /** A server that misses this many rounds in a row takes no further part. */
 const MISSES_IN_A_ROW = 3
-/** Guesses for the first estimate: a start with all joins, and what a scene takes besides its measuring. */
-const START_SECONDS = 30
-const SCENE_SECONDS = 10
 const LONGEST_START_SECONDS = 300
 const LONGEST_SCENE_SECONDS = 60
 
@@ -64,53 +54,70 @@ export interface Outcome {
   isWhole: boolean
 }
 
-export async function runBench(request: BenchRequest): Promise<Outcome> {
+/** Hears what the run does from now on, and how long the rest takes as far as it can tell. */
+export type OnPhase = (name: string, left?: string) => void
+
+export async function runBench(request: BenchRequest, onPhase: OnPhase = () => {}): Promise<Outcome> {
   process.env.MPT_BENCH = "1"
   const mode = request.full ? FULL : QUICK
   const rounds = request.rounds ?? mode.rounds
-  if (rounds < FEWEST_ROUNDS) throw new Failure("error", `--rounds must be at least ${FEWEST_ROUNDS}: fewer give no usable comparison`)
+  if (rounds < LEAST_ROUNDS) throw new Failure("error", `--rounds must be at least ${LEAST_ROUNDS}`)
   const from = resolve(request.from ?? DEFAULT_TESTS)
   const { benches, paths } = await load(from, request)
   const contenders = nameAll(request.engines)
-  for (const { engine } of contenders) await prepare(engine)
-
   const { warmUpSeconds, seconds, least } = mode
-  const file: BenchFile = {
-    format: 1,
-    started: new Date().toISOString(),
-    mode: request.full ? "full" : "quick",
-    rounds,
-    played: 0,
-    warmUpSeconds,
-    seconds,
-    least,
-    asked: { files: request.files, ...(request.name !== undefined && { name: request.name }) },
-    fingerprint: fingerprint(contenders.map(({ engine }) => engine), paths),
-    machine: { processor: cpus()[0]?.model ?? "unknown", cores: availableParallelism(), memoryGb: Math.round(totalmem() / 1024 ** 3) },
-    calm: true,
-    leftOut: [],
-    engines: contenders.map(({ name, engine }) => ({ name, engine: engine.name, version: "unknown" })),
-    sessions: [],
-    missed: [],
-    scenes: [],
-    comparisons: [],
-  }
-  return play(file, pathOf(projectOf(from), file), contenders, benches, paths, from)
+  return alone(contenders, onPhase, () => {
+    const file: BenchFile = {
+      format: 1,
+      started: new Date().toISOString(),
+      mode: request.full ? "full" : "quick",
+      rounds,
+      played: 0,
+      warmUpSeconds,
+      seconds,
+      least,
+      asked: { files: request.files, ...(request.name !== undefined && { name: request.name }), ...(request.names && { names: request.names }) },
+      fingerprint: fingerprint(contenders.map(({ engine }) => engine), paths),
+      machine: { processor: cpus()[0]?.model ?? "unknown", cores: availableParallelism(), memoryGb: Math.round(totalmem() / 1024 ** 3) },
+      calm: true,
+      leftOut: [],
+      engines: contenders.map(({ name, engine }) => ({ name, engine: engine.name, version: "unknown" })),
+      sessions: [],
+      missed: [],
+      scenes: [],
+      comparisons: [],
+    }
+    return play(file, pathOf(projectOf(from), file), contenders, benches, paths, from, onPhase)
+  })
 }
 
 /** Goes on with the newest run that did not reach its end. */
-export async function continueBench(folder?: string): Promise<Outcome> {
+export async function continueBench(folder?: string, onPhase: OnPhase = () => {}): Promise<Outcome> {
   process.env.MPT_BENCH = "1"
   const from = resolve(folder ?? DEFAULT_TESTS)
   const { file, path } = findUnfinished(projectOf(from))
   const { benches, paths } = await load(from, file.asked)
   const contenders = nameAll(file.engines.map(({ engine }) => engine))
-  for (const { engine } of contenders) await prepare(engine)
-  if (fingerprint(contenders.map(({ engine }) => engine), paths) !== file.fingerprint) {
-    throw new Failure("error", `a server or a scene changed since ${path} was started, so its rounds cannot be compared with new ones. Start a new run.`)
+  return alone(contenders, onPhase, () => {
+    if (fingerprint(contenders.map(({ engine }) => engine), paths) !== file.fingerprint) {
+      throw new Failure("error", `a server or a scene changed since ${path} was started, so its rounds cannot be compared with new ones. Start a new run.`)
+    }
+    console.error(`going on with ${path}: ${file.played} of ${file.rounds} rounds are done`)
+    return play(file, path, contenders, benches, paths, from, onPhase)
+  })
+}
+
+/** Also the builds wait: they would disturb another benchmark, and replace the server that it measures. */
+async function alone(contenders: Contender[], onPhase: OnPhase, run: () => Promise<Outcome>): Promise<Outcome> {
+  const unlock = await lockMachine(() => onPhase("Waiting for another benchmark on this machine to end"))
+  try {
+    for (const engine of new Map(contenders.map(({ engine }) => [engine.name, engine])).values()) {
+      await prepare(engine, { onStep: onPhase, onOutput: (text) => process.stderr.write(text) })
+    }
+    return await run()
+  } finally {
+    unlock()
   }
-  console.error(`going on with ${path}: ${file.played} of ${file.rounds} rounds are done`)
-  return play(file, path, contenders, benches, paths, from)
 }
 
 function nameAll(engines: string[]): Contender[] {
@@ -120,14 +127,14 @@ function nameAll(engines: string[]): Contender[] {
   })
 }
 
-async function load(from: string, { files, name }: { files: string[]; name?: string | undefined }): Promise<{ benches: Bench[]; paths: string[] }> {
+async function load(from: string, { files, name, names }: Pick<BenchRequest, "files" | "name" | "names">): Promise<{ benches: Bench[]; paths: string[] }> {
   if (!existsSync(from)) throw new Failure("error", `${from} does not exist`)
   const paths: string[] = []
   const benches: Bench[] = []
   for (const path of globSync("**/*.test.ts", { cwd: from }).sort()) {
     if (files.length && !files.some((part) => path.includes(basename(part)))) continue
     const own = await collectBenches(() => import(pathToFileURL(join(from, path)).href))
-    const chosen = own.filter((bench) => bench.name.includes(name ?? ""))
+    const chosen = own.filter((bench) => bench.name.includes(name ?? "") && (names?.includes(bench.name) ?? true))
     if (chosen.length) paths.push(join(from, path))
     benches.push(...chosen)
   }
@@ -136,8 +143,7 @@ async function load(from: string, { files, name }: { files: string[]; name?: str
   return { benches: benches.sort((a, b) => a.players.length - b.players.length), paths }
 }
 
-async function play(file: BenchFile, path: string, contenders: Contender[], benches: Bench[], paths: string[], from: string): Promise<Outcome> {
-  const unlock = await lockMachine()
+async function play(file: BenchFile, path: string, contenders: Contender[], benches: Bench[], paths: string[], from: string, onPhase: OnPhase): Promise<Outcome> {
   const crew = new Crew(contenders[0]!.engine)
   let active = contenders.filter(({ name }) => !hasGivenUp(file, name))
   let playedSeconds = 0
@@ -148,9 +154,10 @@ async function play(file: BenchFile, path: string, contenders: Contender[], benc
   }
   try {
     const first = file.played - COLD_ROUNDS
-    const guess = START_SECONDS + benches.length * (file.warmUpSeconds + file.seconds + SCENE_SECONDS)
+    const guess = guessRound(file, benches.length)
     console.error(`this takes ${until(file.rounds - first, guess)}`)
-    console.error(`${path} is written after every round. If the run stops, go on with: just mpt-bench --continue`)
+    console.error(`${path} is written after every round. Ctrl+C stops the run, and just mpt-bench --continue goes on with it`)
+    if (!file.scenes.length) onPhase("Checking that every server plays the scenes right", until(file.rounds - first, guess))
     if (!file.scenes.length) file.scenes = await checkFirst(from, benches, contenders)
     save(path, file)
     for (let round = first; round < file.rounds; round++) {
@@ -158,6 +165,8 @@ async function play(file: BenchFile, path: string, contenders: Contender[], benc
         throw new Failure("error", `a server or a scene changed during the run. The ${file.played} rounds before are in ${path}`)
       }
       const isCold = round < file.played
+      const toGo = until(file.rounds - round, sessions ? playedSeconds / sessions : guess)
+      onPhase(isCold ? "Warming up, this round does not count" : `Round ${round + 1} of ${file.rounds}`, toGo)
       // Whoever goes first in one round goes last in another.
       const start = (round + COLD_ROUNDS) % active.length
       for (const contender of [...active.slice(start), ...active.slice(0, start)]) {
@@ -183,7 +192,6 @@ async function play(file: BenchFile, path: string, contenders: Contender[], benc
     }
   } finally {
     await crew.stop()
-    unlock()
   }
   file.isEnded = true
   conclude(file)
@@ -195,11 +203,6 @@ function hasGivenUp(file: BenchFile, engine: string): boolean {
   if (file.played < MISSES_IN_A_ROW) return false
   const last = Array.from({ length: MISSES_IN_A_ROW }, (_, index) => file.played - 1 - index)
   return last.every((round) => file.missed.some((miss) => miss.engine === engine && miss.round === round))
-}
-
-function duration(seconds: number): string {
-  const minutes = Math.ceil(seconds / 60)
-  return minutes < 90 ? `about ${minutes} minutes` : `about ${(minutes / 60).toFixed(1)} hours`
 }
 
 /** Plays every scene as a test. A server that does less in a tick would otherwise look better. */
@@ -328,19 +331,4 @@ async function measure(live: Live, scene: Scene, engine: string): Promise<Sample
     if (correct.same || correct.atFullSize) throw new Failure("error", `${scene.name}: ${messageOf(error)}`)
     return undefined
   }
-}
-
-/** The same lock as `just bench`: two benchmarks at once would measure each other. */
-async function lockMachine(): Promise<() => void> {
-  const holder = spawn("bash", ["-c", 'exec 9</etc/machine-id; flock -n 9 || { echo waiting; flock 9; }; echo locked; read -r _'], {
-    stdio: ["pipe", "pipe", "inherit"],
-  })
-  holder.stdout.setEncoding("utf8")
-  for (let text = ""; !text.includes("locked"); ) {
-    const [chunk] = (await Promise.race([once(holder.stdout, "data"), once(holder, "exit").then(() => [undefined])])) as [string | undefined]
-    if (chunk === undefined) throw new Failure("error", "cannot lock this machine for the benchmark")
-    if (chunk.includes("waiting")) console.error("waiting for another benchmark on this machine to end")
-    text += chunk
-  }
-  return () => holder.stdin.end()
 }

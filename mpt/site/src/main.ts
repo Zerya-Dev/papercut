@@ -161,12 +161,12 @@ function helpDialog(): HTMLDialogElement {
     ["Space", "Play or pause"],
     ["Left, Right", "One tick back or forward"],
     ["Shift + Left, Right", "Previous or next change"],
-    ["C", "Before or after the step"],
     ["X", "Go to the first difference"],
-    ["E", "Switch between actual and expected"],
-    ["1 to 5", "Changes, expected, signals, source, log"],
+    ["1 to 4", "Changes, signals, source, log"],
     ["W, A, S, D, +, -, F", "Turn, zoom, show the whole scene"],
-    ["B", "Textures or coloured shapes"],
+    ["[, ]", "Move the timeline"],
+    ["{, }, 0", "Zoom the timeline, or show the whole run"],
+    ["B", "Minecraft textures or simple shapes"],
     ["T", "Light or dark theme"],
   ]
   const dialog: HTMLDialogElement = h("dialog", { "aria-labelledby": "keys" }, h("h2", { id: "keys" }, "Keyboard shortcuts"),
@@ -187,7 +187,7 @@ try {
     address = readAddress(location.search)
     show()
   })
-  const inScene = [" ", "ArrowLeft", "ArrowRight", "Shift+ArrowLeft", "Shift+ArrowRight", "Home", "End", "x", "e", "w", "a", "s", "d", "+", "=", "-", "f", "b", "c", "1", "2", "3", "4", "5"]
+  const inScene = [" ", "ArrowLeft", "ArrowRight", "Shift+ArrowLeft", "Shift+ArrowRight", "Home", "End", "x", "w", "a", "s", "d", "+", "=", "-", "f", "b", "1", "2", "3", "4"]
   listenToKeys({
     ...Object.fromEntries(inScene.map((key) => [key, () => address.test !== undefined && stage?.keys[key]?.()])),
     ...Object.fromEntries(["ArrowDown", "ArrowUp"].map((key) => [key, () => (address.test === undefined ? tree.focus() : stage?.keys[key]?.())])),

@@ -15,37 +15,65 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
 
 ## Finding a test
 
-- The list shows one server, Papercut at first, with one state for each test. The menu beside **Run all** takes another one.
-  A test opens on that server, or on the first one that could run it.
-- Failed tests come first, then those whose result is not the same as in the run before. All others stand by subject: the part
+- The page is about one server, Papercut until you choose another one beside **Run all**. That menu also says what a server
+  needs before it can run.
+- **Compare** puts a second server beside it, on the whole page: a column in the list, a second scene, a second row of
+  pictures, and **Run** runs both, or in its menu one of them or only what failed there. More servers can have a column too. The same button ends it. The page remembers it, and a
+  link holds it.
+- A test opens on the server of the page, or on another one when that cannot run it.
+- What failed comes first, then those whose result is not the same as in the run before. All others stand by subject: the part
   of the name before the colon, or the file when there is none. Tests that differ only in the brackets at the end are one row.
   What the server cannot run comes after them, and then results whose test has another name by now.
 - The search looks at names, subjects and files, and then at the blocks of the scene. The buttons below it show only one kind.
-- **Compare** has a column for each server, and a list of the tests in which they disagree.
-- The address holds the search, the kinds and the server, so a link shows the same list.
-- The header has the commit that the viewer was started from, with a star when there are changes that are not committed. The
-  run files do not say which code made them, so the overview only counts those that are older than this commit.
+- The address holds the search and the kinds, so a link shows the same list.
+- The run files do not say which code made them, so results from before the commit of the viewer are paler. The dialog behind
+  **?** names that commit, and the header warns when the runs are beside other code.
 
 ## Reading a run
 
+- What vanilla did when the test was recorded decides whether a run passes. It is in the `.expected` file beside the test.
+  Blocks that are not the same have a red frame, and the steps say what was expected.
+- While you compare, two scenes show the same tick from the same side. Both have a menu with the servers, and with
+  **vanilla (recorded)** for what is in that file. Below each name stand the result and its reason, and a step that only one
+  server failed has its name. If one did not pass, the test opens at its first failure.
 - **Steps** are the course of the test: what it did, how much time passed, and one check for each tick in which something
   changed or should have. The first failed step is open. Choose a step to see that moment.
 - In a long scene, such as the flight of a machine, the camera goes with what changes, also after you turned or zoomed.
   F shows the whole scene, and F again follows.
 - The tape above has a picture for each change, what was done, and the checks as green and red points. Move over it to look,
-  click to stay.
-- **Signals** has one line for each block that changed. Red areas are not as expected, and the dashed line is what should
-  have happened.
-- **Fullscreen** fills the screen with the scene, and the camera flies as a spectator does. The timeline stays below.
+  click to stay. The wheel zooms, and dragging the numbers or the bar below moves to another part of a long run. **Signals**
+  shows the same part.
+- The lines between the areas move with the mouse or the arrow keys. A double click or Enter gives the usual size back.
+- **Signals** has one line for each block that changed. While you compare, a dashed one is for the right server, and they are
+  not the same in the red areas.
+- The button in the corner of the scene fills the screen with the scenes, and the camera flies as a spectator does. The timeline stays below.
 - On the last tick of a run that is still being written, the page follows it.
-- **Engines** puts the newest run of each engine side by side, **Source** shows the code of the test and marks the line of the step.
+- **Servers**, there while you compare, has the newest run of each server in a table. **Source** shows the code of the test and marks the line of the step.
   It opens that line in VS Code, Zed, Sublime Text or a JetBrains editor when their command is installed. Set `MPT_EDITOR` to
   choose one. Otherwise it copies the path.
 - **Network** has the packets of the test by tick, from a recording of the [packet proxy](../proxy). Choose a packet to see all
   of it and to go to its tick. Packets that vanilla sent differently are marked, as `just proxy compare` finds them. Keep-alive,
   time, chunks and movement are hidden and counted. Without a recording, one button runs the test once more behind the proxy.
-- A test that runs right now fills in tick by tick. Runs that were made before the runner named lines have no marked line.
+  Vanilla runs after it, only when it has no recording in the same version, and the packets show before that.
+- After **Run**, the page shows each part of the preparation with its time, such as a build or a download, and then the test
+  as it fills in tick by tick. **Output** has all that the programs said. When no test ran, one sentence says why.
+- Runs that were made before the runner named lines have no marked line.
 - A test that uses `check` records no blocks, so only its checks are compared.
+
+## Benchmarks
+
+**Benchmarks** measures the servers that are ticked there with a [quick benchmark](../docs/bench.md), the same as `just mpt-bench`, and
+shows every run in `.mpt/bench`, also one that goes on in a terminal.
+
+- It begins with one scene and 2 rounds, which takes a few minutes and shows the numbers. From 8 rounds on, it also says which
+  server is better. The time for the present choice stands beside the button.
+- Each round fills in the numbers. Every point is one round, and all servers in a row have the same scale from zero.
+- For each number, one server is better, the other one is, or no difference is visible. There is no total. The page says
+  when a run or a scene does not count, for example because other programs were busy.
+- Tests and benchmarks never run at the same time: a benchmark waits for the tests, and tests cannot start before it ends.
+- **Stop** is beside the progress, also in the tests. A stopped run keeps its rounds, and one button goes on with the next one.
+  A run without a whole round leaves the list. What runs in a terminal is stopped there with Ctrl+C.
+- A full benchmark takes hours, so the page only shows its command.
 
 ## Keys
 
@@ -57,16 +85,16 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
 | Home, End | First or last tick |
 | X | First difference |
 | Up, Down | Previous or next step |
-| C | Before or after the step |
-| E | Actual or expected |
+| C | Compare with another server, or stop |
 | J, K | Next or previous test |
-| 1 to 7 | Changes, expected, signals, source, log, engines, network |
+| 1 to 6 | Changes, signals, source, log, servers, network |
 | R | Run this test again |
 | W, A, S, D, +, -, F | Turn, zoom, show the whole scene, or follow the changes again |
-| B, T | Textures or coloured shapes, light or dark |
+| B, T | Minecraft textures or simple shapes, light or dark |
+| [, ], {, }, 0 | Move or zoom the timeline, or show the whole run |
 | Up, Down, Home, End, Page keys | In the list of packets: another packet. Esc closes it |
 | /, Esc, ? | Search, close the test, all keys |
-| V | Fullscreen |
+| V | Full screen |
 
 In full screen:
 
@@ -84,7 +112,7 @@ In full screen:
 
 Minecraft's models and textures belong to Mojang. They are not in this repository and we do not host them.
 
-The page starts with simple coloured shapes. If you press **Minecraft textures** and agree, the viewer's own process on your machine, not the
+The page starts with simple coloured shapes. If you choose **Minecraft textures** and agree, the viewer's own process on your machine, not the
 browser, downloads the client of that version (about 43 MB) from Mojang's servers. It keeps only the block models and
 textures, in `${XDG_CACHE_HOME:-~/.cache}/mpt/client`. Delete that folder to undo it. If `.mc/src/assets` already has the
 textures of that version, nothing is downloaded.
@@ -99,6 +127,7 @@ Entities, sloping water, open lids, skulls on walls, and blocks on their way whi
 
 - `server/`: the local server. `startViewer` in `server/start.ts` is what `mpt view` calls.
 - `shared/runner.ts`: all that the viewer knows about running tests. `mpt/src/runner.ts` implements it.
+- `shared/bench.ts`: all that it knows about benchmarks. `mpt/src/bench/runner.ts` implements it.
 - `shared/network.ts`: all that it knows about packets. `mpt/src/captures.ts` implements it with the recordings in `.mpt/captures`.
   They hold data of Mojang: they stay on this machine and never go into the results page.
 - `src/model/`: from a run file to the world at a tick, without a browser. `src/scene/` draws it, `src/ui/` is the page.

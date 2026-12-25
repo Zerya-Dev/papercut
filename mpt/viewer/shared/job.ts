@@ -1,36 +1,53 @@
 import type { Outcome } from "../../src/protocol.ts"
-import type { RunProgress, RunRequest, TestRef } from "./runner.ts"
+import type { JobRequest, RunProgress, TestRef } from "./runner.ts"
 
 export interface JobTest extends TestRef {
   state: "queued" | "running" | Outcome
   reason?: string
 }
 
-/** One press of a run button, from start to end. */
+/** A part of a job. It ends when the next one begins. */
+export interface Phase {
+  name: string
+  /** Milliseconds since 1970, by the clock of the viewer's server. */
+  began: number
+  ended?: number
+}
+
+/** How it went on a server. */
+export type ServerResult = Pick<Job, "request" | "status" | "tests" | "phases" | "message">
+
+/** The tests on one server. */
 export interface Job {
   id: number
-  request: RunRequest
+  request: JobRequest
   status: "running" | "done" | "stopped" | "broken"
+  began: number
   tests: JobTest[]
+  phases: Phase[]
+  /** Lines of output. The last one may still grow. */
   log: string[]
-  /** Why the run itself broke. */
+  /** Why the run itself broke, in words for people. */
   message?: string
+  /** The servers before this one, when a person asked for several. */
+  earlier: ServerResult[]
 }
 
 export type JobUpdate =
-  | { id: number; kind: "progress"; progress: RunProgress }
-  | { id: number; kind: "end"; status: Exclude<Job["status"], "running">; message?: string }
+  | { id: number; at: number; kind: "progress"; progress: RunProgress }
+  | { id: number; at: number; kind: "end"; status: Exclude<Job["status"], "running">; message?: string }
 
-const LOG_LINES = 200
+const LOG_LINES = 5000
 
 export function advance(job: Job, update: JobUpdate): Job {
   if (update.id !== job.id) return job
   if (update.kind === "end") {
-    const tests = job.tests.filter(({ state }) => state !== "queued" && state !== "running")
-    return { ...job, status: update.status, tests, ...(update.message && { message: update.message }) }
+    return { ...job, status: update.status, tests: job.tests.filter(hasEnded), phases: endLast(job.phases, update.at), ...(update.message && { message: update.message }) }
   }
   const { progress } = update
   switch (progress.kind) {
+    case "phase":
+      return { ...job, phases: beginPhase(job.phases, progress.name, update.at) }
     case "queued":
       return { ...job, tests: progress.tests.reduce((tests, test) => put(tests, { ...test, state: "queued" }), job.tests) }
     case "started":
@@ -42,8 +59,23 @@ export function advance(job: Job, update: JobUpdate): Job {
     case "step":
       return job
     case "log":
-      return { ...job, log: [...job.log, progress.text].slice(-LOG_LINES) }
+      return { ...job, log: withOutput(job.log, progress.text) }
   }
+}
+
+export const hasEnded = ({ state }: JobTest): boolean => state !== "queued" && state !== "running"
+
+export const beginPhase = (phases: readonly Phase[], name: string, at: number): Phase[] => [...endLast(phases, at), { name, began: at }]
+
+export const endLast = (phases: readonly Phase[], at: number): Phase[] =>
+  phases.map((phase, index) => (index === phases.length - 1 ? { ...phase, ended: at } : phase))
+
+const COLOURS = /\u001b\[[\d;]*m/g
+
+/** Programs that draw a progress bar go back to the start of the line, and only what they wrote last is left. */
+export function withOutput(log: readonly string[], text: string): string[] {
+  const [first, ...rest] = `${log.at(-1) ?? ""}${text.replace(COLOURS, "")}`.split("\n")
+  return [...log.slice(0, -1), first!, ...rest].map((line) => line.replace(/^.*\r(?!$)/, "")).slice(-LOG_LINES)
 }
 
 export function sameTest(a: TestRef, b: TestRef): boolean {

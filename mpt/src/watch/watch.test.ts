@@ -314,7 +314,7 @@ test.concurrent("the viewer shows what the watch plays and can ask it for more",
   expect(job).toMatchObject({ request, tests: [{ name: "two", state: "pass" }] })
 
   const packets = await fetch(`${url}api/network?${new URLSearchParams({ file: "tests/b.test.ts", name: "three", engine: "papercut" })}`)
-  expect(await packets.json()).toEqual({ state: "none", record: ["vanilla", "papercut"] })
+  expect(await packets.json()).toEqual({ state: "none", record: ["papercut", "vanilla"] })
 
   project.write("a.test.ts", `test("one", async ({ step }) => { for (;;) await step() })`)
   expect(await until(() => now()?.id === 6 && steps.some(({ step }) => step.kind === "tick" && step.tick > 20))).toBe(true)

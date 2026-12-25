@@ -1,4 +1,4 @@
-import { Camera, EMPTY, expectedView, followStep, h, logView, Looks, markStep, type Opened, openRun, playback, render, sceneKeys, sceneView, signalsView, stateMark, stepList, Store, tabs, tapeView, texturesCard, tickPanel, verdictBar, type View, VIEWS } from "@mpt/viewer/embed"
+import { Camera, chooseDrawing, EMPTY, followStep, h, logView, Looks, markStep, type Opened, openRun, playback, render, sceneKeys, sceneView, signalsView, stateMark, stepList, Store, tabs, tapeView, texturesCard, tickPanel, verdictBar, type View, VIEWS } from "@mpt/viewer/embed"
 import { type Results, resultsOf, type Test, type TestDetail } from "../shared/results.ts"
 import { downloadTextures, savedTextures } from "./textures.ts"
 import { dateOf, driverOf, helpOf, versionOf } from "./words.ts"
@@ -32,13 +32,12 @@ export function scenes(moved: (tick: number) => void): Scenes {
   let open: { run: Opened["run"]; id: string } | undefined
   const { actions, pause } = playback(lead, (player) => open && lead.set({ opened: openRun(open.id, open.run, player) }))
   for (const { store } of [left, right]) store.listen(({ selected }, changed) => changed("selected") && lead.set({ selected }))
-  lead.listen(({ tick, before, selected, hovered, side, opened }, changed) => {
+  lead.listen(({ tick, selected, hovered, opened }, changed) => {
     if (!opened) return
     for (const { store } of [left, right]) {
       const last = store.state.opened?.lastTick
-      if (last !== undefined) store.set({ tick: Math.min(tick, last), before: before && Math.min(before, last), selected, hovered })
+      if (last !== undefined) store.set({ tick: Math.min(tick, last), selected, hovered })
     }
-    if (changed("side")) left.store.set({ side })
     if (changed("tick")) moved(tick)
   })
 
@@ -46,17 +45,16 @@ export function scenes(moved: (tick: number) => void): Scenes {
   const source = h("div", { class: "source-view" })
   followStep(lead, source)
   const verdict = verdictBar(lead, actions)
-  const tape = tapeView(lead, actions)
   const steps = stepList(lead, actions)
-  const panels = tabs(lead, setView, [["changes", "Changes", tickPanel(lead, actions)], ["expected", "Expected", expectedView(lead, actions)], ["signals", "Signals", signalsView(lead, actions)], ["source", "Source", source], ["log", "Log", logView(lead, actions)]])
+  const panels = tabs(lead, setView, [["changes", "Changes", tickPanel(lead, actions)], ["signals", "Signals", signalsView(lead, actions)], ["source", "Source", source], ["log", "Log", logView(lead, actions)]])
   const textures = texturesOf(lead, (looks) => {
     // Each scene keeps its own copy on the graphics card.
     left.scene.setLooks(looks())
     right.scene.setLooks(looks())
     tape.setLooks(looks())
   })
-  const stage = h("div", { class: "stage" }, left.element, right.element)
-  tape.element.append(textures.element)
+  const tape = tapeView(lead, actions, textures.element)
+  const stage = h("div", { class: "scenes" }, left.element, right.element)
   return {
     elements: [verdict, tape.element, steps, stage, panels],
     source,
@@ -68,7 +66,7 @@ export function scenes(moved: (tick: number) => void): Scenes {
         frame: () => (left.store.state.opened ? left : right).scene.frame(),
       }),
       b: textures.toggle,
-      ...Object.fromEntries(VIEWS.slice(0, 5).map((view, index) => [index + 1, () => setView(view)])),
+      ...Object.fromEntries(VIEWS.slice(0, 4).map((view, index) => [index + 1, () => setView(view)])),
     },
     show(results, test, detail, { left: first, right: second, tick }) {
       pause()
@@ -78,7 +76,11 @@ export function scenes(moved: (tick: number) => void): Scenes {
       open = main && { id: main.id, run: main.run }
       for (const part of [verdict, tape.element, steps]) part.hidden = !main
       const other = main === left.store.state.opened ? right.store.state.opened : undefined
-      if (main) lead.set({ opened: main, step: undefined, before: undefined, name: main === left.store.state.opened ? first : second, beside: other && second !== undefined ? { name: second, opened: other } : undefined, side: "actual", selected: main.difference?.key, tick: Math.min(tick ?? main.difference?.tick ?? main.stops[0] ?? 0, main.lastTick) })
+      const [one, two] = [left.store.state.opened, right.store.state.opened]
+      const isPair = one !== undefined && two !== undefined && second !== undefined
+      left.store.set({ beside: isPair ? { name: second, opened: two } : undefined })
+      right.store.set({ beside: isPair ? { name: first, opened: one } : undefined })
+      if (main) lead.set({ opened: main, step: undefined, name: main === left.store.state.opened ? first : second, beside: other && second !== undefined ? { name: second, opened: other } : undefined, selected: main.difference?.key, tick: Math.min(tick ?? main.difference?.tick ?? main.stops[0] ?? 0, main.lastTick) })
     },
     pause,
     themeChanged() {
@@ -135,7 +137,11 @@ function texturesOf(store: Store, dress: (looks: () => Looks) => void): { elemen
   return {
     element: texturesCard(store, actions, (wanted) =>
       `Your browser can load the blocks of Minecraft ${wanted} from Mojang's servers and keep them: about 6 MB, or 43 MB in some browsers. Mojang then sees your IP address.`),
-    toggle: () => actions.setTextures(!store.state.textures),
+    toggle: () => {
+      const { assets, textures } = store.state
+      const isReady = assets?.state === "ready"
+      chooseDrawing(isReady, !(isReady && textures), actions)
+    },
   }
 }
 
@@ -174,7 +180,7 @@ function pane(name: "server" | "with", camera: Camera) {
       render(nothing, h("p", {}, found?.run.reason ?? "This test did not run on this server."), h("p", { class: "note" }, helpOf(result(server))))
       return store.set({ opened: undefined })
     }
-    store.set({ opened: openRun(`${test.id} ${server}`, found.run), selected: undefined, side: "actual" })
+    store.set({ opened: openRun(`${test.id} ${server}`, found.run), selected: undefined })
   }
   return { element, store, scene, show }
 }

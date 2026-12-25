@@ -18,7 +18,7 @@ export function findUnfinished(project: string): { file: BenchFile; path: string
   for (const name of globSync("*.json", { cwd: join(project, FOLDER) }).sort().reverse()) {
     const path = join(project, FOLDER, name)
     const file = JSON.parse(readFileSync(path, "utf8")) as BenchFile
-    if (file.fingerprint && !file.isEnded) return { file, path }
+    if (file.fingerprint && !file.isEnded && file.played > 0) return { file, path }
   }
   throw new Failure("error", `no run in ${join(project, FOLDER)} stopped before its end`)
 }

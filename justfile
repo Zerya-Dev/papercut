@@ -74,7 +74,6 @@ mpt-watch *args: mpt-install
 # Compare how fast servers are
 [group("compare with vanilla"), no-cd, positional-arguments]
 mpt-bench *args: mpt-install dev
-    @cd "{{ justfile_directory() }}" && mkdir -p .blood/bench && blood build --release papercut.main -o .blood/bench/papercut
     @"{{ justfile_directory() }}/.blood/dev" queue mpt-bench node "{{ justfile_directory() }}/mpt/src/cli.ts" bench "$@"
 
 # Find out on vanilla which tests work on servers without a driver

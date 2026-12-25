@@ -1,10 +1,15 @@
-import { execFile } from "node:child_process"
 import { existsSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { promisify } from "node:util"
 import { Failure } from "./failure.ts"
 import { describedEngines } from "./outside/describe.ts"
+import { Supervised } from "./process.ts"
+
+/** A command with words for people, such as "Building papercut". */
+export interface NamedCommand {
+  command: string[]
+  doing: string
+}
 
 export interface Engine {
   name: string
@@ -15,7 +20,7 @@ export interface Engine {
   gateway?: string[]
   cwd: string
   /** Commands that must succeed before the first start. They may take their time, for example to build something. */
-  before?: string[][]
+  before?: (string[] | NamedCommand)[]
   /** Builds the server program. `mpt watch` runs it when a file that matches `watch` changes. */
   build?: string[]
   /** Globs relative to `cwd`, for example "src/*.rs". */
@@ -52,23 +57,27 @@ export interface Recording {
 }
 
 const repository = fileURLToPath(new URL("../..", import.meta.url))
-const player = [resolve(repository, "mpt/java/run"), "player"]
+/** The test players that MPT comes with. */
+export const PLAYER = [resolve(repository, "mpt/java/run"), "player"]
 const gateway = [resolve(repository, "mpt/java/run"), "proxy", "gateway"]
-const buildPlayer = [resolve(repository, "mpt/java/run"), "build", "player"]
+const buildPlayer = { command: [resolve(repository, "mpt/java/run"), "build", "player"], doing: "Preparing the test players" }
 
-const described = describedEngines(player, buildPlayer)
+const described = describedEngines(PLAYER, buildPlayer)
 
 const builtin: Engine[] = [
   {
     name: "papercut",
     // Otherwise a binary from before the last edit could pass.
-    before: [["just", "build"], buildPlayer],
+    before: [{ command: ["just", "build"], doing: "Building papercut" }, buildPlayer],
     server: ["./papercut"],
     unsupported: resolve(repository, "mpt/engines/papercut.unsupported.txt"),
-    player,
+    player: PLAYER,
     gateway,
     cwd: repository,
-    measured: { before: [buildPlayer], server: [".blood/bench/papercut"], hint: "build it with: just mpt-bench" },
+    measured: {
+      before: [{ command: ["blood", "build", "--release", "papercut.main", "-o", ".blood/bench/papercut"], doing: "Building papercut for speed" }, buildPlayer],
+      server: [".blood/bench/papercut"],
+    },
     build: ["just", "build"],
     watch: ["workspace.blood", "app/**/*.blood", "pkg/**/*.blood"],
     recording: {
@@ -82,9 +91,9 @@ const builtin: Engine[] = [
   },
   {
     name: "vanilla",
-    before: [["mpt/java/run", "build-vanilla"]],
+    before: [{ command: ["mpt/java/run", "build-vanilla"], doing: "Preparing vanilla" }],
     server: ["mpt/java/run", "vanilla", "{workdir}"],
-    player,
+    player: PLAYER,
     gateway,
     cwd: repository,
     reference: true,
@@ -100,7 +109,7 @@ export function loadEngines(file = process.env.MPT_ENGINES): Map<string, Engine>
     const extra = JSON.parse(readFileSync(file, "utf8")) as Record<string, Partial<Engine> & Pick<Engine, "server">>
     for (const [name, engine] of Object.entries(extra)) {
       const unsupported = engine.unsupported && { unsupported: resolve(dirname(file), engine.unsupported) }
-      engines.set(name, { player, gateway, ...engine, ...unsupported, name, cwd: resolve(dirname(file), engine.cwd ?? ".") })
+      engines.set(name, { player: PLAYER, gateway, ...engine, ...unsupported, name, cwd: resolve(dirname(file), engine.cwd ?? ".") })
     }
   }
   return engines
@@ -116,14 +125,49 @@ export function findEngine(name: string): Engine {
   return process.env.MPT_BENCH ? { ...engine, ...engine.measured } : engine
 }
 
+/** Something in `before` did not work. */
+export class Unprepared extends Failure {
+  readonly doing: string
+  readonly output: string
+
+  constructor(engine: string, doing: string, output: string) {
+    super("error", `cannot start ${engine}: ${output}`)
+    this.doing = doing
+    this.output = output
+  }
+}
+
+export interface PrepareOptions {
+  /** With the words for each command as it begins. */
+  onStep?(doing: string): void
+  onOutput?(text: string): void
+  signal?: AbortSignal
+}
+
 /** Runs once before any test, so that a missing program is one message instead of one for each test. */
-export async function prepare(engine: Engine): Promise<void> {
-  for (const [program, ...args] of engine.before ?? []) {
+export async function prepare(engine: Engine, { onStep, onOutput, signal }: PrepareOptions = {}): Promise<void> {
+  for (const step of engine.before ?? []) {
+    if (signal?.aborted) return
+    const { command, doing } = Array.isArray(step) ? { command: step, doing: `Preparing ${engine.name}` } : step
+    onStep?.(doing)
+    let errors = ""
+    const process = new Supervised({ command, cwd: engine.cwd, onOutput: (text) => {
+      errors += text
+      onOutput?.(text)
+    } })
+    process.stdout.setEncoding("utf8").on("data", (text: string) => onOutput?.(text))
+    const stop = () => void process.stop().catch(() => {})
+    signal?.addEventListener("abort", stop)
     try {
-      await promisify(execFile)(program!, args, { cwd: engine.cwd })
-    } catch (error) {
-      const { stderr, message } = error as Error & { stderr?: string }
-      throw new Failure("error", `cannot start ${engine.name}: ${stderr?.trim() || message}`)
+      const code = await process.exited
+      await process.stop()
+      await process.closed
+      if (signal?.aborted) return
+      if (code !== "0") {
+        throw new Unprepared(engine.name, doing, errors.trim() || `"${command.join(" ")}" ended with ${code}`)
+      }
+    } finally {
+      signal?.removeEventListener("abort", stop)
     }
   }
   const missing = missingProgram(engine)
@@ -134,7 +178,7 @@ export async function prepare(engine: Engine): Promise<void> {
 }
 
 /** Whether its test player can start while `before` still runs. `mpt/java/run` builds itself, others may be built there. */
-export const hasEarlyPlayer = (engine: Engine): boolean => !engine.before || engine.player === player
+export const hasEarlyPlayer = (engine: Engine): boolean => !engine.before || engine.player === PLAYER
 
 /** What this engine lacks to be started. Its `before` may still build the rest. */
 export const lacking = (engine: Engine): string | undefined => (engine.before ? undefined : missingProgram(engine))
