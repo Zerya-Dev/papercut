@@ -927,10 +927,13 @@ export class Run {
 
   /** Without the command the test would go on in a world that it did not ask for, and fail for a reason that says nothing. */
   #requireKnownCommands(events: Seen[string]): void {
+    const { engine } = this.#session.hello
+    const lack = events.find((event) => event.kind === "message" && event.text.toLowerCase().startsWith(`${engine} has no `))
+    if (lack?.kind === "message") throw new Failure("unsupported", lack.text)
     const index = events.findIndex((event) => event.kind === "message" && event.text === UNKNOWN_COMMAND)
     if (index < 0) return
     const command = events.slice(index + 1).find((event) => event.kind === "message")?.text.replace("<--[HERE]", "")
-    throw new Failure("unsupported", `${this.#session.hello.engine} does not know the command "/${command ?? ""}"`)
+    throw new Failure("unsupported", `${engine} does not know the command "/${command ?? ""}"`)
   }
 
   #record(seen: Seen, ticks: number): void {
