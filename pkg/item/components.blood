@@ -1,0 +1,180 @@
+namespace item
+
+/// What is wrong with a value, in the words of vanilla where a test shows them.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str }
+
+/// What happens to a part of an item that nobody understands.
+@derive(Copy, Eq)
+pub enum Care {
+    /// The whole item is refused, as in commands and from clients.
+    Refuse
+    /// It goes, and the rest stays, as in the data of blocks that a command gives.
+    Drop
+    /// It stays as it is, as in the files of a world.
+    Keep
+}
+
+const COMPONENTS: str = "data_component_type"
+/// Shapes inside of shapes. Items in items need a few of them each.
+const DEEPEST_SHAPE: u64 = 400
+
+/// Everything that is known about components.
+pub struct Components {
+    pub registries: Registries = Registries {},
+    priv shared: Vec<Shape> = [],
+    /// By the number of the component.
+    priv shapes: Vec<Shape> = [],
+    /// JSON with the components that an item has by itself, by its number.
+    priv own: Map<u16, Vec<u8>> = Map.new(),
+    /// What states each block has, by its name.
+    priv properties: Map<str, Vec<str>> = Map.new(),
+}
+
+pub fn Components.new() -> Components { Components {} }
+
+/// The registries have to be there before.
+pub fn Components.read(mut c: Components, file: pack.File) fails { pack.BadPack } {
+    let (shared, found) = read_shapes(file)?
+    c.shared = shared
+    for (name, shape) in move found {
+        let number = (c.registries.number(COMPONENTS, "minecraft:$name") ?? continue).to_u64()
+        while c.shapes.len() <= number { c.shapes.push(.Unwritten) }
+        c.shapes[number] = move shape
+    }
+}
+
+pub fn Components.set_own(mut c: Components, item: u16, move json: Vec<u8>) { c.own.insert(item, json) }
+
+pub fn Components.set_properties(mut c: Components, block: str, move names: Vec<str>) { if !names.is_empty() { c.properties.insert(block.clone(), names) } }
+
+fn Components.has_property(c: Components, block: str, name: str) -> bool {
+    if c.properties.get_view_str(block) is .Some(names) { names.contains(name) } else { false }
+}
+
+/// The component with this name, if it has a written form.
+pub fn Components.find(c: Components, id: str) -> Option<u32> {
+    let number = c.registries.number(COMPONENTS, id)?
+    if c.shape_of(number).is_some() { .Some(number) } else { .None }
+}
+
+pub fn Components.name(c: Components, number: u32) -> str { c.registries.name(COMPONENTS, number.to_i64()) ?? "" }
+
+fn Components.shape_of(c: Components, number: u32) -> Option<view Shape> from { c } {
+    if number.to_u64() >= c.shapes.len() || c.shapes[number.to_u64()] is .Unwritten { return .None }
+    .Some(c.shapes[number.to_u64()])
+}
+
+/// The value as it is kept: with full names, without what is as usual.
+pub fn Components.tidy(c: Components, number: u32, value: nbt.Value, care: Care) -> nbt.Value fails { Wrong } {
+    let shape = c.shape_of(number) ?? fail Wrong { why: "it has no written form" }
+    try { Tidying { c, care }.tidy(shape, value, 0)? } catch { bad => fail bad.cut() }
+}
+
+/// A component that differs from those of the item, or one that the item has and the stack has not.
+@derive(Eq, Show)
+pub struct Part {
+    /// Its number, or `UNKNOWN`.
+    pub number: u32,
+    /// With its namespace.
+    pub name: str,
+    /// Nothing if it was taken away.
+    pub value: Option<nbt.Value>,
+}
+
+/// Behind all others.
+pub const UNKNOWN: u32 = 4294967295
+
+/// Parts have an order, so that the same ones are found again.
+fn sort_parts(mut parts: Vec<Part>) {
+    parts.sort_by { a, b => if a.number == b.number { a.name.cmp(b.name) } else { a.number.cmp(b.number) } }
+}
+
+/// The rest of a file around a stack needs some levels too.
+const DEEPEST_PART: u64 = nbt.DEEPEST_ALONE - 16
+
+/// Reads parts in the form of files: `{"minecraft:damage": 5, "!minecraft:lore": {}}`. What is as the item has it anyway is
+/// left out.
+pub fn Components.parts(c: Components, item: u16, written: nbt.Compound, care: Care) -> Vec<Part> fails { Wrong } {
+    let parts = try { Tidying { c, care }.parts(item, written, 0)? } catch { bad => fail bad.cut() }
+    let is_too_deep = parts.any({ part => part.depth() > DEEPEST_PART })
+    if is_too_deep && care == .Refuse { fail Wrong { why: "it is nested too deeply" } }
+    if is_too_deep { parts.retain({ part => part.depth() <= DEEPEST_PART }) }
+    parts
+}
+
+fn Part.depth(part: Part) -> u64 { if part.value is .Some(value) { value.depth() } else { 0 } }
+
+/// The same, back into a compound.
+pub fn written_parts(parts: [Part]) -> nbt.Compound {
+    let written = nbt.Compound.new()
+    for part in parts {
+        match part.value {
+            .Some(value) => written.set(part.name, value.clone()),
+            .None => written.set("!${part.name}", .Compound(nbt.Compound.new())),
+        }
+    }
+    written
+}
+
+/// What this item has by itself.
+pub fn Components.own(c: Components, item: u16) -> Vec<Part> {
+    let .Some(json) = c.own.get_view(item) else { return [] }
+    let parts: Vec<Part> = []
+    try {
+        let bytes = std.bytes.Bytes.new()
+        nbt.add_json_value(mut bytes, std.json.Doc.parse_bytes(json[..])?.root().to_value())
+        let r = nbt.Reader.at(bytes, 1)
+        if r.value(.Compound, MOST_MEMORY, nbt.DEEPEST_ALONE)? is .Compound(fields) {
+            for field in fields.fields {
+                let name = field.name.to_str()
+                let number = c.find(name) ?? continue
+                parts.push(Part { number, name, value: .Some(c.tidy(number, field.value, .Drop)?) })
+            }
+        }
+    } catch { std.json.Bad { .. } | nbt.BadNbt { .. } | Wrong { .. } => return [] }
+    sort_parts(mut parts)
+    parts
+}
+
+pub const MOST_MEMORY: u64 = 8388608
+
+fn find_part(parts: [Part], number: u32, name: str) -> Option<u64> { parts.find_index({ p => p.number == number && p.name == name }) }
+
+/// Leaves out what does not differ from the item.
+pub fn Components.real_parts(c: Components, item: u16, move parts: Vec<Part>) -> Vec<Part> {
+    if parts.is_empty() { return parts }
+    let own = c.own(item)
+    parts.retain { part =>
+        match find_part(own, part.number, part.name) {
+            .Some(at) => part.value != own[at].value,
+            .None => part.value.is_some(),
+        }
+    }
+    sort_parts(mut parts)
+    parts
+}
+
+/// Parts that stand for themselves, without an item that has something anyway.
+pub fn Components.read_changes(c: Components, written: nbt.Compound) -> Vec<Part> fails { Wrong } {
+    try { Tidying { c, care: .Refuse }.written_parts(written, 0)? } catch { bad => fail bad.cut() }
+}
+
+/// Puts a part in the place of an older one with its name.
+pub fn put_part(mut parts: Vec<Part>, part: Part) {
+    if find_part(parts, part.number, part.name) is .Some(at) { parts[at] = part.clone() } else { parts.push(part.clone()) }
+}
+
+/// Parts as bytes, for recordings and for what is kept.
+pub fn pack_parts(parts: [Part]) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.new()
+    if !parts.is_empty() { nbt.add_value(mut bytes, .Compound(written_parts(parts))) }
+    bytes.into_vec()
+}
+
+pub fn Components.unpack_parts(c: Components, item: u16, bytes: [u8], care: Care) -> Vec<Part> fails { Wrong } {
+    if bytes.is_empty() { return [] }
+    let r = nbt.Reader.at(bytes, 0)
+    let value = try { r.value(.Compound, MOST_MEMORY, nbt.DEEPEST_ALONE)? } catch { nbt.BadNbt { why, .. } => fail Wrong { why } }
+    if value is .Compound(written) { c.parts(item, written, care)? } else { [] }
+}

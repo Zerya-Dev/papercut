@@ -1,0 +1,266 @@
+namespace item
+
+/// What the value of a component looks like, see `shape/components.txt` in Papercut's pack.
+enum Shape {
+    Int { least: i64, most: i64, is_brief: bool }
+    /// The low byte of any number.
+    Byte
+    Long
+    Float { least: f64, most: f64 }
+    Double
+    Bool
+    Text
+    Str { most: u64 }
+    Id
+    In { registry: str }
+    Own { registry: str, inside: Option<std.Box<Shape>> }
+    Set { registry: str }
+    Color
+    Rgb
+    Names { names: Vec<(str, i32)> }
+    List { least: u64, most: u64, of: std.Box<Shape> }
+    Some { of: std.Box<Shape> }
+    Map { key: std.Box<Shape>, value: std.Box<Shape> }
+    Fields { fields: Vec<FieldShape>, short: str }
+    /// A registry may have more kinds, those have no fields. Without a registry the words are no ids.
+    Kinds { registry: str, kinds: Vec<(str, Shape)> }
+    Filtered { of: std.Box<Shape> }
+    /// A number, or the id of something that makes one.
+    Amount { is_whole: bool }
+    /// An item inside of a component.
+    Item
+    Slots
+    State
+    Parts
+    Tests
+    Profile
+    /// A compound whose `id` is a name in this registry.
+    Typed { registry: str }
+    Pos
+    Tag
+    TagText
+    Number
+    /// A number, or `{min, max}`.
+    Range
+    /// A property for each block.
+    Properties
+    AsNbt { of: std.Box<Shape> }
+    Unwritten
+    Same { at: u64 }
+}
+
+struct FieldShape { name: str, of: Shape, need: Need }
+
+enum Need {
+    Must
+    May
+    Usual { value: nbt.Value, is_written: bool }
+    /// As the field before that has this name.
+    Like { field: str }
+}
+
+priv struct ShapeReader { text: str, at: u64 = 0, shared: Map<str, u64> }
+
+const NO_LEAST: i64 = -2147483648
+const NO_MOST: i64 = 2147483647
+/// Smaller than every float above 0.
+const LEAST_FLOAT: f64 = 1.0e-45
+const LONGEST_LIST: u64 = 65536
+const LONGEST_TEXT: u64 = 32767
+
+/// The shapes of a file: those that others use, and those of the components.
+fn read_shapes(file: pack.File) -> (Vec<Shape>, Vec<(str, Shape)>) fails { pack.BadPack } {
+    let text = std.text.from_utf8_slice(file.text) ?? fail file.bad("it is no text")
+    let lines = std.text.split(text, "\n")
+    let shared: Map<str, u64> = Map.new()
+    for line in lines { if line.starts_with("$") { shared.insert(line[1..line.find(" ") ?? line.len()].clone(), shared.len()) } }
+    let r = ShapeReader { text: "", shared }
+    let (common, components): (Vec<Shape>, Vec<(str, Shape)>) = ([], [])
+    for n in 0..lines.len() {
+        if lines[n].is_empty() || lines[n].starts_with("#") { continue }
+        r.text = lines[n].clone()
+        r.at = 0
+        let read = try {
+            let name = r.word()
+            r.expect("=")?
+            let shape = r.shape()?
+            if r.at < r.text.len() { fail r.bad("something follows") }
+            (name, shape)
+        } catch { Wrong { why } => fail file.bad("line ${n + 1}: $why") }
+        let (name, shape) = move read
+        if name.starts_with("$") { common.push(move shape) } else { components.push((name, move shape)) }
+    }
+    (common, components)
+}
+
+fn ShapeReader.bad(r: ShapeReader, why: str) -> Wrong { Wrong { why: "$why at '${r.text[r.at..]}'" } }
+
+/// Goes over a mark, and over the spaces in front of it.
+fn ShapeReader.takes(mut r: ShapeReader, mark: str) -> bool {
+    r.skip_spaces()
+    if !r.text.matches_at(r.at, mark) { return false }
+    r.at += mark.len()
+    true
+}
+
+fn ShapeReader.expect(mut r: ShapeReader, mark: str) fails { Wrong } { if !r.takes(mark) { fail r.bad("'$mark' is missing") } }
+
+fn ShapeReader.skip_spaces(mut r: ShapeReader) { while r.at < r.text.len() && r.text.byte(r.at) == ' ' { r.at += 1 } }
+
+fn ShapeReader.word(mut r: ShapeReader) -> str {
+    r.skip_spaces()
+    let from = r.at
+    while r.at < r.text.len() && !" ,(){}?~=:".contains(r.text[r.at..r.at + 1]) { r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+/// Limits like `1..99` or `0..`, if there are any.
+fn ShapeReader.limits(mut r: ShapeReader, mark: str) -> Option<(str, str)> {
+    let start = r.at
+    let limits = r.word()
+    let middle = limits.find(mark) ?? 0
+    if middle > 0 {
+        let least = limits[..middle].clone()
+        let most = limits[middle + mark.len()..].clone()
+        return .Some((least, most))
+    }
+    r.at = start
+    .None
+}
+
+fn ShapeReader.whole_limits(mut r: ShapeReader, mark: str) -> Option<(i64, i64)> {
+    let (least, most) = r.limits(mark)?
+    .Some((std.num.parse_i64(least) ?? NO_LEAST, std.num.parse_i64(most) ?? NO_MOST))
+}
+
+fn ShapeReader.boxed(mut r: ShapeReader) -> std.Box<Shape> fails { Wrong } { std.Box.new(r.shape()?) }
+
+fn ShapeReader.shape(mut r: ShapeReader) -> Shape fails { Wrong } {
+    if r.takes("{") { return r.fields()? }
+    if r.takes("(") {
+        let inner = r.shape()?
+        r.expect(")")?
+        return inner
+    }
+    if r.takes("$") {
+        let name = r.word()
+        return .Same { at: r.shared.get_cloned_str(name) ?? fail r.bad("there is no $$name") }
+    }
+    let word = r.word()
+    match word {
+        "int" => {
+            if r.whole_limits("..") is .Some((least, most)) { return .Int { least, most, is_brief: false } }
+            let (least, most) = r.whole_limits("-") ?? (NO_LEAST, NO_MOST)
+            .Int { least, most, is_brief: true }
+        },
+        "byte" => .Byte,
+        "long" => .Long,
+        "float" => {
+            let (least, most) = r.limits("..") ?? ("", "")
+            .Float { least: std.num.parse_f64(least) ?? -std.f64.INFINITY, most: std.num.parse_f64(most) ?? std.f64.INFINITY }
+        },
+        "above0" => .Float { least: LEAST_FLOAT, most: std.f64.INFINITY },
+        "double" => .Double,
+        "bool" => .Bool,
+        "text" => .Text,
+        "string" => .Str { most: r.size() ?? LONGEST_TEXT },
+        "id" => .Id,
+        "in" => .In { registry: r.word() },
+        "own" => {
+            let registry = r.word()
+            if r.takes("none") { .Own { registry, inside: .None } } else { .Own { registry, inside: .Some(r.boxed()?) } }
+        },
+        "set" => .Set { registry: r.word() },
+        "color" => .Color,
+        "rgb" => .Rgb,
+        "names" => .Names { names: r.names()? },
+        "list" => {
+            let limits = r.whole_limits("..")
+            let most = r.size() ?? LONGEST_LIST
+            let (least, most): (u64, u64) = if limits is .Some((least, most)) { (least.to_u64(), most.to_u64()) } else { (0, most) }
+            .List { least, most, of: r.boxed()? }
+        },
+        "some" => .Some { of: r.boxed()? },
+        "map" => .Map { key: r.boxed()?, value: r.boxed()? },
+        "kinds" => {
+            let word = r.word()
+            let registry = if word == "type" { "" } else { word }
+            let kinds: Vec<(str, Shape)> = []
+            while r.takes("(") {
+                let name = r.word()
+                kinds.push((name, r.shape()?))
+                r.expect(")")?
+            }
+            .Kinds { registry, kinds }
+        },
+        "filtered" => .Filtered { of: r.boxed()? },
+        "amount" => .Amount { is_whole: r.word() == "int" },
+        "item" => .Item,
+        "slots" => .Slots,
+        "state" => .State,
+        "parts" => .Parts,
+        "tests" => .Tests,
+        "profile" => .Profile,
+        "typed" => .Typed { registry: r.word() },
+        "pos" => .Pos,
+        "tag" => .Tag,
+        "tag_text" => .TagText,
+        "number" => .Number,
+        "range" => .Range,
+        "properties" => .Properties,
+        "as_nbt" => .AsNbt { of: r.boxed()? },
+        "unwritten" => {
+            let _ = r.shape()?
+            .Unwritten
+        },
+        _ => fail r.bad("there is no shape '$word'"),
+    }
+}
+
+fn ShapeReader.size(mut r: ShapeReader) -> Option<u64> {
+    let start = r.at
+    .Some(std.num.parse_u64(r.word()) ?? {
+        r.at = start
+        return .None
+    })
+}
+
+fn ShapeReader.names(mut r: ShapeReader) -> Vec<(str, i32)> fails { Wrong } {
+    let names: Vec<(str, i32)> = []
+    loop {
+        let name = r.word()
+        if name.is_empty() { return names }
+        let number = names.len().to_i32()
+        // With a space before it, the mark belongs to the usual value of a field.
+        if r.text.matches_at(r.at, "=") {
+            r.at += 1
+            number = (std.num.parse_i64(r.word()) ?? fail r.bad("a number is missing")).to_i32()
+        }
+        names.push((name, number))
+    }
+}
+
+/// Behind the first bracket.
+fn ShapeReader.fields(mut r: ShapeReader) -> Shape fails { Wrong } {
+    let fields: Vec<FieldShape> = []
+    while !r.takes("}") {
+        let name = r.word()
+        r.expect(":")?
+        let of = r.shape()?
+        let need = r.need()?
+        fields.push(FieldShape { name, of: move of, need })
+        let _ = r.takes(",")
+    }
+    let short = if r.takes("~") { r.word() } else { "" }
+    .Fields { fields, short }
+}
+
+fn ShapeReader.need(mut r: ShapeReader) -> Need fails { Wrong } {
+    if r.takes("?") { return .May }
+    let is_written = r.takes(":=")
+    if !is_written && !r.takes("=") { return .Must }
+    if r.takes("$") { return .Like { field: r.word() } }
+    r.skip_spaces()
+    let value = try { nbt.Value.parse_at(r.text, mut r.at)? } catch { nbt.BadText { why, .. } => fail r.bad(why) }
+    .Usual { value, is_written }
+}

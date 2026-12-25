@@ -1,0 +1,568 @@
+namespace item
+
+/// Checks written values and brings them into the one form in which equal values are equal.
+@derive(Copy)
+struct Tidying { c: view Components, care: Care }
+
+const SHORTEST_COLOR: u64 = 3
+const LONGEST_NAME: u64 = 16
+
+fn wrong(why: str) -> Wrong { Wrong { why: why.clone() } }
+
+/// Errors hold errors of what is inside, so each of them has to have an end.
+const LONGEST_WHY: u64 = 4000
+
+fn Wrong.cut(move w: Wrong) -> Wrong { Wrong { why: nbt.cut_text(move w.why, LONGEST_WHY) } }
+
+fn shown(value: nbt.Value) -> str { value.format_start(LONGEST_WHY) }
+
+fn not_a(what: str, value: nbt.Value) -> Wrong { Wrong { why: "Not a $what: ${shown(value)}" } }
+
+fn either(first: Wrong, second: Wrong) -> Wrong { Wrong { why: "Failed to parse either. First: ${first.why}; Second: ${second.why}" }.cut() }
+
+/// What is wrong in several parts of a value, and what these parts are.
+struct Faults { why: str = "", missed: Vec<(str, str)> = [] }
+
+fn Faults.add(mut f: Faults, why: str) {
+    if f.why.len() > LONGEST_WHY { return }
+    if !f.why.is_empty() { f.why.push("; ") }
+    f.why.push(why)
+}
+
+fn Faults.add_field(mut f: Faults, why: str, field: nbt.Field) {
+    if f.why.len() <= LONGEST_WHY { f.missed.push(("${field.name}", field.format_start(LONGEST_WHY))) }
+    f.add(why)
+}
+
+fn Faults.with_input(f: Faults) -> Wrong {
+    let missed = f.missed.clone()
+    missed.sort_by { a, b => a.0.cmp(b.0) }
+    Wrong { why: "${f.why} missed input: {${std.text.join([one.1.clone() for one in missed], ",")}}" }.cut()
+}
+
+fn whole(value: nbt.Value) -> i64 fails { Wrong } { value.whole() ?? fail wrong("Not a number") }
+
+/// As Java turns numbers into this kind: whole ones lose what is too much, others stop at the ends.
+fn int_in(value: nbt.Value) -> i32 fails { Wrong } {
+    match value {
+        .Float(_) | .Double(_) => {
+            let number = number_of(value)?
+            if number.is_nan() { 0 } else { std.num.clamp(number.floor(), NO_LEAST.to_f64(), NO_MOST.to_f64()).to_i32() }
+        },
+        _ => whole(value)?.to_u64().to_u32().to_i32(),
+    }
+}
+
+fn number_of(value: nbt.Value) -> f64 fails { Wrong } { value.number() ?? fail wrong("Not a number") }
+
+fn text_in(value: nbt.Value) -> str fails { Wrong } { if value is .Text(text) { text.to_str() } else { fail wrong("Not a string") } }
+
+/// The values of a list without a copy of them, if it is a real list. `spare` has to be empty.
+fn items_in(value: nbt.Value, mut spare: Vec<nbt.Value>) -> [nbt.Value] from { value, spare } fails { Wrong } {
+    if value.items() is .Some(items) { return items }
+    spare = elements(value)?
+    spare.view_of()
+}
+
+/// The values of a list, also of one that holds only numbers.
+fn elements(value: nbt.Value) -> Vec<nbt.Value> fails { Wrong } {
+    match value {
+        .List(list) => list.items().to_vec(),
+        .Ints(numbers) => [nbt.Value.Int { number: n } for n in numbers],
+        .Longs(numbers) => [nbt.Value.Long { number: n } for n in numbers],
+        .Bytes(bytes) => [nbt.Value.Byte { number: b.to_i8() } for b in bytes],
+        _ => fail not_a("list", value),
+    }
+}
+
+fn id_in(value: nbt.Value) -> str fails { Wrong } {
+    let id = text_in(value)?
+    let whole = if id.starts_with(":") { "minecraft$id" } else { pack.full_id(id) }
+    let colon = whole.find(":") ?? 0
+    for (part, from, to, more) in [("namespace", 0u64, colon, ""), ("path", colon + 1, whole.len(), "/")] {
+        for byte in std.bytes.of_str(whole[from..to]) {
+            let is_good = byte >= 'a' && byte <= 'z' || byte >= '0' && byte <= '9' || byte == '_' || byte == '-' || byte == '.' || byte == '/' && more == "/"
+            if !is_good { fail Wrong { why: "Not a valid resource location: $id Non [a-z0-9$more._-] character in $part of location: $whole" } }
+        }
+    }
+    whole
+}
+
+fn text_value(text: str) -> nbt.Value { nbt.Value.of(text) }
+
+/// A limit that is no number is none. Fractions show theirs with a point.
+fn within(number: f64, least: f64, most: f64, show: f64 -> str) fails { Wrong } {
+    if number >= least && number <= most && number < std.f64.INFINITY { return }
+    if least > -std.f64.INFINITY && most == std.f64.INFINITY {
+        fail Wrong { why: "Value must be ${if least == 0.0 { "non-negative" } else { "positive" }}: ${show(number)}" }
+    }
+    fail Wrong { why: "Value must be within range [${show(least)};${show(most)}]: ${show(number)}" }
+}
+
+fn show_float(number: f64) -> str {
+    if number.abs() == std.f64.INFINITY { return if number > 0.0 { "Infinity" } else { "-Infinity" } }
+    let shown = nbt.Value.Float { number: number.to_f32() }.format()
+    shown[..shown.len() - 1].clone()
+}
+
+fn Tidying.entry(t: Tidying, registry: str, value: nbt.Value) -> str fails { Wrong } {
+    let id = id_in(value)?
+    if t.c.registries.number(registry, id).is_none() { fail Wrong { why: "Failed to get element $id from registry minecraft:$registry" } }
+    id
+}
+
+/// The same for registries that packs cannot add to, where vanilla says it in another way.
+fn Tidying.known(t: Tidying, registry: str, value: nbt.Value) -> str fails { Wrong } {
+    let id = id_in(value)?
+    if t.c.registries.number(registry, id).is_none() { fail Wrong { why: "Unknown registry key in ResourceKey[minecraft:root / minecraft:$registry]: $id" } }
+    id
+}
+
+fn Tidying.tidy(t: Tidying, shape: Shape, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    if depth > DEEPEST_SHAPE { fail wrong("it is nested too deeply") }
+    match shape {
+        .Int { least, most, is_brief } => {
+            let number = int_in(value)?
+            let n = number.to_i64()
+            if n >= least && n <= most { return .Int { number } }
+            if is_brief { fail Wrong { why: "Value $n outside of range [$least:$most]" } }
+            within(n.to_f64(), least.to_f64(), if most == NO_MOST && least >= 0 { std.f64.INFINITY } else { most.to_f64() }, { n => "${n.to_i64()}" })?
+            fail wrong("Not a number")
+        },
+        .Byte => .Byte { number: int_in(value)?.to_u32().to_u8().to_i8() },
+        .Long => .Long { number: whole(value)? },
+        .Float { least, most } => {
+            let n = number_of(value)?.to_f32()
+            if least > -std.f64.INFINITY || most < std.f64.INFINITY { within(n.to_f64(), least, most, { n => show_float(n) })? }
+            .Float { number: n }
+        },
+        .Double => .Double { number: number_of(value)? },
+        .Bool => .Byte { number: if number_of(value)? != 0.0 { 1 } else { 0 } },
+        .Text => t.text(value, depth)?,
+        .Str { most } => {
+            let text = text_in(value)?
+            if nbt.java_len(text) > most { fail Wrong { why: "String is too long: ${nbt.java_len(text)}, expected range [0-$most]" } }
+            value.clone()
+        },
+        .Id => text_value(id_in(value)?),
+        .In { registry } => text_value(t.entry(registry, value)?),
+        .Own { registry, inside } => match inside {
+            .Some(inside) if !(value is .Text(_)) => t.tidy(inside.get(), value, depth + 1)?,
+            _ => text_value(t.entry(registry, value)?),
+        },
+        .Set { registry } => t.set(registry, value)?,
+        .Color => .Int { number: color_in(value)? },
+        .Rgb => .Int { number: int_in(value)? },
+        .Names { names } => {
+            let name = text_in(value)?
+            if !names.any({ n => n.0 == name }) { fail Wrong { why: "Unknown element name: $name" } }
+            text_value(name)
+        },
+        .List { least, most, of } => {
+            let spare: Vec<nbt.Value> = []
+            let items = items_in(value, mut spare)?
+            if items.len() > most { fail Wrong { why: "List is too long: ${items.len()}, expected range [$least-$most]" } }
+            if items.len() < least { fail Wrong { why: "List is too short: ${items.len()}, expected range [$least-$most]" } }
+            .List(t.each(of.get(), items, false, depth)?)
+        },
+        .Some { of } => {
+            let spare: Vec<nbt.Value> = []
+            let items = try { items_in(value, mut spare)? } catch { bad => {
+                try { return t.tidy(of.get(), value, depth + 1)? } catch { second => fail either(bad, second) }
+            } }
+            let list = try { t.each(of.get(), items, true, depth)? } catch { bad => fail either(bad, not_a("map", value)) }
+            alone_or(list)
+        },
+        .Map { key, value: of } => t.map(key.get(), of.get(), value, depth)?,
+        .Fields { fields, short } => {
+            if value is .Compound(written) { return .Compound(t.fields(fields, written, depth)?) }
+            if short.is_empty() { fail not_a("map", value) }
+            let around = nbt.Compound.new()
+            around.set(short, value.clone())
+            try { .Compound(t.fields(fields, around, depth)?) } catch { second => fail either(not_a("map", value), second) }
+        },
+        .Kinds { registry, kinds } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            let named = written.get("type") ?? fail Wrong { why: "No key type in MapLike[${shown(value)}]" }
+            let name = if registry.is_empty() { text_in(named)? } else { id_in(named)? }
+            let tidied = nbt.Compound.new()
+            tidied.set("type", text_value(name))
+            let at = kinds.find_index({ k => if registry.is_empty() { k.0 == name } else { "minecraft:${k.0}" == name } }) ?? {
+                if registry.is_empty() { fail Wrong { why: "Unknown element name: $name" } }
+                let _ = t.known(registry, named)?
+                return .Compound(tidied)
+            }
+            if t.tidy(kinds[at].1, value, depth + 1)? is .Compound(rest) { for field in rest.fields { tidied.fields.push(field.clone()) } }
+            .Compound(tidied)
+        },
+        .Filtered { of } => {
+            let tidied = nbt.Compound.new()
+            if value is .Compound(written) && written.has("raw") {
+                for name in ["raw", "filtered"] { if written.get(name) is .Some(one) { tidied.set(name, t.tidy(of.get(), one, depth + 1)?) } }
+            } else { tidied.set("raw", t.tidy(of.get(), value, depth + 1)?) }
+            .Compound(tidied)
+        },
+        .Amount { is_whole } => {
+            if value is .Text(_) { return text_value(id_in(value)?) }
+            if is_whole { .Int { number: std.num.clamp(number_of(value)?, -2147483648.0, 2147483647.0).to_i32() } } else { .Float { number: number_of(value)?.to_f32() } }
+        },
+        .Item => t.item(value, depth)?,
+        .Slots => t.slots(value, depth)?,
+        .State => t.state(value)?,
+        .Parts => .Compound(parts_into(t.known_parts(value, depth)?)),
+        .Tests => {
+            let .Compound(tests) = value else { fail not_a("map", value) }
+            for name in tests.fields {
+                try { let _ = t.known("data_component_predicate_type", .Text(name.name.clone()))? } catch { bad => {
+                    try { let _ = t.known("data_component_type", .Text(name.name.clone()))? } catch { second => fail either(bad, second) }
+                } }
+            }
+            value.clone()
+        },
+        .Profile => t.profile(value)?,
+        .Typed { registry } => {
+            let tidied = tag_in(value)?
+            tidied.set("id", text_value(t.known(registry, tidied.get("id") ?? fail Wrong { why: "Expected 'id' field in ${shown(value)}" })?))
+            .Compound(tidied)
+        },
+        .Pos => {
+            let numbers = [int_in(n)? for n in elements(value)?]
+            if numbers.len() != 3 { fail Wrong { why: "Input is not a list of 3 ints" } }
+            .Ints { numbers }
+        },
+        .Tag => .Compound(tag_in(value)?),
+        .TagText => text_value(nbt.Value.Compound(tag_in(value)?).format()),
+        .Number => if value.number().is_some() { value.clone() } else { fail wrong("Not a number") },
+        .Range => range_in(value)?,
+        .Properties => t.properties(value)?,
+        .AsNbt { of } => t.tidy(of.get(), value, depth + 1)?,
+        .Unwritten => fail wrong("it has no written form"),
+        .Same { at } => t.tidy(t.c.shared[at], value, depth + 1)?,
+    }
+}
+
+/// A compound, or a text that holds one.
+fn tag_in(value: nbt.Value) -> nbt.Compound fails { Wrong } {
+    if value is .Compound(tag) { return tag.clone() }
+    let bad = not_a("compound tag", value)
+    let .Text(text) = value else { fail either(bad, wrong("Not a string")) }
+    let read = try { nbt.Value.parse(text.to_str())? } catch { nbt.BadText { why, .. } => fail either(bad, Wrong { why }) }
+    if read is .Compound(tag) { tag.clone() } else { fail either(bad, Wrong { why: "Expected compound tag, got ${shown(read)}" }) }
+}
+
+/// Three numbers from 0 to 1 are red, green and blue.
+fn color_in(value: nbt.Value) -> i32 fails { Wrong } {
+    if value.number().is_some() { return int_in(value)? }
+    let bad = wrong("Not a number")
+    let parts = try { elements(value)? } catch { second => fail either(bad, second) }
+    if parts.len() != SHORTEST_COLOR { fail either(bad, wrong("Input is not a list of 3 elements")) }
+    let sum: u32 = 255
+    for part in parts {
+        let number = try { number_of(part)?.to_f32() } catch { second => fail either(bad, second) }
+        sum = sum << 8 | std.num.clamp((number * 255.0).floor(), 0.0, 255.0).to_u32()
+    }
+    sum.to_i32()
+}
+
+/// A number, or `{min, max}` of which one may be missing.
+fn range_in(value: nbt.Value) -> nbt.Value fails { Wrong } {
+    let .Compound(written) = value else { return .Int { number: int_in(value)? } }
+    let range = nbt.Compound.new()
+    for name in ["min", "max"] { if written.get(name) is .Some(limit) { range.set(name, .Int { number: int_in(limit)? }) } }
+    if range.whole("min") is .Some(least) && range.whole("max") is .Some(most) && least > most {
+        fail Wrong { why: "Swapped bounds in range: Optional[$least] is higher than Optional[$most]" }
+    }
+    .Compound(range)
+}
+
+/// Blocks with the name of one of their properties.
+fn Tidying.properties(t: Tidying, value: nbt.Value) -> nbt.Value fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let tidied = nbt.Compound.new()
+    let faults = Faults {}
+    for field in written.fields {
+        try {
+            let block = try { t.known("block", .Text(field.name.clone()))? } catch { bad => {
+                faults.add(bad.why)
+                fail bad
+            } }
+            let name = text_in(field.value)?
+            if !t.c.has_property(block, name) { fail Wrong { why: "No property on $block with name: $name" } }
+            tidied.set(block, text_value(name))
+        } catch { Wrong { why } => faults.add_field(why, field) }
+    }
+    if !faults.why.is_empty() { fail faults.with_input() }
+    .Compound(tidied)
+}
+
+/// All of these values. What is wrong with the last one stands first.
+fn Tidying.each(t: Tidying, of: Shape, items: [nbt.Value], is_needed: bool, depth: u64) -> nbt.List fails { Wrong } {
+    let tidied: Vec<nbt.Value> = []
+    let faults = Faults {}
+    for i in 0..items.len() {
+        try { tidied.push(t.tidy(of, items[items.len() - 1 - i], depth + 1)?) } catch { Wrong { why } => faults.add(why) }
+    }
+    if is_needed && tidied.is_empty() { faults.add("List must have contents") }
+    if !faults.why.is_empty() { fail Wrong { why: faults.why }.cut() }
+    tidied.reverse()
+    nbt.List.of(tidied)
+}
+
+/// The only value of the list, or all of it.
+fn alone_or(move list: nbt.List) -> nbt.Value {
+    if list.items().len() != 1 { return .List(list) }
+    let items = list.into_items()
+    items.pop() ?? .List(nbt.List.new())
+}
+
+fn Tidying.set(t: Tidying, registry: str, value: nbt.Value) -> nbt.Value fails { Wrong } {
+    if value is .Text(text) {
+        let id = text.to_str()
+        if !id.starts_with("#") { return text_value(t.entry(registry, value)?) }
+        let tag = pack.full_id(id[1..].clone())
+        if t.c.registries.members(registry, tag).is_none() { fail Wrong { why: "Missing tag: '$tag' in 'minecraft:$registry'" } }
+        return text_value("#$tag")
+    }
+    let list = nbt.List.new()
+    let items = elements(value)?
+    for item in items { list.push(text_value(t.entry(registry, item)?)) }
+    alone_or(list)
+}
+
+fn Tidying.map(t: Tidying, key: Shape, of: Shape, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let tidied = nbt.Compound.new()
+    let faults = Faults {}
+    for field in written.fields {
+        try {
+            let name = text_in(t.tidy(key, .Text(field.name.clone()), depth + 1)?)?
+            tidied.set(name, t.tidy(of, field.value, depth + 1)?)
+        } catch { Wrong { why } => faults.add_field(why, field) }
+    }
+    if !faults.why.is_empty() { fail faults.with_input() }
+    .Compound(tidied)
+}
+
+fn Tidying.fields(t: Tidying, fields: [FieldShape], written: nbt.Compound, depth: u64) -> nbt.Compound fails { Wrong } {
+    let tidied = nbt.Compound.new()
+    let reasons: Vec<str> = []
+    for field in fields {
+        let found = written.get(field.name)
+        let value = if found is .Some(found) {
+            try { t.tidy(field.of, found, depth + 1)? } catch { Wrong { why } => {
+                reasons.push(why)
+                continue
+            } }
+        } else {
+            match field.need {
+                .Must => reasons.push("No key ${field.name} in MapLike[${written.format_start(LONGEST_WHY)}]"),
+                .May => (),
+                .Usual { value, is_written } => if is_written { tidied.set(field.name, value.clone()) },
+                .Like { field: other } => tidied.set(field.name, usual_like(fields, tidied, other)),
+            }
+            continue
+        }
+        if field.need is .Usual { value: usual, is_written } && !is_written && usual == value { continue }
+        tidied.set(field.name, value)
+    }
+    if !reasons.is_empty() {
+        reasons.reverse()
+        fail Wrong { why: std.text.join(reasons, "; ") }.cut()
+    }
+    tidied
+}
+
+/// The value of a field before, which may be missing because it is as usual.
+fn usual_like(fields: [FieldShape], written: nbt.Compound, name: str) -> nbt.Value {
+    if written.get(name) is .Some(value) { return value.to_owned() }
+    for field in fields { if field.name == name && field.need is .Usual { value, .. } { return value.clone() } }
+    .Byte { number: 0 }
+}
+
+/// `{id, count, components}`, or only the id.
+fn Tidying.item(t: Tidying, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    if value is .Compound(written) {
+        // Without a good id it is no item at all, and then vanilla asks for a name too.
+        try { let _ = t.id_of_item(written)? } catch { bad => fail either(bad, wrong("Not a string")) }
+        return t.item_of_fields(written, depth)?
+    }
+    let written = nbt.Compound.new()
+    written.set("id", value.clone())
+    try { t.item_of_fields(written, depth)? } catch { bad => fail either(not_a("map", value), bad) }
+}
+
+fn Tidying.id_of_item(t: Tidying, written: nbt.Compound) -> str fails { Wrong } {
+    let id = t.known("item", needed(written, "id")?)?
+    if id == "minecraft:air" { fail wrong("Item must not be minecraft:air") }
+    id
+}
+
+fn Tidying.item_of_fields(t: Tidying, written: nbt.Compound, depth: u64) -> nbt.Value fails { Wrong } {
+    let id = t.id_of_item(written)?
+    let tidied = nbt.Compound.new()
+    tidied.set("id", text_value(id))
+    let count = if written.get("count") is .Some(count) { count.whole() ?? 0 } else { 1 }
+    if count < 1 || count > 99 {
+        if t.care == .Refuse { fail Wrong { why: "Value must be within range [1;99]: $count" } }
+        count = 1
+    }
+    if count != 1 { tidied.set("count", .Int { number: count.to_i32() }) }
+    if written.get("components") is .Some(components) {
+        let .Compound(parts) = components else { fail not_a("map", components) }
+        let item = (t.c.registries.number("item", id) ?? 0).to_u16()
+        let kept = parts_into(t.parts(item, parts, depth + 1)?)
+        if !kept.fields.is_empty() { tidied.set("components", .Compound(kept)) }
+    }
+    .Compound(tidied)
+}
+
+fn Tidying.parts(t: Tidying, item: u16, written: nbt.Compound, depth: u64) -> Vec<Part> fails { Wrong } {
+    t.c.real_parts(item, t.written_parts(written, depth)?)
+}
+
+/// Like `written_parts`, without a copy.
+fn parts_into(move parts: Vec<Part>) -> nbt.Compound {
+    let written = nbt.Compound.new()
+    for part in move parts {
+        let Part { name, value, .. } = move part
+        match move value {
+            .Some(value) => written.fields.push(nbt.Field { name: nbt.Text.of(name), value: move value }),
+            .None => written.set("!$name", .Compound(nbt.Compound.new())),
+        }
+    }
+    written
+}
+
+/// All of them, whatever an item has by itself.
+fn Tidying.written_parts(t: Tidying, written: nbt.Compound, depth: u64) -> Vec<Part> fails { Wrong } {
+    let parts: Vec<Part> = []
+    let faults = Faults {}
+    for field in written.fields {
+        let name = field.name.to_str()
+        let is_gone = name.starts_with("!")
+        let id = pack.full_id(if is_gone { name[1..].clone() } else { name })
+        let part = try {
+            let number = t.c.find(id) ?? {
+                // Vanilla says it twice, for the name and for the value that nobody can read then.
+                let bad = Wrong { why: "No component with type: '$id'" }
+                faults.add(bad.why)
+                fail bad
+            }
+            Part { number, name: id, value: if is_gone { .None } else { .Some(t.tidy(t.c.shape_of(number) ?? continue, field.value, depth + 1)?) } }
+        } catch { Wrong { why } => match t.care {
+            .Refuse => {
+                faults.add_field(why, field)
+                continue
+            },
+            .Drop => continue,
+            .Keep => Part { number: UNKNOWN, name: id, value: if is_gone { .None } else { .Some(field.value.clone()) } },
+        } }
+        if find_part(parts, part.number, part.name) is .Some(at) { parts[at] = part } else { parts.push(part) }
+    }
+    if t.care == .Refuse && !faults.why.is_empty() { fail faults.with_input() }
+    parts
+}
+
+/// Values that something must have, whatever an item has by itself.
+fn Tidying.known_parts(t: Tidying, value: nbt.Value, depth: u64) -> Vec<Part> fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    t.parts(0, written, depth + 1)?
+}
+
+fn Tidying.slots(t: Tidying, value: nbt.Value, depth: u64) -> nbt.Value fails { Wrong } {
+    let spare: Vec<nbt.Value> = []
+    let items = items_in(value, mut spare)?
+    if items.len() > 256 { fail Wrong { why: "List is too long: ${items.len()}, expected range [0-256]" } }
+    let filled: Vec<(i64, nbt.Value)> = []
+    for item in items {
+        let .Compound(written) = item else { fail not_a("map", item) }
+        let slot = whole(written.get("slot") ?? fail Wrong { why: "No key slot in MapLike[${shown(item)}]" })?
+        if slot < 0 || slot > 255 { fail Wrong { why: "Value $slot outside of range [0:255]" } }
+        let inside = try { t.item(written.get("item") ?? fail Wrong { why: "No key item in MapLike[${shown(item)}]" }, depth + 1)? } catch { bad => {
+            if t.care == .Refuse { fail bad }
+            continue
+        } }
+        filled.retain { f => f.0 != slot }
+        filled.push((slot, inside))
+    }
+    filled.sort_by { a, b => a.0.cmp(b.0) }
+    let list = nbt.List.new()
+    for (slot, item) in move filled {
+        let one = nbt.Compound.new()
+        one.set("slot", .Int { number: slot.to_i32() })
+        one.set("item", move item)
+        list.push(.Compound(one))
+    }
+    .List(list)
+}
+
+/// Properties with a text, or with a range of them.
+fn Tidying.state(t: Tidying, value: nbt.Value) -> nbt.Value fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let tidied = nbt.Compound.new()
+    for field in written.fields {
+        let wanted = if field.value is .Compound(limits) {
+            let range = nbt.Compound.new()
+            for limit in ["min", "max"] { if limits.get(limit) is .Some(text) { range.set(limit, text_value(text_in(text)?)) } }
+            nbt.Value.Compound(range)
+        } else { text_value(text_in(field.value)?) }
+        tidied.set(field.name.to_str(), wanted)
+    }
+    .Compound(tidied)
+}
+
+/// Clients read no longer ones.
+const LONGEST_PROPERTY: u64 = 64
+const LONGEST_SIGNATURE: u64 = 1024
+const MOST_PROPERTIES: u64 = 16
+const LOOKS: [str; 3] = ["texture", "cape", "elytra"]
+
+fn Tidying.profile(t: Tidying, value: nbt.Value) -> nbt.Value fails { Wrong } {
+    let tidied = nbt.Compound.new()
+    let .Compound(written) = value else {
+        try { tidied.set("name", text_value(name_of_player(value)?)) } catch { bad => fail either(not_a("map", value), bad) }
+        return .Compound(tidied)
+    }
+    if written.get("name") is .Some(name) { tidied.set("name", text_value(name_of_player(name)?)) }
+    if written.get("id") is .Some(id) { tidied.set("id", uuid_in(id)?) }
+    if written.get("properties") is .Some(properties) {
+        let list = nbt.List.new()
+        if properties is .Compound(by_name) {
+            for field in by_name.fields { for one in elements(field.value)? { list.push(property(field.name.to_str(), one, .None)?) } }
+        } else {
+            for one in elements(properties)? {
+                let .Compound(one) = one else { fail not_a("map", one) }
+                list.push(property(text_in(needed(one, "name")?)?, needed(one, "value")?, one.text("signature"))?)
+            }
+        }
+        let count = list.items().len()
+        if count > MOST_PROPERTIES { fail Wrong { why: "List is too long: $count, expected range [0-$MOST_PROPERTIES]" } }
+        if count > 0 { tidied.set("properties", .List(list)) }
+    }
+    for look in LOOKS { if written.get(look) is .Some(id) { tidied.set(look, text_value(id_in(id)?)) } }
+    if written.get("model") is .Some(model) {
+        tidied.set("model", t.tidy(.Names { names: [("wide", 0), ("slim", 1)] }, model, 0)?)
+    }
+    .Compound(tidied)
+}
+
+/// Without spaces and only in ASCII.
+fn name_of_player(value: nbt.Value) -> str fails { Wrong } {
+    let name = short_text(text_in(value)?, LONGEST_NAME)?
+    if !std.slice.all(std.bytes.of_str(name), { byte => byte > 32 && byte < 127 }) { fail Wrong { why: "Player name contained disallowed characters: '$name'" } }
+    name
+}
+
+fn short_text(text: str, most: u64) -> str fails { Wrong } {
+    let size = nbt.java_len(text)
+    if size > most { fail Wrong { why: "String \"$text\" is too long: $size, expected range [0-$most]" }.cut() }
+    text.clone()
+}
+
+fn property(name: str, value: nbt.Value, signature: Option<str>) -> nbt.Value fails { Wrong } {
+    let one = nbt.Compound.new()
+    one.set("name", text_value(short_text(name, LONGEST_PROPERTY)?))
+    one.set("value", text_value(short_text(text_in(value)?, LONGEST_TEXT)?))
+    if signature is .Some(signature) { one.set("signature", text_value(short_text(signature, LONGEST_SIGNATURE)?)) }
+    .Compound(one)
+}
