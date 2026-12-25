@@ -1,6 +1,6 @@
 # Data packs
 
-Minecraft's own data packs leave out what its code knows about blocks. Papercut adds four kinds of files for that,
+Minecraft's own data packs leave out what its code knows about blocks. Papercut adds five kinds of files for that,
 below `data/<namespace>/papercut/`. `just build` writes the first three for all of vanilla, see [extractor.md](extractor.md).
 
 `"extracted_from_minecraft"` marks generated files. It means nothing to the server, and other packs do not need it.
@@ -44,7 +44,7 @@ Sides are listed in the order down, up, north, south, west, east.
 | `burns_from_lava` | false | |
 | `catch_chance`, `burn_chance` | 0 | for fire next to it |
 | `friction` | 0.6 | |
-| `speed_factor`, `jump_factor`, `fall_factor` | 1 | `fall_factor` is for fall damage |
+| `speed_factor`, `jump_factor`, `fall_factor` | 1 | `fall_factor` is the part of the height that counts for a fall |
 | `bounce` | 0 | |
 | `push` | `push_pull` | what a piston does: `push_pull`, `push`, `popped`, `immoveable` |
 | `instrument` | `harp` | of a note block above |
@@ -123,6 +123,9 @@ Our own families are in `packs/papercut/`.
 | `needs_power` | false | a hand does not open it |
 | `sticky` | false | the piston takes its block back |
 | `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
+| `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides |
+| `fall_damage` | 1 | the part of the damage that a fall on it does |
+| `slows` | `[1, 1]` | what is left of the next move of someone in it, to the sides and up or down |
 | `turns` | `""` | how it faces when a player places it, see below |
 | `support` | | what holds it, see below |
 | `breaks_after` | 0 | ticks between losing its support and breaking |
@@ -162,6 +165,17 @@ nobody can place it.
 Sides are `below`, `above`, and by the facing of the block `front` and `behind`. Besides blocks and tags there are `full`,
 `center` and `rigid` (the sturdy sides from above), `legacy_solid`, `floor` (the collision shape is full there), `top` (it
 is not empty there), `water` (a source) and `anything` (no air).
+
+## `mob/<name>.json`
+
+A kind of mob, for example [cow.json](../packs/papercut/data/papercut/papercut/mob/cow.json). `entity` is its name in
+Minecraft without `minecraft:`, and `spawn_egg` the item that makes one. Sizes are in blocks, `tracking_range` is in chunks
+and times are in ticks. `attributes` that are missing have vanilla's default. `path_costs` names kinds of ground from
+`pkg/entity/step.blood`; below 0 the mob never goes there.
+
+`goals` are what it can want. The lowest `priority` wins when two need the same: the legs, the head or a jump. The goals
+are `float`, `panic`, `breed`, `tempt` (with `items`), `follow_parent`, `stroll`, `look_at_player` (with `range`) and
+`look_around`. `breed` and `follow_parent` do nothing yet. A new goal needs code in `pkg/entity/mind.blood`.
 
 ## Several packs
 

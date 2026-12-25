@@ -85,6 +85,7 @@ pub enum PlayIn {
     ClientInformation { client: ClientInformation }
     ChunkBatchReceived { chunks_per_tick: f32 }
     Punch
+    Attack { entity: VarInt }
     PlayerInput { keys: u8 }
     PlayerCommand { entity: VarInt, action: VarInt, jump: VarInt }
     PlayerAbilities { flags: u8 }
@@ -136,15 +137,18 @@ pub enum PlayOut {
     /// The place is in eighths of a block. `sound` is one more than the id, because 0 stands for a sound without one.
     Sound { sound: VarInt, category: VarInt, x: i32, y: i32, z: i32, volume: f32, pitch: f32, seed: i64 }
 
-    /// `motion` is 0 for an entity that stands still. Every other value needs more bytes.
-    AddEntity { entity: VarInt, uuid: Uuid, kind: VarInt, place: Place, motion: u8, pitch: u8, yaw: u8, head_yaw: u8, detail: VarInt }
+    /// Clients handle all that stands between two of these at once.
+    BundleDelimiter
+    AddEntity { entity: VarInt, uuid: Uuid, kind: VarInt, place: Place, motion: Motion, pitch: u8, yaw: u8, head_yaw: u8, detail: VarInt }
     RemoveEntities { entities: Vec<VarInt> }
-    /// `path` is 0 for a straight line to one place.
-    EntityPositionSync { entity: VarInt, path: VarInt, place: Place, look: Look, head_yaw: f32, on_ground: bool }
-    MoveEntityPos { entity: VarInt, on_ground: bool, step: Step }
-    MoveEntityPosRot { entity: VarInt, on_ground: bool, step: Step, turn: Turn }
+    EntityPositionSync { entity: VarInt, route: Route, look: Look, head_yaw: f32, on_ground: bool }
+    MoveEntityPos { entity: VarInt, way: Way }
+    MoveEntityPosRot { entity: VarInt, way: Way, turn: Turn }
     MoveEntityRot { entity: VarInt, on_ground: bool, turn: Turn }
     RotateHead { entity: VarInt, yaw: u8 }
+    SetEntityMotion { entity: VarInt, motion: Motion }
+    /// `cause` and `direct` are one more than the entities that did it, or 0.
+    DamageEvent { entity: VarInt, kind: VarInt, cause: VarInt, direct: VarInt, place: Option<Place> }
     EntityEvent { entity: i32, event: u8 }
     SetEntityData { entity: VarInt, data: EntityData }
     SetEquipment { entity: VarInt, slot: u8, item: PlainItems }
@@ -194,6 +198,93 @@ pub struct Look { pub yaw: f32, pub pitch: f32 }
 /// In 1/4096 of a block.
 @derive(Wire, Copy, Eq, Show)
 pub struct Step { pub x: i16, pub y: i16, pub z: i16 }
+
+/// A place that an entity reaches after so many ticks.
+@derive(Wire, Copy, Eq, Show)
+pub struct Stop { pub place: Place, pub ticks: VarInt }
+
+/// With `starts_now` the client does not finish the way before.
+@derive(Wire, Eq, Show)
+pub enum Route {
+    @Wire(tag: 0) Straight { place: Place }
+    @Wire(tag: 1) Stops { stops: Vec<Stop>, starts_now: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimedStep { pub ticks: i32, pub step: Step }
+
+/// Goes on from the place that was sent last. Without `steps` there is only `end`.
+@derive(Eq, Show)
+pub struct Way { pub on_ground: bool, pub end: Step = Step { x: 0, y: 0, z: 0 }, pub steps: Vec<TimedStep> = [], pub starts_now: bool = false }
+
+priv const MOST_STEPS: i32 = 1024
+
+impl Wire for Way {
+    fn put(x: Way, mut out: std.bytes.Bytes) {
+        put_varint(mut out, x.steps.len().to_i32() * 2 + (if x.on_ground { 1 } else { 0 }))
+        if x.steps.is_empty() {
+            Wire.put(x.end, mut out)
+            return
+        }
+        Wire.put(x.starts_now, mut out)
+        for s in x.steps {
+            put_varint(mut out, s.ticks)
+            Wire.put(s.step, mut out)
+        }
+    }
+    fn read(bytes: [u8], mut at: u64) -> Way fails { BadPacket } {
+        let flags = read_varint(bytes, mut at)?
+        let way = Way { on_ground: flags & 1 == 1 }
+        let count = flags / 2
+        if count < 0 || count > MOST_STEPS { fail BadPacket { why: "too many steps" } }
+        if count == 0 {
+            way.end = Wire.read<Step>(bytes, mut at)?
+            return way
+        }
+        way.starts_now = Wire.read<bool>(bytes, mut at)?
+        for _ in 0..count { way.steps.push(TimedStep { ticks: read_varint(bytes, mut at)?, step: Wire.read<Step>(bytes, mut at)? }) }
+        way
+    }
+}
+
+/// Blocks per tick. Fast ones are sent less exactly, and what is very slow is sent as standing still.
+@derive(Copy, Eq, Show)
+pub struct Motion { pub x: f64 = 0.0, pub y: f64 = 0.0, pub z: f64 = 0.0 }
+
+priv const SLOWEST_MOTION: f64 = 0.00003051944
+priv const MOTION_STEPS: f64 = 32766.0
+
+priv fn motion_part(bits: u64, scale: u64) -> f64 { ((bits & 32767).to_f64() / MOTION_STEPS * 2.0 - 1.0) * scale.to_f64() }
+
+impl Wire for Motion {
+    fn put(m: Motion, mut out: std.bytes.Bytes) {
+        let most = std.num.max(std.num.max(m.x.abs(), m.y.abs()), m.z.abs())
+        // Also for what is no number.
+        if !(most >= SLOWEST_MOTION) {
+            out.push_byte(0)
+            return
+        }
+        let scale = std.num.min(most.ceil(), 1000000.0)
+        let whole = scale.to_u64()
+        let bits = whole & 3 | (if whole > 3 { 4 } else { 0 })
+        for (part, place) in [(m.x, 3u64), (m.y, 18u64), (m.z, 33u64)] {
+            bits = bits | (((std.num.clamp(part / scale, -1.0, 1.0) * 0.5 + 0.5) * MOTION_STEPS + 0.5).floor().to_u64() << place)
+        }
+        out.push_byte((bits & 255).to_u8())
+        out.push_byte((bits >> 8 & 255).to_u8())
+        out.push_u32_be((bits >> 16).to_u32())
+        if whole > 3 { put_varint(mut out, (whole >> 2).to_i32()) }
+    }
+    fn read(bytes: [u8], mut at: u64) -> Motion fails { BadPacket } {
+        let low = Wire.read<u8>(bytes, mut at)?.to_u64()
+        if low == 0 { return Motion {} }
+        let middle = Wire.read<u8>(bytes, mut at)?.to_u64()
+        let bits = std.bytes.load_u32_be(take(bytes, mut at, 4)?, 0).to_u64() << 16 | middle << 8 | low
+        let whole = bits & 3
+        if bits & 4 != 0 { whole = whole | read_varint(bytes, mut at)?.to_u32().to_u64() << 2 }
+        Motion { x: motion_part(bits >> 3, whole), y: motion_part(bits >> 18, whole), z: motion_part(bits >> 33, whole) }
+    }
+}
 
 /// In 1/256 of a full turn.
 @derive(Wire, Copy, Eq, Show)
@@ -362,7 +453,9 @@ pub struct DataField { pub number: u8, pub value: DataValue }
 @derive(Wire, Copy, Eq, Show)
 pub enum DataValue {
     @Wire(tag: 0) Byte { value: u8 }
+    @Wire(tag: 1) Int { value: VarInt }
     @Wire(tag: 3) Float { value: f32 }
+    @Wire(tag: 8) Bool { value: bool }
     @Wire(tag: 20) Pose { value: VarInt }
     @Wire(tag: 42) Arm { value: VarInt }
 }

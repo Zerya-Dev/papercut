@@ -1,11 +1,11 @@
 namespace world
 
 /// A world with its rules. Every change goes through these functions, which record it first.
-pub struct Engine { pub blocks: Blocks, pub world: World, priv log: std.bytes.Bytes }
+pub struct Engine { pub blocks: Blocks, pub world: World, priv log: Vec<u8> }
 
 pub fn Engine.new(move blocks: Blocks, seed: i64) -> Engine needs { Journal } fails { std.sys.IoError } {
     let start: Entry = .Start { format: RECORDING_FORMAT, blocks: blocks.fingerprint }
-    let e = Engine { blocks, world: World { seed }, log: std.bytes.Bytes.new() }
+    let e = Engine { blocks, world: World { seed }, log: [] }
     start.write(mut e.log)
     e.reset(seed)?
     e
@@ -33,6 +33,7 @@ pub fn Engine.reload(mut e: Engine, move blocks: Blocks, move change: pack.Chang
 }
 
 fn Engine.use_blocks(mut e: Engine, move blocks: Blocks) {
+    e.world.herd.change_rules(e.blocks.entities, blocks.entities)
     e.blocks = blocks
     e.world.forget_blocks()
 }
@@ -42,6 +43,14 @@ pub fn Engine.take_reload_wishes(mut e: Engine) -> Vec<PlayerId> { std.mem.take(
 
 /// Lets a player know something with the next outputs. It does not change the world, so the recording leaves it out.
 pub fn Engine.tell(mut e: Engine, move output: Output) { e.world.outputs.push(output) }
+
+/// Makes a mob between two ticks. It acts for the first time in the next one. Returns its number, or nothing if no pack
+/// has this kind of mob.
+pub fn Engine.spawn(mut e: Engine, spawn: Spawn) -> Option<i32> needs { Journal } fails { std.sys.IoError } {
+    e.record(.Spawned { spawn: spawn.clone() })
+    e.write_log()?
+    e.world.spawn(e.blocks, spawn)
+}
 
 /// Runs one tick that starts with these inputs.
 pub fn Engine.tick(mut e: Engine, inputs: [Input]) needs { Journal } fails { std.sys.IoError } {
@@ -87,6 +96,7 @@ pub fn World.hashes(w: World) -> Hashes {
         blocks: w.chunks.hash,
         ticks: mix2(w.schedule.hash, w.redstone_hash()),
         players: w.players_hash,
+        entities: if w.herd.is_empty() { 0 } else { w.herd.hash() },
         time: mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64()),
     }
 }
@@ -96,6 +106,8 @@ fn World.reset(mut w: World, seed: i64) {
     let gone = std.mem.take(mut w.changed)
     gone.append_move(w.chunks.placed())
     for pos in w.unseen.items_view() { gone.push(pos) }
+    w.herd.clear()
+    w.collect_events()
     let pending = std.mem.take(mut w.outputs)
     let meter = std.mem.replace(mut w.meter, Meter {})
     if w.day_time != NOON { pending.push(.TimeChanged) }
@@ -108,11 +120,13 @@ fn World.reset(mut w: World, seed: i64) {
         w.rehash_player(w.players.len() - 1)
         w.outputs.push(.PlayerTeleported { player: id })
     }
+    w.herd.next_id = FIRST_MOB + w.players.len().to_i32()
     w.show_changes()
 }
 
 fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
     w.meter.begin(.Inputs, 0, NO_PLACE)
+    if !w.herd.is_empty() { w.herd.begin_tick() }
     w.begin_moves()
     // As in vanilla, a command overtakes the other packets that arrived with it.
     for pass in 0..3u8 {
@@ -125,6 +139,7 @@ fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
         }
     }
     w.end_moves()
+    w.collect_events()
     w.meter.end()
     w.tick += 1
     w.meter.begin(.BlockTicks, 0, NO_PLACE)
@@ -136,6 +151,7 @@ fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
     w.run_piston_events(blocks)
     w.advance_moving_blocks(blocks)
     w.meter.end()
+    if !w.herd.is_empty() { w.run_entities(blocks) }
     w.fit_bodies(blocks)
     w.end_player_ticks()
 }
@@ -173,12 +189,22 @@ fn World.apply(mut w: World, blocks: Blocks, input: Input) {
         },
         .HoldBlock { player, state } => if w.find_player(player) is .Some(i) {
             w.players[i].held = state
+            w.players[i].swung_at = w.tick
             w.players[i].changed = true
         },
-        .Sneak { player, on } => if w.find_player(player) is .Some(i) {
-            w.players[i].sneaks = on
+        .HoldItems { player, main, off } => if w.find_player(player) is .Some(i) {
+            w.players[i].main_item = main
+            w.players[i].off_item = off
+            w.players[i].swung_at = w.tick
             w.players[i].changed = true
         },
+        .Stand { player, sneaking, sprinting } => if w.find_player(player) is .Some(i) {
+            w.players[i].sneaking = sneaking
+            w.players[i].sprinting = sprinting
+            w.players[i].changed = true
+        },
+        .Attack { player, entity } => if w.find_player(player) is .Some(i) { w.attack(blocks, i, entity) },
+        .Swing { player } => if w.find_player(player) is .Some(i) { w.players[i].swung_at = w.tick },
         .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, i, text) },
         .ToolSetBlock { pos, state } => w.put_block(blocks, pos, state),
     }

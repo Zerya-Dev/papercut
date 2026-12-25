@@ -1,0 +1,115 @@
+namespace world
+
+const FLOOR_LOW: i32 = -6
+const FLOOR_HIGH: i32 = 12
+
+fn meadow() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = Engine.new(load_builtin()?, 5)?
+    let ground = e.blocks.parse("grass_block")?
+    let changes: Vec<(BlockPos, BlockState)> = []
+    for x in FLOOR_LOW..=FLOOR_HIGH { for z in FLOOR_LOW..=FLOOR_HIGH { changes.push((at(x, 63, z), ground)) } }
+    e.place(changes)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" }, walk(0.5, 64.0, 0.5)])?
+    e
+}
+
+fn item(e: Engine, name: str) -> u16 { (e.blocks.entities.items.find_index({ n => n == name }) ?? 0).to_u16() }
+
+fn cow_ids(e: Engine) -> Vec<i32> { [life.id for life in e.world.herd.lives] }
+
+@tag("minecraft")
+test "cows come from commands and eggs, and /kill ends them" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = meadow()?
+        let _ = e.take_outputs()
+        assert after(mut e, "summon cow 3.5 64 2")? == "commands.summon.success <entity.minecraft.cow>"
+        assert after(mut e, "summon minecraft:cow ~ ~ ~5")? == "commands.summon.success <entity.minecraft.cow>"
+        e.tick([.HoldItems { player: CLICKER, main: item(e, "minecraft:cow_spawn_egg"), off: 0 }, click(at(2, 63, 1))])?
+        assert e.world.herd.len() == 3
+        let _ = e.take_outputs()
+        let hatched = e.world.herd.bodies[2]
+        assert hatched.at.x == 2.5 && hatched.at.z == 1.5 && hatched.at.y == 64.0
+        assert after(mut e, "summon zombie")? == "Papercut has no entity zombie yet"
+        assert after(mut e, "kill @e[type=cow]")? == "commands.kill.success.multiple 3"
+        for _ in 0..21 { e.tick([])? }
+        assert e.world.herd.is_empty()
+        assert after(mut e, "kill @e")? == "failed argument.entity.notfound.entity"
+    }
+}
+
+fn simple_cow(goals: str) -> str {
+    r#"{"entity":"cow","width":0.9,"height":1.4,"eye_height":1.3,"tracking_range":10,"update_interval":3,"attributes":{},"ambient_interval":120,
+        "experience":[1,3],"path_costs":{},"goals":[GOALS],"sounds":{"ambient":"a","hurt":"a","death":"a","step":"a","volume":1,"step_volume":1}}"#
+        .replace("GOALS", goals)
+}
+
+fn is_gazing(e: Engine) -> bool { e.world.herd.minds[0].goal_names(e.blocks.entities.kinds[0]) == ["look_at_player"] }
+
+test "a cow stays on a block that a reload takes away, falls with one that gets lower, and drops goals that are gone" {
+    let gazing = r#"{"goal":"float","priority":0},{"goal":"panic","priority":1},{"goal":"look_at_player","priority":2,"range":20}"#
+    let packs: Vec<Vec<(str, str)>> = [
+        [("block/marble", r#"{"family":"plain","looks_like":"stone"}"#), ("mob/cow", simple_cow(gazing))],
+        [("mob/cow", simple_cow(r#"{"goal":"float","priority":0}"#))],
+        [("block/marble", r#"{"family":"plain","looks_like":"stone","shape":"repeater"}"#), ("mob/cow", simple_cow(gazing))],
+    ]
+    provide { Journal.Off } {
+        let e = Engine.new(Blocks.sample_with(packs[0])?, 5)?
+        e.place([(at(3, 63, 3), e.blocks.parse("marble")?)])?
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" }])?
+        e.spawn(Spawn { kind: "cow", x: 3.5, y: 64.0, z: 3.5 })?
+        for _ in 0..2000 { if !is_gazing(e) { e.tick([])? } }
+        assert is_gazing(e)
+        for (pack, height) in [(1u64, 64.0f64), (2, 63.125)] {
+            let (blocks, _) = Blocks.after_sample(e.blocks.numbering(), packs[pack])?
+            e.reload(blocks, sample_packs(packs[pack])?.change_since(sample_packs(packs[pack - 1])?.marks()))?
+            assert e.world.herd.minds[0].running == 0
+            for _ in 0..20 { e.tick([])? }
+            let body = e.world.herd.bodies[0]
+            assert body.on_ground && body.at.y == height
+        }
+    }
+}
+
+/// Three cows: one follows wheat, one is hit, one is left alone. The hashes after each tick, and the recording.
+fn record_cows() -> (Vec<Hashes>, Vec<u8>) needs { std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    provide { Journal.Memory } {
+        let e = meadow()?
+        for x in [2.5f64, 6.5, 9.5] { e.spawn(Spawn { kind: "cow", x, y: 64.0, z: 0.5 })? }
+        let hashes: Vec<Hashes> = []
+        for tick in 0..60u64 {
+            let inputs: Vec<Input> = []
+            if tick == 5 { inputs.push(.HoldItems { player: CLICKER, main: item(e, "minecraft:wheat"), off: 0 }) }
+            if tick == 30 { inputs.push(.Attack { player: CLICKER, entity: cow_ids(e)[0] }) }
+            e.tick(inputs)?
+            hashes.push(e.hashes())
+        }
+        e.flush()?
+        (hashes, JournalMemory.recorded())
+    }
+}
+
+@tag("minecraft")
+test "a replay does what the cows did" {
+    provide { std.sys.Host } {
+        let session = record_cows()?
+        let result = Replay.new(load_builtin()?, session.1)?
+        assert result.finish(session.1)? is .None
+        assert result.engine.hashes() == session.0[59]
+        assert result.engine.world.herd.lives[0].health < 10.0
+    }
+}
+
+@tag("minecraft")
+test "a missing hit is found in its tick, in the entities" {
+    provide { std.sys.Host } {
+        let session = record_cows()?
+        let out: Vec<u8> = []
+        for entry in entries(session.1)? {
+            if entry is .Received { input: .Attack { .. } } { continue }
+            entry.write(mut out)
+        }
+        let result = Replay.new(load_builtin()?, out)?
+        let found = result.finish(out)?
+        assert found == .Some(Difference { tick: 32, part: .Entities })
+    }
+}
