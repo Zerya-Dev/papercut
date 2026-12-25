@@ -1,12 +1,13 @@
 import type { Pos } from "../../../src/protocol.ts"
 import { parseBlock } from "../model/block.ts"
 import type { Bounds } from "../scene/camera.ts"
-import { nameOf, SECTION, SIDES } from "../scene/blocks.ts"
+import { nameOf, SECTION } from "../scene/blocks.ts"
 import { boxFaces, type Rgb } from "../scene/faces.ts"
-import type { Look, Looks } from "../scene/looks.ts"
-import type { PlacedSection } from "../scene/renderer.ts"
-import type { BlockFaces } from "../scene/resources.ts"
+import type { Look, Looks, PackedFaces } from "../scene/looks.ts"
+import type { PlacedSection } from "../scene/mesh.ts"
+import { pack } from "../scene/packed.ts"
 import { simpleShape } from "../scene/shapes.ts"
+import { SIDES } from "../scene/sides.ts"
 import { indexOf, type Volume } from "./model.ts"
 
 const AIR = /^(air|cave_air|void_air)$/
@@ -23,7 +24,7 @@ export class Palette {
   readonly looks: Looks
   readonly air: Uint8Array
   private readonly blocks: readonly Look[]
-  private readonly painted = new Map<string, BlockFaces>()
+  private readonly painted = new Map<string, PackedFaces>()
 
   constructor(names: readonly string[], looks: Looks) {
     this.names = names
@@ -39,14 +40,14 @@ export class Palette {
   }
 
   /** `paint` replaces the look of the block with a colour. */
-  look(name: number, hidden: number, paint: { id: number; color: Rgb } | undefined): BlockFaces {
+  look(name: number, hidden: number, paint: { id: number; color: Rgb } | undefined): PackedFaces {
     if (!paint) return this.blocks[name]!.faces(hidden)
     const key = `${paint.id} ${name} ${hidden}`
     let faces = this.painted.get(key)
     if (!faces) {
       const boxes = simpleShape(parseBlock(blockOf(this.names[name]!))).boxes.map((box) => ({ ...box, color: paint.color }))
       const sides = Object.fromEntries(SIDES.map(({ side }, bit) => [side, ((hidden >> bit) & 1) === 1]))
-      faces = { solid: boxFaces(boxes, this.looks.atlas.tile, sides), seeThrough: new Float32Array() }
+      faces = { solid: pack(boxFaces(boxes, this.looks.atlas.tile, sides), true), seeThrough: pack(new Float32Array(), false) }
       this.painted.set(key, faces)
     }
     return faces
@@ -71,7 +72,7 @@ export function* sectionsOf({ volume, side, bounds: { min, max }, hollow, onlyDi
   const at = onlyDifferent
     ? (index: number) => (shown[index] === other[index] ? -1 : palette.air[shown[index]!] ? other[index]! : shown[index]!)
     : (index: number) => shown[index]!
-  const steps = [1, -1, -height, height, -height * depth, height * depth] as const
+  const steps = SIDES.map(({ axis, way }) => [height * depth, 1, height][axis]! * way)
   const [low, high] = [min, max].map((corner, end) => corner.map((value) => Math.floor((value - end) / SECTION))) as [Pos, Pos]
 
   for (let sectionY = high[1]; sectionY >= low[1]; sectionY--) {
@@ -86,22 +87,23 @@ export function* sectionsOf({ volume, side, bounds: { min, max }, hollow, onlyDi
             for (let y = start[1]; y < end[1]; y++, index++) {
               const name = at(index)
               if (name < 0 || palette.air[name]) continue
-              const isEdge = [y + 1 >= max[1], y <= min[1], z <= min[2], z + 1 >= max[2], x <= min[0], x + 1 >= max[0]]
+              const pos: Pos = [x, y, z]
               let hidden = 0
-              for (let way = 0; way < 6; way++) {
-                if (isEdge[way]) {
-                  if (hollow) hidden |= 1 << way
+              for (let side = 0; side < SIDES.length; side++) {
+                const { axis, way } = SIDES[side]!
+                if (way > 0 ? pos[axis] + 1 >= max[axis] : pos[axis] <= min[axis]) {
+                  if (hollow) hidden |= 1 << side
                   continue
                 }
-                const neighbour = at(index + steps[way]!)
-                if (neighbour >= 0 && palette.hides(neighbour, name)) hidden |= 1 << way
+                const neighbour = at(index + steps[side]!)
+                if (neighbour >= 0 && palette.hides(neighbour, name)) hidden |= 1 << side
               }
               if (hidden === ALL_HIDDEN) continue
               const value = paint && paint.volume.sides[paint.side][indexOf(paint.volume, x, y, z)]
               const color = value === undefined ? undefined : paint!.colors.get(value)
               const { solid, seeThrough } = palette.look(name, hidden, color && { id: value! + 1, color })
-              if (solid.length > 0) section.solid.push({ faces: solid, x, y, z })
-              if (seeThrough.length > 0) section.seeThrough.push({ faces: seeThrough, x, y, z })
+              if (solid.words.length > 0) section.solid.push({ mesh: solid, pos })
+              if (seeThrough.words.length > 0) section.seeThrough.push({ mesh: seeThrough, pos })
             }
           }
         }

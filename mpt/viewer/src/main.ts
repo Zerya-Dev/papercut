@@ -340,7 +340,8 @@ async function askForTextures(wanted: string) {
   if (version === wanted) return
   version = wanted
   resources = undefined
-  for (const view of [scene, second, tape]) view.setLooks(new Looks())
+  const looks = new Looks()
+  for (const view of [scene, second, tape]) view.setLooks(looks)
   const assets = await client.assets(wanted)
   if (version !== wanted) return
   store.set({ assets })
@@ -355,7 +356,8 @@ async function loadTextures(wanted: string) {
 }
 
 function dress() {
-  for (const view of [scene, second, tape]) view.setLooks(new Looks(store.state.textures ? resources : undefined))
+  const looks = new Looks(store.state.textures ? resources : undefined)
+  for (const view of [scene, second, tape]) view.setLooks(looks)
 }
 
 // ---- What a person can do

@@ -90,22 +90,6 @@ function touches(from: Rgb, to: Rgb, normal: Rgb): boolean {
   return normal.every((value, axis) => value === 0 || (value > 0 ? to[axis] === 1 : from[axis] === 0))
 }
 
-/** Copies whole blocks next to each other into one buffer. */
-export function place(parts: readonly { faces: Faces; x: number; y: number; z: number }[]): Faces {
-  const all = new Float32Array(parts.reduce((sum, part) => sum + part.faces.length, 0))
-  let at = 0
-  for (const { faces, x, y, z } of parts) {
-    all.set(faces, at)
-    for (let corner = at; corner < at + faces.length; corner += FLOATS) {
-      all[corner]! += x
-      all[corner + 1]! += y
-      all[corner + 2]! += z
-    }
-    at += faces.length
-  }
-  return all
-}
-
 function lightOf(x: number, y: number, z: number): number {
   const vertical = y > 0 ? LIGHT_UP : LIGHT_DOWN
   return x * x * LIGHT_EAST_WEST + y * y * vertical + z * z * LIGHT_NORTH_SOUTH

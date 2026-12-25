@@ -33,6 +33,7 @@ export class Film {
     this.camera.frame(bounds, width / height, MARGIN)
     this.renderer.show(timeline, tick)
     this.renderer.setTick(tick)
+    this.renderer.prepare(this.camera, Infinity, true)
     this.renderer.setMarks(wrong.map((key) => ({ key, color: colors.wrong })), MARK * this.camera.distance)
     this.renderer.draw(this.camera, colors.ground)
     // In the same task, because the browser clears the picture after it.

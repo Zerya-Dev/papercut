@@ -1,9 +1,10 @@
 import { expect, test } from "vitest"
 import type { Event, Pos } from "../../src/protocol.ts"
 import { differences, differencesAt, keyOf, timeline, type Timeline, worldAt } from "../src/model/world.ts"
-import { Blocks, Mesher, nameOf, SECTION } from "../src/scene/blocks.ts"
-import type { Faces } from "../src/scene/faces.ts"
-import { type Look, type Looks } from "../src/scene/looks.ts"
+import { Blocks, nameOf, SECTION } from "../src/scene/blocks.ts"
+import type { Look, Looks } from "../src/scene/looks.ts"
+import { Mesher } from "../src/scene/mesh.ts"
+import { SIDES } from "../src/scene/sides.ts"
 
 const STATES = ["air", "stone", "glass", "lever[powered=false]", "lever[powered=true]"]
 const EDGE = 20
@@ -67,11 +68,13 @@ test("no two sections of the largest world have the same name", () => {
 })
 
 test("neighbours hide each other's sides, also across the border of a section", () => {
-  const asked = new Map<string, number>()
+  const hiddenOf = new Map<string, number>()
+  let now = ""
+  const none = { words: new Uint32Array(), quads: [], min: [0, 0, 0] as Pos, max: [0, 0, 0] as Pos }
   const looks = {
     of: (state: string) => ({
       isFull: state === "stone", joins: state === "glass" ? "glass" : undefined,
-      faces: (hidden: number) => ({ solid: Float32Array.of(hidden), seeThrough: new Float32Array() }),
+      faces: (hidden: number) => (hiddenOf.set(`${now} ${hiddenOf.size}`, hidden), { solid: none, seeThrough: none }),
     }) as Partial<Look> as Look,
   } as Partial<Looks> as Looks
   const run = scene(3)
@@ -79,16 +82,21 @@ test("neighbours hide each other's sides, also across the border of a section", 
   const blocks = new Blocks()
   blocks.show(run, 12)
   const mesher = new Mesher(looks)
-  for (const section of blocks.sections.values()) {
-    for (const { faces, x, y, z } of mesher.facesOf(blocks, section).solid) asked.set(keyOf([x, y, z]), (faces as Faces)[0]!)
-  }
   const hides = (neighbour: string | undefined, state: string) => neighbour === "stone" || (neighbour === "glass" && state === "glass")
-  const expected = [...world].map(([key, state]) => {
-    const [x, y, z] = key.split(" ").map(Number) as Pos
-    const around = [[x, y + 1, z], [x, y - 1, z], [x, y, z - 1], [x, y, z + 1], [x - 1, y, z], [x + 1, y, z]] as Pos[]
-    return [key, around.reduce((mask, pos, side) => mask | (Number(hides(world.get(keyOf(pos)), state)) << side), 0)] as const
-  })
-  expect(asked).toEqual(new Map(expected))
+  for (const section of blocks.sections.values()) {
+    hiddenOf.clear()
+    now = section.pos.join()
+    mesher.facesOf(blocks, section)
+    const [ox, oy, oz] = section.pos.map((value) => value * SECTION) as Pos
+    const expected: number[] = []
+    for (let index = 0; index < SECTION ** 3; index++) {
+      const pos: Pos = [ox + (index % SECTION), oy + Math.floor(index / SECTION ** 2), oz + (Math.floor(index / SECTION) % SECTION)]
+      const state = world.get(keyOf(pos))
+      if (state === undefined) continue
+      expected.push(SIDES.reduce((mask, { axis, way }, side) => mask | (Number(hides(world.get(keyOf(pos.with(axis, pos[axis] + way) as Pos)), state)) << side), 0))
+    }
+    expect([...hiddenOf.values()]).toEqual(expected)
+  }
 })
 
 test("finds what two runs do not have in common in a tick", () => {

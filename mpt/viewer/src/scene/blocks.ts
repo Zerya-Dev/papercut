@@ -1,29 +1,16 @@
-import type { BlockState, Face, Pos } from "../../../src/protocol.ts"
+import type { BlockState, Pos } from "../../../src/protocol.ts"
 import { AIR, posOf, stateAt, type Timeline } from "../model/world.ts"
-import type { Looks, Look } from "./looks.ts"
-import type { place } from "./faces.ts"
 
 export const SECTION = 16
 /** One more block on each side, because neighbours hide faces. */
-const PADDED = SECTION + 2
-
-/** The bit of a side is its place here. */
-export const SIDES: readonly { side: Face; offset: Pos }[] = [
-  { side: "up", offset: [0, 1, 0] },
-  { side: "down", offset: [0, -1, 0] },
-  { side: "north", offset: [0, 0, -1] },
-  { side: "south", offset: [0, 0, 1] },
-  { side: "west", offset: [-1, 0, 0] },
-  { side: "east", offset: [1, 0, 0] },
-]
+export const PADDED = SECTION + 2
 
 /** For the highest section of the game's worlds and those that are farthest away. More would not fit into a number. */
 const [HIGH, FAR] = [2 ** 8, 2 ** 21]
 /** Numbers, because joined strings are slow when there are many. */
 export const nameOf = (x: number, y: number, z: number): number => ((x + FAR) * 2 * HIGH + y + HIGH) * 2 * FAR + z + FAR
 const indexOf = (x: number, y: number, z: number): number => (y * SECTION + z) * SECTION + x
-const paddedIndexOf = (x: number, y: number, z: number): number => ((y + 1) * PADDED + z + 1) * PADDED + x + 1
-const STEPS = SIDES.map(({ offset: [x, y, z] }) => paddedIndexOf(x, y, z) - paddedIndexOf(0, 0, 0))
+export const paddedIndexOf = (x: number, y: number, z: number): number => ((y + 1) * PADDED + z + 1) * PADDED + x + 1
 
 export interface Section {
   /** Counts sections, not blocks. */
@@ -68,7 +55,8 @@ export class Blocks {
       }
     }
     const last = SECTION - 1
-    const [up, down, north, south, west, east] = SIDES.map(({ offset: [x, y, z] }) => this.sections.get(nameOf(sx + x, sy + y, sz + z))?.ids)
+    const beside = (x: number, y: number, z: number) => this.sections.get(nameOf(sx + x, sy + y, sz + z))?.ids
+    const [up, down, north, south, west, east] = [beside(0, 1, 0), beside(0, -1, 0), beside(0, 0, -1), beside(0, 0, 1), beside(-1, 0, 0), beside(1, 0, 0)]
     for (let a = 0; a < SECTION; a++) {
       for (let b = 0; b < SECTION; b++) {
         if (up) into[paddedIndexOf(a, SECTION, b)] = up[indexOf(a, 0, b)]!
@@ -114,46 +102,5 @@ export class Blocks {
       this.ids.set(state, id)
     }
     return id
-  }
-}
-
-type Placed = Parameters<typeof place>[0][number]
-
-/** Finds the faces that the blocks of a section show. */
-export class Mesher {
-  private readonly looks: Looks
-  private readonly known: Look[] = []
-  private readonly near = new Uint16Array(PADDED ** 3)
-
-  constructor(looks: Looks) {
-    this.looks = looks
-  }
-
-  facesOf(blocks: Blocks, section: Section): { solid: Placed[]; seeThrough: Placed[] } {
-    const { near, known } = this
-    const lookOf = (id: number): Look => (known[id] ??= this.looks.of(blocks.states[id]!))
-    const [solid, seeThrough]: [Placed[], Placed[]] = [[], []]
-    const [ox, oy, oz] = section.pos.map((value) => value * SECTION) as Pos
-    blocks.around(section, near)
-    for (let y = 0; y < SECTION; y++) {
-      for (let z = 0; z < SECTION; z++) {
-        for (let x = 0, at = paddedIndexOf(0, y, z); x < SECTION; x++, at++) {
-          const id = near[at]!
-          if (id === 0) continue
-          const look = lookOf(id)
-          let hidden = 0
-          for (let side = 0; side < STEPS.length; side++) {
-            const other = near[at + STEPS[side]!]!
-            if (other === 0) continue
-            const { isFull, joins } = lookOf(other)
-            if (isFull || (joins !== undefined && joins === look.joins)) hidden |= 1 << side
-          }
-          const faces = look.faces(hidden)
-          if (faces.solid.length > 0) solid.push({ faces: faces.solid, x: ox + x, y: oy + y, z: oz + z })
-          if (faces.seeThrough.length > 0) seeThrough.push({ faces: faces.seeThrough, x: ox + x, y: oy + y, z: oz + z })
-        }
-      }
-    }
-    return { solid, seeThrough }
   }
 }

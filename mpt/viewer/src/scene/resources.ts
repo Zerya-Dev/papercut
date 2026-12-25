@@ -17,12 +17,14 @@ import { parseBlock } from "../model/block.ts"
 import type { AnimationFile } from "./animation.ts"
 import { type Atlas, packTextures, type Texture } from "./atlas.ts"
 import { doubleChest } from "./chest.ts"
-import { facesOf, type Faces, type Hidden } from "./faces.ts"
+import { facesOf, type Faces, type Hidden, type Region } from "./faces.ts"
 import { insideOut } from "./order.ts"
 import { lockUv, type ModelElement, turning, withUv } from "./uv.ts"
 
 const ROOT = "assets/minecraft/"
 const META = ".png.mcmeta"
+/** Much less than a pixel of the atlas. */
+const ROUNDED = 1e-6
 
 /** The game draws these as ordinary models since 26.1, but deepslate 0.27.3 still adds its own on top. */
 const MODEL_ONLY = /_(sign|bed)$/
@@ -80,8 +82,8 @@ export class Resources {
     if (!definition || UNKNOWN_TO_DEEPSLATE.test(name)) return undefined
     const mesh = new Mesh()
     const cull = hidden as Cull
-    const seeThrough = new Set<string>()
-    const atlas = this.provider(({ translucent, region }) => translucent && seeThrough.add(region.join()))
+    const seeThrough = new Set<Region>()
+    const atlas = this.provider(({ translucent, region }) => translucent && seeThrough.add(region))
     try {
       for (const variant of definition.getModelVariants(props) as Variant[]) mesh.merge(this.variant(name, props, variant, cull, atlas))
       const chest = doubleChest(name, props, atlas)
@@ -94,7 +96,7 @@ export class Resources {
       console.error(`deepslate cannot draw ${state}`, error)
       return undefined
     }
-    const isSeeThrough = (quad: Quad) => seeThrough.has(quad.vertices()[0]!.textureLimit?.join() ?? "")
+    const isSeeThrough = (quad: Quad) => isWithin(quad.vertices()[0]!.textureLimit, seeThrough)
     return {
       solid: facesOf(mesh.quads.filter((quad) => !isSeeThrough(quad))),
       seeThrough: insideOut(facesOf(mesh.quads.filter(isSeeThrough))),
@@ -187,4 +189,11 @@ class Model extends BlockModel {
       !rotation && from.every((value) => value <= 0) && to.every((value) => value >= 16)
       && Object.values(faces ?? {}).length === 6 && Object.values(faces ?? {}).every((face) => opaque(face.texture)))
   }
+}
+
+/** Water and the cube inside a slime block use only a part of their texture. */
+export function isWithin(limit: Region | undefined, regions: Iterable<Region>): boolean {
+  if (!limit) return false
+  const [u0, v0, u1, v1] = limit
+  return [...regions].some((region) => u0 >= region[0] - ROUNDED && v0 >= region[1] - ROUNDED && u1 <= region[2] + ROUNDED && v1 <= region[3] + ROUNDED)
 }

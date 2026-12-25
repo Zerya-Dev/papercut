@@ -1,11 +1,15 @@
+import type { mat4 } from "gl-matrix"
 import type { Pos } from "../../../src/protocol.ts"
 import { posOf, type Timeline } from "../model/world.ts"
 import { frameAt } from "./animation.ts"
-import { Blocks, Mesher, SECTION } from "./blocks.ts"
+import { Blocks, SECTION } from "./blocks.ts"
 import type { Bounds, Camera } from "./camera.ts"
-import { type Box, CORNERS, type Faces, FLOATS, place, plainFaces, type Rgb } from "./faces.ts"
+import { type Box, type Faces, plainFaces, type Rgb } from "./faces.ts"
 import type { Looks } from "./looks.ts"
+import { Mesher, meshOf, type PlacedSection, rangesFrom, type SeeThrough, type Solid } from "./mesh.ts"
 import { type Cell, farToNear } from "./order.ts"
+import { pack, putTriangles, QUAD_WORDS, TEXTURE_STEPS, WORDS } from "./packed.ts"
+import { viewOf } from "./view.ts"
 
 export interface Mark {
   key: string
@@ -14,32 +18,21 @@ export interface Mark {
   size?: Pos
 }
 
-/** The faces of some blocks and where each of them is. */
-export type Placed = Parameters<typeof place>[0][number]
-
-export interface PlacedSection {
-  /** From `nameOf`. */
-  name: number
-  pos: Pos
-  solid: Placed[]
-  seeThrough: Placed[]
-}
-
 const VERTEX = `#version 300 es
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec2 texturePoint;
 layout(location = 2) in vec4 textureLimit;
-layout(location = 3) in vec3 color;
-layout(location = 4) in float light;
+layout(location = 3) in vec4 color;
 uniform mat4 camera;
+const float STEPS = ${TEXTURE_STEPS}.0;
 out vec2 vTexture;
 flat out vec4 vLimit;
 out vec3 vColor;
 void main() {
   gl_Position = camera * vec4(position, 1.0);
-  vTexture = texturePoint;
-  vLimit = textureLimit;
-  vColor = color * light;
+  vTexture = texturePoint / STEPS;
+  vLimit = textureLimit / STEPS;
+  vColor = color.rgb;
 }`
 
 const FRAGMENT = `#version 300 es
@@ -57,7 +50,6 @@ void main() {
   result = vec4(texel.rgb * vColor, texel.a * opacity);
 }`
 
-const LAYOUT = [3, 2, 4, 3, 1]
 const HIDDEN_MARK = 0.3
 
 export class SceneRenderer {
@@ -67,8 +59,8 @@ export class SceneRenderer {
   private readonly texture: WebGLTexture
   private readonly indices: WebGLBuffer
   private indexed = 0
-  private readonly solid = new Map<number, Buffer>()
-  private readonly seeThrough = new Map<number, SeeThrough>()
+  private readonly parts = new Map<number, Part>()
+  private readonly waiting = new Set<number>()
   private readonly marks: Buffer
   private readonly grid: Buffer
   private looks: Looks
@@ -81,7 +73,7 @@ export class SceneRenderer {
   private frames: number[] = []
 
   constructor(canvas: HTMLCanvasElement, looks: Looks) {
-    const gl = canvas.getContext("webgl2", { antialias: true, alpha: false })
+    const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" })
     if (!gl) throw new Error("This browser has no WebGL 2, which the scene needs.")
     this.gl = gl
     this.program = compile(gl)
@@ -100,7 +92,9 @@ export class SceneRenderer {
     this.mesher = new Mesher(looks)
     this.gridShown = this.marksShown = undefined
     this.upload()
-    for (const name of this.blocks.sections.keys()) this.build(name)
+    for (const part of this.parts.values()) part.delete()
+    this.parts.clear()
+    for (const name of this.blocks.sections.keys()) this.waiting.add(name)
   }
 
   /** Animated textures follow the tick that is shown, so a tick always looks the same. */
@@ -115,10 +109,29 @@ export class SceneRenderer {
     })
   }
 
-  /** Builds only the parts in which something changed. */
   show(timeline: Timeline, tick: number) {
     this.blocks.show(timeline, tick)
-    for (const name of this.blocks.takeChanged()) this.build(name)
+    for (const name of this.blocks.takeChanged()) this.waiting.add(name)
+  }
+
+  /** Changes in sight are built at once, new sections until the time is over. Returns whether nothing is left to build. */
+  prepare(camera: Camera, milliseconds: number, isSeenOnly = false): boolean {
+    if (this.waiting.size === 0) return true
+    const end = performance.now() + milliseconds
+    const [isSeen, eye] = [viewOf(this.matrix(camera)), eyeOf(camera)]
+    const inOrder = [...this.waiting].map((name) => {
+      const { pos } = this.blocks.sections.get(name)!
+      const isInView = isSeen({ min: pos.map((value) => value * SECTION - 1) as Pos, max: pos.map((value) => (value + 1) * SECTION + 1) as Pos })
+      const distance = Math.hypot(...pos.map((value, axis) => (value + 0.5) * SECTION - eye[axis]!))
+      return { name, isInView, isUrgent: isInView && this.parts.has(name), distance }
+    }).filter(({ isInView }) => isInView || !isSeenOnly)
+      .sort((a, b) => Number(b.isUrgent) - Number(a.isUrgent) || Number(b.isInView) - Number(a.isInView) || a.distance - b.distance)
+    for (const [index, { name, isUrgent }] of inOrder.entries()) {
+      if (index > 0 && !isUrgent && performance.now() > end) return false
+      this.build(name)
+      this.waiting.delete(name)
+    }
+    return true
   }
 
   setMarks(marks: readonly Mark[], thickness: number) {
@@ -154,21 +167,30 @@ export class SceneRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     gl.enable(gl.DEPTH_TEST)
     gl.enable(gl.CULL_FACE)
-    gl.enable(gl.BLEND)
+    gl.disable(gl.BLEND)
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
     gl.useProgram(this.program)
-    gl.uniformMatrix4fv(this.uniforms.camera, false, camera.matrix(width / height))
+    const matrix = this.matrix(camera)
+    gl.uniformMatrix4fv(this.uniforms.camera, false, matrix)
 
     this.opacity(1)
     this.grid.draw()
-    for (const buffer of this.solid.values()) buffer.draw()
+    const [isSeen, eye] = [viewOf(matrix), eyeOf(camera)]
+    const parts = farToNear([...this.parts.values()], eye.map((value) => Math.floor(value / SECTION)) as Pos)
+    // What is near hides what is behind it, and the card need not colour that.
+    for (const { solid } of parts.toReversed()) if (solid && isSeen(solid.bounds)) solid.draw(eye)
+    gl.enable(gl.BLEND)
     gl.depthMask(false)
-    const eye = [...camera.position()] as Pos
-    for (const section of farToNear([...this.seeThrough.values()], cellOf(eye, SECTION))) section.draw(eye)
+    for (const { seeThrough } of parts) if (seeThrough && isSeen(seeThrough.bounds)) seeThrough.draw(eye)
     this.marks.draw()
     gl.disable(gl.DEPTH_TEST)
     this.opacity(HIDDEN_MARK)
     this.marks.draw()
+  }
+
+  private matrix(camera: Camera): mat4 {
+    const { width, height } = this.gl.canvas
+    return camera.matrix(width / height)
   }
 
   private opacity(value: number) {
@@ -181,32 +203,34 @@ export class SceneRenderer {
   }
 
   /** For worlds that are too large for `show`. */
-  setSection({ name, pos, solid, seeThrough }: PlacedSection) {
+  setSection({ name, pos, ...faces }: PlacedSection) {
     this.removeSection(name)
-    if (solid.length > 0) {
-      const buffer = new Buffer(this.gl, this.indices)
-      this.solid.set(name, buffer)
-      this.fill(buffer, place(solid))
-    }
-    if (seeThrough.length > 0) this.seeThrough.set(name, new SeeThrough(this.gl, pos, seeThrough))
+    const { solid, seeThrough } = meshOf(faces)
+    if (!solid && !seeThrough) return
+    this.parts.set(name, new Part(pos, solid && new SolidPart(this.gl, this.indicesFor(solid.words), solid), seeThrough && new SeeThroughPart(this.gl, seeThrough)))
   }
 
   removeSection(name: number) {
-    this.solid.get(name)?.delete()
-    this.solid.delete(name)
-    this.seeThrough.get(name)?.delete()
-    this.seeThrough.delete(name)
+    this.parts.get(name)?.delete()
+    this.parts.delete(name)
   }
 
   private fill(buffer: Buffer, faces: Faces) {
-    const quads = faces.length / FLOATS / CORNERS
+    const { words } = pack(faces, false)
+    this.indicesFor(words)
+    buffer.set(words)
+  }
+
+  /** All quads are cut into triangles in the same way, so one list is enough. */
+  private indicesFor(words: Uint32Array): WebGLBuffer {
+    const quads = words.length / QUAD_WORDS
     if (quads > this.indexed) {
       this.indexed = Math.max(quads, this.indexed * 2, 4096)
       const indices = new Uint32Array(this.indexed * 6)
-      for (let quad = 0; quad < this.indexed; quad++) indices.set(trianglesOf(quad), quad * 6)
+      putTriangles(0, this.indexed, indices, 0)
       fillIndices(this.gl, this.indices, indices)
     }
-    buffer.set(faces, quads)
+    return this.indices
   }
 
   private upload() {
@@ -233,25 +257,27 @@ class Buffer {
     gl.bindVertexArray(this.array)
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices)
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vertices)
-    let offset = 0
-    LAYOUT.forEach((size, location) => {
+    const layout = [[3, gl.FLOAT, false], [2, gl.UNSIGNED_SHORT, false], [4, gl.UNSIGNED_SHORT, false], [4, gl.UNSIGNED_INT_2_10_10_10_REV, true]] as const
+    let word = 0
+    layout.forEach(([size, type, isShare], location) => {
       gl.enableVertexAttribArray(location)
-      gl.vertexAttribPointer(location, size, gl.FLOAT, false, FLOATS * 4, offset * 4)
-      offset += size
+      gl.vertexAttribPointer(location, size, type, isShare, WORDS * 4, word * 4)
+      word += type === gl.FLOAT ? size : type === gl.UNSIGNED_SHORT ? size / 2 : 1
     })
     gl.bindVertexArray(null)
   }
 
-  set(faces: Faces, quads: number) {
+  set(words: Uint32Array) {
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.vertices)
-    this.gl.bufferData(this.gl.ARRAY_BUFFER, faces, this.gl.DYNAMIC_DRAW)
-    this.quads = quads
+    this.gl.bufferData(this.gl.ARRAY_BUFFER, words, this.gl.DYNAMIC_DRAW)
+    this.quads = words.length / QUAD_WORDS
   }
 
-  draw() {
-    if (this.quads === 0) return
+  /** `ranges` has pairs of a first quad and an amount. */
+  draw(ranges: readonly number[] = [0, this.quads]) {
+    if (this.quads === 0 || ranges.length === 0) return
     this.gl.bindVertexArray(this.array)
-    this.gl.drawElements(this.gl.TRIANGLES, this.quads * 6, this.gl.UNSIGNED_INT, 0)
+    for (let at = 0; at < ranges.length; at += 2) this.gl.drawElements(this.gl.TRIANGLES, ranges[at + 1]! * 6, this.gl.UNSIGNED_INT, ranges[at]! * 6 * 4)
     this.gl.bindVertexArray(null)
   }
 
@@ -261,41 +287,77 @@ class Buffer {
   }
 }
 
-/** The see-through faces of one section. Their order depends on the block that the camera is in. */
-class SeeThrough {
+class Part {
   readonly pos: Pos
+  readonly solid: SolidPart | undefined
+  readonly seeThrough: SeeThroughPart | undefined
+
+  constructor(pos: Pos, solid: SolidPart | undefined, seeThrough: SeeThroughPart | undefined) {
+    this.pos = pos
+    this.solid = solid
+    this.seeThrough = seeThrough
+  }
+
+  delete() {
+    this.solid?.delete()
+    this.seeThrough?.delete()
+  }
+}
+
+class SolidPart {
+  readonly bounds: Bounds
+  private readonly buffer: Buffer
+  private readonly groups: Pick<Solid, "starts" | "planes">
+
+  constructor(gl: WebGL2RenderingContext, indices: WebGLBuffer, { words, starts, planes, min, max }: Solid) {
+    this.bounds = { min, max }
+    this.groups = { starts, planes }
+    this.buffer = new Buffer(gl, indices)
+    this.buffer.set(words)
+  }
+
+  draw(eye: Pos) {
+    this.buffer.draw(rangesFrom(eye, this.groups))
+  }
+
+  delete() {
+    this.buffer.delete()
+  }
+}
+
+/** The see-through faces of one section. Their order depends on the block that the camera is in. */
+class SeeThroughPart {
+  readonly bounds: Bounds
   private readonly gl: WebGL2RenderingContext
   private readonly buffer: Buffer
   private readonly indices: WebGLBuffer
-  private readonly cells: Cell[] = []
+  private readonly cells: readonly Cell[]
   private readonly quads: number
-  private seenFrom: string | undefined
+  private seenFrom: Pos | undefined
 
-  constructor(gl: WebGL2RenderingContext, pos: Pos, blocks: Parameters<typeof place>[0]) {
-    this.pos = pos
+  constructor(gl: WebGL2RenderingContext, { words, cells, min, max }: SeeThrough) {
+    this.bounds = { min, max }
     this.gl = gl
+    this.cells = cells
+    this.quads = words.length / QUAD_WORDS
     this.indices = gl.createBuffer()
     this.buffer = new Buffer(gl, this.indices)
-    let first = 0
-    for (const { faces, x, y, z } of blocks) {
-      const quads = faces.length / FLOATS / CORNERS
-      this.cells.push({ pos: [x, y, z], first, quads })
-      first += quads
-    }
-    this.quads = first
-    this.buffer.set(place(blocks), first)
+    this.buffer.set(words)
   }
 
   draw(eye: Pos) {
     // From outside the section, how far away the camera is does not change the order.
-    const low = this.pos.map((value) => value * SECTION)
-    const cell = cellOf(eye, 1).map((value, axis) => Math.min(low[axis]! + SECTION, Math.max(low[axis]! - 1, value))) as Pos
-    if (this.seenFrom !== cell.join()) {
-      this.seenFrom = cell.join()
+    const cell = eye.map((value, axis) => {
+      const low = Math.floor(this.cells[0]!.pos[axis]! / SECTION) * SECTION
+      return Math.min(low + SECTION, Math.max(low - 1, Math.floor(value)))
+    }) as Pos
+    if (!this.seenFrom || cell.some((value, axis) => value !== this.seenFrom![axis])) {
+      this.seenFrom = cell
       const indices = new Uint32Array(this.quads * 6)
       let at = 0
       for (const { first, quads } of farToNear(this.cells, cell)) {
-        for (let quad = first; quad < first + quads; quad++, at += 6) indices.set(trianglesOf(quad), at)
+        putTriangles(first, quads, indices, at)
+        at += quads * 6
       }
       fillIndices(this.gl, this.indices, indices)
     }
@@ -307,8 +369,6 @@ class SeeThrough {
     this.gl.deleteBuffer(this.indices)
   }
 }
-
-const trianglesOf = (quad: number): number[] => [0, 1, 2, 0, 2, 3].map((corner) => quad * CORNERS + corner)
 
 function fillIndices(gl: WebGL2RenderingContext, buffer: WebGLBuffer, indices: Uint32Array) {
   gl.bindVertexArray(null)
@@ -329,7 +389,7 @@ function compile(gl: WebGL2RenderingContext): WebGLProgram {
   return program
 }
 
-const cellOf = (pos: Pos, size: number): Pos => pos.map((value) => Math.floor(value / size)) as Pos
+const eyeOf = (camera: Camera): Pos => [...camera.position()] as Pos
 
 /** The twelve edges of a box, slightly outside of it. */
 function frame([x, y, z]: Pos, size: Pos, color: Rgb, thickness: number): Box[] {

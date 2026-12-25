@@ -1,8 +1,9 @@
 import { expect, test } from "vitest"
 import type { Pos } from "../../src/protocol.ts"
 import { Camera } from "../src/scene/camera.ts"
-import { type Box, boxFaces, CORNERS, type Faces, FLOATS, type Hidden, place } from "../src/scene/faces.ts"
+import { type Box, boxFaces, CORNERS, type Faces, FLOATS, type Hidden, type Region } from "../src/scene/faces.ts"
 import { farToNear, insideOut } from "../src/scene/order.ts"
+import { isWithin } from "../src/scene/resources.ts"
 
 const QUAD = CORNERS * FLOATS
 const box = (from: Pos, to: Pos): Box => ({ from: from.map((value) => value / 16) as Pos, to: to.map((value) => value / 16) as Pos, color: [1, 1, 1] })
@@ -15,7 +16,8 @@ const CROSS = [box([7, 0, 7], [9, 16, 9]), box([7, 0, 0], [9, 16, 7]), box([9, 0
 
 /** The see-through faces of a scene in the order in which they are drawn, as `renderer.ts` does it. */
 function drawn(blocks: { pos: Pos; faces: Faces }[], eye: Pos): Faces {
-  return place(farToNear(blocks, eye.map(Math.floor) as Pos).map(({ pos: [x, y, z], faces }) => ({ faces, x, y, z })))
+  return Float32Array.from(farToNear(blocks, eye.map(Math.floor) as Pos).flatMap(({ pos, faces }) =>
+    [...faces].map((value, index) => value + (pos[index % FLOATS] ?? 0))))
 }
 
 const minus = (a: Pos, b: Pos): Pos => [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
@@ -96,4 +98,11 @@ test("faces that go through each other are all drawn once", () => {
   const faces = boxFaces([box([0, 0, 0], [10, 10, 10]), box([5, 5, 5], [16, 16, 16])], [0, 0, 1, 1], {})
   const places = (all: Faces) => Array.from({ length: all.length / QUAD }, (_, quad) => all.subarray(quad * QUAD, (quad + 1) * QUAD).join()).sort()
   expect(places(insideOut(faces))).toEqual(places(faces))
+})
+
+test("a face that uses a part of a half transparent texture lets something through", () => {
+  const water: Region = [0.25, 0.5, 0.5, 0.75]
+  const isSeeThrough = (limit: Region | undefined) => isWithin(limit, [[0, 0, 0.125, 0.125], water])
+  expect([water, [0.25, 0.5, 0.375, 0.625], [0.3, 0.5, 0.5, 0.75]].map((limit) => isSeeThrough(limit as Region))).toEqual([true, true, true])
+  expect([undefined, [0.5, 0.5, 0.75, 0.75], [0, 0, 0.25, 0.25]].map((limit) => isSeeThrough(limit as Region | undefined))).toEqual([false, false, false])
 })

@@ -9,11 +9,14 @@ import { Looks } from "../scene/looks.ts"
 import { numbersWithRoom, type Spot } from "../scene/labels.ts"
 import { pick } from "../scene/pick.ts"
 import { type Mark, SceneRenderer } from "../scene/renderer.ts"
+import { Sharpness } from "../scene/sharpness.ts"
 import type { AppState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
 import { mouse, placeTip, rayAt } from "./mouse.ts"
 
 const KEY_TURN = 0.18
+const BUILD_MS = 16
+const REST_MS = 150
 
 export interface SceneView {
   element: HTMLElement
@@ -65,15 +68,34 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     return [r, g, b]
   }
 
+  const sharpness = new Sharpness()
+  let isBuilt = true
+  let drawnFrom: string | undefined
+  let resting: ReturnType<typeof setTimeout> | undefined
+  function isMoving(): boolean {
+    const from = [...camera.position(), ...camera.target].join()
+    const isMoving = drawnFrom !== undefined && drawnFrom !== from
+    drawnFrom = from
+    if (isMoving) {
+      clearTimeout(resting)
+      if (sharpness.moving < 1) resting = setTimeout(drawSoon, REST_MS)
+      const began = performance.now()
+      if (isBuilt) requestAnimationFrame(() => sharpness.took(performance.now() - began))
+    }
+    return isMoving
+  }
+
   function draw() {
     if (canvas.clientWidth === 0) return
-    const scale = window.devicePixelRatio
+    const scale = window.devicePixelRatio * (isMoving() ? sharpness.moving : 1)
     const [width, height] = [Math.round(canvas.clientWidth * scale), Math.round(canvas.clientHeight * scale)]
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height })
     const thin = camera.distance * 0.0016
     renderer.setGrid(bounds, colour("--grid"), thin)
     renderer.setMarks(marks, Math.min(0.09, Math.max(0.018, thin * 2)))
+    isBuilt = renderer.prepare(camera, BUILD_MS)
     renderer.draw(camera, colour("--scene"))
+    if (!isBuilt) drawSoon()
     if (!camera.isFlying) placeLabels()
   }
 
@@ -130,6 +152,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
       follow = followed(timelines)
       const test = JSON.stringify([opened.run.test.file, opened.run.test.name])
       const isNew = camera.framed !== test
+      if (isNew) sharpness.forget()
       if (isNew) Object.assign(camera, { framed: test, isMoved: false, isFollowing: follow !== undefined })
       if (isNew || (!camera.isMoved && JSON.stringify(bounds) !== before)) canvas.clientWidth > 0 ? fit() : requestAnimationFrame(fit)
     }

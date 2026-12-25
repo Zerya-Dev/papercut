@@ -5,10 +5,9 @@ import { expect, test } from "vitest"
 import type { PlacedFeature } from "../../src/worldgen/generator.ts"
 import type { SavedTerrain } from "../../src/worldgen/saved.ts"
 import { Terrain } from "../server/terrain.ts"
-import type { Pos } from "../../src/protocol.ts"
 import type { Bounds } from "../src/scene/camera.ts"
-import { CORNERS, FLOATS } from "../src/scene/faces.ts"
 import type { Looks } from "../src/scene/looks.ts"
+import { QUAD_WORDS } from "../src/scene/packed.ts"
 import { readTerrainAddress, writeTerrainAddress } from "../src/terrain/address.ts"
 import { Palette, type Picture, sectionsOf } from "../src/terrain/mesh.ts"
 import { differencesOf, openTerrain, placesOf } from "../src/terrain/model.ts"
@@ -84,14 +83,14 @@ test("shows a place, a chunk or all of it, up to the highest block", () => {
 const looks = {
   of: (block: string) => ({
     isFull: block === "stone",
-    faces: (hidden: number) => ({ solid: new Float32Array([0, 1, 2, 3, 4, 5].filter((side) => !((hidden >> side) & 1)).length * CORNERS * FLOATS), seeThrough: new Float32Array() }),
+    faces: (hidden: number) => ({ solid: { words: new Uint32Array([0, 1, 2, 3, 4, 5].filter((side) => !((hidden >> side) & 1)).length * QUAD_WORDS) }, seeThrough: { words: [] } }),
   }),
 } as unknown as Looks
 
 function facesOf(picture: Partial<Picture>, within: Bounds = { min: [18, -6, 18], max: [23, 1, 23] }) {
   const sections = [...sectionsOf({ volume: features, side: 0, bounds: within, hollow: false, onlyDifferent: false, ...picture }, new Palette(opened.names, looks))]
   const blocks = sections.flatMap(({ solid }) => solid)
-  return { faces: blocks.reduce((sum, { faces }) => sum + faces.length / CORNERS / FLOATS, 0), blocks: blocks.map(({ x, y, z }): Pos => [x, y, z]) }
+  return { faces: blocks.reduce((sum, { mesh }) => sum + mesh.words.length / QUAD_WORDS, 0), blocks: blocks.map(({ pos }) => pos) }
 }
 
 test("draws only sides that touch air, and the cut ones unless it is hollow", () => {
