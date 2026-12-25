@@ -6,7 +6,7 @@ import java.util.Locale;
 
 /** In the order in which they are made. */
 enum Layer {
-    STARTS, REFERENCES, NOISE_BIOMES, BIOMES, DENSITY, SUBSTANCES, CARVING_MASK, TERRAIN, FLUID_UPDATES, HEIGHTMAPS, FEATURES, BLOCK_ENTITIES, UPDATES;
+    STARTS, REFERENCES, NOISE_BIOMES, BIOMES, DENSITY, SUBSTANCES, CARVING_MASK, TERRAIN, FLUID_UPDATES, HEIGHTMAPS, FEATURES, LIGHT, BLOCK_ENTITIES, UPDATES;
 
     static Layer of(String name) throws InvalidRequest {
         return Arrays.stream(values()).filter(layer -> layer.text().equals(name)).findFirst()

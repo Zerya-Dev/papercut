@@ -280,6 +280,7 @@ they are made:
 | `fluid-updates` | how often the block is marked to be updated once the chunk is ready | 1 |
 | `heightmaps` | 4 values above each other for each column: `WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`. Each is the y of the highest matching block, or one below the world | 4 |
 | `features` | the block states of the 3 x 3 chunks around this one, 48 x 48 blocks wide, after all nine are decorated | 8 |
+| `light` | the light of these 3 x 3 chunks, as if there were no others: that of blocks, plus 16 times that of the sky | 1 |
 
 Features reach into the chunks beside their own, so their result depends on the order of the chunks. Here the order is
 fixed: on fresh terrain, first the chunk with the lowest x and z, then along z, then the next x. Structures start afresh for
