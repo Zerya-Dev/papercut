@@ -1,6 +1,9 @@
 # Papercut
 
-A Minecraft server written in Blood (`package.blood` + `.blood` files).
+A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
+
+- `app`: the program.
+- The founding decisions are in `docs/decisions/`.
 
 - `blood guide` prints the syntax and core rules, `blood guide std` the standard library signatures,
   `blood guide list` all topics.
@@ -22,7 +25,7 @@ Minecraft is not open source. Read these files, but never commit them, copy code
 repo, or translate them line by line. `just guard` catches obvious cases only.
 
 Never accept the Minecraft EULA: only the owner runs `just mc-eula`. Before starting a Minecraft server, follow
-[docs/minecraft.md](docs/minecraft.md), which also covers `just mc-diff` and the cache.
+[docs/extractor.md](docs/extractor.md), which also covers `just mc-diff` and the cache.
 
 ## Comments
 

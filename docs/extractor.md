@@ -1,4 +1,4 @@
-# Minecraft source and data
+# The extractor
 
 `tools/mc` does the work behind `just setup`, `just mc-diff`, `just mc-eula`, `just guard` and `just doctor`.
 
