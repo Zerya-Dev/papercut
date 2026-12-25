@@ -1,8 +1,21 @@
-import { createHash } from "node:crypto"
 import { rmSync } from "node:fs"
 import { join } from "node:path"
 import { test } from "mpt"
-import { compound, get, linesOf, SavedWorld, set, text, type Tag } from "mpt/saved"
+import { blocksOf, type Compound, compound, find, get, SavedWorld, set, text, type Tag } from "mpt/saved"
+
+/** What hills are made of before anything grows on them, and the kinds of stone that lie in it. */
+const GROUND = /^(stone|granite|diorite|andesite|tuff|deepslate|dirt|coarse_dirt|grass_block|podzol|mud|clay|sand|sandstone|gravel|water)$/
+const COLUMNS = [2, 7, 12].flatMap((z) => [2, 7, 12].map((x) => z * 16 + x))
+
+/** How high the ground is in nine columns. Trees and ores of vanilla depend on which chunk was finished first. */
+function heightsOf(chunk: Compound): (number | undefined)[] {
+  const sections = get(chunk, "sections", "list").flatMap((section) =>
+    find(section, "block_states") ? [{ y: get(section, "Y", "byte") * 16, blocks: blocksOf(section) }] : [])
+  return COLUMNS.map((column) => {
+    const heights = sections.flatMap(({ y, blocks }) => Array.from({ length: 16 }, (_, layer) => layer).filter((layer) => GROUND.test(blocks[layer * 256 + column]!)).map((layer) => y + layer))
+    return heights.length ? Math.max(...heights) : undefined
+  })
+}
 
 const long = (value: bigint): Tag => ({ type: "long", value })
 
@@ -35,13 +48,12 @@ test("chunk: unfinished ones at the edge grow into the same hills", { timeout: 1
   await server.visit(["Far"])
   await step(40)
   await server.stop()
-  const hills: Record<string, string> = {}
+  const hills: Record<string, unknown> = {}
   for (let x = 7; x <= 11; x++) {
     for (let z = 7; z <= 11; z++) {
       const chunk = world.chunk(x, z)
       if (!chunk || get(chunk, "status", "text") !== "minecraft:full") continue
-      const blocks = linesOf(chunk).filter(([path]) => path.endsWith(".block_states"))
-      hills[`${x} ${z}`] = createHash("sha256").update(blocks.map((line) => line.join(" ")).sort().join("\n")).digest("hex").slice(0, 16)
+      hills[`${x} ${z}`] = heightsOf(chunk)
     }
   }
   check("hills", hills)

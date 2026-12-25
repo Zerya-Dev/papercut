@@ -1,7 +1,7 @@
 import { existsSync, globSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { gunzipSync, gzipSync } from "node:zlib"
-import { type Compound, compound, find, get, linesOf, placesOf, readTag, writeTag } from "./nbt.ts"
+import { type Compound, type Tag, compound, find, get, linesOf, placesOf, readTag, writeTag } from "./nbt.ts"
 import { type Packing, RegionFile } from "./region.ts"
 
 export * from "./nbt.ts"
@@ -55,8 +55,7 @@ export class SavedWorld {
     const states = section?.type === "list" && section.value.find((one) => get(one, "Y", "byte") === y >> 4)
     if (!states) return undefined
     const place = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
-    const entry = find(states, `block_states.palette.${placesOf(find(states, "block_states")!, 4)[place]}`)!
-    return linesOf(entry).find(([path]) => ["", "id"].includes(path))?.[1].slice(1, -1).replace("minecraft:", "")
+    return blocksOf(states)[place]
   }
 
   writeChunk(x: number, z: number, chunk: Compound, { kind = "region" as Kind, packing = "zlib" as Packing } = {}): void {
@@ -80,6 +79,13 @@ export class SavedWorld {
     }
     return values
   }
+}
+
+/** The names of the 4096 blocks of a section, x first, then z, then y. */
+export function blocksOf(section: Tag): string[] {
+  const names = get(section, "block_states.palette", "list").map((entry) =>
+    linesOf(entry).find(([path]) => ["", "id"].includes(path))![1].slice(1, -1).replace("minecraft:", ""))
+  return placesOf(find(section, "block_states")!, 4).map((entry) => names[entry]!)
 }
 
 const unpacked = (bytes: Buffer): Buffer => (bytes.readUInt16BE(0) === 0x1f8b ? gunzipSync(bytes) : bytes)
