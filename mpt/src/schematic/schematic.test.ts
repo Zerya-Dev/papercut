@@ -140,7 +140,7 @@ test("numbers of blocks are read exactly or not at all", () => {
 })
 
 test("what a version does not know is named with its place", () => {
-  const catalog: Catalog = { minecraft: "1", dataVersion: 1, blocks: new Map([["stone", new Map()], ["lever", new Map([["face", ["floor", "wall"]]])]]) }
+  const catalog: Catalog = { minecraft: "1", dataVersion: 1, defaults: new Map(), items: new Set(), blocks: new Map([["stone", new Map()], ["lever", new Map([["face", ["floor", "wall"]]])]]) }
   const placed = (state: string, x: number) => ({ pos: [x, 0, 0] as [number, number, number], state })
   expect(unknownBlocks([placed("stone", 0), placed("grass", 2), placed("grass", 1), placed("lever[face=roof]", 3), placed("lever[face=wall]", 4)], catalog)).toEqual([
     "grass (2 times, first at 1 0 0)",

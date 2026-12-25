@@ -42,9 +42,12 @@ export function parseState(text: string): { name: string; properties: Map<string
 /** No `minecraft:` prefix and sorted properties. Properties that were left out stay out. */
 export function normalizeState(text: string): string {
   const { name, properties } = parseState(text)
-  if (properties.size === 0) return name
-  const sorted = [...properties].sort(([a], [b]) => (a < b ? -1 : 1))
-  return `${name}[${sorted.map(([key, value]) => `${key}=${value}`).join(",")}]`
+  return stateOf(name, Object.fromEntries(properties))
+}
+
+export function stateOf(name: string, properties: Record<string, string>): string {
+  const sorted = Object.entries(properties).sort(([a], [b]) => (a < b ? -1 : 1))
+  return sorted.length ? `${name}[${sorted.map(([key, value]) => `${key}=${value}`).join(",")}]` : name
 }
 
 /** Whether a full state has the wanted name and every property that the wanted one names. */
