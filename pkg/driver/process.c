@@ -30,3 +30,12 @@ void papercut_heap(uint64_t *out, size_t length) {
     out[1] = heap.fordblks;
 #endif
 }
+
+/* glibc gives each thread its own heap, and none of them returns what others could use. Counts for heaps made later. */
+void papercut_share_heaps(int32_t count) {
+#ifdef __GLIBC__
+    mallopt(M_ARENA_MAX, count);
+#else
+    (void)count;
+#endif
+}
