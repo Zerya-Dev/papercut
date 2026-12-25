@@ -1,0 +1,153 @@
+namespace worldgen
+
+/// Extreme values in packs, one case in each line: its name, the hashes of the blocks of two chunks in vanilla, and what
+/// changes in the settings and the type of the overworld.
+priv const RECORDED_LIMITS: str = "pkg/worldgen/data/limits.txt"
+priv const LIMIT_CHUNKS: [(i32, i32); 2] = [(0, 0), (-3, 5)]
+
+/// Puts `changes` into an object, name by name. What has a `type` replaces the old value.
+priv fn merged(old: std.json.DocNode, changes: std.json.DocNode) -> str {
+    if !old.is_object() || !changes.is_object() || changes.get("type").is_some() { return raw_text(changes) }
+    let text = ""
+    let fields = old.fields()
+    while fields.next(old) is .Some(field) {
+        let name = field.key_str()
+        let after = match changes.get(name) { .Some(change) => merged(field.value, change), .None => raw_text(field.value) }
+        text = "$text${if text.is_empty() { "" } else { "," }}\"$name\":$after"
+    }
+    "{$text}"
+}
+
+priv fn raw_text(node: std.json.DocNode) -> str { std.text.from_utf8(node.raw_bytes().to_vec()) ?? "" }
+
+@tag("slow")
+@tag("minecraft")
+test "extreme values in packs as in vanilla" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let data = "${folder.path()}/data/minecraft"
+        std.sys.write_text("${folder.path()}/pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}")?
+        std.sys.Fs.make_dir_all("$data/worldgen/noise_settings")?
+        std.sys.Fs.make_dir_all("$data/dimension_type")?
+        let settings = vanilla()?.read("worldgen/noise_settings", "minecraft:overworld")?.json()?
+        let type = vanilla()?.read("dimension_type", "minecraft:overworld")?.json()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let wrong: Vec<str> = []
+        for line in std.sys.Fs.read_text(RECORDED_LIMITS)?.lines() {
+            let words = line.split("|")
+            let changes = std.json.Doc.parse(words[3])?
+            let .Some(changed) = changes.root().get("settings") else { continue }
+            std.sys.write_text("$data/worldgen/noise_settings/overworld.json", merged(settings.root(), changed))?
+            let room = match changes.root().get("type") { .Some(given) => merged(type.root(), given), .None => raw_text(type.root()) }
+            std.sys.write_text("$data/dimension_type/overworld.json", room)?
+            let notes: Vec<str> = []
+            let packs = pack.Packs.new([
+                pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?, pack.Pack.open("own", folder.path(), false, mut notes)?,
+            ], mut notes)
+            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
+            let w = Worker.new(g)
+            for i in 0..LIMIT_CHUNKS.len() {
+                let (x, z) = LIMIT_CHUNKS[i]
+                w.generate(g, x, z)
+                let found = hash_names(blocks.states, w.blocks)
+                if found != words[1 + i] { wrong.push("${words[0]} at $x $z: $found") }
+            }
+        }
+        for line in wrong { std.sys.Stdio.eprintln(line) }
+        assert wrong.is_empty()
+    }
+}
+
+@derive(Copy)
+enum LimitKind { Room, Climate, Offset, Count, Thickness, Height, Function, Carver }
+
+/// What is wrong with a value, or `fits`.
+priv fn refusal(packs: pack.Packs, kind: LimitKind, text: str) -> str needs { std.sys.Fs } {
+    try {
+        let file = pack.File { place: "own: a.json", text: std.bytes.of_str(text) }
+        let doc = file.json()?
+        let json = Json.of(file, doc)
+        match kind {
+            .Room => { let _ = read_room(json, 16)? },
+            .Climate => { let _ = Bounds.read(json, 0)? },
+            .Offset => { let _ = Bounds.read(json, OFFSET)? },
+            .Count => { let _ = IntSource.read_between(json, 0, MOST_CAVES)? },
+            .Thickness => { let _ = FloatSource.read_between(json, 0.0, std.f32.INFINITY)? },
+            .Height => { let _ = HeightSource.read(json, OVERWORLD_HEIGHTS)? },
+            .Function => {
+                let loader = Loader { packs, heights: OVERWORLD_HEIGHTS }
+                let _ = loader.density(json)?
+            },
+            .Carver => { let _ = Carver.read(json, OVERWORLD_HEIGHTS)? },
+        }
+        "fits"
+    } catch { bad => bad.text().replace("own: a.json", "") }
+}
+
+priv const OVERWORLD_HEIGHTS: Heights = Heights { lowest: -64, highest: 319, sea_level: 63, anchor_top: 319 }
+
+test "values that vanilla refuses name their field" {
+    provide { std.sys.Host } {
+        let notes: Vec<str> = []
+        let packs = pack.Packs.new([], mut notes)
+        let cases: Vec<(LimitKind, str, str)> = [
+            (.Room, r#"{"min_y":-2032,"height":4064}"#, "fits"),
+            (.Room, r#"{"min_y":3,"height":16}"#, ", min_y: 3 is no multiple of 16"),
+            (.Room, r#"{"min_y":0,"height":0}"#, ", height: 0 is not between 16 and 4064"),
+            (.Room, r#"{"min_y":16,"height":2032}"#, ", height: the top would be at 2048, and the most is 2032"),
+            (.Climate, r#"{"min":-2,"max":2}"#, "fits"),
+            (.Climate, "[1, 0.5]", ": the minimum is above the maximum"),
+            (.Climate, "1e30", ": 1e30 is not between -2.0 and 2.0"),
+            (.Offset, "-0.5", ": -0.5 is not between 0.0 and 1.0"),
+            (.Count, r#"{"type":"clamped","min_inclusive":0,"max_inclusive":2147483647,"source":5}"#, "fits"),
+            (.Count, "-5", ": this gives numbers from -5 to -5, and allowed are 0 to 1000000"),
+            (.Count, r#"{"type":"weighted_list","distribution":[{"weight":2147483647,"data":1},{"weight":1,"data":1}]}"#,
+                ", distribution, 1, weight: 1 is not between 0 and 0"),
+            (.Thickness, r#"{"type":"uniform","min_inclusive":1,"max_exclusive":1}"#, ": the range from 1.0 to 1.0 is empty"),
+            (.Height, r#"{"relative_to_sea_level":2031}"#, "fits"),
+            (.Height, r#"{"absolute":2032}"#, ", absolute: 2032 is not between -2032 and 2031"),
+            (.Height, r#"{"absolute":1,"below_top":1}"#, ": a height has only one field"),
+            (.Function, "1000001", ": 1000001.0 is not between -1000000.0 and 1000000.0"),
+            (.Function, r#"{"type":"gradient","axis":"x","from_coordinate":5,"to_coordinate":5,"from_value":0,"to_value":1}"#, ": both ends are at 5"),
+            (.Carver, r#"{"type":"canyon","vertical_rotation":0,"shape":{"distance_factor":1e9}}"#,
+                ", shape, distance_factor: this gives numbers from 1000000000.0 to 1000000000.0, and allowed are -inf to 10000.0"),
+            (.Function, r#"{"type":"gradient","axis":"x","from_coordinate":-2147483648,"to_coordinate":2147483647,"from_value":0,"to_value":1}"#, "fits"),
+        ]
+        for (kind, text, expected) in cases { std.test.assert_eq(text, refusal(packs, kind, text), expected) }
+    }
+}
+
+/// Files that name the next one, `count` of them.
+priv fn write_chain(folder: str, count: u64, link: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..count {
+        let text = if i + 1 == count { "1" } else { link.replace("NEXT", "own:f${i + 1}") }
+        std.sys.write_text("$folder/data/own/worldgen/density_function/f$i.json", text)?
+    }
+}
+
+// Only an optimised build has room for so many on the stack.
+@tag("slow")
+test "functions inside of each other end neither the stack nor the patience" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        std.sys.write_text("${folder.path()}/pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}")?
+        std.sys.Fs.make_dir_all("${folder.path()}/data/own/worldgen/density_function")?
+        let slice = r#"{"type":"slice","axis":"x","coordinate":0,"input":"NEXT"}"#
+        let twice = r#"{"type":"max","left":{"type":"slice","axis":"x","coordinate":0,"input":"NEXT"},"right":{"type":"slice","axis":"y","coordinate":0,"input":"NEXT"}}"#
+        let found: Vec<str> = []
+        let first = "\"own:f0\""
+        let warped = r#"{"type":"domain_warp","input":"own:f0"}"#
+        let cases: [(u64, str, str); 4] = [(1000, slice.clone(), first.clone()), (1100, slice, first.clone()), (60, twice.clone(), first), (60, twice, warped)]
+        for (count, link, wanted) in cases {
+            write_chain(folder.path(), count, link)?
+            let notes: Vec<str> = []
+            let packs = pack.Packs.new([pack.Pack.open("own", folder.path(), false, mut notes)?], mut notes)
+            found.push(refusal(packs, .Function, wanted))
+        }
+        assert found[0] == "fits" && found[2] == "fits"
+        assert found[1].contains("more than 1024 of these lie inside of each other")
+        assert found[3].contains("functions for a single block")
+    }
+}

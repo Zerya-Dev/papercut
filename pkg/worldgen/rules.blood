@@ -1,0 +1,258 @@
+namespace worldgen
+
+/// Which block lies where. Rules and conditions are numbers in `Rules`, and equal conditions exist once.
+enum Rule {
+    Block { state: u16 },
+    Sequence { rules: Vec<u32> },
+    When { condition: u32, rule: u32 },
+    /// The coloured layers of badlands.
+    Bands,
+    Vein { vein: u32 },
+}
+
+@derive(Copy, Eq)
+enum Condition {
+    Biome { set: u32 },
+    /// Noise from `min` to `max`, both included.
+    Noise { noise: u32, min: Double, max: Double, is_3d: bool },
+    /// Always true at `low` and below, never at `high` and above, and at random between.
+    Fade { source: u32, low: i32, high: i32 },
+    Above { y: i32, per_depth: i32, add_stone: bool },
+    Water { offset: i32, per_depth: i32, add_stone: bool },
+    Stone { offset: i32, add_depth: bool, second_range: i32, from_below: bool },
+    Cold,
+    Steep,
+    Hole,
+    NearSurface,
+    Not { condition: u32 },
+}
+
+/// Whether a condition is the same for all blocks of a column.
+fn Condition.is_flat(c: Condition) -> bool {
+    match c { .Noise { is_3d, .. } => !is_3d, .Steep | .Hole => true, _ => false }
+}
+
+@derive(Copy)
+struct Vein { density: Density, richness: Density, gap: Density, ore: u16, raw_ore: u16, filler: u16, raw_chance: f32 }
+
+struct Rules {
+    rules: Vec<Rule> = [],
+    conditions: Vec<Condition> = [],
+    /// For each set of biomes whether a biome is in it.
+    sets: Vec<Vec<bool>> = [],
+    /// Names of the random sources of `Fade`.
+    sources: Vec<str> = [],
+    veins: Vec<Vein> = [],
+    root: u32 = 0,
+}
+
+const RULE_FOLDER: str = "worldgen/material_rule"
+const CONDITION_FOLDER: str = "worldgen/material_condition"
+
+struct RuleLoader {
+    packs: view pack.Packs,
+    functions: Loader,
+    blocks: view Blocks,
+    biomes: view Biomes,
+    biome_tags: view pack.Tags,
+    heights: Heights,
+    rules: Rules = Rules {},
+    rule_files: Map<str, u32> = Map.new(),
+    condition_files: Map<str, u32> = Map.new(),
+    /// The files that are being read, to notice one that contains itself.
+    open: Vec<str> = [],
+    /// How many rules and conditions are being read inside of each other.
+    depth: u32 = 0,
+    /// For each rule how many steps it can become.
+    steps: Vec<u64> = [],
+}
+
+const MOST_STEPS: u64 = 100000
+
+fn RuleLoader.add(mut l: RuleLoader, move rule: Rule) -> u32 {
+    let steps: u64 = 1
+    match rule {
+        .Sequence { rules } => { for inner in rules { steps = steps.saturating_add(l.steps[inner.to_u64()]) } },
+        .When { rule: inner, .. } => steps = steps.saturating_add(l.steps[inner.to_u64()]),
+        .Block { .. } | .Bands | .Vein { .. } => {},
+    }
+    l.steps.push(steps)
+    l.rules.rules.push(move rule)
+    (l.rules.rules.len() - 1).to_u32()
+}
+
+fn RuleLoader.rule(mut l: RuleLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        let id = json.id()?
+        if l.rule_files.get_cloned(id) is .Some(known) { return known }
+        if l.open.contains(id) { fail json.bad("$id contains itself") }
+        l.open.push(id.clone())
+        let file = try { l.packs.read(RULE_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+        let doc = file.json()?
+        let rule = l.rule(Json.of(file, doc))?
+        let depth = l.open.len() - 1
+        l.open.truncate(depth)
+        l.rule_files.insert(id, rule)
+        return rule
+    }
+    l.depth += 1
+    check_nesting(json, l.depth)?
+    let rule = l.new_rule(json)?
+    let steps = l.steps[rule.to_u64()]
+    if steps > MOST_STEPS { fail json.bad("this rule has $steps steps with all rules in it, and the most is $MOST_STEPS") }
+    l.depth -= 1
+    rule
+}
+
+fn RuleLoader.new_rule(mut l: RuleLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:block" => l.add(.Block { state: l.blocks.state(json.get("result_state")?)? }),
+        "minecraft:sequence" => {
+            let list = json.get("sequence")?
+            let rules: Vec<u32> = []
+            for i in 0..list.count()? { rules.push(l.rule(list.at(i)?)?) }
+            l.add(.Sequence { rules })
+        },
+        "minecraft:condition" => {
+            let condition = l.condition(json.get("if_true")?)?
+            let rule = l.rule(json.get("then_run")?)?
+            l.add(.When { condition, rule })
+        },
+        "minecraft:bandlands" => l.add(.Bands),
+        "minecraft:ore_vein" => {
+            let vein = Vein {
+                density: l.functions.input(json, "density")?,
+                richness: l.functions.input(json, "richness")?,
+                gap: l.functions.block_input(json, "filler_gap")?,
+                ore: l.blocks.state(json.get("ore_block")?)?,
+                raw_ore: l.blocks.state(json.get("raw_ore_block")?)?,
+                filler: l.blocks.state(json.get("filler_block")?)?,
+                raw_chance: json.get("raw_ore_chance")?.float()?,
+            }
+            l.rules.veins.push(vein)
+            l.add(.Vein { vein: (l.rules.veins.len() - 1).to_u32() })
+        },
+        other => fail kind.bad("we do not know the material rule $other"),
+    }
+}
+
+fn Json.int_or(json: Json, name: str, default: i32) -> i32 fails { pack.BadPack } {
+    match json.find(name) { .None => default, .Some(given) => given.int()? }
+}
+
+fn Json.bool_or(json: Json, name: str, default: bool) -> bool fails { pack.BadPack } {
+    match json.find(name) { .None => default, .Some(given) => given.bool()? }
+}
+
+fn RuleLoader.condition(mut l: RuleLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        let id = json.id()?
+        if l.condition_files.get_cloned(id) is .Some(known) { return known }
+        if l.open.contains(id) { fail json.bad("$id contains itself") }
+        l.open.push(id.clone())
+        let file = try { l.packs.read(CONDITION_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+        let doc = file.json()?
+        let condition = l.condition(Json.of(file, doc))?
+        let depth = l.open.len() - 1
+        l.open.truncate(depth)
+        l.condition_files.insert(id, condition)
+        return condition
+    }
+    l.depth += 1
+    check_nesting(json, l.depth)?
+    let condition = l.new_condition(json)?
+    l.depth -= 1
+    condition
+}
+
+fn RuleLoader.new_condition(mut l: RuleLoader, json: Json) -> u32 needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    let condition: Condition = match kind.id()? {
+        "minecraft:biome" => .Biome { set: l.biome_set(json.get("biome_is")?)? },
+        "minecraft:noise_threshold" => .Noise {
+            noise: l.functions.noise(json.get("noise")?)?,
+            min: Double.of(json.get("min_threshold")?.double()?),
+            max: Double.of(json.get("max_threshold")?.double()?),
+            is_3d: json.bool_or("is_3d", false)?,
+        },
+        "minecraft:vertical_gradient" => .Fade {
+            source: number_in(mut l.rules.sources, json.get("random_name")?.id()?),
+            low: l.heights.anchor(json.get("true_at_and_below")?)?,
+            high: l.heights.anchor(json.get("false_at_and_above")?)?,
+        },
+        "minecraft:y_above" => .Above {
+            y: l.heights.anchor(json.get("anchor")?)?,
+            per_depth: json.int_or("surface_depth_multiplier", 0)?,
+            add_stone: json.bool_or("add_stone_depth", false)?,
+        },
+        "minecraft:water" => .Water {
+            offset: json.int_or("offset", 0)?,
+            per_depth: json.int_or("surface_depth_multiplier", 0)?,
+            add_stone: json.bool_or("add_stone_depth", false)?,
+        },
+        "minecraft:stone_depth" => .Stone {
+            offset: json.int_or("offset", 0)?,
+            add_depth: json.bool_or("add_surface_depth", false)?,
+            second_range: json.int_or("secondary_depth_range", 0)?,
+            from_below: match json.get("surface_type")?.text()? {
+                "floor" => false,
+                "ceiling" => true,
+                other => fail json.bad("$other is neither floor nor ceiling"),
+            },
+        },
+        "minecraft:temperature" => .Cold,
+        "minecraft:steep" => .Steep,
+        "minecraft:hole" => .Hole,
+        "minecraft:above_preliminary_surface" => .NearSurface,
+        "minecraft:not" => .Not { condition: l.condition(json.get("invert")?)? },
+        other => fail kind.bad("we do not know the condition $other"),
+    }
+    number_in(mut l.rules.conditions, condition)
+}
+
+/// The number of a set of biomes, given by ids or by a tag.
+fn RuleLoader.biome_set(mut l: RuleLoader, json: Json) -> u32 fails { pack.BadPack } {
+    let set = Vec.filled(l.biomes.ids.len(), false)
+    if json.node.is_str() && json.text()?.starts_with("#") {
+        let text = json.text()?
+        let tag = pack.full_id(text.replace("#", ""))
+        let members = l.biome_tags.get(tag) ?? fail json.bad("there is no tag $tag")
+        for member in members { set[member.to_u64()] = true }
+    } else if json.node.is_array() {
+        for i in 0..json.count()? { set[l.biomes.number(json.at(i)?)?.to_u64()] = true }
+    } else { set[l.biomes.number(json)?.to_u64()] = true }
+    number_in(mut l.rules.sets, move set)
+}
+
+/// The rules, together with every function and noise of the dimension.
+struct ReadRules { rules: Rules, surface_noises: SurfaceNoises, graph: Graph, shapes: Vec<NoiseShape> }
+
+/// Reads the last parts that use functions, and gives back all that `functions` has read.
+fn read_rules(json: Json, packs: pack.Packs, blocks: Blocks, biomes: Biomes, move functions: Loader) -> ReadRules
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
+    let notes: Vec<str> = []
+    let biome_tags = packs.tags("worldgen/biome", biomes.numbers, .Refuse, mut notes)?
+    let heights = functions.heights
+    let loader = RuleLoader { packs, functions, blocks, biomes, biome_tags, heights }
+    let root = loader.rule(json)?
+    loader.rules.root = root
+    let surface_noises = loader.functions.surface_noises(json)?
+    let RuleLoader { rules, functions: Loader { graph, shapes, .. }, .. } = move loader
+    ReadRules { rules, surface_noises, graph, shapes }
+}
+
+fn Loader.surface_noises(mut l: Loader, from: Json) -> SurfaceNoises needs { std.sys.Fs } fails { pack.BadPack } {
+    SurfaceNoises {
+        depth: l.noise_named("minecraft:surface", from)?,
+        second_depth: l.noise_named("minecraft:surface_secondary", from)?,
+        bands: l.noise_named("minecraft:clay_bands_offset", from)?,
+        badlands: l.noise_named("minecraft:badlands_surface", from)?,
+        badlands_pillar: l.noise_named("minecraft:badlands_pillar", from)?,
+        badlands_roof: l.noise_named("minecraft:badlands_pillar_roof", from)?,
+        iceberg: l.noise_named("minecraft:iceberg_surface", from)?,
+        iceberg_pillar: l.noise_named("minecraft:iceberg_pillar", from)?,
+        iceberg_roof: l.noise_named("minecraft:iceberg_pillar_roof", from)?,
+    }
+}

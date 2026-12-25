@@ -1,0 +1,228 @@
+namespace worldgen
+
+/// What the generator has to know about a biome.
+struct Biome {
+    temperature: f32,
+    /// Has warmer spots in a cold sea.
+    is_patchy: bool,
+    /// The ids of its carvers, in order.
+    carvers: Vec<str>,
+}
+
+/// All biomes of the packs. A biome's number is its place in the sorted list of ids.
+pub struct Biomes { pub ids: Vec<str>, list: Vec<Biome>, numbers: Map<str, u32> }
+
+fn Biomes.load(packs: pack.Packs) -> Biomes needs { std.sys.Fs } fails { pack.BadPack } {
+    let biomes = Biomes { ids: packs.list("worldgen/biome"), list: [], numbers: Map.new() }
+    for i in 0..biomes.ids.len() {
+        let file = packs.read("worldgen/biome", biomes.ids[i])?
+        let doc = file.json()?
+        let json = Json.of(file, doc)
+        let is_patchy = match json.find("temperature_modifier") {
+            .None => false,
+            .Some(given) => match given.text()? {
+                "none" => false,
+                "frozen" => true,
+                other => fail given.bad("we do not know $other"),
+            },
+        }
+        let carvers = match json.find("carvers") { .None => [], .Some(given) => given.ids()? }
+        biomes.list.push(Biome { temperature: json.get("temperature")?.float()?, is_patchy, carvers })
+        biomes.numbers.insert(biomes.ids[i].clone(), i.to_u32())
+    }
+    biomes
+}
+
+/// One id or a list of them.
+fn Json.ids(json: Json) -> Vec<str> fails { pack.BadPack } {
+    if !json.node.is_array() { return [json.id()?] }
+    let ids: Vec<str> = []
+    for i in 0..json.count()? { ids.push(json.at(i)?.id()?) }
+    ids
+}
+
+fn Biomes.number(biomes: Biomes, json: Json) -> u16 fails { pack.BadPack } {
+    let id = json.id()?
+    (biomes.numbers.get(id) ?? fail json.bad("there is no biome $id")).to_u16()
+}
+
+/// Decides which biome belongs to which cell of 4 x 4 x 4 blocks.
+enum BiomeSource {
+    Fixed { biome: u16 },
+    Checkerboard { biomes: Vec<u16>, shift: i32 },
+    Climate { climates: Climates },
+    End { centre: u16, highlands: u16, midlands: u16, small_islands: u16, barrens: u16 },
+}
+
+/// The climate lists that presets name. The game has them in its code, so they are files of our own.
+const LISTS: str = "papercut/biome_list"
+
+fn BiomeSource.read(json: Json, packs: pack.Packs, biomes: Biomes) -> BiomeSource needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:fixed" => .Fixed { biome: biomes.number(json.get("biome")?)? },
+        "minecraft:checkerboard" => {
+            let listed = json.get("biomes")?
+            let numbers: Vec<u16> = []
+            if listed.node.is_array() {
+                for i in 0..listed.count()? { numbers.push(biomes.number(listed.at(i)?)?) }
+            } else { numbers.push(biomes.number(listed)?) }
+            if numbers.is_empty() { fail listed.bad("the list is empty") }
+            let scale = match json.find("scale") { .None => 2, .Some(given) => given.int_between(0, 62)? }
+            .Checkerboard { biomes: numbers, shift: std.num.min(scale + 2, 31) }
+        },
+        "minecraft:multi_noise" => .Climate { climates: read_climates(json, packs, biomes)? },
+        "minecraft:the_end" => {
+            .End {
+                centre: biomes.known(json, "minecraft:the_end")?,
+                highlands: biomes.known(json, "minecraft:end_highlands")?,
+                midlands: biomes.known(json, "minecraft:end_midlands")?,
+                small_islands: biomes.known(json, "minecraft:small_end_islands")?,
+                barrens: biomes.known(json, "minecraft:end_barrens")?,
+            }
+        },
+        other => fail kind.bad("we do not know the biome source $other"),
+    }
+}
+
+/// For each biome whether the source can give it.
+fn BiomeSource.possible(source: BiomeSource, count: u64) -> Vec<bool> {
+    let found = Vec.filled(count, false)
+    match source {
+        .Fixed { biome } => found[biome.to_u64()] = true,
+        .Checkerboard { biomes, .. } => { for biome in biomes { found[biome.to_u64()] = true } },
+        .Climate { climates } => { for entry in climates.entries { found[entry.biome.to_u64()] = true } },
+        .End { centre, highlands, midlands, small_islands, barrens } => {
+            for biome in [centre, highlands, midlands, small_islands, barrens] { found[biome.to_u64()] = true }
+        },
+    }
+    found
+}
+
+fn Biomes.known(biomes: Biomes, json: Json, id: str) -> u16 fails { pack.BadPack } {
+    (biomes.numbers.get(id) ?? fail json.bad("there is no biome $id")).to_u16()
+}
+
+fn read_climates(json: Json, packs: pack.Packs, biomes: Biomes) -> Climates needs { std.sys.Fs } fails { pack.BadPack } {
+    let .Some(preset) = json.find("preset") else { return read_climate_list(json.get("biomes")?, biomes)? }
+    let file = packs.read("worldgen/multi_noise_biome_source_parameter_list", preset.id()?)?
+    let doc = file.json()?
+    let given = Json.of(file, doc).get("preset")?
+    let list = try { packs.read(LISTS, given.id()?)? } catch { bad => fail given.bad(bad.text()) }
+    let list_doc = list.json()?
+    read_climate_list(Json.of(list, list_doc).get("biomes")?, biomes)?
+}
+
+fn read_climate_list(json: Json, biomes: Biomes) -> Climates fails { pack.BadPack } {
+    let entries: Vec<ClimateEntry> = []
+    for i in 0..json.count()? { entries.push(ClimateEntry.read(json.at(i)?, biomes)?) }
+    if entries.is_empty() { fail json.bad("the list is empty") }
+    Climates.new(entries)
+}
+
+/// In which order vanilla asks for cells. When two biomes fit equally well, the one that it found just before wins.
+@derive(Copy, Eq)
+enum CellOrder {
+    /// Each cell by itself.
+    Single,
+    /// Sections from the bottom, in each x, then y, then z.
+    Chunk,
+    /// Along x, then z, for a single height.
+    Rows,
+}
+
+/// The biomes of cells, with y fastest, then z, then x.
+fn Generator.cells(g: Generator, mut evaluator: Evaluator, grid: Grid, order: CellOrder, mut out: Vec<u16>) {
+    out.clear()
+    let router = g.dimension.router
+    match g.dimension.source {
+        .Fixed { biome } => { for _ in 0..grid.len() { out.push(biome) } },
+        .Checkerboard { biomes, shift } => {
+            for column in 0..grid.columns() {
+                let (x, z) = (grid.x.at(column / grid.z.count) >> 2, grid.z.at(column % grid.z.count) >> 2)
+                let square = (x >> shift).to_i64() + (z >> shift).to_i64()
+                let biome = biomes[std.i64.rem_floor(square, biomes.len().to_i64()).to_u64()]
+                for _ in 0..grid.y.count { out.push(biome) }
+            }
+        },
+        .End { centre, highlands, midlands, small_islands, barrens } => {
+            let by_height = g.field.graph.axes(router.erosion).y
+            let place = (0i32, 0i32)
+            let heights: Vec<f32> = []
+            for column in 0..grid.columns() {
+                let (x, z) = (grid.x.at(column / grid.z.count) >> 4, grid.z.at(column % grid.z.count) >> 4)
+                let is_near = x.to_i64() * x.to_i64() + z.to_i64() * z.to_i64() <= 4096
+                let start = column * grid.y.count
+                for row in 0..grid.y.count {
+                    // All columns of a chunk ask at its centre, and the islands of vanilla are the same at every height.
+                    let known: Option<u16> = if is_near { .Some(centre) } else if row > 0 && !by_height { .Some(out[start]) }
+                        else if column > 0 && place == (x, z) { .Some(out[start - grid.y.count + row]) } else { .None }
+                    if known is .Some(biome) {
+                        out.push(biome)
+                        continue
+                    }
+                    let centre_of_chunk = Grid { x: Line { from: (2 * x + 1) * 8, ..ORIGIN }, y: Line { from: grid.y.at(row), ..ORIGIN }, z: Line { from: (2 * z + 1) * 8, ..ORIGIN } }
+                    evaluator.reset()
+                    evaluator.volume(g.field, router.erosion, centre_of_chunk, mut heights)
+                    let height = heights[0].to_f64()
+                    out.push(if height > 0.25 { highlands } else if height >= -0.0625 { midlands } else if height < -0.21875 { small_islands } else { barrens })
+                }
+                place = (x, z)
+            }
+        },
+        .Climate { climates } => {
+            evaluator.reset()
+            let frame = evaluator.frame(g.field, grid, grid)
+            let parameters = [router.temperature, router.vegetation, router.continents, router.erosion, router.depth, router.ridges]
+            let values: Vec<Value> = []
+            for parameter in parameters { values.push(evaluator.eval(g.field, frame, parameter, [])) }
+            // In vanilla's dimensions only the depth changes along y, but a pack can do otherwise. Then each cell is a
+            // column of its own for the search.
+            let by_height = false
+            for i in 0..6u64 { by_height = by_height || i != DEPTH && g.field.graph.axes(parameters[i]).y }
+            let rows = if by_height { grid.y.count } else { 1 }
+            let climates_of: Vec<[i64; 6]> = []
+            let search = ClimateSearch {}
+            for column in 0..grid.columns() {
+                for row in 0..rows {
+                    let climate: [i64; 6] = [0; 6]
+                    for i in 0..6u64 { if i != DEPTH { climate[i] = climate_number(evaluator.read(values[i], grid, column, row)) } }
+                    search.add(climates, climate)
+                    climates_of.push(climate)
+                }
+            }
+            for _ in 0..grid.len() { out.push(0) }
+            each_cell(grid, order) { column, row =>
+                let place = column * rows + std.num.min(row, rows - 1)
+                let climate = climates_of[place]
+                climate[DEPTH] = climate_number(evaluator.read(values[DEPTH], grid, column, row))
+                if order == .Single { search.last = .None }
+                out[column * grid.y.count + row] = search.find(climates, place, climate)
+            }
+        },
+    }
+}
+
+@inline
+fn each_cell(grid: Grid, order: CellOrder, f: (u64, u64) -> ()) {
+    // The closure is called in one place only, so that it becomes a part of the loop.
+    let (outer, inner, outer_step, inner_step) = if order == .Rows { (grid.z.count, grid.x.count, 1u64, grid.z.count) } else { (grid.x.count, grid.z.count, grid.z.count, 1u64) }
+    let start: u64 = 0
+    while start < grid.y.count {
+        for i in 0..outer {
+            for row in start..std.num.min(start + 4, grid.y.count) {
+                for k in 0..inner { f(i * outer_step + k * inner_step, row) }
+            }
+        }
+        start += 4
+    }
+}
+
+/// The noise biomes of a chunk, for cells of 4 x 4 x 4 blocks.
+pub fn Worker.fill_cells(mut w: Worker, g: Generator, x: i32, z: i32) {
+    g.cells(mut w.evaluator, cell_grid(g.dimension.room, x, z), .Chunk, mut w.cells)
+}
+
+fn cell_grid(room: Room, x: i32, z: i32) -> Grid {
+    Grid { x: quart_line(x), y: Line { from: room.lowest, count: (room.height / 4).to_u64(), step: 4 }, z: quart_line(z) }
+}

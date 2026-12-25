@@ -1,0 +1,168 @@
+namespace worldgen
+
+/// Turns a world seed into the one for the biomes of blocks.
+fn zoom_seed(seed: i64) -> i64 {
+    let bytes: Vec<u8> = []
+    for i in 0..8u32 { bytes.push((seed.to_u64() >> (8 * i)).to_u8()) }
+    let hash = std.crypto.sha256(bytes)
+    let result: u64 = 0
+    for i in 0..8u64 { result |= hash[i].to_u64() << (8 * i).to_u32() }
+    result.to_i64()
+}
+
+@inline
+fn zoom_step(state: i64, salt: i64) -> i64 {
+    state.wrapping_mul(state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)).wrapping_add(salt)
+}
+
+@inline
+fn zoom_shift(state: i64) -> f64 { (((state >> 24) & 1023).to_f64() / 1024.0 - 0.5) * 0.9 }
+
+/// How far the centre of a cell is moved along x, y and z, as a part of a cell.
+fn disturbance(seed: i64, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    let state = seed
+    for _ in 0..2u64 {
+        state = zoom_step(state, x.to_i64())
+        state = zoom_step(state, y.to_i64())
+        state = zoom_step(state, z.to_i64())
+    }
+    let dx = zoom_shift(state)
+    state = zoom_step(state, seed)
+    let dy = zoom_shift(state)
+    (dx, dy, zoom_shift(zoom_step(state, seed)))
+}
+
+/// Noise biomes of chunks near each other, kept because every chunk needs those of its neighbours.
+struct CellCache { owners: Vec<Option<(i32, i32)>>, cells: Vec<Vec<u16>> }
+
+const CELL_SLOTS: i32 = 16
+
+fn CellCache.new() -> CellCache {
+    let slots = (CELL_SLOTS * CELL_SLOTS).to_u64()
+    let cells: Vec<Vec<u16>> = []
+    for _ in 0..slots { cells.push([]) }
+    CellCache { owners: Vec.filled(slots, .None), cells }
+}
+
+/// Where the noise biomes of a chunk are.
+fn CellCache.find(mut cache: CellCache, g: Generator, mut evaluator: Evaluator, x: i32, z: i32) -> u64 {
+    let at = ((x & (CELL_SLOTS - 1)) * CELL_SLOTS + (z & (CELL_SLOTS - 1))).to_u64()
+    if cache.owners[at] != .Some((x, z)) {
+        g.cells(mut evaluator, cell_grid(g.dimension.room, x, z), .Chunk, mut cache.cells[at])
+        cache.owners[at] = .Some((x, z))
+    }
+    at
+}
+
+/// The cells of a chunk with one more on each side.
+const WIDE: u64 = 6
+
+/// The biome of every block, with y fastest, then z, then x. A block gets the biome of one of the 8 cells around it.
+pub fn Worker.fill_biomes(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
+    let room = g.dimension.room
+    let (height, layers) = (room.height.to_u64(), (room.height / 4).to_u64())
+    w.near.clear()
+    for x in 0..WIDE {
+        for z in 0..WIDE {
+            let (cell_x, cell_z) = (chunk_x * 4 + x.to_i32() - 1, chunk_z * 4 + z.to_i32() - 1)
+            let at = w.cell_cache.find(g, mut w.evaluator, cell_x >> 2, cell_z >> 2)
+            let start = (((cell_x & 3) * 4 + (cell_z & 3)).to_u64()) * layers
+            for row in 0..layers { w.near.push(w.cell_cache.cells[at][start + row]) }
+        }
+    }
+    if w.biomes.is_empty() { w.biomes = Vec.filled(256 * height, 0) }
+
+    let first = w.near[0]
+    if !std.slice.any(w.near, { biome => biome != first }) {
+        for biome in mut w.biomes { biome = first }
+        return
+    }
+    for x in 0..5u64 { for z in 0..5u64 { w.zoom_tower(g, (chunk_x, chunk_z), (x, z), layers) } }
+}
+
+/// The blocks between the centres of 2 x 2 columns of cells. Mostly all eight corners of a box are the same, often for many
+/// boxes above each other.
+fn Worker.zoom_tower(mut w: Worker, g: Generator, chunk: (i32, i32), place: (u64, u64), layers: u64) {
+    let (x, z) = place
+    let lowest_cell = g.dimension.room.lowest >> 2
+    let columns = [(x * WIDE + z) * layers, (x * WIDE + z + 1) * layers, ((x + 1) * WIDE + z) * layers, ((x + 1) * WIDE + z + 1) * layers]
+    let (start, biome) = (0u64, w.near[columns[0]])
+    for layer in 0..layers + 1 {
+        let (below, above) = (std.num.max(layer, 1) - 1, std.num.min(layer, layers - 1))
+        let corners: [u16; 8] = [0; 8]
+        for i in 0..4u64 {
+            let base = columns[i]
+            corners[(i >> 1) * 4 + (i & 1)] = w.near[base + below]
+            corners[(i >> 1) * 4 + (i & 1) + 2] = w.near[base + above]
+        }
+        let others: u16 = 0
+        for corner in corners { others |= corner ^ corners[0] }
+        if others == 0 && corners[0] == biome { continue }
+        w.fill_tower(place, start, layer, layers, biome)
+        start = layer
+        biome = corners[0]
+        if others != 0 {
+            let base = (chunk.0 * 4 + x.to_i32() - 1, lowest_cell + layer.to_i32() - 1, chunk.1 * 4 + z.to_i32() - 1)
+            w.zoom_box(g, corners, base, (x, layer, z), layers * 4)
+            start = layer + 1
+        }
+    }
+    w.fill_tower(place, start, layers + 1, layers, biome)
+}
+
+/// Where the blocks of a box begin and end along x or z.
+fn zoom_range(place: u64) -> (u64, u64) { (std.num.max(place * 4, 2) - 2, std.num.min(place * 4 + 2, 16)) }
+
+/// Gives the boxes from layer `start` to `end` - 1 one biome.
+fn Worker.fill_tower(mut w: Worker, place: (u64, u64), start: u64, end: u64, layers: u64, biome: u16) {
+    if start >= end { return }
+    let (low, high) = (std.num.max(start * 4, 2) - 2, std.num.min(end * 4 - 2, layers * 4))
+    let ((x_low, x_high), (z_low, z_high)) = (zoom_range(place.0), zoom_range(place.1))
+    for x in x_low..x_high {
+        for z in z_low..z_high {
+            let column = (x * 16 + z) * layers * 4
+            let to = w.biomes.slice_mut(column + low, column + high)
+            for block in mut to { block = biome }
+        }
+    }
+}
+
+/// The blocks from the centre of one cell to those of the next.
+fn Worker.zoom_box(mut w: Worker, g: Generator, corners: [u16; 8], base: (i32, i32, i32), place: (u64, u64, u64), height: u64) {
+    // For each corner the squares of the distances along each axis, at the four places of a cell.
+    let squares: [[[f64; 4]; 8]; 3] = [[[0.0; 4]; 8]; 3]
+    for i in 0..8u64 {
+        let far = [(i >> 2).to_i32(), ((i >> 1) & 1).to_i32(), (i & 1).to_i32()]
+        let (dx, dy, dz) = disturbance(g.zoom_seed, base.0 + far[0], base.1 + far[1], base.2 + far[2])
+        let moved = [dx, dy, dz]
+        for axis in 0..3u64 {
+            for part in 0..4u64 {
+                let distance = part.to_f64() / 4.0 - far[axis].to_f64() + moved[axis]
+                squares[axis][i][part] = distance * distance
+            }
+        }
+    }
+    let (x_place, y_place, z_place) = place
+    let ((x_low, x_high), (z_low, z_high)) = (zoom_range(x_place), zoom_range(z_place))
+    let (y_low, y_high) = (std.num.max(y_place * 4, 2) - 2, std.num.min(y_place * 4 + 2, height))
+    for x in x_low..x_high {
+        for z in z_low..z_high {
+            let nearest = nearest_corners(squares, (x + 2) & 3, (z + 2) & 3)
+            for y in y_low..y_high { w.biomes[(x * 16 + z) * height + y] = corners[nearest[(y + 2) & 3]] }
+        }
+    }
+}
+
+/// The nearest corner for four blocks above each other. The first of equal ones wins.
+fn nearest_corners(squares: [[[f64; 4]; 8]; 3], x: u64, z: u64) -> [u64; 4] {
+    let (best, nearest): ([f64; 4], [u64; 4]) = ([std.f64.INFINITY; 4], [0; 4])
+    for i in 0..8u64 {
+        for y in 0..4u64 {
+            let distance = squares[0][i][x] + squares[1][i][y] + squares[2][i][z]
+            let is_nearer = distance < best[y]
+            best[y] = if is_nearer { distance } else { best[y] }
+            nearest[y] = if is_nearer { i } else { nearest[y] }
+        }
+    }
+    nearest
+}

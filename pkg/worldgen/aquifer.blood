@@ -1,0 +1,416 @@
+namespace worldgen
+
+/// What fills the space below `level`.
+@derive(Copy, Eq, Show)
+struct Liquid { level: i32, fluid: Fluid }
+
+fn Liquid.at(l: Liquid, y: i32) -> Fluid { if y < l.level { l.fluid } else { .None } }
+
+const LAVA_LEVEL: i32 = -54
+/// Below every block.
+const NO_LEVEL: i32 = -32512
+
+/// The liquid of oceans, and lava at the bottom of the world.
+fn Dimension.sea(d: Dimension, y: i32) -> Liquid {
+    if y < std.num.min(LAVA_LEVEL, d.heights.sea_level) { return Liquid { level: LAVA_LEVEL, fluid: .Lava } }
+    Liquid { level: d.heights.sea_level, fluid: d.default_fluid }
+}
+
+/// Cells of 16 x 12 x 16 blocks, each with a centre somewhere inside. A block belongs to the nearest centre.
+const CELL_HEIGHT: i32 = 12
+const CELL_SHIFT: i32 = 5
+
+@derive(Copy)
+struct AquiferCell { x: i32, y: i32, z: i32, liquid: Option<Liquid> }
+
+/// Slots along each axis of the caches. Chunks near each other never fight for a slot.
+const SLOTS: i32 = 32
+
+/// Cells and surface heights, kept between chunks. They depend on nothing but the seed.
+struct Aquifers {
+    /// The lowest cell and the number of cells above each other.
+    bottom: i32,
+    layers: u64,
+    owners: Vec<Option<(i32, i32)>>,
+    cells: Vec<AquiferCell>,
+    tile_owners: Vec<Option<(i32, i32)>>,
+    /// The rough height of the surface for every fourth column of a chunk.
+    tiles: Vec<[i32; 16]>,
+    heights: Vec<f32> = [],
+    around: Around,
+}
+
+/// The 12 cells whose centres can be nearest to a block. They stay the same for the 12 blocks of a layer of a column.
+struct Around {
+    block: (i32, i32),
+    layer: i32,
+    cells: [u64; 12] = [0; 12],
+    /// Along y the place of each centre, and the square of its distance in the plane of x and z.
+    heights: [i32; 12] = [0; 12],
+    squares: [i32; 12] = [0; 12],
+    /// The liquid of all 12, if it is the same.
+    only: Option<Liquid> = .None,
+}
+
+/// Below every layer.
+const NO_LAYER: i32 = std.i32.MIN
+
+@inline
+@overflow(wrap)
+fn floor_div(a: i32, b: i32) -> i32 {
+    let whole = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { whole - 1 } else { whole }
+}
+
+/// Every fourth column of a chunk.
+fn quart_line(chunk: i32) -> Line { Line { from: chunk * 16, count: 4, step: 4 } }
+
+fn slot(x: i32, z: i32) -> u64 { ((x & (SLOTS - 1)) * SLOTS + (z & (SLOTS - 1))).to_u64() }
+
+fn Aquifers.new(heights: Heights) -> Aquifers {
+    let bottom = floor_div(heights.lowest + 1, CELL_HEIGHT) - 1
+    let layers = (floor_div(heights.highest + 1, CELL_HEIGHT) + 2 - bottom).to_u64()
+    let slots = (SLOTS * SLOTS).to_u64()
+    Aquifers {
+        bottom,
+        layers,
+        owners: Vec.filled(slots, .None),
+        cells: Vec.filled(slots * layers, AquiferCell { x: 0, y: 0, z: 0, liquid: .None }),
+        tile_owners: Vec.filled(slots, .None),
+        tiles: Vec.filled(slots, [0i32; 16]),
+        around: Around { block: (0, 0), layer: NO_LAYER },
+    }
+}
+
+/// The surface height near a block.
+fn Aquifers.surface(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, surface: Density, x: i32, z: i32) -> i32 {
+    let tile = (x >> 4, z >> 4)
+    let at = slot(tile.0, tile.1)
+    if a.tile_owners[at] != .Some(tile) {
+        evaluator.reset()
+        evaluator.volume(g.field, surface, Grid { x: quart_line(tile.0), y: ORIGIN, z: quart_line(tile.1) }, mut a.heights)
+        for i in 0..16u64 { a.tiles[at][i] = std.f32.floor(a.heights[i]).to_i32() }
+        a.tile_owners[at] = .Some(tile)
+    }
+    a.tiles[at][(((x >> 2) & 3) * 4 + ((z >> 2) & 3)).to_u64()]
+}
+
+/// The first of the cells above each other at a place of the grid.
+@inline
+fn Aquifers.column(mut a: Aquifers, g: Generator, i: i32, k: i32) -> u64 {
+    let at = slot(i, k)
+    let first = at * a.layers
+    if a.owners[at] != .Some((i, k)) {
+        for layer in 0..a.layers {
+            let j = a.bottom + layer.to_i32()
+            let random = g.aquifer_places.at(i, j, k)
+            let x = i * 16 + random.below(10)
+            let y = j * CELL_HEIGHT + random.below(9)
+            let z = k * 16 + random.below(10)
+            a.cells[first + layer] = AquiferCell { x, y, z, liquid: .None }
+        }
+        a.owners[at] = .Some((i, k))
+    }
+    first
+}
+
+fn Aquifers.liquid(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, cell: u64) -> Liquid {
+    let AquiferCell { x, y, z, liquid } = a.cells[cell]
+    if liquid is .Some(known) { return known }
+    let found = a.find_liquid(g, mut evaluator, f, (x, y, z))
+    a.cells[cell].liquid = .Some(found)
+    found
+}
+
+/// So far above the surface the liquid of the world still reaches into the ground.
+const BANK: i32 = 8
+
+/// The liquid of the world, if it stands above a surface and the cell at `y` is high enough to be filled by it.
+@inline
+@overflow(wrap)
+fn Dimension.pours_in(d: Dimension, y: i32, surface: i32) -> Option<Liquid> {
+    let bank = surface + BANK
+    if y + CELL_HEIGHT <= bank { return .None }
+    let liquid = d.sea(bank)
+    if liquid.at(bank) == .None { .None } else { .Some(liquid) }
+}
+
+@overflow(wrap)
+fn Aquifers.find_liquid(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, centre: (i32, i32, i32)) -> Liquid {
+    let (x, y, z) = centre
+    let sea = g.dimension.sea(y)
+    let ground = a.surface(g, mut evaluator, f.surface_level, x, z)
+    if y - CELL_HEIGHT > ground + BANK { return sea }
+    let under_water = g.dimension.sea(ground + BANK).at(ground + BANK) != .None
+    if g.dimension.pours_in(y, ground) is .Some(liquid) { return liquid }
+    let lowest = ground
+    // Of several places that pour in, the first counts. It makes a difference where one of them has lava at that height.
+    for dz in -1..=1i32 {
+        let from = if dz == 0 { -3i32 } else { -2 }
+        for dx in from..=1 {
+            if dx == 0 && dz == 0 { continue }
+            let surface = a.surface(g, mut evaluator, f.surface_level, x + 16 * dx, z + 16 * dz)
+            if g.dimension.pours_in(y, surface) is .Some(liquid) { return liquid }
+            lowest = std.num.min(lowest, surface)
+        }
+    }
+    let level = g.liquid_level(f, centre, sea, lowest, under_water)
+    if level <= -10 && level != NO_LEVEL && sea.fluid != .Lava {
+        let lava = g.field.at(f.lava, floor_div(x, 64), floor_div(y, 40), floor_div(z, 64)).to_f64()
+        if lava.abs() > 0.3 { return Liquid { level, fluid: .Lava } }
+    }
+    Liquid { level, fluid: sea.fluid }
+}
+
+@overflow(wrap)
+fn Generator.liquid_level(g: Generator, f: AquiferFunctions, centre: (i32, i32, i32), sea: Liquid, lowest: i32, under_water: bool) -> i32 {
+    let (x, y, z) = centre
+    if g.field.at(f.exclusion, x, y, z).to_f64() > 0.0 { return NO_LEVEL }
+    let near = if under_water { 1.0 - clamp_double((lowest + 8 - y).to_f64() / 64.0, 0.0, 1.0) } else { 0.0 }
+    let noise = clamp_double(g.field.at(f.floodedness, x, y, z).to_f64(), -1.0, 1.0)
+    let share = (near - 1.0) / (0.0 - 1.0)
+    if noise - (-0.3 + share * (0.8 - -0.3)) > 0.0 { return sea.level }
+    if noise - (-0.8 + share * (0.4 - -0.8)) > 0.0 {
+        let band = floor_div(y, 40)
+        let spread = g.field.at(f.spread, floor_div(x, 16), band, floor_div(z, 16)).to_f64() * 10.0
+        return std.num.min(lowest, band * 40 + 20 + std.f64.floor(spread / 3.0).to_i32() * 3)
+    }
+    NO_LEVEL
+}
+
+fn clamp_double(value: f64, low: f64, high: f64) -> f64 { if value < low { low } else if value > high { high } else { value } }
+
+/// How much a block belongs to two cells at once. 1 if it is equally far from both, 0 or less if only the nearer counts.
+@inline
+fn closeness(near: i32, far: i32) -> f64 { 1.0 - (far - near).to_f64() / 25.0 }
+
+/// `closeness(100, 144)`. From here on a fluid can flow over the border.
+const FLOWS: f64 = -0.76
+
+/// How strongly the border between two liquids turns into stone. `noise` keeps the barrier noise of the block.
+@overflow(wrap)
+fn Generator.pressure(g: Generator, f: AquiferFunctions, a: Liquid, b: Liquid, block: (i32, i32, i32), mut noise: Option<f64>) -> f64 {
+    let y = block.1
+    let (here, there) = (a.at(y), b.at(y))
+    if here == .Lava && there == .Water || here == .Water && there == .Lava { return 2.0 }
+    let below = a.level - b.level
+    let distance = if below < 0 { 0 - below } else { below }
+    if distance == 0 { return 0.0 }
+    let height = y.to_f64() + 0.5 - 0.5 * (a.level + b.level).to_f64()
+    let inside = distance.to_f64() / 2.0 - height.abs()
+    // The barrier is thinner above the middle between the two levels than below it.
+    let (offset, rising, falling) = if height > 0.0 { (0.0f64, 1.5f64, 2.5f64) } else { (3.0f64, 3.0f64, 10.0f64) }
+    let shifted = inside + offset
+    let gradient = shifted / if shifted > 0.0 { rising } else { falling }
+    let barrier = if gradient >= -2.0 && gradient <= 2.0 { g.barrier(f, block, mut noise) } else { 0.0 }
+    2.0 * (barrier + gradient)
+}
+
+/// What a block is made of before there are materials.
+const AIR: u8 = 0
+const SOLID: u8 = 1
+const WATER: u8 = 2
+const LAVA: u8 = 3
+/// Added to a fluid that has to flow as soon as the chunk lives.
+const FLOWING: u8 = 8
+
+fn Fluid.substance(fluid: Fluid) -> u8 { match fluid { .None => AIR, .Water => WATER, .Lava => LAVA } }
+
+/// Decides for every block between solid, air and the fluids. Uses the density only for the blocks where it matters: not
+/// for the air above all ground.
+pub fn Worker.fill_substances(mut w: Worker, g: Generator, x: i32, z: i32) {
+    let heights = g.dimension.heights
+    let height = heights.count()
+    if heights.is_empty() {
+        w.density.clear()
+        w.substances.clear()
+        return
+    }
+    w.liquid_limit = match g.dimension.aquifers {
+        .None => heights.lowest - 1,
+        .Some(f) => w.aquifers.limit(g, mut w.evaluator, f, x, z),
+    }
+    w.evaluator.reset()
+    let final_density = g.dimension.router.final_density
+    let grid = Grid { x: chunk_line(x), y: heights.line(), z: chunk_line(z) }
+    let ground = w.evaluator.rows_above_zero(g.field, final_density, grid)
+    let liquid_rows = w.liquid_limit.to_i64() + 1 - heights.lowest.to_i64()
+    // A single row would be upscaled in another way.
+    let needed = std.num.clamp(std.num.max(ground.high.to_i64(), liquid_rows), 2, height.to_i64()).to_u64()
+    w.evaluator.volume_in_slices(g.field, final_density, Grid { y: Line { count: needed, ..grid.y }, ..grid }, mut w.density)
+
+    let open: Vec<u8> = Vec.with_capacity(height)
+    for row in 0..height {
+        let y = heights.lowest + row.to_i32()
+        open.push(g.dimension.sea(y).at(y).substance())
+    }
+    if w.substances.len() != 256 * height { w.substances = Vec.filled(256 * height, AIR) }
+    let watery = std.num.min(needed, std.num.max(0, liquid_rows).to_u64())
+    for column in 0..256u64 {
+        let to = w.substances.slice_mut(column * height, (column + 1) * height)
+        split_ground(w.density[column * needed..(column + 1) * needed], open[0..needed], mut to)
+        for row in needed..height { to[row] = open[row] }
+    }
+    if g.dimension.aquifers is .Some(f) { w.fill_aquifers(g, f, x, z, needed, watery) }
+}
+
+/// Stone where the density is above 0, and what is in the open elsewhere.
+fn split_ground(density: [f32], open: [u8], mut to: [u8]) {
+    for row in 0..density.len() { to[row] = if density[row] > 0.0 { SOLID } else { open[row] } }
+}
+
+/// Asks the aquifers about the open blocks in the first `watery` rows. The lava at the bottom of the world has none.
+fn Worker.fill_aquifers(mut w: Worker, g: Generator, f: AquiferFunctions, x: i32, z: i32, needed: u64, watery: u64) {
+    let heights = g.dimension.heights
+    for column in 0..256u64 {
+        let place = (x * 16 + (column / 16).to_i32(), z * 16 + (column % 16).to_i32())
+        let start: u64 = 0
+        while start < watery {
+            let layer = floor_div(heights.lowest + start.to_i32() + 1, CELL_HEIGHT)
+            let end = std.num.min(((layer + 1) * CELL_HEIGHT - 1 - heights.lowest).to_u64(), watery)
+            w.fill_aquifer_layer(g, f, place, column, layer, (start, end), needed)
+            start = end
+        }
+    }
+}
+
+/// The blocks of one column in one layer of cells. Mostly the cells around have the same liquid, and nothing is left to ask.
+fn Worker.fill_aquifer_layer(
+    mut w: Worker, g: Generator, f: AquiferFunctions, place: (i32, i32), column: u64, layer: i32, rows: (u64, u64), needed: u64,
+) {
+    let (lowest, height) = (g.dimension.heights.lowest, g.dimension.heights.count())
+    let (start, end) = rows
+    let substances = w.substances.slice_mut(column * height + start, column * height + end)
+    if !std.slice.any(substances, { substance => substance != SOLID && substance != LAVA }) { return }
+    let (x, z) = place
+    if w.aquifers.around.layer != layer || w.aquifers.around.block != place { w.aquifers.look_around(g, mut w.evaluator, f, x, z, layer) }
+    let bottom = lowest + start.to_i32()
+    let is_over_lava = g.dimension.sea(bottom - 1).fluid == .Lava || g.dimension.sea(bottom).fluid == .Lava
+    if w.aquifers.around.only is .Some(liquid) && !is_over_lava {
+        let (inside, surface) = (liquid.fluid.substance(), liquid.level.to_i64() - bottom.to_i64())
+        for i in 0..substances.len() {
+            let open = if i.to_i64() < surface { inside } else { AIR }
+            substances[i] = if substances[i] == SOLID { SOLID } else { open }
+        }
+        return
+    }
+    for i in 0..substances.len() {
+        if substances[i] == SOLID || substances[i] == LAVA { continue }
+        let density = w.density[column * needed + start + i].to_f64()
+        substances[i] = w.aquifers.substance(g, mut w.evaluator, f, density, (x, bottom + i.to_i32(), z))
+    }
+}
+
+fn Worker.substance_at(mut w: Worker, g: Generator, density: f32, block: (i32, i32, i32)) -> u8 {
+    if density > 0.0 { return SOLID }
+    let y = block.1
+    let sea = g.dimension.sea(y).at(y)
+    if y > w.liquid_limit || sea == .Lava { return sea.substance() }
+    let .Some(f) = g.dimension.aquifers else { return sea.substance() }
+    w.aquifers.substance(g, mut w.evaluator, f, density.to_f64(), block)
+}
+
+/// Above this height there is nothing but the sea.
+fn Aquifers.limit(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, x: i32, z: i32) -> i32 {
+    a.limit_around(g, mut evaluator, f, (x * 16 - 16, z * 16 - 16), 11)
+}
+
+/// The same for the cells around a single column.
+fn Aquifers.column_limit(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, x: i32, z: i32) -> i32 {
+    a.limit_around(g, mut evaluator, f, ((x - CELL_SHIFT) >> 4 << 4, (z - CELL_SHIFT) >> 4 << 4), 7)
+}
+
+@overflow(wrap)
+fn Aquifers.limit_around(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, from: (i32, i32), count: i32) -> i32 {
+    let highest = std.i32.MIN
+    for i in 0..count {
+        for k in 0..count { highest = std.num.max(highest, a.surface(g, mut evaluator, f.surface_level, from.0 + i * 4, from.1 + k * 4)) }
+    }
+    (floor_div(highest + 8 + CELL_HEIGHT, CELL_HEIGHT) + 1) * CELL_HEIGHT + 10
+}
+
+fn Aquifers.look_around(mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, x: i32, z: i32, layer: i32) {
+    let place: u64 = 0
+    let found = Around { block: (x, z), layer }
+    for i in 0..2i32 {
+        for j in 0..3i32 {
+            for k in 0..2i32 {
+                let cell = a.column(g, ((x - CELL_SHIFT) >> 4) + i, ((z - CELL_SHIFT) >> 4) + k) + (layer - 1 + j - a.bottom).to_u64()
+                let (dx, dz) = (a.cells[cell].x - x, a.cells[cell].z - z)
+                found.cells[place] = cell
+                found.heights[place] = a.cells[cell].y
+                found.squares[place] = dx * dx + dz * dz
+                place += 1
+            }
+        }
+    }
+    let first = a.liquid(g, mut evaluator, f, found.cells[0])
+    found.only = .Some(first)
+    for i in 1..12u64 {
+        if a.liquid(g, mut evaluator, f, found.cells[i]) != first {
+            found.only = .None
+            break
+        }
+    }
+    a.around = found
+}
+
+/// The next nearest cell after one with the key `after`. A key is the square of the distance and, for equal ones, the
+/// place, where the later cell goes first.
+@inline
+fn next_nearest(keys: [i32; 12], after: i32) -> i32 {
+    let next = std.i32.MAX
+    for key in keys { next = if key > after && key < next { key } else { next } }
+    next
+}
+
+fn Aquifers.substance(
+    mut a: Aquifers, g: Generator, mut evaluator: Evaluator, f: AquiferFunctions, density: f64, block: (i32, i32, i32),
+) -> u8 {
+    let (x, y, z) = block
+    let layer = floor_div(y + 1, CELL_HEIGHT)
+    if a.around.layer != layer || a.around.block != (x, z) { a.look_around(g, mut evaluator, f, x, z, layer) }
+    let over_lava = g.dimension.sea(y - 1).at(y - 1) == .Lava
+    if a.around.only is .Some(liquid) && !(over_lava && liquid.at(y) == .Water) { return liquid.at(y).substance() }
+
+    let keys: [i32; 12] = [0; 12]
+    for i in 0..12u64 {
+        let dy = a.around.heights[i] - y
+        keys[i] = ((a.around.squares[i] + dy * dy) << 4) | (11 - i.to_i32())
+    }
+    let key_1 = next_nearest(keys, -1)
+    let key_2 = next_nearest(keys, key_1)
+    let first = a.liquid(g, mut evaluator, f, a.around.cell(key_1))
+    let second = a.liquid(g, mut evaluator, f, a.around.cell(key_2))
+    let result = first.at(y)
+    let open = result.substance()
+    let s12 = closeness(key_1 >> 4, key_2 >> 4)
+    if s12 <= 0.0 { return if s12 >= FLOWS && first != second { marked(open) } else { open } }
+    if result == .Water && over_lava { return marked(open) }
+
+    let noise: Option<f64> = .None
+    if density + s12 * g.pressure(f, first, second, block, mut noise) > 0.0 { return SOLID }
+    let key_3 = next_nearest(keys, key_2)
+    let third = a.liquid(g, mut evaluator, f, a.around.cell(key_3))
+    let s13 = closeness(key_1 >> 4, key_3 >> 4)
+    if s13 > 0.0 && density + s12 * s13 * g.pressure(f, first, third, block, mut noise) > 0.0 { return SOLID }
+    let s23 = closeness(key_2 >> 4, key_3 >> 4)
+    if s23 > 0.0 && density + s12 * s23 * g.pressure(f, second, third, block, mut noise) > 0.0 { return SOLID }
+
+    if first != second || s23 >= FLOWS && second != third || s13 >= FLOWS && first != third { return marked(open) }
+    let key_4 = next_nearest(keys, key_3)
+    let flows = s13 >= FLOWS && closeness(key_1 >> 4, key_4 >> 4) >= FLOWS && first != a.liquid(g, mut evaluator, f, a.around.cell(key_4))
+    if flows { marked(open) } else { open }
+}
+
+fn Around.cell(a: Around, key: i32) -> u64 { a.cells[(11 - (key & 15)).to_u64()] }
+
+/// A mark counts only on a fluid.
+fn marked(substance: u8) -> u8 { if substance == AIR { AIR } else { substance + FLOWING } }
+
+fn Generator.barrier(g: Generator, f: AquiferFunctions, block: (i32, i32, i32), mut known: Option<f64>) -> f64 {
+    if known is .Some(value) { return value }
+    let value = g.field.at(f.barrier, block.0, block.1, block.2).to_f64()
+    known = .Some(value)
+    value
+}
