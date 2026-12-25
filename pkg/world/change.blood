@@ -46,13 +46,18 @@ fn World.change(
     w.speak_present(blocks, pos, new, arrives)
     if w.chunks.get(pos) != new { return }
     if loudness == .Ordinary {
-        w.tell(blocks, News { kind: .PowerRound, pos, gone: if arrives { blocks.block_of(old) } else { 0 } })
+        w.tell(blocks, News { kind: .PowerRound, pos, by: blocks.block_of(old) })
     }
     w.tell_shape(blocks, pos, old, new, if arrives { Reach { left: reach.left } } else { reach })
 }
 
+/// A broken block leaves the water that was in its cell.
+fn Blocks.left_by(blocks: Blocks, state: BlockState) -> BlockState {
+    if state != blocks.water && blocks.facts(state).fluid == .Water { blocks.water } else { BlockState.AIR }
+}
+
 fn World.remove(mut w: World, blocks: Blocks, pos: BlockPos, reach: Reach = Reach {}) {
-    w.change(blocks, pos, BlockState.AIR, .Ordinary, reach)
+    w.change(blocks, pos, blocks.left_by(w.chunks.get(pos)), .Ordinary, reach)
 }
 
 /// It breaks because something else did, which every client has to be told.
@@ -86,6 +91,7 @@ fn World.speak_leaving(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockSt
         .Observer => w.end_pulse(blocks, pos, old),
         .Wire => w.speak_leaving_wire(blocks, pos, old),
         .Piston | .PistonHead => w.remove_other_part(blocks, pos, old),
+        .Rail | .StraightRail => w.speak_leaving_rail(blocks, pos, old),
         _ => {}
     }
 }
@@ -97,18 +103,33 @@ fn World.speak_present(mut w: World, blocks: Blocks, pos: BlockPos, new: BlockSt
         .Repeater | .Comparator => w.tell_front(blocks, pos, new),
         .Wire => if arrives { w.speak_new_wire(blocks, pos) },
         .Piston => if arrives { w.look_at_power(blocks, pos, new) },
+        .CopperBulb => if arrives { w.look_at_bulb(blocks, pos, new) },
+        .Hopper => if arrives && w.is_powered(blocks, pos) {
+            let kind = blocks.kind(new)
+            w.change(blocks, pos, kind.with_flag(new, kind.mark, false), .Quiet)
+        },
+        .Rail => if arrives { w.fit_rail(blocks, pos, true) },
+        .StraightRail => if arrives {
+            w.fit_rail(blocks, pos, true)
+            let state = w.chunks.get(pos)
+            if blocks.is_rail(state) { w.look_at_rail(blocks, pos, state) }
+        },
         _ => {}
     }
 }
 
 /// Power news reached this block.
-fn World.hear_power(mut w: World, blocks: Blocks, pos: BlockPos, gone: u16) {
+fn World.hear_power(mut w: World, blocks: Blocks, pos: BlockPos, by: u16) {
     if w.net.is_settled(pos) { return }
     let state = w.chunks.get(pos)
     let kind = blocks.kind(state)
-    if !kind.hears_power() || (kind.behavior == .Door && kind.block == gone) { return }
+    if !kind.hears_power() || (kind.behavior == .Door && kind.block == by) { return }
     if kind.behavior == .Wire {
         w.hear_power_wire(blocks, pos, state)
+        return
+    }
+    if kind.behavior is .Rail | .StraightRail {
+        w.hear_power_rail(blocks, pos, state, by)
         return
     }
     if !w.agenda.must_look(pos) { return }
@@ -119,6 +140,12 @@ fn World.hear_power(mut w: World, blocks: Blocks, pos: BlockPos, gone: u16) {
         .Trapdoor | .Gate | .Door => w.hear_power_openable(blocks, pos, state),
         .NoteBlock => w.hear_power_note_block(blocks, pos, state),
         .Piston => w.look_at_power(blocks, pos, state),
+        .CopperBulb => w.look_at_bulb(blocks, pos, state),
+        .Skull | .Bell | .Hopper => {
+            let on = w.is_powered(blocks, pos)
+            let next = if kind.behavior == .Hopper { kind.with_flag(state, kind.mark, !on) } else { kind.with_flag(state, kind.powered, on) }
+            if next != state { w.change(blocks, pos, next, .Quiet) }
+        }
         .PistonHead => {
             let base = pos.step(kind.face(state).opposite())
             if blocks.is_fitting_base(state, w.chunks.get(base)) { w.tell_power(blocks, base) }
@@ -130,18 +157,31 @@ fn World.hear_power(mut w: World, blocks: Blocks, pos: BlockPos, gone: u16) {
 /// Shape news: the block on this `side` is `told` now.
 fn World.hear_shape(mut w: World, blocks: Blocks, pos: BlockPos, side: Face, told: BlockState, reach: Reach) {
     let state = w.chunks.get(pos)
-    match blocks.kind(state).behavior {
-        .Unsupported | .Air | .Plain | .PowerSource | .Lamp | .Trapdoor | .Gate | .Piston | .MovingPiston => {}
+    if !blocks.kind(state).hears_shape { return }
+    let next = w.reshape(blocks, pos, state, side, told)
+    if next == state { return }
+    if next == BlockState.AIR { w.fall_off(blocks, pos, reach.further()) } else { w.change(blocks, pos, next, .Quiet, reach.further()) }
+}
+
+/// The state that the block takes because of shape news. Some only make up their mind some ticks later.
+fn World.reshape(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    match kind.behavior {
         .Observer => w.watch(blocks, pos, state, side),
+        .Scaffolding => w.schedule_tick(pos, kind.block, 1, PRIORITY_NORMAL),
+        .Leaves => if w.leaf_distance(blocks, pos) != kind.get(kind.steps, state) { w.schedule_tick(pos, kind.block, 1, PRIORITY_NORMAL) },
         _ => {
-            let next = w.shaped(blocks, pos, state, side, told)
-            if next == BlockState.AIR {
-                w.fall_off(blocks, pos, reach.further())
-            } else if next != state {
-                w.change(blocks, pos, next, .Quiet, reach.further())
+            let is_asked = if kind.behavior == .ChorusFlower { side != .Up } else { kind.support.any_side || side == kind.holder_side(state) }
+            if kind.support.delay > 0 && is_asked && !w.is_held(blocks, pos, state) {
+                // What hangs from a ceiling waits a tick longer than what stands.
+                let more: u32 = if kind.behavior == .Spike && kind.face(state) == .Down { 1 } else { 0 }
+                w.schedule_tick(pos, kind.block, kind.support.delay + more, PRIORITY_NORMAL)
+                return state
             }
+            return w.shaped(blocks, pos, state, side, told)
         }
     }
+    state
 }
 
 /// The state that a block takes for the surroundings in which a command or a piston puts it. An observer sees its front
@@ -149,11 +189,7 @@ fn World.hear_shape(mut w: World, blocks: Blocks, pos: BlockPos, side: Face, tol
 fn World.fitted(mut w: World, blocks: Blocks, pos: BlockPos, given: BlockState) -> BlockState {
     let state = given
     for side in SHAPE_ORDER {
-        if blocks.kind(state).behavior == .Observer {
-            w.watch(blocks, pos, state, side)
-        } else {
-            state = w.shaped(blocks, pos, state, side, w.chunks.get(pos.step(side)))
-        }
+        if blocks.kind(state).hears_shape { state = w.reshape(blocks, pos, state, side, w.chunks.get(pos.step(side))) }
     }
     state
 }
@@ -181,6 +217,39 @@ fn World.shaped(
         .PistonHead => {
             if side == kind.face(state).opposite() && !w.has_base(blocks, pos, state) { BlockState.AIR } else { state }
         }
-        _ => state,
+        .Stairs => if side.is_horizontal() { w.cornered(blocks, pos, state) } else { state },
+        .Fence | .Pane | .Wall => w.relinked(blocks, pos, state, side, told),
+        .Gate => if side.is_horizontal() && !side.is_same_axis(kind.face(state)) { w.gate_in_wall(blocks, pos, state) } else { state },
+        .Bed => blocks.shaped_bed(state, side, told),
+        .DoublePlant => w.shaped_double_plant(blocks, pos, state, side, told),
+        .Chest => blocks.shaped_chest(state, side, told),
+        .MushroomBlock | .ChorusPlant => blocks.sided_at(state, side, told),
+        .Powder => if side != .Down && blocks.facts(told).fluid is .Water | .FlowingWater { blocks.kind_at(kind.partner).default } else { state },
+        .Campfire => if side == .Down { kind.with_flag(state, kind.mark, blocks.block_of(told) == kind.partner) } else { state },
+        .MossCarpet => w.shaped_moss(blocks, pos, state),
+        .Portal => if blocks.is_portal_frame(kind, side, state, told) { state } else { BlockState.AIR },
+        .Tripwire => if side.is_horizontal() { blocks.sided_at(state, side, told) } else { state },
+        .Clinging | .Vine => w.shaped_clinging(blocks, pos, state, side),
+        .Tip | .Body => w.shaped_tip(blocks, pos, state, side, told),
+        .BambooShoot => if side == .Up && blocks.block_of(told) == kind.partner {
+            blocks.kind_at(kind.partner).default
+        } else if w.is_held(blocks, pos, state) { state } else { BlockState.AIR },
+        .Spike => if side.is_horizontal() { state } else { w.spiked(blocks, pos, state, kind.get(kind.form, state) == TIP_MERGED) },
+        .BigDripleaf => if side == .Up && blocks.block_of(told) == kind.block {
+            blocks.as_partner(state)
+        } else if side == .Down && !w.is_held(blocks, pos, state) { BlockState.AIR } else { state },
+        .HangingMoss => kind.with_flag(state, kind.mark, blocks.block_of(w.chunks.get(pos.step(.Down))) != kind.block),
+        .AttachedStem => {
+            let stem = blocks.shaped_attached_stem(state, side, told)
+            if w.is_held(blocks, pos, state) { stem } else { BlockState.AIR }
+        }
+        .Bell => w.shaped_bell(blocks, pos, state, side, told),
+        .Snowy => if side == .Up { kind.with_flag(state, kind.mark, blocks.kind(told).has_link(IS_SNOW)) } else { state },
+        .Rail | .StraightRail => state,
+        _ => {
+            let is_told = kind.support.any_side || side == kind.holder_side(state)
+            let is_lost = kind.support.delay == 0 && !kind.support.stays && is_told && !w.is_held(blocks, pos, state)
+            if is_lost { BlockState.AIR } else { state }
+        }
     }
 }

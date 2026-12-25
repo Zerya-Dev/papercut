@@ -123,10 +123,45 @@ Our own families are in `packs/papercut/`.
 | `needs_power` | false | a hand does not open it |
 | `sticky` | false | the piston takes its block back |
 | `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
+| `turns` | `""` | how it faces when a player places it, see below |
+| `support` | | what holds it, see below |
+| `breaks_after` | 0 | ticks between losing its support and breaking |
+| `any_side` | false | looks at its support again when any neighbour changes, not only when the support does |
+| `stays` | false | asks for support only when it is placed |
+| `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |
+| `placed` | `""` | what differs from the default state when an item places it, like `age=4` |
+| `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
+| `fruit` | `""` | what grows at the end of an attached stem |
+| `adds` | false | the same item goes into the same cell, for example a second candle |
+| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), or the block state that it becomes |
+| `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
 A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
 longest pattern that fits. Two that are equally good are a mistake. A block without a family is there with its facts, but
 nobody can place it.
+
+`turns` says how the block faces:
+
+| value | direction |
+| --- | --- |
+| `along_face` | `axis` along the clicked face |
+| `from_face`, `into_face` | out of the clicked face, or into it |
+| `as_player`, `to_player`, `clockwise_of_player` | by the body of the player |
+| `steps_as_player`, `steps_to_player` | the same as `rotation` in 16 steps |
+| `as_look`, `to_look` | by the look, also up and down |
+| `from_holder`, `into_holder` | away from the first side that holds it, or towards it |
+| `from_face_against_own` | out of the clicked face, but against the same block that points here |
+| `from_block` | away from the first side where nothing else could be placed |
+
+`support` names one side and what is enough there. `except` lists blocks that never hold it:
+
+```json
+"support": { "below": ["center", "#minecraft:dirt", "minecraft:clay"], "except": ["#minecraft:ice"] }
+```
+
+Sides are `below`, `above`, and by the facing of the block `front` and `behind`. Besides blocks and tags there are `full`,
+`center` and `rigid` (the sturdy sides from above), `legacy_solid`, `floor` (the collision shape is full there), `top` (it
+is not empty there), `water` (a source) and `anything` (no air).
 
 ## Several packs
 

@@ -1,0 +1,115 @@
+namespace world
+
+const BED_FOOT: u8 = 0
+const BED_HEAD: u8 = 1
+
+const CHEST_SINGLE: u8 = 0
+const CHEST_LEFT: u8 = 1
+const CHEST_RIGHT: u8 = 2
+
+/// Towards the other half of a bed.
+fn Kind.other_end(kind: Kind, state: BlockState) -> Face {
+    if kind.get(kind.form, state) == BED_FOOT { kind.face(state) } else { kind.face(state).opposite() }
+}
+
+fn Blocks.shaped_bed(blocks: Blocks, state: BlockState, side: Face, told: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    if side != kind.other_end(state) { return state }
+    if blocks.block_of(told) != kind.block || kind.get(kind.form, told) == kind.get(kind.form, state) { return BlockState.AIR }
+    kind.with(state, kind.mark, kind.get(kind.mark, told))
+}
+
+fn World.shaped_double_plant(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    if side == kind.other_half(state) {
+        let fits = blocks.block_of(told) == kind.block && kind.get(kind.half, told) != kind.get(kind.half, state)
+        return if fits { state } else { BlockState.AIR }
+    }
+    if w.is_held(blocks, pos, state) { state } else { BlockState.AIR }
+}
+
+/// Whether the held block finds room for its other half there.
+fn World.has_room(w: World, blocks: Blocks, pos: BlockPos, held: BlockState) -> bool {
+    pos.in_world() && blocks.makes_room(w.chunks.get(pos), held)
+}
+
+/// The side of a half of a chest where its partner is.
+fn Kind.partner_side(kind: Kind, state: BlockState) -> Option<Face> {
+    match kind.get(kind.form, state) {
+        CHEST_LEFT => .Some(kind.face(state).clockwise()),
+        CHEST_RIGHT => .Some(kind.face(state).clockwise().opposite()),
+        _ => .None,
+    }
+}
+
+/// Whether two blocks can be halves of one chest. Copper chests of every age can.
+fn Blocks.can_pair(blocks: Blocks, one: u16, other: u16) -> bool {
+    one == other || (blocks.kind_at(one).has_link(IS_COPPER_CHEST) && blocks.kind_at(other).has_link(IS_COPPER_CHEST))
+}
+
+const AGES_OF_COPPER: [str; 4] = ["", "exposed_", "weathered_", "oxidized_"]
+
+/// The block that both halves become: the less aged of the two, with wax only if both have it.
+fn Blocks.paired(blocks: Blocks, one: u16, other: u16) -> u16 {
+    if one == other { return one }
+    let names = [blocks.name_of(one), blocks.name_of(other)]
+    let is_waxed = names[0].starts_with("waxed_") && names[1].starts_with("waxed_")
+    for age in AGES_OF_COPPER {
+        for name in names {
+            let bare = if name.starts_with("waxed_") { name[6..] } else { name[..] }
+            if bare != "${age}copper_chest" { continue }
+            return blocks.by_name.get_cloned_str(if is_waxed { "waxed_$bare" } else { bare.clone() }) ?? one
+        }
+    }
+    one
+}
+
+/// The same place in another kind of chest.
+fn Blocks.as_chest(blocks: Blocks, state: BlockState, block: u16) -> BlockState {
+    let kind = blocks.kind(state)
+    let other = blocks.kind_at(block)
+    let next = other.with(other.with(other.default, other.facing, kind.get(kind.facing, state)), other.form, kind.get(kind.form, state))
+    other.with(next, other.water, kind.get(kind.water, state))
+}
+
+/// The direction of the chest at this place, if it is a single one that can pair with `block`.
+fn World.single_chest(w: World, blocks: Blocks, block: u16, pos: BlockPos) -> Option<Face> {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let is_single = kind.behavior == .Chest && kind.get(kind.form, state) == CHEST_SINGLE
+    if is_single && blocks.can_pair(block, kind.block) { .Some(kind.face(state)) } else { .None }
+}
+
+fn World.placed_chest(w: World, blocks: Blocks, state: BlockState, at: Placement) -> BlockState {
+    let kind = blocks.kind(state)
+    let facing = at.looks.opposite()
+    let form = CHEST_SINGLE
+    if !at.sneaks {
+        for (side, half) in [(facing.clockwise(), CHEST_LEFT), (facing.clockwise().opposite(), CHEST_RIGHT)] {
+            if form == CHEST_SINGLE && w.single_chest(blocks, kind.block, at.pos.step(side)) == .Some(facing) { form = half }
+        }
+    } else if at.clicked is .Some(face) && face.is_horizontal() {
+        if w.single_chest(blocks, kind.block, at.pos.step(face.opposite())) is .Some(other) && !other.is_same_axis(face) {
+            facing = other
+            form = if face.opposite() == other.clockwise() { CHEST_LEFT } else { CHEST_RIGHT }
+        }
+    }
+    let next = kind.with(kind.with(state, kind.facing, facing.index()), kind.form, form)
+    let side = kind.partner_side(next) ?? { return next }
+    blocks.as_chest(next, blocks.paired(kind.block, blocks.block_of(w.chunks.get(at.pos.step(side)))))
+}
+
+/// A single chest becomes the other half of one that points to it, and a half without its partner is single again.
+fn Blocks.shaped_chest(blocks: Blocks, state: BlockState, side: Face, told: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    let other = blocks.kind(told)
+    if side.is_horizontal() && other.behavior == .Chest && blocks.can_pair(kind.block, other.block) {
+        let points_here = kind.face(state) == other.face(told) && other.partner_side(told) == .Some(side.opposite())
+        if points_here && kind.get(kind.form, state) == CHEST_SINGLE {
+            let form = if other.get(other.form, told) == CHEST_LEFT { CHEST_RIGHT } else { CHEST_LEFT }
+            return blocks.as_chest(kind.with(state, kind.form, form), other.block)
+        }
+        return if points_here && kind.partner_side(state) == .Some(side) { blocks.as_chest(state, other.block) } else { state }
+    }
+    if kind.partner_side(state) == .Some(side) { kind.with(state, kind.form, CHEST_SINGLE) } else { state }
+}

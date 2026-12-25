@@ -14,9 +14,16 @@ struct Placement {
     face: Face,
     /// Where the click was, seen from the place of the new block.
     point: Point,
+    yaw: f32,
+    /// The direction of the body, and the way the player looks most.
     looks: Face,
+    look: Face,
     order: [Face; 6],
+    sneaks: bool,
 }
+
+@derive(Copy)
+struct Click { face: Face, point: Point, sneaks: bool }
 
 fn distance_to(value: f64, low: i32) -> f64 {
     let from = low.to_f64()
@@ -40,7 +47,8 @@ fn Player.standing_box(p: Player) -> Box {
 /// A player clicks a block with what is held. False when the click does not count, because it is too far away.
 fn World.click_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face, point: Point) -> bool {
     if !w.players[i].can_reach(pos) { return false }
-    if w.click_reacts(blocks, i, pos) {
+    let keeps_hands_off = w.players[i].sneaks && w.players[i].held != BlockState.AIR
+    if !keeps_hands_off && w.click_reacts(blocks, i, pos, face) {
         w.outputs.push(.BlockUsed { player: w.players[i].id, pos })
     } else {
         w.place_held(blocks, i, pos, face, point)
@@ -49,7 +57,7 @@ fn World.click_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: 
 }
 
 /// Whether the clicked block itself does something, so that the held block stays in the hand.
-fn World.click_reacts(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> bool {
+fn World.click_reacts(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) -> bool {
     let state = w.chunks.get(pos)
     let kind = blocks.kind(state)
     match kind.behavior {
@@ -64,7 +72,7 @@ fn World.click_reacts(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> bo
         .NoteBlock => w.click_note_block(blocks, pos, state),
         .Wire => { return w.click_wire(blocks, pos, state) }
         .Trapdoor | .Gate | .Door => { return w.click_openable(blocks, i, pos, state) }
-        _ => { return false }
+        _ => { return w.click_other(blocks, i, pos, face, state) }
     }
     true
 }
@@ -80,23 +88,30 @@ fn World.break_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
         let part = blocks.kind(base)
         if part.behavior == .Piston && part.is(part.extended, base) { w.remove(blocks, behind) }
     }
-    if state == BlockState.AIR { return }
+    if state == BlockState.AIR || kind.behavior == .Fluid { return }
     w.break_main_part(blocks, i, pos, state)
     w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos, state })
-    w.remove(blocks, pos)
+    if w.chunks.get(pos) == state { w.remove(blocks, pos) }
 }
 
-/// The base of a piston and the lower half of a door go first, and then the other part does not hold any more.
+/// The base of a piston, the lower half of a door and the head of a bed go first, and then the other part does not hold any more.
 fn World.break_main_part(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) {
     let kind = blocks.kind(state)
-    if kind.behavior == .PistonHead { w.remove_other_part(blocks, pos, state) }
-    if kind.behavior == .Door && kind.get(kind.half, state) == HALF_UPPER {
-        let below = pos.step(.Down)
-        let lower = w.chunks.get(below)
-        if blocks.block_of(lower) != kind.block || kind.get(kind.half, lower) != HALF_LOWER { return }
-        w.remove(blocks, below)
-        w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos: below, state: lower })
+    match kind.behavior {
+        .PistonHead => w.remove_other_part(blocks, pos, state),
+        .Door | .DoublePlant => if kind.get(kind.half, state) == HALF_UPPER { w.break_other_half(blocks, i, pos.step(.Down), state) },
+        .Bed => if kind.get(kind.form, state) == BED_FOOT { w.break_other_half(blocks, i, pos.step(kind.face(state)), state) },
+        _ => {}
     }
+}
+
+fn World.break_other_half(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, half: BlockState) {
+    let kind = blocks.kind(half)
+    let other = w.chunks.get(pos)
+    if blocks.block_of(other) != kind.block { return }
+    if kind.get(kind.half, other) == kind.get(kind.half, half) && kind.get(kind.form, other) == kind.get(kind.form, half) { return }
+    w.remove(blocks, pos)
+    w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos, state: other })
 }
 
 fn World.place_held(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face, point: Point) {
@@ -109,28 +124,48 @@ fn World.place_held(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: F
         })
         return
     }
-    let replaces = w.chunks.get(pos) == BlockState.AIR
+    let click = Click { face, point, sneaks: w.players[i].sneaks }
+    let there = w.chunks.get(pos)
+    let state = w.added(blocks, held, there, click, true)
+    let replaces = state.is_some() || blocks.makes_room(there, held)
     let place = if replaces { pos } else { pos.step(face) }
-    if !place.in_world() || w.chunks.get(place) != BlockState.AIR { return }
-    let order = look_order(w.players[i].head_yaw, w.players[i].pitch)
-    let at = Placement {
-        pos: place,
-        clicked: if replaces { .None } else { .Some(face) },
-        face,
-        point: if replaces { point } else { point.seen_from(face) },
-        looks: compass(w.players[i].yaw),
-        order: if replaces { order } else { face_first(order, face.opposite()) },
+    if !place.in_world() { return }
+    if !replaces {
+        there = w.chunks.get(place)
+        state = w.added(blocks, held, there, click, false)
+        if state.is_none() && !blocks.makes_room(there, held) { return }
     }
-    let look = order[0]
-    let state = w.placed_state(blocks, held, at, look) ?? { return }
-    let kind = blocks.kind(state)
-    if !w.is_held(blocks, place, state) || w.is_blocked_by_player(blocks, place, state) { return }
-    w.change(blocks, place, state, .Ordinary)
+    let next = state ?? w.placed_state(blocks, held, w.placement(i, place, click, replaces)) ?? { return }
+    if !w.is_held(blocks, place, next) || w.is_blocked_by_player(blocks, place, next) { return }
+    w.change(blocks, place, next, .Ordinary)
     w.outputs.push(.BlockPlaced { player: w.players[i].id, pos: place, state: w.chunks.get(place) })
+    let kind = blocks.kind(next)
     match kind.behavior {
         .Repeater | .Comparator => w.start_diode(blocks, place),
-        .Door => w.change(blocks, place.step(.Up), kind.with(state, kind.half, HALF_UPPER), .Ordinary),
+        .Door | .DoublePlant => {
+            let above = place.step(.Up)
+            let upper = kind.with_flag(next, kind.water, kind.takes_water(blocks.facts(w.chunks.get(above))))
+            w.change(blocks, above, kind.with(upper, kind.half, HALF_UPPER), .Ordinary)
+        }
+        .Bed => w.change(blocks, place.step(kind.face(next)), kind.with(next, kind.form, BED_HEAD), .Ordinary),
+        .MossCarpet => w.grow_moss(blocks, place, next),
         _ => {}
+    }
+}
+
+fn World.placement(w: World, i: u64, pos: BlockPos, click: Click, replaces: bool) -> Placement {
+    let player = w.players[i]
+    let order = look_order(player.head_yaw, player.pitch)
+    Placement {
+        pos,
+        clicked: if replaces { .None } else { .Some(click.face) },
+        face: click.face,
+        point: if replaces { click.point } else { click.point.seen_from(click.face) },
+        yaw: player.yaw,
+        looks: compass(player.yaw),
+        look: order[0],
+        order: if replaces { order } else { face_first(order, click.face.opposite()) },
+        sneaks: click.sneaks,
     }
 }
 
@@ -146,14 +181,22 @@ fn World.is_blocked_by_player(w: World, blocks: Blocks, pos: BlockPos, state: Bl
 }
 
 /// The state that the held block gets at this place, or nothing when it cannot be there.
-fn World.placed_state(w: World, blocks: Blocks, held: BlockState, at: Placement, look: Face) -> Option<BlockState> {
+fn World.placed_state(w: World, blocks: Blocks, held: BlockState, at: Placement) -> Option<BlockState> {
+    let state = (if blocks.kind(held).wall_kind != 0 { w.placed_form(blocks, held, at) } else { w.own_state(blocks, held, at) }) ?? {
+        return .None
+    }
+    let kind = blocks.kind(state)
+    let cell = blocks.facts(w.chunks.get(at.pos))
+    if !kind.fits_water(cell) { return .None }
+    .Some(kind.with_flag(state, kind.water, kind.takes_water(cell)))
+}
+
+fn World.own_state(w: World, blocks: Blocks, held: BlockState, at: Placement) -> Option<BlockState> {
     let kind = blocks.kind(held)
-    let state = kind.default
+    let state = kind.placed
     match kind.behavior {
-        .Unsupported | .Air | .WallTorch | .PistonHead | .MovingPiston => .None,
-        .Plain | .PowerSource => .Some(state),
+        .Unsupported | .Air | .PistonHead | .MovingPiston => .None,
         .Lever | .Button => w.attached(blocks, state, at),
-        .Torch => .Some(w.placed_torch(blocks, state, at)),
         .Lamp => .Some(kind.with_flag(state, kind.lit, w.is_powered(blocks, at.pos))),
         .Wire => .Some(kind.with_shape(state, w.wire_shape(blocks, at.pos, false))),
         .Repeater => {
@@ -161,15 +204,72 @@ fn World.placed_state(w: World, blocks: Blocks, held: BlockState, at: Placement,
             .Some(kind.with_flag(turned, kind.locked, w.is_locked(blocks, at.pos, turned)))
         }
         .Comparator => .Some(kind.with(state, kind.facing, at.looks.opposite().index())),
-        .Observer => .Some(kind.with(state, kind.facing, look.index())),
-        .Piston => .Some(kind.with(state, kind.facing, look.opposite().index())),
+        .Observer => .Some(kind.with(state, kind.facing, at.look.index())),
+        .Piston => .Some(kind.with(state, kind.facing, at.look.opposite().index())),
         .NoteBlock => .Some(w.tuned(blocks, at.pos, state)),
         .Gate => {
-            let turned = kind.with(state, kind.facing, at.looks.index())
+            let turned = w.gate_in_wall(blocks, at.pos, kind.with(state, kind.facing, at.looks.index()))
             .Some(kind.opened_by_power(turned, w.is_powered(blocks, at.pos)))
         }
         .Trapdoor => .Some(w.placed_trapdoor(blocks, state, at)),
         .Door => w.placed_door(blocks, state, at),
+        .Slab => .Some(kind.with(state, kind.form, if at.is_top() { SLAB_TOP } else { SLAB_BOTTOM })),
+        .Stairs => {
+            let turned = kind.with(state, kind.facing, at.looks.index())
+            .Some(w.cornered(blocks, at.pos, kind.with(turned, kind.half, if at.is_top() { HALF_TOP } else { HALF_BOTTOM })))
+        }
+        .Fence | .Pane | .Wall => .Some(w.linked(blocks, at.pos, state)),
+        .Bed => {
+            let has_room = w.has_room(blocks, at.pos.step(at.looks), held)
+            if has_room { .Some(kind.with(state, kind.facing, at.looks.index())) } else { .None }
+        }
+        .DoublePlant => {
+            if !w.has_room(blocks, at.pos.step(.Up), held) { return .None }
+            w.turned(blocks, kind.with(state, kind.half, HALF_LOWER), at)
+        }
+        .MushroomBlock | .ChorusPlant | .Tripwire => .Some(w.sided(blocks, at.pos, state)),
+        .Clinging | .Vine => w.placed_clinging(blocks, state, at),
+        .MossCarpet => {
+            let next = w.shaped_moss(blocks, at.pos, state)
+            if next == BlockState.AIR { .None } else { .Some(next) }
+        }
+        .Tip => .Some(w.placed_tip(blocks, at.pos, kind.block)),
+        .Bamboo => .Some(w.placed_bamboo(blocks, state, at.pos)),
+        .Spike => {
+            let turned = w.turned(blocks, state, at) ?? { return .None }
+            let is_first = blocks.block_of(w.chunks.get(at.pos.step(kind.face(turned).opposite()))) != kind.block
+            .Some(kind.with_flag(w.spiked(blocks, at.pos, turned, !at.sneaks), kind.mark, is_first))
+        }
+        .Powder => .Some(if w.is_beside_water(blocks, at.pos) { blocks.kind_at(kind.partner).default } else { state }),
+        .Campfire => {
+            let turned = w.turned(blocks, state, at) ?? { return .None }
+            let smokes = blocks.block_of(w.chunks.get(at.pos.step(.Down))) == kind.partner
+            .Some(kind.with_flag(kind.with_flag(turned, kind.mark, smokes), kind.lit, blocks.facts(w.chunks.get(at.pos)).fluid != .Water))
+        }
+        .Scaffolding => .Some(w.scaffolded(blocks, at.pos, state)),
+        .BigDripleaf => .Some(w.placed_dripleaf(blocks, state, at)),
+        .HangingMoss => .Some(kind.with_flag(state, kind.mark, blocks.block_of(w.chunks.get(at.pos.step(.Down))) != kind.block)),
+        .Bell => w.placed_bell(blocks, state, at),
+        .Hopper => {
+            let facing: Face = if at.face == .Down { .Down } else { at.face.opposite() }
+            .Some(kind.with(state, kind.facing, facing.index()))
+        }
+        .Oriented => .Some(kind.with(state, kind.form, oriented(kind, at))),
+        .Grindstone => .Some(kind.mounted(state, at.order[0], at.looks)),
+        .OpenAbove => .Some(if w.is_held(blocks, at.pos, state) { state } else { blocks.kind_at(kind.partner).default }),
+        .Chest => .Some(w.placed_chest(blocks, state, at)),
+        .Rail | .StraightRail => {
+            .Some(kind.with(state, kind.form, if at.looks.is_same_axis(.East) { RAIL_EAST_WEST } else { RAIL_NORTH_SOUTH }))
+        }
+        .Skull => {
+            let turned = w.turned(blocks, state, at) ?? { return .None }
+            .Some(kind.with_flag(turned, kind.powered, w.is_powered(blocks, at.pos)))
+        }
+        .HangingSign => .Some(w.placed_hanging_sign(blocks, state, at)),
+        .WallHangingSign => w.placed_wall_hanging_sign(blocks, state, at),
+        .Snowy => .Some(kind.with_flag(state, kind.mark, blocks.kind(w.chunks.get(at.pos.step(.Up))).has_link(IS_SNOW))),
+        .Leaves => .Some(kind.with_flag(kind.with(state, kind.steps, w.leaf_distance(blocks, at.pos)), kind.mark, true)),
+        _ => w.turned(blocks, state, at),
     }
 }
 
@@ -177,30 +277,24 @@ fn World.placed_state(w: World, blocks: Blocks, held: BlockState, at: Placement,
 fn World.attached(w: World, blocks: Blocks, state: BlockState, at: Placement) -> Option<BlockState> {
     let kind = blocks.kind(state)
     for face in at.order {
-        let mount: u8 = match face { .Down => 0, .Up => 2, _ => 1 }
-        let facing = if face.is_horizontal() { face.opposite() } else { at.looks }
-        let next = kind.with(kind.with(state, kind.mount, mount), kind.facing, facing.index())
+        let next = kind.mounted(state, face, at.looks)
         if w.is_held(blocks, at.pos, next) { return .Some(next) }
     }
     .None
 }
 
-/// Only the walls compete by the order of the look. The floor wins when it comes before all of them.
-fn World.placed_torch(w: World, blocks: Blocks, standing: BlockState, at: Placement) -> BlockState {
-    let wall_kind = blocks.kind_at(blocks.kind(standing).wall_kind)
-    let can_stand = w.is_held(blocks, at.pos, standing)
-    if can_stand {
-        for face in at.order {
-            if face == .Down { return standing }
-            if face.is_horizontal() { break }
-        }
-    }
-    for face in at.order {
-        if !face.is_horizontal() { continue }
-        let wall = wall_kind.with(wall_kind.default, wall_kind.facing, face.opposite().index())
-        if w.is_held(blocks, at.pos, wall) { return wall }
-    }
-    standing
+/// Fixed to the block at this side. On the floor and the ceiling it turns with the player.
+fn Kind.mounted(kind: Kind, state: BlockState, side: Face, looks: Face) -> BlockState {
+    let mount: u8 = match side { .Down => 0, .Up => 2, _ => 1 }
+    let facing = if side.is_horizontal() { side.opposite() } else { looks }
+    kind.with(kind.with(state, kind.mount, mount), kind.facing, facing.index())
+}
+
+/// A crafter looks at the player, a jigsaw out of the clicked face.
+fn oriented(kind: Kind, at: Placement) -> u8 {
+    let front = if kind.turn == .FromFace { at.face } else { at.look.opposite() }
+    let top: Face = if front.is_horizontal() { .Up } else if front == .Up && kind.turn != .FromFace { at.looks } else { at.looks.opposite() }
+    orientation(front, top)
 }
 
 fn World.placed_trapdoor(w: World, blocks: Blocks, state: BlockState, at: Placement) -> BlockState {
@@ -216,7 +310,7 @@ fn World.placed_trapdoor(w: World, blocks: Blocks, state: BlockState, at: Placem
 fn World.placed_door(w: World, blocks: Blocks, state: BlockState, at: Placement) -> Option<BlockState> {
     let kind = blocks.kind(state)
     let above = at.pos.step(.Up)
-    if !above.in_world() || w.chunks.get(above) != BlockState.AIR { return .None }
+    if !w.has_room(blocks, above, state) { return .None }
     let next = kind.with(kind.with(state, kind.facing, at.looks.index()), kind.half, HALF_LOWER)
     next = kind.with(next, kind.hinge, w.door_hinge(blocks, at))
     .Some(kind.opened_by_power(next, w.is_powered(blocks, at.pos) || w.is_powered(blocks, above)))
