@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config"
 import { workersFor } from "./src/workers.ts"
 
 export default defineConfig({
-  resolve: { alias: { mpt: fileURLToPath(new URL("src/index.ts", import.meta.url)) } },
+  resolve: { alias: { "mpt/saved": fileURLToPath(new URL("src/saved/index.ts", import.meta.url)), mpt: fileURLToPath(new URL("src/index.ts", import.meta.url)) } },
   test: {
     include: ["tests/**/*.test.ts"],
     globalSetup: [fileURLToPath(new URL("src/setup.ts", import.meta.url))],
