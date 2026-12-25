@@ -30,28 +30,61 @@ pub struct EntityView {
 @derive(std.Json)
 pub struct PathView { pub nodes: Vec<Vec<i32>>, pub next: u64 }
 
+/// The same for an item that lies around.
 @derive(std.Json)
-pub struct EntityList { pub entities: Vec<EntityView> }
+pub struct ItemView {
+    pub id: i32,
+    @std.Json(rename: "type") pub kind: str,
+    pub pos: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub ground: bool,
+    pub fall: f64,
+    /// Its ticks, not what counts until it disappears.
+    pub age: i32,
+    pub random: str,
+}
 
-fn entity_list(engine: world.Engine) -> EntityList {
+/// The answer to `entities`: mobs and items by rising id.
+fn entity_list(engine: world.Engine) -> str {
     let herd = engine.world.herd
-    let list = EntityList { entities: [] }
-    for i in 0..herd.len() {
-        let body = herd.bodies[i]
-        let life = herd.lives[i]
-        let mind = herd.minds[i]
-        let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
-        let path: Option<PathView> = if mind.path is .Some(path) && !path.is_done() {
-            .Some(PathView { nodes: [[c.x, c.y, c.z] for c in path.nodes], next: path.next })
-        } else { .None }
-        list.entities.push(EntityView {
-            id: life.id, kind: kind.name.clone(), pos: numbers(body.at), velocity: numbers(body.velocity), yaw: body.yaw.to_f64(),
-            pitch: body.pitch.to_f64(), head: mind.head.to_f64(), body: mind.body.to_f64(), ground: body.on_ground, fall: body.fall,
-            age: life.age, health: life.health.to_f64(), hurt_time: life.hurt_time, cooldown: life.cooldown,
-            death_time: life.death_time, idle: life.idle, goals: mind.goal_names(kind), path, random: "${life.random.state()}",
-        })
+    let drops = engine.world.drops
+    let parts: Vec<str> = []
+    let k: u64 = 0
+    for i in 0..=herd.len() {
+        while k < drops.len() && (i == herd.len() || drops.list[k].id < herd.lives[i].id) {
+            parts.push(std.json.encode(item_view(drops.list[k])))
+            k += 1
+        }
+        if i < herd.len() { parts.push(std.json.encode(mob_view(engine, i))) }
     }
-    list
+    "{\"entities\":[${std.text.join(parts, ",")}]}"
+}
+
+fn item_view(drop: entity.Drop) -> ItemView {
+    let body = drop.body
+    ItemView {
+        id: drop.id, kind: "item", pos: numbers(body.at), velocity: numbers(body.velocity), yaw: body.yaw.to_f64(), pitch: 0.0,
+        ground: body.on_ground, fall: body.fall, age: drop.ticks, random: "${drop.random_state()}",
+    }
+}
+
+fn mob_view(engine: world.Engine, i: u64) -> EntityView {
+    let herd = engine.world.herd
+    let body = herd.bodies[i]
+    let life = herd.lives[i]
+    let mind = herd.minds[i]
+    let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
+    let path: Option<PathView> = if mind.path is .Some(path) && !path.is_done() {
+        .Some(PathView { nodes: [[c.x, c.y, c.z] for c in path.nodes], next: path.next })
+    } else { .None }
+    EntityView {
+        id: life.id, kind: kind.name.clone(), pos: numbers(body.at), velocity: numbers(body.velocity), yaw: body.yaw.to_f64(),
+        pitch: body.pitch.to_f64(), head: mind.head.to_f64(), body: mind.body.to_f64(), ground: body.on_ground, fall: body.fall,
+        age: life.age, health: life.health.to_f64(), hurt_time: life.hurt_time, cooldown: life.cooldown,
+        death_time: life.death_time, idle: life.idle, goals: mind.goal_names(kind), path, random: "${life.random.state()}",
+    }
 }
 
 fn numbers(at: entity.Spot) -> Vec<f64> { [at.x, at.y, at.z] }
@@ -60,10 +93,10 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
     let wanted = params.decode<SpawnRequest>()?
     if wanted.pos.len() != 3 { fail Refusal { code: .Invalid, message: "a position has three coordinates" } }
     let kind = if wanted.kind.starts_with("minecraft:") { wanted.kind[10..].clone() } else { wanted.kind.clone() }
-    let mob = world.Spawn { kind, x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
+    let mob = world.Spawn { kind: kind.clone(), x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
     if wanted.data is .Some(text) {
         let data = try { Tag.parse(text)? } catch { BadTag { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
-        take_data(mut mob, data)?
+        if kind == "item" { take_item(engine.blocks, mut mob, data)? } else { take_data(mut mob, data)? }
     }
     if wanted.seed is .Some(text) {
         mob.seed = .Some(std.num.parse_i64(text) ?? {
@@ -71,6 +104,86 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
         })
     }
     if engine.spawn(mob)?.is_none() { fail Refusal { code: .Unsupported, message: "Papercut has no ${wanted.kind}" } }
+}
+
+/// What a test says about an item that lies around.
+fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Refusal } {
+    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
+    for (name, tag) in fields {
+        let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
+        match name {
+            "Age" => thing.age = (tag.number() ?? fail wrong).to_i32(),
+            "PickupDelay" => thing.wait = (tag.number() ?? fail wrong).to_i32(),
+            "Motion" => {
+                let n = tag.numbers() ?? fail wrong
+                if n.len() != 3 { fail wrong }
+                thing.speed_x = n[0]
+                thing.speed_y = n[1]
+                thing.speed_z = n[2]
+            },
+            "Item" => {
+                let .Compound { fields } = tag else { fail wrong }
+                let (id, count): (str, f64) = ("", 1.0)
+                for (key, value) in fields {
+                    match (key, value) {
+                        ("id", .Text { text }) => id = text.clone(),
+                        ("count", .Number { value }) => count = value,
+                        _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $key of an item" },
+                    }
+                }
+                thing.stack = stack_of(blocks, id, count.to_u64())?
+            },
+            _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an item" },
+        }
+    }
+}
+
+/// An item as in the command `give`. Of the components Papercut has only the wear.
+fn stack_of(blocks: world.Blocks, text: str, count: u64) -> item.Stack fails { Refusal } {
+    let at = text.find("[") ?? text.len()
+    let (name, parts) = (text[..at].clone(), text[at..].clone())
+    let thing = blocks.items.find(if name.contains(":") { name } else { "minecraft:$name" }) ?? {
+        fail Refusal { code: .Invalid, message: "there is no item $text" }
+    }
+    let worn: u16 = 0
+    if !parts.is_empty() {
+        let is_wear = parts.starts_with("[damage=") && parts.ends_with("]")
+        let number = if is_wear { std.num.parse_u64(parts[8..parts.len() - 1]) ?? 65536 } else { 65536u64 }
+        if number > 65535 { fail Refusal { code: .Unsupported, message: "Papercut does not know the components $parts" } }
+        worn = number.to_u16()
+    }
+    if count == 0 || count > blocks.items.most(thing).to_u64() { fail Refusal { code: .Invalid, message: "$count of $text do not fit into one slot" } }
+    item.Stack { item: thing, count: count.to_u8(), worn }
+}
+
+@derive(std.Json)
+struct GiveRequest { player: str, slot: str, item: str, count: u64 }
+
+const ARMOR: [str; 4] = ["armor.feet", "armor.legs", "armor.chest", "armor.head"]
+
+/// Puts something into a slot of a player between two ticks.
+fn give(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError } {
+    let wanted = params.decode<GiveRequest>()?
+    let place = engine.world.players.find_index({ p => p.name == wanted.player }) ?? {
+        fail Refusal { code: .Invalid, message: "${wanted.player} is not here" }
+    }
+    let (player, chosen) = (engine.world.players[place].id, engine.world.players[place].bag.chosen)
+    let slot = slot_named(wanted.slot, chosen) ?? fail Refusal { code: .Invalid, message: "there is no slot ${wanted.slot}" }
+    let stack = stack_of(engine.blocks, wanted.item, wanted.count)?
+    engine.give(player, slot, stack)?
+}
+
+/// Where a slot with a name of the command `item` is in the bag.
+fn slot_named(name: str, chosen: u8) -> Option<u8> {
+    if name == "weapon.offhand" { return .Some(item.OFF_HAND) }
+    if name == "weapon" || name == "weapon.mainhand" { return .Some(chosen) }
+    if ARMOR.find_index({ a => a == name }) is .Some(at) { return .Some(item.FEET + at.to_u8()) }
+    for (start, first, count) in [("hotbar.", 0u64, 9u64), ("inventory.", 9, 27)] {
+        if !name.starts_with(start) { continue }
+        let number = std.num.parse_u64(name[start.len()..]) ?? { return .None }
+        return if number < count { .Some((first + number).to_u8()) } else { .None }
+    }
+    .None
 }
 
 /// Takes over what a test says about the mob. A key that means nothing here is refused, never ignored.
