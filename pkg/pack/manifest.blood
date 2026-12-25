@@ -1,0 +1,231 @@
+namespace pack
+
+/// The data pack format of this version of the game. Formats have a minor number since 82.
+const FORMAT: Format = Format { major: 129, minor: 0 }
+const LAST_PLAIN_FORMAT: u32 = 81
+const OLDEST_FORMAT: u32 = 15
+const ANY_MINOR: u32 = 4294967295
+const KNOWN_FEATURES: [str; 4] = ["minecraft:vanilla", "minecraft:minecart_improvements", "minecraft:redstone_experiments", "minecraft:trade_rebalance"]
+
+@derive(Copy, Eq, Show)
+struct Format { major: u32, minor: u32 }
+
+@derive(Copy, Eq, Show)
+struct Formats { from: Format, to: Format }
+
+fn Format.is_after(a: Format, b: Format) -> bool { a.major > b.major || a.major == b.major && a.minor > b.minor }
+
+fn Formats.has(f: Formats, format: Format) -> bool { !f.from.is_after(format) && !format.is_after(f.to) }
+
+/// What `pack.mcmeta` says.
+struct Manifest {
+    description: str,
+    /// Nothing if they are broken. Such a pack is still used, like one for another version.
+    formats: Option<Formats>,
+    features: Vec<str>,
+    /// Folders for this version, the later ones on top.
+    overlays: Vec<str>,
+    filter: Filter,
+}
+
+/// Hides files of the packs below.
+struct Filter { spaces: Vec<Pattern> = [], paths: Vec<Pattern> = [] }
+
+/// Less than a second. A count and no clock, so that every machine decides the same.
+const MOST_FILTER_STEPS: u64 = 100000000
+
+/// The names of all files that are hidden, or nothing if that takes too long.
+fn Filter.hidden(f: Filter, below: [Pack]) -> Option<Vec<str>> {
+    let effort = Effort { left: MOST_FILTER_STEPS }
+    let hidden: Vec<str> = []
+    for pack in below {
+        for name in pack.files.keys_view() {
+            if f.hides(name, mut effort) { hidden.push(name.clone()) }
+            if effort.left == 0 { return .None }
+        }
+    }
+    .Some(hidden)
+}
+
+/// As in vanilla, the two halves of the entries do not belong together.
+fn Filter.hides(f: Filter, name: str, mut effort: Effort) -> bool {
+    let slash = name.find("/") ?? 0
+    is_in_any(f.spaces, name[..slash].clone(), mut effort) && is_in_any(f.paths, name[slash + 1..].clone(), mut effort)
+}
+
+fn is_in_any(patterns: [Pattern], text: str, mut effort: Effort) -> bool {
+    for pattern in patterns { if pattern.is_in(text, mut effort) { return true } }
+    false
+}
+
+struct BadSection { why: str }
+
+fn Manifest.parse(text: [u8], mut notes: Vec<str>) -> Manifest fails { BadSection } {
+    let doc = try { std.json.Doc.parse_bytes(text)? } catch { bad => fail BadSection { why: bad.format_in(text) } }
+    let root = doc.root()
+    let .Some(section) = root.get("pack") else { fail BadSection { why: "there is no section pack" } }
+    let formats: Option<Formats> = try { .Some(read_formats(section, "supported_formats", true)?) } catch {
+        BadSection { why } => {
+            notes.push("pack.mcmeta: $why")
+            .None
+        },
+    }
+    let filter = try { read_filter(root)? } catch {
+        BadSection { why } => {
+            notes.push("pack.mcmeta: the filter is not used: $why")
+            Filter {}
+        },
+    }
+    Manifest { description: read_description(section)?, formats, features: read_features(root)?, overlays: read_overlays(root, mut notes)?, filter }
+}
+
+fn read_description(section: std.json.DocNode) -> str fails { BadSection } {
+    let .Some(node) = section.get("description") else { fail BadSection { why: "the pack has no description" } }
+    if node.as_str() is .Some(text) { return text }
+    if !node.is_object() && !node.is_array() { fail BadSection { why: "the description is no text" } }
+    std.text.from_utf8_lossy(node.raw_bytes())
+}
+
+/// `old_name` is the field that older versions read, and only packs also have `pack_format`.
+fn read_formats(node: std.json.DocNode, old_name: str, is_pack: bool) -> Formats fails { BadSection } {
+    let old: Option<Formats> = if node.get(old_name) is .Some(range) { .Some(read_old_formats(range)?) } else { .None }
+    let single: Option<u32> = if is_pack && node.get("pack_format") is .Some(number) { .Some(read_major(number)?) } else { .None }
+    let range: Formats = match (node.get("min_format"), node.get("max_format")) {
+        (.Some(min), .Some(max)) => {
+            let range = Formats { from: read_format(min, 0)?, to: read_format(max, ANY_MINOR)? }
+            check_old_fields(range, old, single, is_pack)?
+            range
+        },
+        (.None, .None) => match (old, single) {
+            (.Some(range), _) => {
+                if range.to.major > LAST_PLAIN_FORMAT { fail BadSection { why: "formats above $LAST_PLAIN_FORMAT need min_format and max_format" } }
+                if is_pack { check_single(range, single)? }
+                range
+            },
+            (.None, .Some(major)) => {
+                if major > LAST_PLAIN_FORMAT { fail BadSection { why: "formats above $LAST_PLAIN_FORMAT need min_format and max_format" } }
+                plain_formats(major, major)
+            },
+            (.None, .None) => fail BadSection { why: "there is no min_format and no max_format" },
+        },
+        _ => fail BadSection { why: "min_format and max_format belong together" },
+    }
+    if range.from.is_after(range.to) { fail BadSection { why: "the lowest format is above the highest one" } }
+    range
+}
+
+fn plain_formats(from: u32, to: u32) -> Formats {
+    Formats { from: Format { major: from, minor: 0 }, to: Format { major: to, minor: ANY_MINOR } }
+}
+
+fn check_old_fields(range: Formats, old: Option<Formats>, single: Option<u32>, is_pack: bool) fails { BadSection } {
+    if range.from.major > LAST_PLAIN_FORMAT {
+        if is_pack && old is .Some(_) { fail BadSection { why: "supported_formats is only for formats up to $LAST_PLAIN_FORMAT" } }
+        if single is .Some(_) { check_single(range, single)? }
+        return
+    }
+    let expected = plain_formats(range.from.major, std.num.min(range.to.major, LAST_PLAIN_FORMAT))
+    if !(old is .Some(given) && given == expected) {
+        fail BadSection { why: "formats up to $LAST_PLAIN_FORMAT also need the old field with ${expected.from.major} to ${expected.to.major}" }
+    }
+    if is_pack { check_single(range, single)? }
+}
+
+fn check_single(range: Formats, single: Option<u32>) fails { BadSection } {
+    let .Some(major) = single else { fail BadSection { why: "there is no pack_format" } }
+    if major < OLDEST_FORMAT || major < range.from.major || major > range.to.major {
+        fail BadSection { why: "pack_format $major is not one of the supported formats" }
+    }
+}
+
+/// A number, or a list with a major and perhaps a minor number.
+fn read_format(node: std.json.DocNode, minor: u32) -> Format fails { BadSection } {
+    if !node.is_array() { return Format { major: read_major(node)?, minor } }
+    let .Some(major) = node.at(0) else { fail BadSection { why: "a format is an empty list" } }
+    if node.len() > 2 { fail BadSection { why: "a format has more than two numbers" } }
+    Format { major: read_major(major)?, minor: if node.at(1) is .Some(given) { read_major(given)? } else { minor } }
+}
+
+fn read_major(node: std.json.DocNode) -> u32 fails { BadSection } {
+    let .Some(number) = node.as_u64() else { fail BadSection { why: "a format is no number" } }
+    if number >= ANY_MINOR.to_u64() { fail BadSection { why: "a format is too large" } }
+    number.to_u32()
+}
+
+fn read_old_formats(node: std.json.DocNode) -> Formats fails { BadSection } {
+    let (from, to) = if node.is_object() {
+        (node.get("min_inclusive"), node.get("max_inclusive"))
+    } else if node.is_array() {
+        if node.len() != 2 { fail BadSection { why: "a range of formats needs two numbers" } }
+        (node.at(0), node.at(1))
+    } else {
+        (Option.Some(node), Option.Some(node))
+    }
+    let (.Some(low), .Some(high)) = (from, to) else { fail BadSection { why: "a range of formats is incomplete" } }
+    plain_formats(read_major(low)?, read_major(high)?)
+}
+
+fn read_features(root: std.json.DocNode) -> Vec<str> fails { BadSection } {
+    let .Some(section) = root.get("features") else { return [] }
+    let .Some(enabled) = section.get("enabled") else { fail BadSection { why: "features has no list enabled" } }
+    let features: Vec<str> = []
+    for node in list_of(enabled, "enabled")? {
+        let feature = full_id(node.as_str() ?? fail BadSection { why: "a feature is no text" })
+        if !std.slice.any(KNOWN_FEATURES, { known => known == feature }) { fail BadSection { why: "unknown feature $feature" } }
+        features.push(feature)
+    }
+    features
+}
+
+fn read_overlays(root: std.json.DocNode, mut notes: Vec<str>) -> Vec<str> fails { BadSection } {
+    let .Some(section) = root.get("overlays") else { return [] }
+    let .Some(list) = section.get("entries") else { fail BadSection { why: "overlays has no entries" } }
+    let entries = list_of(list, "entries")?
+    let is_old = std.slice.any(entries) { e =>
+        e.get("min_format") is .Some(min) && (read_format(min, 0) ?? FORMAT).major <= LAST_PLAIN_FORMAT
+    }
+    let overlays: Vec<str> = []
+    for entry in entries {
+        let .Some(node) = entry.get("directory") else { fail BadSection { why: "an overlay has no directory" } }
+        let folder = node.as_str() ?? ""
+        if !is_folder_name(folder) {
+            fail BadSection { why: "an overlay cannot have the directory '$folder'" }
+        }
+        if entry.get("min_format") is .None && entry.get("max_format") is .None && entry.get("formats") is .None {
+            notes.push("pack.mcmeta: the overlay $folder has no formats and is not used")
+            continue
+        }
+        if is_old && entry.get("formats") is .None { fail BadSection { why: "the overlay $folder needs the field formats too" } }
+        if read_formats(entry, "formats", false)?.has(FORMAT) { overlays.push(folder) }
+    }
+    overlays
+}
+
+fn is_folder_name(name: str) -> bool {
+    let end = name.skip_bytes(0) { b => is_word_byte(b) || b == '-' || b == '.' }
+    !name.is_empty() && end == name.len() && name != "." && name != ".."
+}
+
+fn read_filter(root: std.json.DocNode) -> Filter fails { BadSection } {
+    let .Some(section) = root.get("filter") else { return Filter {} }
+    let .Some(list) = section.get("block") else { fail BadSection { why: "it has no list block" } }
+    let filter = Filter {}
+    for entry in list_of(list, "block")? {
+        filter.spaces.push(read_pattern(entry, "namespace")?)
+        filter.paths.push(read_pattern(entry, "path")?)
+    }
+    filter
+}
+
+fn read_pattern(entry: std.json.DocNode, name: str) -> Pattern fails { BadSection } {
+    let text = if entry.get(name) is .Some(node) { node.as_str() ?? fail BadSection { why: "$name is no text" } } else { "" }
+    try { Pattern.parse(text)? } catch { BadPattern { why } => fail BadSection { why: "'$text': $why" } }
+}
+
+fn list_of(node: std.json.DocNode, name: str) -> Vec<std.json.DocNode> fails { BadSection } {
+    if !node.is_array() { fail BadSection { why: "$name is no list" } }
+    let nodes: Vec<std.json.DocNode> = []
+    let elements = node.elems()
+    while elements.next(node) is .Some(element) { nodes.push(element) }
+    nodes
+}

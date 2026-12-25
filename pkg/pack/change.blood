@@ -1,0 +1,99 @@
+namespace pack
+
+/// What a file had in it, to notice changes without keeping it. The keys are hashes of the pack and the name.
+pub struct Marks { priv files: Map<u64, u64> }
+
+/// The way from some packs to others.
+@derive(Eq, Show, bind.Pack)
+pub struct Change {
+    /// All packs from the lowest, also those that stay as they are.
+    pub packs: Vec<str>,
+    /// Keys as in `Marks`.
+    pub gone: Vec<u64>,
+    /// New files and files with another content.
+    pub files: Vec<ChangedFile>,
+}
+
+@derive(Eq, Show, bind.Pack)
+pub struct ChangedFile { pub pack: str, pub name: str, pub text: Vec<u8> }
+
+fn key_of(pack: str, name: str) -> u64 { std.hash.xxh64("$pack\n$name", 0) }
+
+/// The files of these registries that count, read into memory. Nothing else is in the result.
+pub fn Packs.keep(packs: Packs, registries: [str]) -> Packs needs { std.sys.Fs } fails { BadPack } {
+    let kept: Vec<Pack> = []
+    for at in 0..packs.packs.len() {
+        let texts = packs.packs[at].read_all(registries)?
+        kept.push(Pack.in_memory(packs.packs[at].id, texts))
+    }
+    Packs.of(kept)
+}
+
+fn Pack.read_all(pack: Pack, registries: [str]) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { BadPack } {
+    let texts: Map<str, Vec<u8>> = Map.new()
+    for i in 0..pack.files.len() {
+        let name = pack.files.keys_view()[i]
+        if is_in(name, registries) {
+            let File { text, .. } = pack.read(name, pack.files.values_view()[i])?
+            texts.insert(name.clone(), text)
+        }
+    }
+    texts
+}
+
+fn is_in(name: str, registries: [str]) -> bool {
+    let path = name[(name.find("/") ?? 0) + 1..]
+    std.slice.any(registries, { r => path.len() > r.len() && path.starts_with(r) && path.byte(r.len()) == '/' })
+}
+
+fn Pack.in_memory(id: str, move texts: Map<str, Vec<u8>>) -> Pack {
+    let files: Map<str, u16> = Map.with_capacity(texts.len())
+    for name in texts.keys_view() { files.insert(name.clone(), 0) }
+    Pack {
+        id: id.clone(), description: "", fits: true, features: [], source: .Nowhere,
+        filter: Filter {}, layers: [""], files, texts,
+    }
+}
+
+/// `kept` comes from `Packs.keep`.
+pub fn Packs.marks(kept: Packs) -> Marks {
+    let marks = Marks { files: Map.new() }
+    kept.for_each_text { pack, name, text => marks.files.insert(key_of(pack, name), std.hash.xxh64(text, 0)) }
+    marks
+}
+
+fn Packs.for_each_text(kept: Packs, visit: (str, str, [u8]) -> ()) {
+    for pack in kept.packs {
+        for i in 0..pack.texts.len() { visit(pack.id, pack.texts.keys_view()[i], pack.texts.values_view()[i]) }
+    }
+}
+
+/// What makes the packs with these marks to `kept`.
+pub fn Packs.change_since(kept: Packs, marks: Marks) -> Change {
+    let change = Change { packs: kept.ids(), gone: [], files: [] }
+    let there: Set<u64> = Set.new()
+    kept.for_each_text { pack, name, text =>
+        let key = key_of(pack, name)
+        let _ = there.insert(key)
+        if marks.files.get_cloned(key) != .Some(std.hash.xxh64(text, 0)) {
+            change.files.push(ChangedFile { pack: pack.clone(), name: name.clone(), text: text.to_vec() })
+        }
+    }
+    for key in marks.files.keys_view() { if !there.contains(key) { change.gone.push(key) } }
+    change.gone.sort()
+    change
+}
+
+/// `kept` after the change.
+pub fn Packs.with_change(kept: Packs, change: Change) -> Packs {
+    let packs: Vec<Pack> = []
+    for id in change.packs {
+        let texts: Map<str, Vec<u8>> = Map.new()
+        kept.for_each_text { pack, name, text =>
+            if pack == id && !change.gone.contains(key_of(pack, name)) { texts.insert(name.clone(), text.to_vec()) }
+        }
+        for file in change.files { if file.pack == id { texts.insert(file.name.clone(), file.text.clone()) } }
+        packs.push(Pack.in_memory(id, texts))
+    }
+    Packs.of(packs)
+}
