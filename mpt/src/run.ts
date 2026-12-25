@@ -255,17 +255,17 @@ export async function run(
   onStep?: Listener,
   signal?: AbortSignal,
 ): Promise<Trial> {
-  const once = () => runOnce(session, test, options, body, pause, onStep, signal)
-  return options.repeat === undefined ? once() : repeat(options.repeat, once)
+  const once = (seed = options.seed) => runOnce(session, test, { ...options, seed }, body, pause, onStep, signal)
+  return options.repeat === undefined ? once() : repeat(options.repeat, (time) => once(String(BigInt.asIntN(64, BigInt(options.seed ?? 0) + BigInt(time)))))
 }
 
-/** One file for all repetitions: the first one, with the values of all of them. */
-async function repeat(times: number, once: () => Promise<Trial>): Promise<Trial> {
-  const first = await once()
+/** One file for all repetitions: the first one, with the values of all of them. Each has another seed, because the same one gives the same numbers on some servers. */
+async function repeat(times: number, once: (time: number) => Promise<Trial>): Promise<Trial> {
+  const first = await once(0)
   if (first.stopped) return first
   const values = first.file.checks.map(({ value }) => [value])
   for (let time = 1; time < times; time++) {
-    const next = await once()
+    const next = await once(time)
     if (next.stopped) return next
     next.file.checks.forEach(({ value }, index) => values[index]?.push(value))
   }
