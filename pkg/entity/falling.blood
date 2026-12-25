@@ -1,0 +1,157 @@
+namespace entity
+
+const FALLING_HALF: f64 = 0.49000000953674316
+const FALLING_HEIGHT: f64 = 0.9800000190734863
+const FALLING_GRAVITY: f64 = 0.04
+/// What is left of the speed after a tick.
+const FALLING_DRAG: f64 = 0.9800000190734863
+/// So old it leaves its item, and earlier outside of the world.
+const FALLING_LIFE: i32 = 600
+const FALLING_LIFE_OUTSIDE: i32 = 100
+/// Whoever fell further sinks into powder snow so far that this is left of its height.
+const SOFT_FALL: f64 = 2.5
+const SUNK_POWDER: f64 = 0.8999999761581421
+
+/// A block that lost its support, until it is a block again.
+pub struct FallingBlock {
+    pub id: i32,
+    pub uuid: (u64, u64),
+    /// What it becomes where it lands, as a number that `Ground` uses.
+    pub state: u16,
+    pub body: Body,
+    /// Ticks since it began to fall.
+    pub age: i32 = 0,
+    /// Ticks in which it has moved.
+    pub ticks: i32 = 0,
+    /// Where it was a block and how fast it began, which is what players see first.
+    pub born: (Spot, Spot),
+    pub harm: Option<Blow> = .None,
+    pub has_gravity: bool = true,
+    pub is_silent: bool = false,
+    /// It leaves an item where it cannot be a block.
+    pub leaves_item: bool = true,
+    /// It is gone where it lands.
+    pub vanishes: bool = false,
+    pub is_out: bool = false,
+    /// It touched water once, and since then its way does not count.
+    is_wet: bool = false,
+    priv random: Random,
+}
+
+/// What it does to whoever is below: for each block of its way but the first, and at most.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Blow { pub amount: f32 = 0.0, pub most: i32 = 0 }
+
+/// They are in the order of their numbers.
+pub struct FallingBlocks {
+    pub list: Vec<FallingBlock> = [],
+    priv solids: Vec<Box> = [],
+    priv has_gone: bool = false,
+}
+
+pub fn FallingBlocks.new() -> FallingBlocks { FallingBlocks {} }
+
+pub fn FallingBlocks.is_empty(f: FallingBlocks) -> bool { f.list.is_empty() }
+
+pub fn FallingBlocks.len(f: FallingBlocks) -> u64 { f.list.len() }
+
+/// The place in the list of the one with this number.
+pub fn FallingBlocks.find(f: FallingBlocks, id: i32) -> Option<u64> {
+    let (low, high) = (0u64, f.list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if f.list[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < f.list.len() && f.list[low].id == id && !f.list[low].is_out { .Some(low) } else { .None }
+}
+
+pub fn FallingBlocks.clear(mut f: FallingBlocks) { f = FallingBlocks {} }
+
+/// `id` has to be higher than all others. Returns the place in the list.
+pub fn FallingBlocks.add(mut f: FallingBlocks, id: i32, state: u16, at: Spot, velocity: Spot, seed: i64) -> u64 {
+    let random = Random.new(seed)
+    let uuid = as_uuid(random.long(), random.long())
+    let body = Body { at, velocity, half: FALLING_HALF, height: FALLING_HEIGHT, is_thing: true }
+    f.list.push(FallingBlock { id, uuid, state, body, born: (at, velocity), random })
+    f.list.len() - 1
+}
+
+/// Its random numbers start anew, to compare it with vanilla.
+pub fn FallingBlock.reseed(mut b: FallingBlock, seed: i64) { b.random = Random.new(seed) }
+
+/// Moves it by one tick. Returns how far it fell, if something ended its fall now.
+pub fn FallingBlocks.advance<T: Terrain>(mut f: FallingBlocks, s: Scene<T>, i: u64) -> Option<f64> {
+    f.list[i].body.is_hurt = false
+    f.list[i].age += 1
+    f.list[i].ticks += 1
+    if f.list[i].has_gravity { f.list[i].body.velocity.y -= FALLING_GRAVITY }
+    let scene: Scene<T> = Scene { powder_height: if f.list[i].body.fall > SOFT_FALL { SUNK_POWDER } else { 1.0 }, ..s }
+    let height = scene.move_body(mut f.list[i].body, FALLING_GRAVITY, mut f.solids).landed_from
+    let box = f.list[i].body.box()
+    if scene.touches(box, .Lava) { f.list[i].body.is_hurt = true }
+    if !f.list[i].is_wet {
+        // Its fall just began, or something ended it.
+        if f.list[i].body.fall > 0.0 || !scene.touches(box, .Water) { return height }
+        f.list[i].is_wet = true
+    }
+    f.list[i].body.fall = 0.0
+    .None
+}
+
+pub fn FallingBlock.slow_down(mut b: FallingBlock) {
+    let v = b.body.velocity
+    b.body.velocity = Spot { x: v.x * FALLING_DRAG, y: v.y * FALLING_DRAG, z: v.z * FALLING_DRAG }
+}
+
+/// Whether it has fallen for so long that nobody waits for it any more.
+pub fn FallingBlock.is_too_old(b: FallingBlock, lowest: i32, highest: i32) -> bool {
+    let y = whole(b.body.at.y)
+    let is_outside = y <= lowest || y > highest
+    b.age > FALLING_LIFE || b.age > FALLING_LIFE_OUTSIDE && is_outside
+}
+
+/// What a fall of this height does to those below. A short one hits them too, but takes no health.
+pub fn FallingBlock.damage(b: FallingBlock, height: f64) -> Option<i32> {
+    let .Some(harm) = b.harm else { return .None }
+    let blocks = (height - 1.0).ceil()
+    if blocks < 0.0 { return .None }
+    .Some(std.num.min((blocks.to_f32() * harm.amount).floor().to_i32(), harm.most))
+}
+
+/// Whether a fall of this height wears it. Draws one random number.
+pub fn FallingBlock.is_worn_by(mut b: FallingBlock, height: f64) -> bool {
+    b.random.float() < 0.05 + (height - 1.0).ceil().to_f32() * 0.05
+}
+
+/// The place stays in the list until `sweep`.
+pub fn FallingBlocks.end(mut f: FallingBlocks, i: u64) {
+    f.list[i].is_out = true
+    f.has_gone = true
+}
+
+pub fn FallingBlocks.sweep(mut f: FallingBlocks) {
+    if !std.mem.replace(mut f.has_gone, false) { return }
+    f.list.retain { b => !b.is_out }
+}
+
+pub fn FallingBlocks.hash(f: FallingBlocks) -> u64 {
+    let sum = Digest { sum: f.list.len() }
+    for b in f.list {
+        sum.add_two(b.id, b.age)
+        sum.add(b.state.to_u64())
+        b.body.digest(mut sum)
+        sum.add(flag(b.has_gravity, 0) | flag(b.is_silent, 1) | flag(b.leaves_item, 2) | flag(b.vanishes, 3) | flag(b.is_wet, 4))
+        if b.harm is .Some(harm) {
+            sum.add(harm.amount.to_bits().to_u64() << 32 | harm.most.to_u32().to_u64())
+            sum.add(b.random.state())
+        }
+    }
+    sum.sum
+}
+
+/// Everybody alive whose body touches this box.
+pub fn Entities.touching(mut e: Entities, area: Box) -> Vec<u32> {
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    [i for i in e.near if e.lives[i.to_u64()].is_alive() && e.bodies[i.to_u64()].box().touches(area)]
+}

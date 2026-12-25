@@ -1,8 +1,9 @@
 # Entities
 
-`pkg/entity` moves mobs and items, lets mobs think and finds their way. It knows blocks only through its trait `Terrain`,
-so its tests need no world. `World.herd` and `World.drops` in `pkg/world` hold them all, `pkg/world/mobs.blood` connects
-the two packages, and `pkg/net/mobs.blood` tells players about them.
+`pkg/entity` moves mobs, items and falling blocks, lets mobs think and finds their way. It knows blocks only through its
+trait `Terrain`, so its tests need no world. `World.herd`, `World.drops` and `World.falling` in `pkg/world` hold them
+all, `pkg/world/mobs.blood` connects the two packages, and `pkg/net/mobs.blood` and `things.blood` tell players about
+them.
 
 ## A new mob
 
@@ -18,6 +19,14 @@ Two rules keep a mob equal to vanilla:
   nobody can see it. So a goal also has to draw a number that it then does not use.
 - Ids decide who acts first and in which ticks a mob thinks. Players, mobs, items and even the orbs of experience that do
   not exist yet take theirs from one counter.
+
+## Falling blocks
+
+`pkg/entity/falling.blood` moves them, and `pkg/world/falling.blood` knows when a block starts to fall and what becomes
+of it when it lands. The numbers of each block are in its family. A block looks below itself only when it is placed or
+hears from a neighbour, so sand that hangs in the air of a generated world stays there until then, as in vanilla.
+
+`World.water_on_way` is where water ends a fall, and `is_beside_water` where it hardens concrete powder.
 
 ## Players
 

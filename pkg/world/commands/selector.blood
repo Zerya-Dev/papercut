@@ -37,7 +37,7 @@ struct Range { least: Option<f64>, most: Option<f64> }
 struct Test { what: Asked, not: bool }
 
 @derive(Eq, Show)
-enum Asked { Name { name: str }, Type { players: bool, items: bool, kinds: Vec<u16>, is_tag: bool }, Gamemode { mode: Mode }, Tag { name: str } }
+enum Asked { Name { name: str }, Type { players: bool, items: bool, falling: bool, kinds: Vec<u16>, is_tag: bool }, Gamemode { mode: Mode }, Tag { name: str } }
 
 @derive(Eq, Show)
 struct Entities { who: Selector }
@@ -233,7 +233,7 @@ fn Line.read_test(mut line: Line, blocks: Blocks, mut who: Selector, name: str) 
 fn Blocks.of_types(blocks: Blocks, names: Vec<str>, is_tag: bool) -> Asked {
     let kinds: Vec<u16> = []
     for name in names { if blocks.entities.find_kind(short_name(name)) is .Some(kind) { kinds.push(kind) } }
-    .Type { players: names.contains(PLAYER_TYPE), items: names.contains(ITEM_TYPE), kinds, is_tag }
+    .Type { players: names.contains(PLAYER_TYPE), items: names.contains(ITEM_TYPE), falling: names.contains(FALLING_BLOCK_TYPE), kinds, is_tag }
 }
 
 /// `5`, `1..`, `..5` or `1..5`.
@@ -307,18 +307,25 @@ fn World.select_one(mut w: World, who: Selector, source: Source, kind: str) -> F
     w.select(who, source).first ?? fail Failure { key: "argument.entity.notfound.$kind" }
 }
 
-/// First the players, then the mobs, then the items that lie around.
-fn World.candidates(w: World, who: Selector) -> u64 { w.players.len() + (if who.players { 0 } else { w.herd.len() + w.drops.len() }) }
+/// First the players, then the mobs, then the items that lie around, then the falling blocks.
+fn World.candidates(w: World, who: Selector) -> u64 { w.players.len() + (if who.players { 0 } else { w.herd.len() + w.drops.len() + w.falling.len() }) }
 
 fn World.candidate(w: World, i: u64) -> Option<Found> {
     if i < w.players.len() { return .Some(w.found_player(i)) }
     let k = i - w.players.len()
-    if k < w.herd.len() { w.found_mob(k) } else { .Some(w.found_item(k - w.herd.len())) }
+    if k < w.herd.len() { return w.found_mob(k) }
+    let item = k - w.herd.len()
+    .Some(if item < w.drops.len() { w.found_item(item) } else { w.found_falling_block(item - w.drops.len()) })
 }
 
 /// Where this entity is now.
 fn World.find(w: World, entity: Entity) -> Option<Found> {
-    match entity { .Player { id } => .Some(w.found_player(w.find_player(id)?)), .Mob { id } => w.found_mob(w.herd.find(id)?), .Item { id } => .Some(w.found_item(w.drops.find(id)?)) }
+    match entity {
+        .Player { id } => .Some(w.found_player(w.find_player(id)?)),
+        .Mob { id } => w.found_mob(w.herd.find(id)?),
+        .Item { id } => .Some(w.found_item(w.drops.find(id)?)),
+        .FallingBlock { id } => .Some(w.found_falling_block(w.falling.find(id)?)),
+    }
 }
 
 /// Nothing for a mob that is dying.
@@ -339,19 +346,25 @@ fn World.found_item(w: World, i: u64) -> Found {
     Found { entity: .Item { id: w.drops.list[i].id }, x: body.at.x, y: body.at.y, z: body.at.z, yaw: body.yaw, pitch: body.pitch }
 }
 
+fn World.found_falling_block(w: World, i: u64) -> Found {
+    let body = w.falling.list[i].body
+    Found { entity: .FallingBlock { id: w.falling.list[i].id }, x: body.at.x, y: body.at.y, z: body.at.z, yaw: body.yaw, pitch: body.pitch }
+}
+
 fn World.found_player(w: World, i: u64) -> Found {
     let p = w.players[i]
     Found { entity: .Player { id: p.id }, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch }
 }
 
 /// Never fails for what `select` found in the same command.
-fn World.player_of(w: World, entity: Entity) -> Option<u64> { match entity { .Player { id } => w.find_player(id), .Mob { .. } | .Item { .. } => .None } }
+fn World.player_of(w: World, entity: Entity) -> Option<u64> { match entity { .Player { id } => w.find_player(id), _ => .None } }
 
 fn World.name_of(w: World, blocks: Blocks, entity: Entity) -> Word {
     match entity {
         .Player { id } => text_word(if w.find_player(id) is .Some(i) { w.players[i].name } else { "" }),
         .Mob { id } => kind_word(if w.herd.find(id) is .Some(i) { blocks.entities.kinds[w.herd.lives[i].kind.to_u64()].name } else { "" }),
         .Item { id } => .Key { key: if w.drops.find(id) is .Some(i) { blocks.items.get(w.drops.list[i].stack.item).title.clone() } else { "" } },
+        .FallingBlock { .. } => kind_word("falling_block"),
     }
 }
 
@@ -381,6 +394,7 @@ fn World.uuid_of(w: World, entity: Entity) -> (u64, u64) {
         .Player { id } => if w.find_player(id) is .Some(i) { (w.players[i].uuid_high, w.players[i].uuid_low) } else { (0, 0) },
         .Mob { id } => if w.herd.find(id) is .Some(i) { w.herd.lives[i].uuid } else { (0, 0) },
         .Item { id } => if w.drops.find(id) is .Some(i) { w.drops.list[i].uuid } else { (0, 0) },
+        .FallingBlock { id } => if w.falling.find(id) is .Some(i) { w.falling.list[i].uuid } else { (0, 0) },
     }
 }
 
@@ -408,6 +422,7 @@ fn World.whole_body(w: World, entity: Entity) -> Box {
             space_of(w.herd.bodies[w.herd.find(id) ?? { return nothing }])
         },
         .Item { id } => space_of(w.drops.list[w.drops.find(id) ?? { return nothing }].body),
+        .FallingBlock { id } => space_of(w.falling.list[w.falling.find(id) ?? { return nothing }].body),
     }
 }
 
@@ -423,6 +438,7 @@ fn World.passes(w: World, entity: Entity, asked: Asked) -> bool {
         (.Player { .. }, .Type { players, .. }) => players,
         (.Mob { id }, .Type { kinds, .. }) => w.herd.find(id) is .Some(i) && kinds.contains(w.herd.lives[i].kind),
         (.Item { .. }, .Type { items, .. }) => items,
+        (.FallingBlock { .. }, .Type { falling, .. }) => falling,
         (_, .Name { name }) => w.player_of(entity) is .Some(i) && w.players[i].name == name,
         (_, .Gamemode { mode }) => w.player_of(entity) is .Some(i) && mode == w.players[i].mode,
     }
