@@ -1,0 +1,82 @@
+import type { Place, Probe } from "./protocol.ts"
+
+export interface Entity {
+  name: string
+  type: string
+  pos: Place
+  yaw: number
+  pitch: number
+  /** By slot, such as `mainhand`, or `item` for what a dropped item is. */
+  equipment: Record<string, string>
+  pose: string
+  flags: string[]
+}
+
+export interface OpenWindow {
+  name: string
+  type: string
+  title: string
+  /** By slot, empty ones left out. */
+  items: Map<number, string>
+}
+
+const describe = (item: string | undefined, count = 1): string | undefined => item && `${item} ${count}`
+
+function put<Key>(items: Map<Key, string>, slot: Key, item: string | undefined): void {
+  if (item) items.set(slot, item)
+  else items.delete(slot)
+}
+
+/** What one player knows at this moment, put together from its probes. Positions stay as the player reports them. */
+export class View {
+  readonly entities = new Map<string, Entity>()
+  readonly inventory = new Map<string, string>()
+  window: OpenWindow | undefined
+  health = 20
+  food = 20
+  gameMode = "creative"
+
+  apply(probe: Probe): void {
+    switch (probe.kind) {
+      case "entity":
+        return this.#entity(probe)
+      case "inventory":
+        return put(this.inventory, probe.slot, describe(probe.item, probe.count))
+      case "health":
+        this.health = probe.health
+        this.food = probe.food
+        return
+      case "gamemode":
+        this.gameMode = probe.mode
+        return
+      case "window":
+        if (probe.change === "open") this.window = { name: probe.window, type: probe.type, title: probe.title, items: new Map() }
+        else if (this.window?.name !== probe.window) return
+        else if (probe.change === "close") this.window = undefined
+        else put(this.window.items, probe.slot, describe(probe.item, probe.count))
+    }
+  }
+
+  #entity(probe: Extract<Probe, { kind: "entity" }>): void {
+    if (probe.change === "appear") {
+      const { entity: name, type, pos, yaw, pitch } = probe
+      this.entities.set(name, { name, type, pos, yaw, pitch, equipment: {}, pose: "standing", flags: [] })
+      return
+    }
+    const entity = this.entities.get(probe.entity)
+    if (!entity) return
+    if (probe.change === "disappear") this.entities.delete(probe.entity)
+    if (probe.change === "move") {
+      if (probe.pos) entity.pos = probe.pos
+      entity.yaw = probe.yaw ?? entity.yaw
+      entity.pitch = probe.pitch ?? entity.pitch
+    }
+    if (probe.change === "pose") entity.pose = probe.pose
+    if (probe.change === "flags") entity.flags = probe.flags
+    if (probe.change === "equip") {
+      const item = describe(probe.item, probe.count)
+      if (item) entity.equipment[probe.slot] = item
+      else delete entity.equipment[probe.slot]
+    }
+  }
+}
