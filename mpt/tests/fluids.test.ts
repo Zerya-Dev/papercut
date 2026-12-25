@@ -1,6 +1,6 @@
 import { type Context, type Player, test } from "mpt"
-import { lookAt } from "./every-block/by-hand.ts"
-import { at, type Blocks, plus, type Pos } from "./every-block/cells.ts"
+import { flyTo, lookAt, START } from "./every-block/by-hand.ts"
+import { at, type Blocks, fill, plus, type Pos } from "./every-block/cells.ts"
 
 type Doing = Pick<Context, "scene" | "player" | "step">
 
@@ -188,4 +188,50 @@ test("sponge: water that comes later", async ({ scene, player, step }) => {
   await scene.place({ ...box([-1, 0, -1], [6, 1, 1], "glass"), "0 1 0": "sponge", "1 1 0": "air", "2 1 0": "stone", "3 1 0": "water", "4 1 0": "air", "5 1 0": "air" })
   await player.break("2 1 0")
   await step(20)
+})
+
+const IN_FRONT = [
+  "rail", "white_candle", "sea_pickle[waterlogged=false]", "torch", "oak_sign", "sugar_cane", "bamboo_sapling", "heavy_core", "repeater",
+  "white_carpet", "lever", "ladder", "poppy", "end_rod", "iron_chain", "skeleton_skull",
+]
+
+/** The player looks at a wall over each block, so the bucket goes into the place in front of the wall. The eyes of who sneaks stay up in flight. */
+for (const [item, sneaks] of [["water_bucket", false], ["water_bucket", true], ["lava_bucket", false]] as const) {
+  test(`bucket: what gives way to a ${item}${sneaks ? ", sneaking" : ""}`, async ({ scene, player, step, check }) => {
+    const places = IN_FRONT.map((block, index) => ({ block, x: (index - Math.floor(IN_FRONT.length / 2)) * 3 }))
+    await scene.place(Object.fromEntries(places.flatMap(({ block, x }) => [[at([x, 0, 0]), "stone"], [at([x, 1, 0]), block], [at([x, 1, 1]), "stone"]])))
+    await player.sneak(sneaks)
+    const became: Record<string, string> = {}
+    let from = START
+    for (const { block, x } of places) {
+      const feet: Pos = [x + 0.5, 1.9, -1.5]
+      await flyTo({ player, step }, from, feet, lookAt(feet, [x + 0.5, 1.95, 1]))
+      from = feet
+      await player.hold(item)
+      await player.useAhead(REACH)
+      await step()
+      became[block] = player.block(at([x, 1, 0]))
+      await fill(player, [x, 1, 0], [x, 1, 0], "air")
+    }
+    check("became", became)
+  })
+}
+
+test("bucket: eyes inside of water or grass", async ({ scene, player, step, check }) => {
+  await scene.place({
+    ...box([-1, 0, -1], [1, 3, 2], "stone"), "0 1 0": "water", "0 2 0": "water", "0 1 1": "water", "0 2 1": "water",
+    ...box([5, 0, -2], [7, 0, 2], "dirt"), "6 1 0": "tall_grass[half=lower]", "6 2 0": "tall_grass[half=upper]",
+  })
+  await flyTo({ player, step }, START, [0.5, 1, 0.5], { yaw: 0, pitch: 0 })
+  await step()
+  await player.hold("bucket")
+  await player.useAhead(REACH)
+  await step()
+  check("water", { eyes: player.block("0 2 0"), ahead: player.block("0 2 1") })
+  await flyTo({ player, step }, [0.5, 1, 0.5], [6.5, 1, 0.5], { yaw: 0, pitch: 0 })
+  await step()
+  await player.hold("water_bucket")
+  await player.useAhead(REACH)
+  await step()
+  check("grass", { eyes: player.block("6 2 0"), ahead: player.block("6 2 1"), behind: player.block("6 2 -1") })
 })
