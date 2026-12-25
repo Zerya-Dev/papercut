@@ -1,11 +1,12 @@
 namespace world
 
 /// A world with its rules. Every change goes through these functions, which record it first.
-pub struct Engine { pub blocks: Blocks, pub world: World, priv log: Vec<u8> }
+pub struct Engine { pub blocks: Blocks, priv functions: Functions, pub world: World, priv log: Vec<u8> }
 
 pub fn Engine.new(move blocks: Blocks, seed: i64) -> Engine needs { Journal } fails { std.sys.IoError } {
     let start: Entry = .Start { format: RECORDING_FORMAT, blocks: blocks.fingerprint }
-    let e = Engine { blocks, world: World { seed }, log: [] }
+    let functions = Functions.of(blocks)
+    let e = Engine { blocks, functions, world: World { seed }, log: [] }
     start.write(mut e.log)
     e.reset(seed)?
     e
@@ -25,21 +26,22 @@ pub fn Engine.place(mut e: Engine, changes: [(BlockPos, BlockState)]) needs { Jo
     for (pos, state) in changes { e.world.put_block(e.blocks, pos, state) }
 }
 
-/// Goes on with the blocks of other packs. They have to come from `Blocks.load_after` with the numbering of these ones.
-pub fn Engine.reload(mut e: Engine, move blocks: Blocks, move change: pack.Change) needs { Journal } fails { std.sys.IoError } {
+/// Goes on with the blocks and functions of other packs. They have to come from `Blocks.load_after` with the numbering of these ones.
+pub fn Engine.reload(mut e: Engine, move blocks: Blocks, move functions: Functions, move change: pack.Change) needs { Journal } fails { std.sys.IoError } {
     e.record(.Reloaded { blocks: blocks.fingerprint, change })
     e.write_log()?
-    e.use_blocks(blocks)
+    e.use_blocks(blocks, functions)
 }
 
-fn Engine.use_blocks(mut e: Engine, move blocks: Blocks) {
+fn Engine.use_blocks(mut e: Engine, move blocks: Blocks, move functions: Functions) {
     e.world.herd.change_rules(e.blocks.entities, blocks.entities)
     e.blocks = blocks
+    e.functions = functions
     e.world.forget_blocks()
 }
 
-/// The players who asked for other packs since the last call. Whoever runs the engine answers them with `tell`.
-pub fn Engine.take_reload_wishes(mut e: Engine) -> Vec<PlayerId> { std.mem.take(mut e.world.reload_wishes) }
+/// Who asked for other packs since the last call. Whoever runs the engine answers them with `answer`.
+pub fn Engine.take_reload_wishes(mut e: Engine) -> Vec<Answers> { std.mem.take(mut e.world.reload_wishes) }
 
 /// Lets a player know something with the next outputs. It does not change the world, so the recording leaves it out.
 pub fn Engine.tell(mut e: Engine, move output: Output) { e.world.outputs.push(output) }
@@ -51,14 +53,18 @@ pub fn Engine.spawn(mut e: Engine, spawn: Spawn) -> Option<i32> needs { Journal 
     e.write_log()?
     e.world.spawn(e.blocks, spawn)
 }
+pub fn Engine.answer(mut e: Engine, to: Answers, key: str, failed: bool) { e.world.reply(to, key, [], failed) }
+
+pub fn Engine.say(mut e: Engine, to: Answers, text: str) { if to is .Player { id } { e.tell(.Message { player: id, text: text.clone() }) } }
 
 /// Runs one tick that starts with these inputs.
 pub fn Engine.tick(mut e: Engine, inputs: [Input]) needs { Journal } fails { std.sys.IoError } {
     e.begin(.Record)
-    for input in inputs { e.record(.Received { input: input.clone() }) }
+    // Questions change nothing, and a player asks one with every letter.
+    for input in inputs { if !(input is .Complete { .. }) { e.record(.Received { input: input.clone() }) } }
     e.write_log()?
     e.end()
-    e.world.run_tick(e.blocks, inputs)
+    e.world.run_tick(e.blocks, e.functions, inputs)
     e.begin(.Hash)
     let hashes = e.world.hashes()
     e.end()
@@ -111,12 +117,12 @@ fn World.reset(mut w: World, seed: i64) {
     let pending = std.mem.take(mut w.outputs)
     let meter = std.mem.replace(mut w.meter, Meter {})
     if w.day_time != NOON { pending.push(.TimeChanged) }
-    w = World { seed, outputs: pending, meter }
+    w = World { seed, outputs: pending, meter, is_loaded: w.is_loaded }
     for pos in gone { w.mark_changed(pos) }
     for player in move players {
-        let Player { id, uuid_high, uuid_low, name, mode, .. } = move player
+        let Player { id, uuid_high, uuid_low, name, level, mode, .. } = move player
         if mode != .Creative { w.outputs.push(.ModeChanged { player: id, mode: .Creative }) }
-        w.players.push(Player.new(id, uuid_high, uuid_low, name))
+        w.players.push(Player.new(id, uuid_high, uuid_low, name, level))
         w.rehash_player(w.players.len() - 1)
         w.outputs.push(.PlayerTeleported { player: id })
     }
@@ -124,7 +130,7 @@ fn World.reset(mut w: World, seed: i64) {
     w.show_changes()
 }
 
-fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
+fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [Input]) {
     w.meter.begin(.Inputs, 0, NO_PLACE)
     if !w.herd.is_empty() { w.herd.begin_tick() }
     w.begin_moves()
@@ -133,11 +139,12 @@ fn World.run_tick(mut w: World, blocks: Blocks, inputs: [Input]) {
         for input in inputs {
             if input_pass(input) == pass {
                 if w.meter.is_on { w.begin_input(blocks, input) }
-                w.apply(blocks, input)
+                w.apply(blocks, functions, input)
                 w.meter.end()
             }
         }
     }
+    w.run_server_functions(blocks, functions)
     w.end_moves()
     w.collect_events()
     w.meter.end()
@@ -169,10 +176,10 @@ fn input_pass(input: Input) -> u8 {
     match input { .Join { .. } => 0, .Command { .. } => 1, _ => 2 }
 }
 
-fn World.apply(mut w: World, blocks: Blocks, input: Input) {
+fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input) {
     match input {
-        .Join { player, uuid_high, uuid_low, name } => {
-            w.join(Player.new(player, uuid_high, uuid_low, name.clone()))
+        .Join { player, uuid_high, uuid_low, name, level } => {
+            w.join(Player.new(player, uuid_high, uuid_low, name.clone(), level))
         }
         .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(i) },
         .Move { player, x, y, z, yaw, pitch, on_ground, flying } => if w.find_player(player) is .Some(i) {
@@ -205,7 +212,8 @@ fn World.apply(mut w: World, blocks: Blocks, input: Input) {
         },
         .Attack { player, entity } => if w.find_player(player) is .Some(i) { w.attack(blocks, i, entity) },
         .Swing { player } => if w.find_player(player) is .Some(i) { w.players[i].swung_at = w.tick },
-        .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, i, text) },
+        .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, functions, i, text) },
+        .Complete { player, question, text } => if w.find_player(player) is .Some(i) { w.complete(blocks, i, question, text) },
         .ToolSetBlock { pos, state } => w.put_block(blocks, pos, state),
     }
 }

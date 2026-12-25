@@ -1,0 +1,265 @@
+namespace world
+
+const FUNCTIONS: str = "function"
+const FUNCTION_TAGS: str = "tags/function"
+const FUNCTION_FILE: str = ".mcfunction"
+const FUNCTION_LEVEL: u8 = 2
+/// As in vanilla, so many commands may come from one.
+const MOST_COMMANDS: u64 = 65536
+const AT_LOAD: str = "minecraft:load"
+const EVERY_TICK: str = "minecraft:tick"
+
+/// What the functions of the data packs are called, and which of them can run.
+struct FunctionNames {
+    list: Vec<NamedFunction> = [],
+    numbers: Map<str, u32> = Map.new(),
+    tags: Vec<FunctionTag> = [],
+    tag_numbers: Map<str, u32> = Map.new(),
+    at_load: Vec<u32> = [],
+    every_tick: Vec<u32> = [],
+}
+
+/// Only one that is ready has lines.
+struct NamedFunction { id: str, lines: Vec<str> = [], state: FunctionState = .Broken }
+
+/// The same functions ready to run, by number, so that no command is read again. They are not a part of `Blocks`, because
+/// commands cannot be a part of what their own traits name.
+pub struct Functions { priv bodies: Vec<Vec<AnyCommand>> = [] }
+
+@derive(Eq, Show)
+enum FunctionState { Ready, Broken, Lacks { what: str } }
+
+/// `members` is nothing for a tag that names something broken, which vanilla does not know either.
+struct FunctionTag { id: str, members: Option<Vec<u32>> = .None }
+
+/// A function or a tag of them, looked up when the command was read.
+@derive(Eq, Show)
+struct GivenFunction { id: str, is_tag: bool, number: Option<u32> }
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "function <name>", level: 2, lacks: "function <name> <arguments>, function <name> with")
+struct Function { name: GivenFunction }
+
+/// The command at which a function goes on, and who runs it.
+@derive(Copy)
+struct Call { function: u32, at: u32 = 0, source: Source }
+
+impl Syntax for GivenFunction {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.asking(from, name, .Function, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> GivenFunction fails { Confusion, Missing } {
+        let known = blocks.functions
+        if line.asks {
+            for f in known.list { if f.state != .Broken { line.offer(line.at, f.id) } }
+            for tag in known.tags { if tag.members.is_some() { line.offer(line.at, "#${tag.id}") } }
+        }
+        let is_tag = line.skip('#')
+        let id = line.id()?
+        GivenFunction { is_tag, number: if is_tag { known.tag_numbers.get_cloned_str(id) } else { known.numbers.get_cloned_str(id) }, id }
+    }
+}
+
+impl Command for Function {
+    /// The functions run when this command is over, before whatever comes after it.
+    fn run(c: Function, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        let numbers = blocks.functions.meant_by(c.name)?
+        for k in 0..numbers.len() {
+            let .Some(n) = numbers.at(k) else { continue }
+            if blocks.functions.list[n.to_u64()].state is .Lacks { what } { fail Missing { what: what.clone() } }
+        }
+        for k in 0..numbers.len() { if numbers.at(k) is .Some(n) { w.call(blocks, n, source) } }
+        if source.answers != .Nobody {
+            let names = [blocks.functions.list[(numbers.at(k) ?? 0).to_u64()].id.clone() for k in 0..numbers.len()]
+            w.answer(source, "commands.function.scheduled.${if names.len() == 1 { "single" } else { "multiple" }}", [.Names { names }])
+        }
+        numbers.len().to_i64()
+    }
+}
+
+fn FunctionNames.meant_by(f: FunctionNames, name: GivenFunction) -> Few<u32> fails { Failure } {
+    if !name.is_tag {
+        if name.number is .Some(n) && f.list[n.to_u64()].state != .Broken { return Few { first: .Some(n) } }
+        fail Failure { key: "arguments.function.unknown", words: [text_word(name.id)] }
+    }
+    let number = name.number ?? fail unknown_tag(name.id)
+    let .Some(members) = f.tags[number.to_u64()].members else { fail unknown_tag(name.id) }
+    if members.is_empty() { fail Failure { key: "commands.function.scheduled.no_functions", words: [text_word(name.id)] } }
+    let found: Few<u32> = Few {}
+    for member in members { found.add(member) }
+    found
+}
+
+fn unknown_tag(id: str) -> Failure { Failure { key: "arguments.function.tag.unknown", words: [text_word(id)] } }
+
+fn World.call(mut w: World, blocks: Blocks, function: u32, source: Source) {
+    if blocks.functions.list[function.to_u64()].lines.is_empty() { return }
+    w.calls.push(Call { function, source: Source { answers: .Nobody, ..source } })
+}
+
+/// Runs what the last command called. Functions that call functions take no stack.
+fn World.finish_calls(mut w: World, blocks: Blocks, functions: Functions) {
+    w.calls.reverse()
+    while !w.calls.is_empty() {
+        let call = w.calls.pop() ?? { return }
+        let commands = functions.bodies[call.function.to_u64()]
+        if !w.may_begin(commands[call.at.to_u64()]) {
+            w.calls.clear()
+            return
+        }
+        if call.at.to_u64() + 1 < commands.len() { w.calls.push(Call { at: call.at + 1, ..call }) }
+        let first = w.calls.len()
+        w.run_silently(blocks, commands[call.at.to_u64()], call.source)
+        w.turn_round(first)
+        if w.calls.len() > 2 * MOST_COMMANDS { w.forget_late_calls() }
+    }
+}
+
+/// `/execute` counts by itself: once for each step, and at the end once for everybody.
+fn World.may_begin(mut w: World, command: AnyCommand) -> bool { if command is .Execute(_) { w.commands_left > 0 } else { w.may_run_one_more() } }
+
+fn World.may_run_one_more(mut w: World) -> bool {
+    if w.commands_left == 0 { return false }
+    w.commands_left -= 1
+    true
+}
+
+/// Players learn nothing from a function, except what Papercut cannot do.
+fn World.run_silently(mut w: World, blocks: Blocks, command: AnyCommand, source: Source) {
+    try { let _ = CommandList.run_any<AnyCommand>(command, mut w, blocks, source)? } catch {
+        Failure { .. } => return,
+        Missing { what } => w.say_lack(source, what),
+    }
+}
+
+/// What was called first runs first, so it has to be the last one of the list.
+fn World.turn_round(mut w: World, first: u64) {
+    let (low, high) = (first, w.calls.len())
+    while low + 1 < high {
+        high -= 1
+        w.calls.swap(low, high)
+        low += 1
+    }
+}
+
+/// Every call runs a command, so those below the ones that are still possible never get their turn.
+fn World.forget_late_calls(mut w: World) {
+    let from = w.calls.len() - std.num.min(w.commands_left, w.calls.len())
+    w.calls = [w.calls[i] for i in from..w.calls.len()]
+}
+
+/// Tells whoever is behind a command, once. For functions that the server starts, that is everybody who may start them.
+fn World.say_lack(mut w: World, source: Source, what: str) {
+    let lack = (source.asker, what.clone())
+    if w.told_lacks.contains(lack) { return }
+    w.told_lacks.push(lack)
+    let text = "Papercut has no $what yet"
+    if source.asker is .Player { id } {
+        w.outputs.push(.Message { player: id, text })
+        return
+    }
+    for i in 0..w.players.len() { if w.players[i].level >= FUNCTION_LEVEL { w.outputs.push(.Message { player: w.players[i].id, text: text.clone() }) } }
+}
+
+/// The functions of the tags `load`, after the packs were read, and `tick`.
+fn World.run_server_functions(mut w: World, blocks: Blocks, functions: Functions) {
+    if std.mem.replace(mut w.is_loaded, true) == false { w.start_functions(blocks, functions, blocks.functions.at_load) }
+    if !blocks.functions.every_tick.is_empty() { w.start_functions(blocks, functions, blocks.functions.every_tick) }
+}
+
+fn World.start_functions(mut w: World, blocks: Blocks, functions: Functions, numbers: [u32]) {
+    let source = Source { x: SPAWN_X.floor(), y: SPAWN_Y, z: SPAWN_Z.floor(), level: FUNCTION_LEVEL, answers: .Nobody, asker: .Nobody }
+    for n in numbers {
+        w.commands_left = MOST_COMMANDS
+        w.call(blocks, n, source)
+        w.finish_calls(blocks, functions)
+    }
+}
+
+/// Reads all functions. One with a mistake is left out, as in vanilla. One that needs what Papercut lacks does not run at
+/// all, because half of it could do harm.
+fn Blocks.read_functions(mut blocks: Blocks, packs: pack.Packs, mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
+    // Functions may call those that come after them, so all names come first.
+    let ids = packs.list_files(FUNCTIONS, FUNCTION_FILE)
+    for i in 0..ids.len() {
+        blocks.functions.numbers.insert(ids[i].clone(), i.to_u32())
+        blocks.functions.list.push(NamedFunction { id: ids[i].clone() })
+    }
+    let tags = packs.list(FUNCTION_TAGS)
+    for i in 0..tags.len() {
+        blocks.functions.tag_numbers.insert(tags[i].clone(), i.to_u32())
+        blocks.functions.tags.push(FunctionTag { id: tags[i].clone() })
+    }
+    let ready: Map<str, u32> = Map.new()
+    for i in 0..ids.len() {
+        let file = packs.read_file(FUNCTIONS, ids[i], FUNCTION_FILE)?
+        blocks.sign_text(ids[i])
+        blocks.sign_text(file.text)
+        let loaded = blocks.check_function(ids[i], std.text.from_utf8_lossy(file.text), mut notes)
+        if loaded.state != .Broken { ready.insert(ids[i].clone(), i.to_u32()) }
+        blocks.functions.list[i] = loaded
+    }
+    let members = packs.tags(FUNCTIONS, ready, .Drop, mut notes)?
+    for tag in mut blocks.functions.tags { if members.get(tag.id) is .Some(found) { tag.members = .Some(found.to_vec()) } }
+    blocks.sign_tags(members)
+    blocks.functions.at_load = blocks.functions.runnable(AT_LOAD)
+    blocks.functions.every_tick = blocks.functions.runnable(EVERY_TICK)
+}
+
+/// The members of a tag that lack nothing. The notes name the others.
+fn FunctionNames.runnable(f: FunctionNames, tag: str) -> Vec<u32> {
+    let number = f.tag_numbers.get_cloned_str(tag) ?? { return [] }
+    let .Some(members) = f.tags[number.to_u64()].members else { return [] }
+    [n for n in members if f.list[n.to_u64()].state == .Ready]
+}
+
+fn Blocks.check_function(blocks: Blocks, id: str, text: str, mut notes: Vec<str>) -> NamedFunction {
+    let lines: Vec<str> = []
+    for (number, line) in command_lines(text) {
+        try { let _ = read_function_line(line, blocks)? } catch {
+            Confusion { key, at, .. } => {
+                notes.push("The function $id is left out, because of line $number: $key at '${line[std.num.min(at, line.len())..]}'")
+                return NamedFunction { id: id.clone() }
+            },
+            Missing { what } => {
+                notes.push("The function $id does not run, because of line $number: Papercut has no $what yet")
+                return NamedFunction { id: id.clone(), state: .Lacks { what } }
+            },
+        }
+        lines.push(line.clone())
+    }
+    NamedFunction { id: id.clone(), lines, state: .Ready }
+}
+
+/// Reads the lines once more, which were all found to be good.
+pub fn Functions.of(blocks: Blocks) -> Functions {
+    let bodies: Vec<Vec<AnyCommand>> = []
+    for f in blocks.functions.list {
+        let commands: Vec<AnyCommand> = []
+        for line in f.lines { commands.push(read_command(line, FUNCTION_LEVEL, blocks) ?? continue) }
+        bodies.push(commands)
+    }
+    Functions { bodies }
+}
+
+fn read_function_line(line: str, blocks: Blocks) -> AnyCommand fails { Confusion, Missing } {
+    if line.starts_with("$") { fail Missing { what: "function with arguments" } }
+    read_command(line, FUNCTION_LEVEL, blocks)?
+}
+
+/// The commands of a function with the numbers of their lines. A backslash at the end of a line joins the next one to it.
+fn command_lines(text: str) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    let open: Option<(u64, str)> = .None
+    let number: u64 = 0
+    for raw in text.lines() {
+        number += 1
+        let part = raw.trim()
+        let (from, whole) = if open is .Some(begun) { (begun.0, "${begun.1}$part") } else { (number, part.clone()) }
+        open = .None
+        if whole.ends_with("\\") {
+            open = .Some((from, whole[..whole.len() - 1].clone()))
+        } else if !whole.is_empty() && !whole.starts_with("#") { found.push((from, whole)) }
+    }
+    if open is .Some(begun) { found.push((begun.0, "${begun.1}\\")) }
+    found
+}

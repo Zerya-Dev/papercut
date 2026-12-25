@@ -3,119 +3,109 @@ namespace net
 priv const LITERAL: u8 = 1
 priv const ARGUMENT: u8 = 2
 priv const RUNS: u8 = 4
-priv const ONE_PLAYER: [u8; 1] = [3]
-priv const PLAYERS: [u8; 1] = [2]
-priv const ANYBODY: [u8; 1] = [0]
-/// At least 0, as an integer.
-priv const NOT_NEGATIVE: [u8; 5] = [1, 0, 0, 0, 0]
-/// A whole number means the middle of the block.
-priv const CENTERED: [u8; 1] = [1]
-priv const ANY_NUMBER: [u8; 1] = [0]
+priv const GOES_TO: u8 = 8
+priv const ASKS: u8 = 16
+/// From 0 for everybody to 4 for owners.
+priv const LEVELS: u8 = 5
 
 priv const ENTITY_TYPES: str = "minecraft:entity_type"
 
 /// A word or an argument of a command. The root node has no name.
 @derive(Eq, Show)
-pub struct CommandNode { flags: u8, children: Vec<VarInt>, name: str = "", parser: VarInt = VarInt(0), options: Vec<u8> = [] }
+pub struct CommandNode {
+    flags: u8, children: Vec<VarInt>, goes_to: VarInt = VarInt(0), name: str = "", parser: VarInt = VarInt(0), options: Vec<u8> = [],
+    /// Who knows how it goes on, if not the parser.
+    suggested_by: VarInt = VarInt(0),
+}
 
 impl Wire for CommandNode {
     fn put(x: CommandNode, mut out: std.bytes.Bytes) {
         out.push_byte(x.flags)
         Wire.put(x.children, mut out)
+        if x.flags & GOES_TO != 0 { Wire.put(x.goes_to, mut out) }
         if x.flags & (LITERAL | ARGUMENT) != 0 { Wire.put(x.name, mut out) }
         if x.flags & ARGUMENT != 0 {
             Wire.put(x.parser, mut out)
             out.push_bytes(x.options)
         }
+        if x.flags & ASKS != 0 { Wire.put(x.suggested_by, mut out) }
     }
     /// The length of an argument's options depends on its parser, whose ids change with the version.
     fn read(bytes: [u8], mut at: u64) -> CommandNode fails { BadPacket } {
         let flags = Wire.read<u8>(bytes, mut at)?
         if flags & ARGUMENT != 0 { fail BadPacket { why: "the options of a command's argument have no length" } }
         let children = Wire.read<Vec<VarInt>>(bytes, mut at)?
-        CommandNode { flags, children, name: if flags & LITERAL != 0 { Wire.read<str>(bytes, mut at)? } else { "" } }
+        let goes_to = if flags & GOES_TO != 0 { Wire.read<VarInt>(bytes, mut at)? } else { VarInt(0) }
+        CommandNode { flags, children, goes_to, name: if flags & LITERAL != 0 { Wire.read<str>(bytes, mut at)? } else { "" } }
     }
 }
 
-priv struct Tree { parsers: Map<str, i32>, nodes: Vec<CommandNode> }
-
-/// The commands of `pkg/world/commands.blood`, for the client's colours and completion.
-pub fn command_tree(move parsers: Map<str, i32>) -> Vec<CommandNode> fails { DataError } {
-    let t = Tree { parsers, nodes: [CommandNode { flags: 0, children: [] }] }
-    let root: u64 = 0
-
-    let setblock = t.literal(root, "setblock", false)
-    let pos = t.argument(setblock, "pos", "block_pos", [], false)?
-    let block = t.argument(pos, "block", "block_state", [], true)?
-    for mode in ["destroy", "keep", "replace"] { let _ = t.literal(block, mode, true) }
-
-    let fill = t.literal(root, "fill", false)
-    let from = t.argument(fill, "from", "block_pos", [], false)?
-    let to = t.argument(from, "to", "block_pos", [], false)?
-    let filling = t.argument(to, "block", "block_state", [], true)?
-    for mode in ["destroy", "keep"] { let _ = t.literal(filling, mode, true) }
-    let _ = t.argument(t.literal(filling, "replace", true), "filter", "block_predicate", [], true)?
-
-    for name in ["tp", "teleport"] {
-        let tp = t.literal(root, name, false)
-        let _ = t.argument(tp, "location", "vec3", CENTERED, true)?
-        let _ = t.argument(tp, "destination", "entity", ONE_PLAYER, true)?
-        let targets = t.argument(tp, "targets", "entity", PLAYERS, false)?
-        let place = t.argument(targets, "location", "vec3", CENTERED, true)?
-        let _ = t.argument(place, "rotation", "rotation", [], true)?
-        let _ = t.argument(targets, "destination", "entity", ONE_PLAYER, true)?
+/// The packets with the commands that each level may use, by level. `server` is the number of what clients ask the server.
+fn command_packets(packets: Codecs, parsers: Map<str, i32>, server: i32) -> Vec<std.bytes.Bytes> fails { DataError } {
+    let tree = world.command_tree()
+    let found: Vec<std.bytes.Bytes> = []
+    for level in 0..LEVELS {
+        let nodes: Vec<CommandNode> = []
+        for node in tree.for_level(level).nodes { nodes.push(command_node(node, parsers, server)?) }
+        let packet = std.bytes.Bytes.new()
+        packets.play_out.put(mut packet, .Commands { nodes, root: VarInt(0) })
+        found.push(packet)
     }
+    found
+}
 
-    let summon = t.literal(root, "summon", false)
-    let kind = t.argument(summon, "entity", "resource", name_bytes(ENTITY_TYPES), true)?
-    let _ = t.argument(kind, "pos", "vec3", CENTERED, true)?
-    let kill = t.literal(root, "kill", false)
-    let _ = t.argument(kill, "targets", "entity", ANYBODY, true)?
-
-    let gamemode = t.literal(root, "gamemode", false)
-    for mode in ["creative", "spectator"] {
-        let chosen = t.literal(gamemode, mode, true)
-        let _ = t.argument(chosen, "target", "entity", PLAYERS, true)?
+/// For the client's colours and completion. A client that needs `server` asks with every letter.
+fn command_node(node: world.Node, parsers: Map<str, i32>, server: i32) -> CommandNode fails { DataError } {
+    let sent = CommandNode { flags: 0, children: [VarInt(child.to_i32()) for child in node.children] }
+    match node.kind {
+        .Word { text } => if !text.is_empty() {
+            sent.flags = LITERAL
+            sent.name = text.clone()
+        },
+        .Argument { name, takes } => {
+            let (parser, options) = parser_of(takes)
+            sent.flags = ARGUMENT
+            sent.name = name.clone()
+            sent.parser = VarInt(parsers.get_cloned_str(parser) ?? fail DataError { what: "no command argument $parser" })
+            sent.options = options
+        },
     }
-
-    let time = t.literal(root, "time", false)
-    let set = t.literal(time, "set", false)
-    let _ = t.argument(set, "time", "time", NOT_NEGATIVE, true)?
-    for marker in ["day", "noon", "night", "midnight"] { let _ = t.literal(set, marker, true) }
-    let add = t.literal(time, "add", false)
-    let _ = t.argument(add, "time", "time", ANY_NUMBER, true)?
-    let query = t.literal(time, "query", false)
-    for what in ["time", "gametime"] { let _ = t.literal(query, what, true) }
-    let _ = t.literal(root, "reload", true)
-
-    let execute = t.literal(root, "execute", false)
-    for word in ["if", "unless"] {
-        let pos = t.argument(t.literal(t.literal(execute, word, false), "block", false), "pos", "block_pos", [], false)?
-        let _ = t.argument(pos, "block", "block_predicate", [], true)?
+    if node.runs { sent.flags |= RUNS }
+    if node.asks {
+        sent.flags |= ASKS
+        sent.suggested_by = VarInt(server)
     }
-
-    t.nodes
+    if node.goes_to is .Some(goal) {
+        sent.flags |= GOES_TO
+        sent.goes_to = VarInt(goal.to_i32())
+    }
+    sent
 }
 
-priv fn name_bytes(name: str) -> Vec<u8> {
-    let bytes = std.bytes.Bytes.new()
-    Wire.put(name, mut bytes)
-    bytes.into_vec()
-}
-
-priv fn Tree.literal(mut t: Tree, parent: u64, name: str, runs: bool) -> u64 {
-    t.add(parent, CommandNode { flags: LITERAL | (if runs { RUNS } else { 0 }), children: [], name: name.clone() })
-}
-
-priv fn Tree.argument(mut t: Tree, parent: u64, name: str, parser: str, options: [u8], runs: bool) -> u64 fails { DataError } {
-    let .Some(id) = t.parsers.get_cloned_str(parser) else { fail DataError { what: "no command argument $parser" } }
-    let flags = ARGUMENT | (if runs { RUNS } else { 0 })
-    t.add(parent, CommandNode { flags, children: [], name: name.clone(), parser: VarInt(id), options: options.to_vec() })
-}
-
-priv fn Tree.add(mut t: Tree, parent: u64, move node: CommandNode) -> u64 {
-    let index = t.nodes.len()
-    t.nodes.push(move node)
-    t.nodes[parent].children.push(VarInt(index.to_i32()))
-    index
+/// The name of the client's own reader and what it wants to know.
+priv fn parser_of(takes: world.Argument) -> (str, Vec<u8>) {
+    match takes {
+        .BlockPos => ("block_pos", []),
+        .BlockPredicate => ("block_predicate", []),
+        .BlockState => ("block_state", []),
+        .Dimension => ("dimension", []),
+        .Entity { one, players } => ("entity", [(if one { 1u8 } else { 0 }) | (if players { 2 } else { 0 })]),
+        .EntityAnchor => ("entity_anchor", []),
+        .EntityType => {
+            let out = std.bytes.Bytes.new()
+            Wire.put(ENTITY_TYPES, mut out)
+            ("resource", out.into_vec())
+        },
+        .Function => ("function", []),
+        .Gamemode => ("gamemode", []),
+        .ResourceLocation => ("resource_location", []),
+        .Rotation => ("rotation", []),
+        .Swizzle => ("swizzle", []),
+        .Time { least } => {
+            let out = std.bytes.Bytes.new()
+            Wire.put(least, mut out)
+            ("time", out.into_vec())
+        },
+        .Vec3 { centered } => ("vec3", [if centered { 1u8 } else { 0 }]),
+    }
 }

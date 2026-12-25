@@ -244,7 +244,12 @@ ci-parts: check-all behaviour-check
 check-all: papercut-check (mpt-check "--unless-passed")
 
 [private]
-papercut-check: guard check lint test build
+papercut-check: guard check refusals-check lint test build
+
+# Commands with a mistake in their definition must not compile
+[private]
+refusals-check:
+    @pkg/world/data/refusals-check.sh
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]

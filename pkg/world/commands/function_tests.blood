@@ -1,0 +1,201 @@
+namespace world
+
+const OTHER: PlayerId = PlayerId { raw: 77 }
+
+/// Two players in a world with these files besides the sample.
+fn with_files(files: [(str, str)]) -> Engine needs { Journal } fails { std.sys.IoError, pack.BadPack } {
+    let e = Engine.new(Blocks.sample_with(files)?, 0)?
+    e.tick([
+        .Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 },
+        .Join { player: OTHER, uuid_high: 3, uuid_low: 4, name: "Other", level: 0 },
+    ])?
+    let _ = e.take_outputs()
+    e
+}
+
+test "functions run without a word, in order and around each other" {
+    provide { Journal.Off } {
+        let e = with_files([
+            ("function/one.mcfunction", "# a comment\n\n  setblock 1 70 0 stone  \nsetblock \\\n  2 70 0 \\\n  glass\n"),
+            ("function/caller.mcfunction", "setblock 0 70 0 stone\nfunction one\nfunction nowhere\ntp Nobody ~ ~ ~\nsetblock 1 70 0 glass"),
+            ("function/empty.mcfunction", "# nothing"),
+            ("tags/function/both.json", r#"{"values":["one","empty"]}"#),
+            ("tags/function/none.json", r#"{"values":[]}"#),
+        ])?
+        assert after(mut e, "function caller")? ==
+            "commands.function.scheduled.single minecraft:caller; 0 70 0=stone; 1 70 0=glass; 2 70 0=glass"
+        assert after(mut e, "function #both")? ==
+            "commands.function.scheduled.multiple minecraft:one, minecraft:empty; 1 70 0=stone"
+        assert after(mut e, "function #none")? == "failed commands.function.scheduled.no_functions minecraft:none"
+        assert after(mut e, "function nowhere")? == "failed arguments.function.unknown minecraft:nowhere"
+        assert after(mut e, "function #nowhere")? == "failed arguments.function.tag.unknown minecraft:nowhere"
+        assert after(mut e, "function one {}")? == "Papercut has no /function ... {} yet"
+        assert after(mut e, "function")? == "command.unknown.command  at ''"
+    }
+}
+
+test "a function keeps who runs it and where" {
+    provide { Journal.Off } {
+        let e = with_files([
+            ("function/mark.mcfunction", "setblock ~ 90 ~ stone"),
+            ("function/all.mcfunction", "execute as @a at @s run function mark\nsetblock 0 91 0 glass"),
+        ])?
+        let _ = after(mut e, "tp Other 20 70 5")?
+        assert after(mut e, "function all")? == "commands.function.scheduled.single minecraft:all; 0 90 0=stone; 20 90 5=stone; 0 91 0=glass"
+    }
+}
+
+test "a function with a mistake does not exist, and one that needs what Papercut lacks says so" {
+    provide { Journal.Off } {
+        let files = [
+            ("function/broken.mcfunction", "setblock 0 70 0 stone\nsetblock 0 70 0 nothing"),
+            ("function/slash.mcfunction", "/setblock 0 70 0 stone"),
+            ("function/lacks.mcfunction", "setblock 0 70 0 stone\ntime pause"),
+            ("function/later.mcfunction", "setblock 0 70 0 stone\nsetblock 0 71 0 piston"),
+            ("function/calls.mcfunction", "function lacks\nfunction later\nfunction lacks"),
+            ("tags/function/with_broken.json", r#"{"values":["later","broken"]}"#),
+        ]
+        let (_, notes) = Blocks.after_sample(Numbering {}, files)?
+        assert notes.contains("The function minecraft:broken is left out, because of line 2: argument.block.id.invalid at 'nothing'")
+        assert notes.contains("The function minecraft:lacks does not run, because of line 2: Papercut has no /time pause yet")
+        assert notes.contains("The function minecraft:later does not run, because of line 2: Papercut has no piston yet")
+        let e = with_files(files)?
+        assert after(mut e, "function later")? == "Papercut has no piston yet"
+        assert after(mut e, "function broken")? == "failed arguments.function.unknown minecraft:broken"
+        assert after(mut e, "function slash")? == "failed arguments.function.unknown minecraft:slash"
+        assert after(mut e, "function lacks")? == "Papercut has no /time pause yet"
+        for _ in 0..2u8 {
+            assert after(mut e, "function calls")? ==
+                "commands.function.scheduled.single minecraft:calls; Papercut has no /time pause yet; Papercut has no piston yet"
+        }
+        assert after(mut e, "function #with_broken")? == "failed arguments.function.tag.unknown minecraft:with_broken"
+    }
+}
+
+test "a function that calls itself stops after as many commands as in vanilla" {
+    provide { Journal.Off } {
+        let e = with_files([
+            ("function/loop.mcfunction", "time add 1\nfunction loop"),
+            ("function/each.mcfunction", "execute as @a run time add 1\nfunction each"),
+            ("function/steps.mcfunction", "execute as @s at @s run time add 1\nfunction steps"),
+            ("function/chain.mcfunction", "execute run execute as @s run execute at @s run time add 1\nfunction chain"),
+            ("function/nobody.mcfunction", "execute as Nobody at @s run time add 5\ntime add 1\nfunction nobody"),
+            ("function/asked.mcfunction", "execute as @s if entity @s\ntime add 1\nfunction asked"),
+            ("function/twice.mcfunction", "function twice\nfunction twice\ntime add 1"),
+            ("function/many.mcfunction", "execute as @a as @a as @a as @a as @a as @a as @a as @a as @a as @a run function many"),
+        ])?
+        let _ = after(mut e, "time set 0")?
+        let _ = after(mut e, "function loop")?
+        assert e.world.day_time == 32768
+        let _ = after(mut e, "time set 0")?
+        let _ = after(mut e, "function each")?
+        assert e.world.day_time == 32768
+        for name in ["steps", "chain", "nobody", "asked"] {
+            let _ = after(mut e, "time set 0")?
+            let _ = after(mut e, "function $name")?
+            assert e.world.day_time == 16384
+        }
+        for name in ["twice", "many"] {
+            let _ = after(mut e, "function $name")?
+            assert e.world.calls.is_empty()
+        }
+        assert after(mut e, "time set 5")? == "time 5; commands.time.set.absolute minecraft:overworld,5"
+    }
+}
+
+test "the functions of load run once after each loading, those of tick always" {
+    let files = [
+        ("function/first.mcfunction", "time set 100"), ("function/always.mcfunction", "time add 1"),
+        ("tags/function/load.json", r#"{"values":["first"]}"#), ("tags/function/tick.json", r#"{"values":["always"]}"#),
+    ]
+    let before = sample_packs(files)?
+    let recording = provide { Journal.Memory } {
+        let e = Engine.new(Blocks.sample_with(files)?, 0)?
+        for _ in 0..3u8 { e.tick([])? }
+        assert e.world.day_time == 103
+        e.reset(0)?
+        e.tick([])?
+        assert e.world.day_time == NOON + 1
+        let slower = [("function/always.mcfunction", "time add 10")]
+        let (blocks, _) = Blocks.after_sample(e.blocks.numbering(), slower)?
+        let functions = Functions.of(blocks)
+        e.reload(blocks, functions, sample_packs(slower)?.change_since(before.marks()))?
+        e.tick([])?
+        assert e.world.day_time == NOON + 1
+        e.flush()?
+        JournalMemory.recorded()
+    }
+    let replay = Replay.new(Blocks.sample_with(files)?, recording)?
+    replay.packs = .Some(before)
+    assert replay.finish(recording)? is .None
+    assert replay.engine.world.day_time == NOON + 1
+}
+
+test "an execute inside of another one continues it" {
+    provide { Journal.Off } {
+        let e = with_files([])?
+        let is_near = "if entity @a[x=0,y=70,z=0,distance=..2]"
+        for text in ["execute as @a $is_near run tp @a 100 70 0", "execute as @a run execute $is_near run tp @a 100 70 0", "execute as @a run execute run execute $is_near run execute run tp @a 100 70 0"] {
+            let _ = after(mut e, "tp @a 50 70 0")?
+            let _ = after(mut e, "tp Other 0 70 0")?
+            e.tick([.Command { player: CLICKER, text: text.clone() }])?
+            assert e.take_outputs().count({ output => output is .Reply { .. } }) == 2
+        }
+        assert after(mut e, "execute as @a run execute run setblock 1 9000 1 stone")? == ""
+        assert after(mut e, "execute run execute run setblock 1 9000 1 stone")? == "failed argument.pos.outofworld"
+    }
+}
+
+test "everybody draws a number of their own, and a replay the same ones" {
+    let recording = provide { Journal.Memory } {
+        let e = with_files([])?
+        let choices: Set<str> = Set.new()
+        for _ in 0..40u8 {
+            let _ = after(mut e, "tp Clicker 10 70 0")?
+            let _ = after(mut e, "tp Other 20 70 0")?
+            let _ = after(mut e, "execute as @a run tp @s @r")?
+            let _ = choices.insert("${e.world.players[0].x} ${e.world.players[1].x}")
+        }
+        // The first may stay or go, and so may the second.
+        assert choices.len() == 3
+        e.flush()?
+        JournalMemory.recorded()
+    }
+    let replay = Replay.new(Blocks.sample()?, recording)?
+    assert replay.finish(recording)? is .None
+}
+
+test "who asks for new packs many times gets them once" {
+    provide { Journal.Off } {
+        let e = with_files([])?
+        e.tick([.Command { player: CLICKER, text: "execute as @a as @a run reload" }, .Command { player: CLICKER, text: "reload" }])?
+        assert e.take_reload_wishes() == [.Player { id: CLICKER }]
+    }
+}
+
+fn adds(name: str) -> (str, str) { ("function/$name.mcfunction", "time add 1") }
+
+fn tag(name: str, values: str) -> (str, str) { ("tags/$name.json", "{\"values\":[$values]}") }
+
+test "packs that do something else have another fingerprint" {
+    let seen: Set<u64> = Set.new()
+    let packs: Vec<Vec<(str, str)>> = [
+        [], [adds("one")], [adds("two")], [adds("one"), adds("two")],
+        [adds("one"), adds("two"), tag("function/a", "\"one\""), tag("function/b", "\"two\",\"one\"")],
+        [adds("one"), adds("two"), tag("function/a", "\"one\",\"two\""), tag("function/b", "\"one\"")],
+        [adds("one"), adds("two"), tag("function/a", "\"one\",\"two\""), tag("function/c", "\"one\"")],
+        [tag("entity_type/a", "\"player\"")], [tag("entity_type/b", "\"player\"")], [tag("block/a", "\"stone\"")], [tag("block/a", "\"glass\"")],
+    ]
+    for files in packs { assert seen.insert(Blocks.sample_with(files)?.fingerprint) }
+}
+
+test "questions of players are not recorded" {
+    let recording = provide { Journal.Memory } {
+        let e = with_files([])?
+        e.tick([.Complete { player: CLICKER, question: 5, text: "/time set no" }])?
+        assert e.take_outputs() == [.Completed { player: CLICKER, question: 5, at: 10, length: 2, texts: ["minecraft:noon"] }]
+        e.flush()?
+        JournalMemory.recorded()
+    }
+    assert std.text.from_utf8_lossy(recording).contains("Clicker") && !std.text.from_utf8_lossy(recording).contains("time set")
+}

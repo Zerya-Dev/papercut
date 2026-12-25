@@ -26,7 +26,7 @@ To rebuild a version, for example after a Vineflower update, delete its folder a
 Mojang's data generator does not write everything that a server must know. `just build` and `just run` ask the game for
 the rest and put it in `.papercut/minecraft/`. This folder is a data pack:
 
-- `data/minecraft/papercut/`: all blocks, their shapes and the items that place them, see [data-packs.md](data-packs.md)
+- `data/minecraft/papercut/`: all blocks, their shapes, the items that place them and the names of all entities, see [data-packs.md](data-packs.md)
 - `data/minecraft/<other folders>`: links to Mojang's files in the cache. Never write or delete through them
 - `pack.mcmeta`
 

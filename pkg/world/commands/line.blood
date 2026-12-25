@@ -1,0 +1,197 @@
+namespace world
+
+/// Why a text is no command. `key` is from the client's language file, `at` counts bytes.
+@derive(Eq, Show)
+struct Confusion { key: str, words: Vec<Word> = [], at: u64, kind: Trouble = .Refused }
+
+@derive(Copy, Eq, Show)
+enum Trouble {
+    /// The text ends too early.
+    Short
+    /// Nothing that may stand here begins like this.
+    Unknown
+    /// An argument does not accept its text.
+    Refused
+}
+
+/// A command that was understood and could not be done.
+@derive(Eq, Show)
+struct Failure { key: str, words: Vec<Word> = [] }
+
+/// Something vanilla has and Papercut does not.
+@derive(Eq, Show)
+struct Missing { what: str }
+
+/// More would only fill the stack: every command inside of another one takes some of it.
+const DEEPEST: u8 = 100
+
+/// The text of a command and how far it is read.
+struct Line {
+    text: str,
+    at: u64 = 0,
+    /// Commands and words above this level do not exist for whoever wrote the text.
+    level: u8,
+    /// How many commands are around this one, which began at `begin`.
+    depth: u8 = 0,
+    begin: u64 = 0,
+    /// What comes next is read like a new command, so a space at the very end already begins it.
+    starts_over: bool = false,
+    trials: Vec<Trial> = [],
+    /// What Papercut lacks although the command is right. It matters only if there is no mistake after it.
+    lacking: Option<str> = .None,
+    /// Somebody wants to know how the last word may go on. Then nothing is read to the end.
+    asks: bool = false,
+    offers: Offers = Offers {},
+    offered: Set<str> = Set.new(),
+}
+
+/// What may stand from `at` to the end of the text.
+@derive(Eq, Show, std.Default)
+pub struct Offers { pub at: u64 = 0, pub texts: Vec<str> = [] }
+
+fn Line.is_done(line: Line) -> bool { line.at >= line.text.len() }
+
+/// The byte that comes next, 0 at the end.
+fn Line.peek(line: Line) -> u8 { if line.is_done() { 0 } else { line.text.byte(line.at) } }
+
+fn Line.word_end(line: Line) -> u64 { line.text.find_from(" ", line.at) ?? line.text.len() }
+
+/// The text up to the next space.
+fn Line.word(mut line: Line) -> str {
+    let from = line.at
+    line.at = line.word_end()
+    line.text[from..line.at].clone()
+}
+
+/// The character that comes next, which may have several bytes.
+fn Line.letter(line: Line) -> str {
+    let end = line.at + 1
+    while !line.text.is_char_boundary(end) { end += 1 }
+    line.text[line.at..end].clone()
+}
+
+/// Steps over one byte if it is this one.
+fn Line.skip(mut line: Line, byte: u8) -> bool {
+    if line.is_done() || line.peek() != byte { return false }
+    line.at += 1
+    true
+}
+
+/// Goes to the next word. False if there is none.
+fn Line.goes_on(mut line: Line) -> bool fails { Confusion } {
+    if !line.is_done() && line.peek() != ' ' { fail Confusion { key: "command.expected.separator", at: line.at } }
+    if !line.trials.is_empty() { line.trials[line.trials.len() - 1].got_in = true }
+    let takes_any = std.mem.replace(mut line.starts_over, false) || line.asks
+    if line.is_done() || line.at + 1 == line.text.len() && !takes_any { return false }
+    line.at += 1
+    true
+}
+
+/// The same where a whole command or a step of one follows.
+fn Line.starts_over(mut line: Line) -> bool fails { Confusion } {
+    line.starts_over = true
+    line.goes_on()?
+}
+
+/// Whether the next word is `word`, which needs this level.
+fn Line.is_next(mut line: Line, word: str, level: u8) -> bool {
+    if line.level < level { return false }
+    if line.asks && line.word_end() == line.text.len() {
+        line.offer(line.at, word)
+        return false
+    }
+    let end = line.at + word.len()
+    line.text.matches_at(line.at, word) && (end == line.text.len() || line.text.byte(end) == ' ')
+}
+
+fn Line.takes(mut line: Line, word: str, level: u8) -> bool {
+    let is_there = line.is_next(word, level)
+    if is_there { line.at += word.len() }
+    is_there
+}
+
+/// For the other name of a command.
+fn Line.takes_also(mut line: Line, word: str, level: u8) -> bool {
+    line.starts_over = line.takes(word, level)
+    line.starts_over
+}
+
+fn Line.end(mut line: Line) fails { Confusion } {
+    if line.goes_on()? || !line.is_done() { fail line.unknown() }
+}
+
+/// For a command that cannot end here, or whose next word fits nothing.
+fn Line.unknown(line: Line) -> Confusion {
+    if line.is_done() { return Confusion { key: "command.unknown.command", at: line.at, kind: .Short } }
+    let key = if line.at == 0 { "command.unknown.command" } else { "command.unknown.argument" }
+    Confusion { key, at: line.at, kind: .Unknown }
+}
+
+/// For a word that Papercut does not know although vanilla does. It was just read.
+fn Line.lacks(line: Line, word: str) -> Missing {
+    let name = line.text[line.begin..line.text.find_from(" ", line.begin) ?? line.text.len()]
+    let from = line.at - word.len()
+    let between = if from > line.begin + name.len() + 1 { " ..." } else { "" }
+    Missing { what: "/$name$between $word" }
+}
+
+/// The same for any word that stands there now.
+fn Line.lacks_next(mut line: Line) -> Missing {
+    let word = line.word()
+    line.lacks(word)
+}
+
+/// Offers `text` to whoever asks how the word goes on that begins at `at`.
+fn Line.offer(mut line: Line, at: u64, text: str) {
+    if !line.asks || at < line.offers.at || at > line.text.len() { return }
+    if at > line.offers.at {
+        line.offers = Offers { at }
+        line.offered.clear()
+    }
+    if goes_with(text, line.text[at..]) && line.offered.insert(text.clone()) { line.offers.texts.push(text.clone()) }
+}
+
+/// As in vanilla, `sto` also finds `minecraft:stone`.
+fn goes_with(text: str, begun: str) -> bool {
+    text.starts_with(begun) || !begun.contains(":") && text[(text.find(":") ?? text.len() - 1) + 1..].starts_with(begun)
+}
+
+/// Several arguments may stand at one place. Remembers why each of them did not lead to the end.
+struct Trial { from: u64, got_in: bool = false, refusals: u64 = 0, refused: Option<Confusion> = .None, best: Option<Confusion> = .None }
+
+fn Line.begin_trial(mut line: Line) { line.trials.push(Trial { from: line.at }) }
+
+/// Goes back, so that the next argument can be tried.
+fn Line.try_again(mut line: Line, move why: Confusion) {
+    let t = line.trials.pop() ?? { return }
+    if !t.got_in {
+        if why.kind == .Refused {
+            t.refusals += 1
+            t.refused = .Some(why)
+        }
+    } else if t.best is .Some(old) && !why.kind.is_nearer(old.kind) { } else { t.best = .Some(why) }
+    t.got_in = false
+    line.at = t.from
+    line.trials.push(t)
+}
+
+fn Trouble.is_nearer(a: Trouble, b: Trouble) -> bool { a != b && (a == .Short || b == .Refused) }
+
+/// Vanilla blames the argument that came nearest to the end, and otherwise only one that could not be mistaken.
+fn Line.give_up(mut line: Line) -> Confusion {
+    let t = line.trials.pop() ?? { return line.unknown() }
+    if t.best is .Some(why) { return why.clone() }
+    if t.refusals == 1 && t.refused is .Some(why) { return why.clone() }
+    let why = line.unknown()
+    if t.refusals > 0 && why.kind == .Unknown { why.kind = .Refused }
+    why
+}
+
+/// Reads a whole command that stands inside of another one.
+fn Line.inside(mut line: Line) -> (u64, u8) fails { Missing } {
+    if line.depth >= DEEPEST { fail Missing { what: "more than $DEEPEST commands in one" } }
+    let around = (line.begin, line.depth)
+    line.begin = line.at
+    line.depth += 1
+    around
+}

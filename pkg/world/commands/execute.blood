@@ -1,0 +1,193 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "execute <steps>...", level: 2)
+struct Execute { steps: Vec<Step> }
+
+/// Changes who runs the rest and where, or decides whether it runs.
+@derive(Eq, Show, Syntax)
+@Syntax(lacks: "on, positioned over, store, summon")
+enum Step {
+    @Syntax(usage: "align <axes> ...") Align { axes: Axes }
+    @Syntax(usage: "anchored <anchor> ...") Anchored { anchor: Anchor }
+    @Syntax(usage: "as <targets> ...") As { targets: Entities }
+    @Syntax(usage: "at <targets> ...") At { targets: Entities }
+    @Syntax(usage: "facing <pos> ...") Facing { pos: Position }
+    @Syntax(usage: "facing entity <targets> <anchor> ...") FacingEntity { targets: Entities, anchor: Anchor }
+    @Syntax(usage: "if <condition>") If { condition: Condition }
+    @Syntax(usage: "in <dimension> ...") In { dimension: Dimension }
+    @Syntax(usage: "positioned <pos> ...") Positioned { pos: Position }
+    @Syntax(usage: "positioned as <targets> ...") PositionedAs { targets: Entities }
+    @Syntax(usage: "rotated <rot> ...") Rotated { rot: Rotation }
+    @Syntax(usage: "rotated as <targets> ...") RotatedAs { targets: Entities }
+    @Syntax(usage: "run <command>") Run { command: std.Box<AnyCommand> }
+    @Syntax(usage: "unless <condition>") Unless { condition: Condition }
+}
+
+@derive(Eq, Show, Syntax)
+@Syntax(lacks: "biome, blocks, data, dimension, function, items, loaded, predicate, score, slots, stopwatch")
+enum Condition {
+    @Syntax(usage: "block <pos> <block>") Block { pos: BlockPlace, block: BlockFilter }
+    @Syntax(usage: "entity <entities>") Entity { entities: Entities }
+}
+
+/// Some of `xyz`, in any order.
+@derive(Copy, Eq, Show)
+struct Axes { x: bool = false, y: bool = false, z: bool = false }
+
+/// Papercut has one, and says so of the others of Minecraft.
+@derive(Copy, Eq, Show)
+struct Dimension {}
+
+impl Syntax for Anchor {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .EntityAnchor, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> Anchor fails { Confusion, Missing } {
+        let at = line.at
+        let name = line.plain_word()
+        match name {
+            "feet" => .Feet,
+            "eyes" => .Eyes,
+            _ => fail Confusion { key: "argument.anchor.invalid", words: [text_word(name)], at },
+        }
+    }
+}
+
+impl Syntax for Axes {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Swizzle, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> Axes fails { Confusion, Missing } {
+        let axes = Axes {}
+        while !line.is_done() && line.peek() != ' ' {
+            let is_new = match line.peek() { 'x' => !axes.x, 'y' => !axes.y, 'z' => !axes.z, _ => false }
+            match line.peek() { 'x' => axes.x = true, 'y' => axes.y = true, _ => axes.z = true }
+            line.at += line.letter().len()
+            if !is_new { fail Confusion { key: "arguments.swizzle.invalid", at: line.at } }
+        }
+        axes
+    }
+}
+
+impl Syntax for Dimension {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Dimension, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> Dimension fails { Confusion, Missing } {
+        let id = line.id()?
+        if id != "minecraft:overworld" { fail Missing { what: "dimension $id" } }
+        Dimension {}
+    }
+}
+
+/// Whether what goes wrong after this step stays unsaid, since it may go wrong for one of many.
+fn Step.forks(s: Step) -> bool {
+    s is .As { .. } | .At { .. } | .FacingEntity { .. } | .If { .. } | .PositionedAs { .. } | .RotatedAs { .. } | .Unless { .. }
+}
+
+/// As in vanilla, a command that would run for so many does nothing, and nobody is told.
+const MOST_SOURCES: u64 = 65536
+
+impl Command for Execute {
+    fn run(c: Execute, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        w.run_steps(blocks, c.steps, Few { first: .Some(source) }, false)?
+    }
+}
+
+/// Step by step for everybody, so all conditions are decided before the first of them runs a command. An `execute` that
+/// another one runs only makes the chain longer.
+fn World.run_steps(
+    mut w: World, blocks: Blocks, steps: [Step], move now: Few<Source>, was_forked: bool,
+) -> i64 fails { Failure, Missing } {
+    let is_forked = was_forked
+    let result: i64 = 0
+    for k in 0..steps.len() {
+        if steps[k] is .Run { command } && command.view() is .Execute(inner) {
+            return w.run_steps(blocks, inner.view().steps, now, is_forked)?
+        }
+        let is_last = k + 1 == steps.len()
+        if !is_last && !w.may_run_one_more() { return result }
+        let next: Few<Source> = Few {}
+        for n in 0..now.len() {
+            let .Some(one) = now.at(n) else { continue }
+            if is_last && !w.may_run_one_more() { return result }
+            try { result += w.run_step(blocks, steps[k], one, is_last, mut next)? } catch {
+                Failure { key, words } => if !is_forked { fail Failure { key, words } },
+                _ => ?,
+            }
+            if next.len() >= MOST_SOURCES { return 0 }
+        }
+        is_forked = is_forked || steps[k].forks()
+        now = next
+    }
+    result
+}
+
+/// Adds to `next` for whom the rest runs. At the end of the command it answers instead.
+fn World.run_step(
+    mut w: World, blocks: Blocks, step: Step, s: Source, is_last: bool, mut next: Few<Source>,
+) -> i64 fails { Failure, Missing } {
+    match step {
+        .Align { axes } => next.add(Source {
+            x: if axes.x { s.x.floor() } else { s.x }, y: if axes.y { s.y.floor() } else { s.y }, z: if axes.z { s.z.floor() } else { s.z }, ..s
+        }),
+        .Anchored { anchor } => next.add(Source { anchor, ..s }),
+        .As { targets } => {
+            let found = w.select(targets.who, s)
+            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(w.source_as(blocks, s, e.entity)) } }
+        },
+        .At { targets } => {
+            let found = w.select(targets.who, s)
+            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(Source { yaw: e.yaw, pitch: e.pitch, ..s.standing_at(e.feet()) }) } }
+        },
+        .Facing { pos } => next.add(s.facing(pos.seen_from(s))),
+        .FacingEntity { targets, anchor } => {
+            let found = w.select(targets.who, s)
+            for k in 0..found.len() {
+                let .Some(e) = found.at(k) else { continue }
+                next.add(s.facing(Source { anchor, ..w.source_as(blocks, s.standing_at(e.feet()), e.entity) }.anchored()))
+            }
+        },
+        .In { .. } => next.add(s),
+        .Positioned { pos } => next.add(Source { anchor: .Feet, ..s.standing_at(pos.seen_from(s)) }),
+        .PositionedAs { targets } => {
+            let found = w.select(targets.who, s)
+            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(s.standing_at(e.feet())) } }
+        },
+        .Rotated { rot } => {
+            let (yaw, pitch) = rot.seen_from(s)
+            next.add(Source { yaw, pitch, ..s })
+        },
+        .RotatedAs { targets } => {
+            let found = w.select(targets.who, s)
+            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(Source { yaw: e.yaw, pitch: e.pitch, ..s }) } }
+        },
+        .If { condition } => return w.decide(blocks, condition, true, s, is_last, mut next)?,
+        .Unless { condition } => return w.decide(blocks, condition, false, s, is_last, mut next)?,
+        .Run { command } => return CommandList.run_any<AnyCommand>(command.view(), mut w, blocks, s)?,
+    }
+    0
+}
+
+priv fn World.decide(
+    mut w: World, blocks: Blocks, condition: Condition, wanted: bool, s: Source, is_last: bool, mut next: Few<Source>,
+) -> i64 fails { Failure } {
+    let count: Option<u64> = .None
+    let holds = match condition {
+        .Block { pos, block } => block.fits(blocks, w.chunks.get(pos.seen_from(s)?)),
+        .Entity { entities } => if !is_last { w.finds_any(entities.who, s) } else {
+            let found = w.select(entities.who, s).len()
+            if found > 0 { count = .Some(found) }
+            found > 0
+        },
+    }
+    if !is_last {
+        if holds == wanted { next.add(s) }
+        return 0
+    }
+    let key = "commands.execute.conditional.${if holds == wanted { "pass" } else { "fail" }}${if count.is_some() { "_count" } else { "" }}"
+    let words: Vec<Word> = if count is .Some(n) { [number_word(n.to_i64())] } else { [] }
+    if holds != wanted { fail Failure { key, words } }
+    w.answer(s, key, words)
+    (count ?? 1).to_i64()
+}
+
+fn Found.feet(e: Found) -> Spot { Spot { x: e.x, y: e.y, z: e.z } }

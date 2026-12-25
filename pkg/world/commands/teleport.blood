@@ -1,0 +1,121 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "teleport", also: "tp", level: 2)
+enum Teleport {
+    @Syntax(usage: "<location>") Here { location: Position }
+    @Syntax(usage: "<destination>") ToEntity { destination: OneEntity }
+    @Syntax(usage: "<targets> <location> [<rotation>]") Others { targets: Entities, location: Position, rotation: Option<Rotation> }
+    @Syntax(usage: "<targets> <location> facing <facingLocation>") Facing { targets: Entities, location: Position, facingLocation: Position }
+    @Syntax(usage: "<targets> <location> facing entity <facingEntity> [<facingAnchor>]")
+    FacingEntity { targets: Entities, location: Position, facingEntity: OneEntity, facingAnchor: Anchor = .Feet }
+    @Syntax(usage: "<targets> <destination>") OthersToEntity { targets: Entities, destination: OneEntity }
+}
+
+/// Which way somebody looks after a teleport.
+@derive(Copy)
+enum Aim { Keep, To { yaw: f32, pitch: f32 }, Towards { spot: Spot }, TowardsEntity { entity: Entity, anchor: Anchor } }
+
+fn Rotation.aim(rotation: Rotation, source: Source) -> Aim {
+    let (yaw, pitch) = rotation.seen_from(source)
+    .To { yaw: wrap_degrees(yaw.to_f64()).to_f32(), pitch: std.num.clamp(pitch, -90.0, 90.0) }
+}
+
+impl Command for Teleport {
+    fn run(c: Teleport, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Here { location } => {
+                w.teleport_all(blocks, source, Few { first: .Some(w.runner(source)?) }, location, .Keep)?
+            },
+            .ToEntity { destination } => {
+                let goal = destination.found(mut w, source)?
+                w.teleport_to(blocks, source, Few { first: .Some(w.runner(source)?) }, goal)?
+            },
+            .Others { targets, location, rotation } => {
+                let aim: Aim = if rotation is .Some(wanted) { wanted.aim(source) } else { .Keep }
+                w.teleport_all(blocks, source, targets.found(mut w, source)?, location, aim)?
+            },
+            .Facing { targets, location, facingLocation } => {
+                let who = targets.found(mut w, source)?
+                w.teleport_all(blocks, source, who, location, .Towards { spot: facingLocation.seen_from(source) })?
+            },
+            .FacingEntity { targets, location, facingEntity, facingAnchor } => {
+                let who = targets.found(mut w, source)?
+                let goal = facingEntity.found(mut w, source)?
+                w.teleport_all(blocks, source, who, location, .TowardsEntity { entity: goal.entity, anchor: facingAnchor })?
+            },
+            .OthersToEntity { targets, destination } => {
+                let who = targets.found(mut w, source)?
+                let goal = destination.found(mut w, source)?
+                w.teleport_to(blocks, source, who, goal)?
+            },
+        }
+    }
+}
+
+fn World.teleport_all(
+    mut w: World, blocks: Blocks, source: Source, who: Few<Found>, location: Position, aim: Aim,
+) -> i64 fails { Failure, Missing } {
+    let goal = location.seen_from(source)
+    if !goal.is_reachable() { fail Failure { key: "commands.teleport.invalidPosition" } }
+    need_players("/teleport", who)?
+    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, goal, aim) } }
+    w.answer_moved(blocks, source, "location", who, place_words(goal))
+}
+
+/// Mobs need a way to jump that tells their players and their thoughts about it.
+fn need_players(command: str, who: Few<Found>) fails { Missing } {
+    for k in 0..who.len() { if who.at(k) is .Some(one) && one.entity is .Mob { .. } { fail Missing { what: "$command for mobs" } } }
+}
+
+fn World.teleport_to(mut w: World, blocks: Blocks, source: Source, who: Few<Found>, goal: Found) -> i64 fails { Missing } {
+    need_players("/teleport", who)?
+    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, goal.feet(), .To { yaw: goal.yaw, pitch: goal.pitch }) } }
+    w.answer_moved(blocks, source, "entity", who, [w.name_of(blocks, goal.entity)])
+}
+
+fn World.answer_moved(mut w: World, blocks: Blocks, source: Source, goal: str, who: Few<Found>, move goal_words: Vec<Word>) -> i64 {
+    let words: Vec<Word> = [w.words_for(blocks, who)]
+    words.append_move(move goal_words)
+    w.answer(source, "commands.teleport.success.$goal.${if who.len() == 1 { "single" } else { "multiple" }}", words)
+    who.len().to_i64()
+}
+
+/// The name of one entity, or how many there are.
+fn World.words_for(w: World, blocks: Blocks, who: Few<Found>) -> Word {
+    if who.len() == 1 && who.first is .Some(one) { w.name_of(blocks, one.entity) } else { number_word(who.len().to_i64()) }
+}
+
+fn World.teleport(mut w: World, blocks: Blocks, source: Source, entity: Entity, goal: Spot, aim: Aim) {
+    let .Some(i) = w.player_of(entity) else { return }
+    w.players[i].x = goal.x
+    w.players[i].y = goal.y
+    w.players[i].z = goal.z
+    // Only now, because somebody may turn to where they are themselves.
+    if w.look_after(blocks, source, entity, goal, aim) is .Some((yaw, pitch)) {
+        w.players[i].yaw = yaw
+        w.players[i].head_yaw = yaw
+        w.players[i].pitch = pitch
+    }
+    w.players[i].teleported = true
+    w.players[i].leap = .Ordered
+    w.players[i].tick_start = goal
+    w.players[i].moves = 0
+    w.players[i].changed = true
+    w.outputs.push(.PlayerTeleported { player: w.players[i].id })
+}
+
+fn World.look_after(w: World, blocks: Blocks, source: Source, entity: Entity, goal: Spot, aim: Aim) -> Option<(f32, f32)> {
+    let spot = match aim {
+        .Keep => return .None,
+        .To { yaw, pitch } => return .Some((yaw, pitch)),
+        .Towards { spot } => spot,
+        .TowardsEntity { entity: other, anchor } => {
+            let goal = w.find(other) ?? { return .None }
+            Source { anchor, ..w.source_as(blocks, source.standing_at(goal.feet()), other) }.anchored()
+        },
+    }
+    // Vanilla counts from the eyes only if the command does.
+    let turned = w.source_as(blocks, source.standing_at(goal), entity).facing(spot)
+    .Some((turned.yaw, turned.pitch))
+}
