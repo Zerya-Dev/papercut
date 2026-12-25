@@ -82,8 +82,10 @@ test("shows a place, a chunk or all of it, up to the highest block", () => {
 
 /** One face for each side in sight, so that they can be counted. */
 const looks = {
-  hides: (block: string) => block === "stone",
-  faces: (_: string, hidden: Record<string, boolean>) => ({ solid: new Float32Array(Object.values(hidden).filter((is) => !is).length * CORNERS * FLOATS), seeThrough: new Float32Array() }),
+  of: (block: string) => ({
+    isFull: block === "stone",
+    faces: (hidden: number) => ({ solid: new Float32Array([0, 1, 2, 3, 4, 5].filter((side) => !((hidden >> side) & 1)).length * CORNERS * FLOATS), seeThrough: new Float32Array() }),
+  }),
 } as unknown as Looks
 
 function facesOf(picture: Partial<Picture>, within: Bounds = { min: [18, -6, 18], max: [23, 1, 23] }) {

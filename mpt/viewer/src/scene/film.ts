@@ -1,4 +1,4 @@
-import type { World } from "../model/world.ts"
+import type { Timeline } from "../model/world.ts"
 import { type Bounds, Camera } from "./camera.ts"
 import type { Rgb } from "./faces.ts"
 import { Looks } from "./looks.ts"
@@ -26,12 +26,12 @@ export class Film {
     this.renderer?.setLooks(looks)
   }
 
-  paint(target: HTMLCanvasElement, world: World, tick: number, bounds: Bounds, wrong: readonly string[], colors: { ground: Rgb; wrong: Rgb }) {
+  paint(target: HTMLCanvasElement, timeline: Timeline, tick: number, bounds: Bounds, wrong: readonly string[], colors: { ground: Rgb; wrong: Rgb }) {
     if (!this.renderer) return
     const { width, height } = target
     if (this.canvas.width !== width || this.canvas.height !== height) Object.assign(this.canvas, { width, height })
     this.camera.frame(bounds, width / height, MARGIN)
-    this.renderer.setWorld(world)
+    this.renderer.show(timeline, tick)
     this.renderer.setTick(tick)
     this.renderer.setMarks(wrong.map((key) => ({ key, color: colors.wrong })), MARK * this.camera.distance)
     this.renderer.draw(this.camera, colors.ground)

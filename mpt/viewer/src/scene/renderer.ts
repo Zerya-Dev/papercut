@@ -1,8 +1,9 @@
-import type { Face, Pos } from "../../../src/protocol.ts"
-import { keyOf, posOf, type World } from "../model/world.ts"
+import type { Pos } from "../../../src/protocol.ts"
+import { posOf, type Timeline } from "../model/world.ts"
 import { frameAt } from "./animation.ts"
+import { Blocks, Mesher, SECTION } from "./blocks.ts"
 import type { Bounds, Camera } from "./camera.ts"
-import { type Box, CORNERS, type Faces, FLOATS, type Hidden, place, plainFaces, type Rgb } from "./faces.ts"
+import { type Box, CORNERS, type Faces, FLOATS, place, plainFaces, type Rgb } from "./faces.ts"
 import type { Looks } from "./looks.ts"
 import { type Cell, farToNear } from "./order.ts"
 
@@ -15,6 +16,14 @@ export interface Mark {
 
 /** The faces of some blocks and where each of them is. */
 export type Placed = Parameters<typeof place>[0][number]
+
+export interface PlacedSection {
+  /** From `nameOf`. */
+  name: number
+  pos: Pos
+  solid: Placed[]
+  seeThrough: Placed[]
+}
 
 const VERTEX = `#version 300 es
 layout(location = 0) in vec3 position;
@@ -48,15 +57,6 @@ void main() {
   result = vec4(texel.rgb * vColor, texel.a * opacity);
 }`
 
-const SECTION = 16
-const SIDES: { side: Face; offset: Pos }[] = [
-  { side: "up", offset: [0, 1, 0] },
-  { side: "down", offset: [0, -1, 0] },
-  { side: "north", offset: [0, 0, -1] },
-  { side: "south", offset: [0, 0, 1] },
-  { side: "west", offset: [-1, 0, 0] },
-  { side: "east", offset: [1, 0, 0] },
-]
 const LAYOUT = [3, 2, 4, 3, 1]
 const HIDDEN_MARK = 0.3
 
@@ -67,14 +67,13 @@ export class SceneRenderer {
   private readonly texture: WebGLTexture
   private readonly indices: WebGLBuffer
   private indexed = 0
-  private readonly solid = new Map<string, Buffer>()
-  private readonly seeThrough = new Map<string, SeeThrough>()
+  private readonly solid = new Map<number, Buffer>()
+  private readonly seeThrough = new Map<number, SeeThrough>()
   private readonly marks: Buffer
   private readonly grid: Buffer
   private looks: Looks
-  private world: World = new Map()
-  /** The blocks of each part. */
-  private readonly sections = new Map<string, Set<string>>()
+  private mesher: Mesher
+  private readonly blocks = new Blocks()
   private gridShown: string | undefined
   private marksShown: { marks: readonly Mark[]; thickness: number } | undefined
   private tick = 0
@@ -92,16 +91,16 @@ export class SceneRenderer {
     this.marks = new Buffer(gl, this.indices)
     this.grid = new Buffer(gl, this.indices)
     this.looks = looks
+    this.mesher = new Mesher(looks)
     this.upload()
   }
 
   setLooks(looks: Looks) {
     this.looks = looks
+    this.mesher = new Mesher(looks)
     this.gridShown = this.marksShown = undefined
     this.upload()
-    const { world } = this
-    this.setWorld(new Map())
-    this.setWorld(world)
+    for (const name of this.blocks.sections.keys()) this.build(name)
   }
 
   /** Animated textures follow the tick that is shown, so a tick always looks the same. */
@@ -116,23 +115,10 @@ export class SceneRenderer {
     })
   }
 
-  /** Rebuilds only the parts in which something changed. */
-  setWorld(world: World) {
-    const dirty = new Set<string>()
-    const change = (key: string, isThere: boolean) => {
-      const [x, y, z] = posOf(key)
-      const section = sectionOf([x, y, z])
-      const blocks = this.sections.get(section) ?? new Set()
-      this.sections.set(section, blocks)
-      if (isThere) blocks.add(key)
-      else blocks.delete(key)
-      dirty.add(section)
-      for (const { offset } of SIDES) dirty.add(sectionOf([x + offset[0], y + offset[1], z + offset[2]]))
-    }
-    for (const [key, state] of world) if (this.world.get(key) !== state) change(key, true)
-    for (const key of this.world.keys()) if (!world.has(key)) change(key, false)
-    this.world = world
-    for (const section of dirty) this.build(section, [...(this.sections.get(section) ?? [])].map((key) => [key, world.get(key)!]))
+  /** Builds only the parts in which something changed. */
+  show(timeline: Timeline, tick: number) {
+    this.blocks.show(timeline, tick)
+    for (const name of this.blocks.takeChanged()) this.build(name)
   }
 
   setMarks(marks: readonly Mark[], thickness: number) {
@@ -189,35 +175,27 @@ export class SceneRenderer {
     this.gl.uniform1f(this.uniforms.opacity, value)
   }
 
-  private build(section: string, blocks: [string, string][]) {
-    const [solid, seeThrough]: [Placed[], Placed[]] = [[], []]
-    for (const [key, state] of blocks) {
-      const [x, y, z] = posOf(key)
-      const hidden: Hidden = {}
-      for (const { side, offset } of SIDES) {
-        const neighbour = this.world.get(keyOf([x + offset[0], y + offset[1], z + offset[2]]))
-        hidden[side] = neighbour !== undefined && this.looks.hides(neighbour, state)
-      }
-      const look = this.looks.faces(state, hidden)
-      if (look.solid.length > 0) solid.push({ faces: look.solid, x, y, z })
-      if (look.seeThrough.length > 0) seeThrough.push({ faces: look.seeThrough, x, y, z })
-    }
-    this.setSection(section, solid, seeThrough)
+  private build(name: number) {
+    const section = this.blocks.sections.get(name)!
+    this.setSection({ name, pos: section.pos, ...this.mesher.facesOf(this.blocks, section) })
   }
 
-  /** For worlds that are too large for `setWorld`. The section is its place in the grid of sections, such as `0 -1 3`. */
-  setSection(section: string, solid: readonly Placed[], seeThrough: readonly Placed[]) {
+  /** For worlds that are too large for `show`. */
+  setSection({ name, pos, solid, seeThrough }: PlacedSection) {
+    this.removeSection(name)
     if (solid.length > 0) {
-      const buffer = this.solid.get(section) ?? new Buffer(this.gl, this.indices)
-      this.solid.set(section, buffer)
+      const buffer = new Buffer(this.gl, this.indices)
+      this.solid.set(name, buffer)
       this.fill(buffer, place(solid))
-    } else {
-      this.solid.get(section)?.delete()
-      this.solid.delete(section)
     }
-    this.seeThrough.get(section)?.delete()
-    this.seeThrough.delete(section)
-    if (seeThrough.length > 0) this.seeThrough.set(section, new SeeThrough(this.gl, section.split(" ").map(Number) as Pos, seeThrough))
+    if (seeThrough.length > 0) this.seeThrough.set(name, new SeeThrough(this.gl, pos, seeThrough))
+  }
+
+  removeSection(name: number) {
+    this.solid.get(name)?.delete()
+    this.solid.delete(name)
+    this.seeThrough.get(name)?.delete()
+    this.seeThrough.delete(name)
   }
 
   private fill(buffer: Buffer, faces: Faces) {
@@ -352,7 +330,6 @@ function compile(gl: WebGL2RenderingContext): WebGLProgram {
 }
 
 const cellOf = (pos: Pos, size: number): Pos => pos.map((value) => Math.floor(value / size)) as Pos
-const sectionOf = (pos: Pos): string => cellOf(pos, SECTION).join(" ")
 
 /** The twelve edges of a box, slightly outside of it. */
 function frame([x, y, z]: Pos, size: Pos, color: Rgb, thickness: number): Box[] {

@@ -3,12 +3,12 @@ import type { Bounds, Camera } from "../scene/camera.ts"
 import type { Rgb } from "../scene/faces.ts"
 import { Looks } from "../scene/looks.ts"
 import { pick } from "../scene/pick.ts"
-import { type Mark, SceneRenderer } from "../scene/renderer.ts"
+import { type Mark, type PlacedSection, SceneRenderer } from "../scene/renderer.ts"
 import type { Store } from "../state.ts"
 import { h, render } from "../ui/dom.ts"
 import { mouse, placeTip, rayAt } from "../ui/mouse.ts"
 import { keyOf } from "../model/world.ts"
-import { isAir, Palette, type Picture, type Section, sectionsOf } from "./mesh.ts"
+import { isAir, Palette, type Picture, sectionsOf } from "./mesh.ts"
 import { differencesOf, indexOf, type OpenedTerrain, placesOf, type Volume } from "./model.ts"
 import { colorsOf, comparedVolume, drawnVolume, shownBounds } from "./shown.ts"
 import type { TerrainState } from "./state.ts"
@@ -37,7 +37,7 @@ export function terrainScene(store: Store<TerrainState>, camera: Camera, side: 0
   let palette: Palette | undefined
   let marks: Mark[] = []
   let bounds: Bounds | undefined
-  let sections = new Set<string>()
+  let sections = new Set<number>()
 
   let drawing = 0
   const redraw = () => {
@@ -75,17 +75,17 @@ export function terrainScene(store: Store<TerrainState>, camera: Camera, side: 0
       const now = performance.now()
       const end = now + Math.min(MOST_BUILD_MS, Math.max(BUILD_MS, now - last))
       last = now
-      let next: IteratorResult<Section, unknown>
+      let next: IteratorResult<PlacedSection, unknown>
       while (!(next = parts.next()).done) {
-        const { id, solid, seeThrough } = next.value
-        old.delete(id)
-        sections.add(id)
-        renderer.setSection(id, solid, seeThrough)
+        const { name } = next.value
+        old.delete(name)
+        sections.add(name)
+        renderer.setSection(next.value)
         if (performance.now() > end) break
       }
-      if (next.done) for (const id of old) renderer.setSection(id, [], [])
+      if (next.done) for (const name of old) renderer.removeSection(name)
       else {
-        for (const id of old) sections.add(id)
+        for (const name of old) sections.add(name)
         building = requestAnimationFrame(work)
       }
       draw()

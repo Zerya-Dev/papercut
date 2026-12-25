@@ -1,6 +1,7 @@
 import type { BlockState } from "../../../src/protocol.ts"
 import { parseBlock } from "../model/block.ts"
 import { type Atlas, plainAtlas } from "./atlas.ts"
+import { SIDES } from "./blocks.ts"
 import { boxFaces, type Hidden } from "./faces.ts"
 import type { BlockFaces, Resources } from "./resources.ts"
 import { simpleShape } from "./shapes.ts"
@@ -13,27 +14,24 @@ const INVISIBLE = /^(cave_air|void_air)$/
 export class Looks {
   readonly atlas: Atlas
   private readonly resources: Resources | undefined
-  private readonly known = new Map<string, BlockFaces>()
+  private readonly known = new Map<BlockState, Look>()
 
   constructor(resources?: Resources) {
     this.resources = resources
     this.atlas = resources?.atlas ?? plainAtlas()
   }
 
-  faces(state: BlockState, hidden: Hidden): BlockFaces {
-    const id = `${state} ${Object.values(hidden).map(Number).join("")}`
-    let faces = this.known.get(id)
-    if (!faces) {
-      faces = this.resources?.faces(state, hidden) ?? this.simple(state, hidden)
-      this.known.set(id, faces)
+  of(state: BlockState): Look {
+    let look = this.known.get(state)
+    if (!look) {
+      const { name } = parseBlock(state)
+      look = new Look(this.isFull(state), JOINS_ITSELF.test(name) ? name : undefined, (hidden) => this.resources?.faces(state, hidden) ?? this.simple(state, hidden))
+      this.known.set(state, look)
     }
-    return faces
+    return look
   }
 
-  /** Whether `state` hides the side of `behind` that touches it. */
-  hides(state: BlockState, behind: BlockState): boolean {
-    const { name } = parseBlock(state)
-    if (name === parseBlock(behind).name && JOINS_ITSELF.test(name)) return true
+  private isFull(state: BlockState): boolean {
     if (this.resources) return this.resources.isSolid(state)
     const { boxes, transparent } = simpleShape(parseBlock(state))
     return !transparent && boxes.some(({ from, to }) => from.every((value) => value === 0) && to.every((value) => value === 1))
@@ -42,5 +40,24 @@ export class Looks {
   private simple(state: BlockState, hidden: Hidden): BlockFaces {
     if (INVISIBLE.test(parseBlock(state).name)) return { solid: NONE, seeThrough: NONE }
     return { solid: boxFaces(simpleShape(parseBlock(state)).boxes, this.atlas.tile, hidden), seeThrough: NONE }
+  }
+}
+
+export class Look {
+  readonly isFull: boolean
+  /** Two neighbours with the same name here hide their sides from each other. */
+  readonly joins: string | undefined
+  private readonly make: (hidden: Hidden) => BlockFaces
+  private readonly known: BlockFaces[] = []
+
+  constructor(isFull: boolean, joins: string | undefined, make: (hidden: Hidden) => BlockFaces) {
+    this.isFull = isFull
+    this.joins = joins
+    this.make = make
+  }
+
+  /** Without the sides that neighbours hide, one bit for each of `SIDES`. */
+  faces(hidden: number): BlockFaces {
+    return (this.known[hidden] ??= this.make(Object.fromEntries(SIDES.map(({ side }, bit) => [side, (hidden & (1 << bit)) !== 0]))))
   }
 }

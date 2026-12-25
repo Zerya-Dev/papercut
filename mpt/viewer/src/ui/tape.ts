@@ -3,7 +3,6 @@ import type { Opened } from "../model/opened.ts"
 import { comparedChanges, partingTick, type Step } from "../model/steps.ts"
 import { Pictures, stagesOf } from "../model/pictures.ts"
 import { holds } from "../model/range.ts"
-import { worldAt } from "../model/world.ts"
 import type { Rgb } from "../scene/faces.ts"
 import { Film } from "../scene/film.ts"
 import type { Looks } from "../scene/looks.ts"
@@ -120,7 +119,7 @@ export function tapeView(store: Store, actions: SceneActions, drawing?: HTMLElem
       return { canvas, element: h("div", { class: wrongAt(tick).length > 0 ? "frame wrong" : "frame" }, canvas) }
     }, ({ canvas }, tick, height) => {
       Object.assign(canvas, { width: Math.round(height * WIDTH * devicePixelRatio), height: Math.round(height * devicePixelRatio) })
-      film.paint(canvas, worldAt(of.actual, tick), tick, follow?.(tick) ?? bounds, wrongAt(tick), colors())
+      film.paint(canvas, of.actual, tick, follow?.(tick) ?? bounds, wrongAt(tick), colors())
     })
     return { of, ticks: pictureTicks(of), pictures, element: h("div", { class: "strip" }) }
   }

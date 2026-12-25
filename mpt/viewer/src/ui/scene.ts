@@ -1,7 +1,7 @@
 import type { Pos } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
 import { boundsOf, followed } from "../model/follow.ts"
-import { effectTick, changesAt, differences, keyOf, stateAt, type Timeline, worldAt } from "../model/world.ts"
+import { effectTick, AIR, changesAt, differencesAt, keyOf, stateAt, type Timeline } from "../model/world.ts"
 import type { Opened } from "../model/opened.ts"
 import { type Bounds, Camera } from "../scene/camera.ts"
 import type { Rgb } from "../scene/faces.ts"
@@ -135,7 +135,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     }
     if (!changed("opened", "beside", "tick", "selected", "hovered")) return
     if (camera.isFollowing && follow && !camera.isFlying) camera.lookAt(follow(tick))
-    renderer.setWorld(worldAt(opened.actual, tick))
+    renderer.show(opened.actual, tick)
     renderer.setTick(tick)
     const kinds = markedBlocks(state, opened)
     marks = [...kinds].map(([key, kind]) => ({ key, color: colour(`--mark-${kind}`) }))
@@ -148,8 +148,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   const blockUnder = (event: PointerEvent): string | undefined => {
     const { opened } = store.state
     if (!opened) return undefined
-    const world = worldAt(opened.actual, store.state.tick)
-    const found = pick(camera.position(), rayAt(canvas, camera, event), bounds, (pos) => world.has(keyOf(pos)))
+    const found = pick(camera.position(), rayAt(canvas, camera, event), bounds, (pos) => stateAt(opened.actual, keyOf(pos), store.state.tick) !== AIR)
     return found && keyOf(found)
   }
 
@@ -213,7 +212,7 @@ function markedBlocks(state: AppState, opened: Opened): Map<string, MarkKind> {
   const mark = (key: string | undefined, kind: MarkKind) => {
     if (key !== undefined && !marked.has(key)) marked.set(key, kind)
   }
-  if (other) for (const key of differences(worldAt(actual, tick), worldAt(other, tick))) mark(key, "differs")
+  if (other) for (const key of differencesAt(actual, other, tick)) mark(key, "differs")
   if (!beside && difference?.tick === tick) mark(difference.key, "differs")
   mark(selected, "selected")
   mark(hovered, "selected")
