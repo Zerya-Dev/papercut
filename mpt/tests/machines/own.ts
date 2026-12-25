@@ -46,6 +46,22 @@ export const door: Blocks = connectWires({
   ...on("obsidian", 3, each("redstone_wire", ["1 1", "2 1"])),
 })
 
+const isOnStone = ([pos, state]: [string, string]) => state.startsWith("redstone_wire") && door[below(pos)] === "stone"
+
+const below = (pos: string) => pos.replace(/ (-?\d+) /, (_, y) => ` ${Number(y) - 1} `)
+
+/** The door in a gate, with lamps under its wires that show where the signal is. */
+export const litDoor: Blocks = {
+  ...door,
+  ...each("redstone_lamp", Object.entries(door).filter(isOnStone).map(([pos]) => below(pos))),
+  // Obsidian where slime passes, because slime would take other blocks of the gate with it.
+  ...each("crying_obsidian", [1, 2, 3].flatMap((y) => [2, 3, 7].map((x) => `${x} ${y} -1`))),
+  ...each("quartz_pillar", [1, 2, 3].flatMap((y) => [1, 8].map((x) => `${x} ${y} -1`))),
+  ...each("quartz_bricks", [0, 4].flatMap((y) => row(8, (x) => `${x + 1} ${y} -1`))),
+  ...each("quartz_slab[type=bottom]", row(6, (x) => `${x + 2} 5 -1`)),
+  ...each("gold_block", ["1 5 -1", "8 5 -1"]),
+}
+
 const OPPOSITE: Record<string, string> = { north: "south", south: "north", east: "west", west: "east" }
 
 /** The same, turned half around the middle between -3 and 6 and between 0 and 2. */
