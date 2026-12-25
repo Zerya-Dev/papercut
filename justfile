@@ -50,12 +50,16 @@ test:
 
 # Everything to run before you finish. GitHub has no Minecraft data and stops before `mpt-test`
 [group("start here")]
-ci: ci-parts
+ci: dev
+    @.blood/dev queue ci just ci-parts
 
 # Run MPT: `just mpt test redstone`, `just mpt --help`
 [group("compare with vanilla"), no-cd, positional-arguments]
-mpt *args: mpt-install
-    @node "{{ justfile_directory() }}/mpt/src/cli.ts" "$@"
+mpt *args: mpt-install dev
+    @here="{{ justfile_directory() }}"; case "${1-} ${2-}" in \
+        "record "* | "flint record") exec "$here/.blood/dev" queue "mpt record" node "$here/mpt/src/cli.ts" "$@" ;; \
+        *) exec node "$here/mpt/src/cli.ts" "$@" ;; \
+    esac
 
 # Compare Papercut with what vanilla did: `just mpt-test redstone`
 [group("compare with vanilla"), no-cd, positional-arguments]
@@ -69,14 +73,14 @@ mpt-watch *args: mpt-install
 
 # Compare how fast servers are
 [group("compare with vanilla"), no-cd, positional-arguments]
-mpt-bench *args: mpt-install
+mpt-bench *args: mpt-install dev
     @cd "{{ justfile_directory() }}" && mkdir -p .blood/bench && blood build --release papercut.main -o .blood/bench/papercut
-    @node "{{ justfile_directory() }}/mpt/src/cli.ts" bench "$@"
+    @"{{ justfile_directory() }}/.blood/dev" queue mpt-bench node "{{ justfile_directory() }}/mpt/src/cli.ts" bench "$@"
 
 # Find out on vanilla which tests work on servers without a driver
 [group("compare with vanilla")]
-mpt-calibrate *files: mpt-install
-    @node mpt/src/outside/calibrate.ts {{ files }}
+mpt-calibrate *files: mpt-install dev
+    @.blood/dev queue mpt-calibrate node mpt/src/outside/calibrate.ts {{ files }}
 
 # Play `mpt codegen` with a test player that joins like a person: `just codegen-check lamp --draft`
 [group("compare with vanilla"), positional-arguments]
@@ -111,8 +115,8 @@ events-check name="": build mpt-install
 
 # MPT itself: types, tests against fake servers, and its viewer
 [group("check one part")]
-mpt-check *arguments: mpt-install
-    @just mpt-check-parts {{ arguments }}
+mpt-check *arguments: mpt-install dev
+    @.blood/dev queue mpt-check just mpt-check-parts {{ arguments }}
 
 # Pause, step and change a server while a test player is on it
 [group("check one part")]
@@ -140,6 +144,16 @@ proxy-test:
 [group("check one part")]
 proxy-check:
     mpt/java/run proxy-check
+
+# Which functions take the time of a tick, or with --memory ask for memory
+[group("look into it"), positional-arguments]
+profile *args: extract dev
+    @.blood/dev profile "$@"
+
+# Is the working tree slower than HEAD? Or another pair: `just bench main HEAD`
+[group("look into it"), positional-arguments]
+bench *args: dev
+    @.blood/dev queue bench .blood/dev bench "$@"
 
 # How long loading, ticks, recording and replay take
 [group("look into it")]
@@ -175,6 +189,11 @@ mc-eula-check:
 [private]
 extract:
     @{{ extractor }} extract
+
+# `blood build` takes 0.1 s to see that nothing changed, which is too long for something in front of other commands
+[private]
+dev:
+    @[ -x .blood/dev ] && [ -z "$(find pkg/dev workspace.blood -newer .blood/dev)" ] || { blood build --release dev.main -o .blood/dev && touch .blood/dev; }
 
 [private]
 mpt-install:

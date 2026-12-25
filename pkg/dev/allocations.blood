@@ -1,0 +1,121 @@
+namespace dev
+
+@derive(std.Json)
+struct Site { function: str, place: str, caller: str, count: u64, bytes: u64 }
+
+@derive(Copy, std.Json)
+struct Amount { count: u64, bytes: u64 }
+
+@derive(std.Json)
+struct MemoryReport {
+    source: str,
+    ticks: u64,
+    lost: u64,
+    count: u64,
+    bytes: u64,
+    @std.Json(rename: "leftOut") left_out: Amount,
+    sites: Vec<Site>,
+}
+
+fn memory_report(recording: str, callers: Option<str>) -> MemoryReport
+    needs { std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    build_profiled()?
+    let run = std.sys.command(PROFILED)
+    run.args = ["diff", recording.clone()]
+    let diff = std.sys.Process.run_status(run)?
+    if status_of(diff.status) != 0 {
+        fail Trouble { message: "the code does not do what it recorded, so its ticks cannot be told apart: ${first_line(diff.stdout)}${diff.stderr}" }
+    }
+    let ticks = ticks_in(diff.stdout)?
+    let (everything, lost) = allocations(["diff", recording.clone()])?
+    // Loads the same blocks and reads the recording as often, but runs no tick.
+    let (without_ticks, _) = allocations(["inputs", "1", "--recording", recording.clone()])?
+    let wanted = (callers ?? "").lower()
+    let sites: Vec<Site> = []
+    for (key, site) in everything.entries() {
+        let before = without_ticks.get(key) ?? Site { count: 0, bytes: 0, ..site.clone() }
+        if site.count <= before.count { continue }
+        if !site.function.lower().contains(wanted) && !site.caller.lower().contains(wanted) { continue }
+        sites.push(Site { count: site.count - before.count, bytes: site.bytes.saturating_sub(before.bytes), ..site.clone() })
+    }
+    if sites.is_empty() { fail Trouble { message: "no tick of this recording asks for memory there" } }
+    sites.sort_by({ a, b => b.bytes.cmp(a.bytes).then(b.count.cmp(a.count)).then(a.place.cmp(b.place)) })
+    let all = sum_of(sites)
+    MemoryReport {
+        source: recording.clone(),
+        ticks,
+        lost,
+        count: all.count,
+        bytes: all.bytes,
+        left_out: sum_of(without_ticks.values()),
+        sites,
+    }
+}
+
+fn sum_of(sites: Vec<Site>) -> Amount {
+    let sum = Amount { count: 0, bytes: 0 }
+    for site in sites {
+        sum.count += site.count
+        sum.bytes += site.bytes
+    }
+    sum
+}
+
+/// The places that ask for memory, and how many requests blood could not note.
+fn allocations(arguments: Vec<str>) -> (Map<str, Site>, u64)
+    needs { std.sys.Process } fails { Trouble, std.sys.IoError, std.json.Bad }
+{
+    let command: Vec<str> = ["blood", "--json", "profile", "--bin", PROFILED, "--alloc", "--runs", "1", "--warmup", "0", "--limit", "5000", "--"]
+    for argument in arguments { command.push(argument.clone()) }
+    let printed = output_of(command)?
+    let report = std.json.Cursor.new(printed)
+    let found = report.field("alloc")?
+    if !report.field("ok")?.as_bool()? || found.kind()? == .Null {
+        fail Trouble { message: "blood could not count allocations: ${report.opt_str("failure")? ?? report.opt_str("note")? ?? "no reason"}" }
+    }
+    let sites: Map<str, Site> = Map.new()
+    let listed = found.field("runtime_sites")?
+    while listed.next_elem()? is .Some(one) {
+        let at = one.field("loc")?.as_str()?.rsplit_once(":") ?? std.text.Pair { before: "", after: "" }
+        let place = "${short_path(at.before)}:${at.after}"
+        let function = short_name(one.field("fn_name")?.as_str()?)
+        let caller = short_name(one.opt_str("first_non_std")? ?? one.opt_str("caller")? ?? "")
+        if caller == function { caller = "" }
+        let count = one.field("count")?.as_u64()?
+        let bytes = one.field("bytes")?.as_u64()?
+        let key = "$function $place $caller"
+        sites.with_value_mut(sites.ensure(key, Site { function, place, caller, count: 0, bytes: 0 }), { mut site =>
+            site.count += count
+            site.bytes += bytes
+        })
+    }
+    (sites, found.opt_u64("overflow_count")? ?? 0)
+}
+
+fn size_text(size: f64) -> str {
+    if size < 1024.0 { return "${std.text.fmt_f64_fixed(size, 0)} B" }
+    if size < 1048576.0 { "${std.text.fmt_f64_fixed(size / 1024.0, 1)} KB" } else { "${std.text.fmt_f64_fixed(size / 1048576.0, 1)} MB" }
+}
+
+fn show_memory(report: MemoryReport, limit: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ticks = report.ticks.to_f64()
+    let count = report.count.to_f64()
+    let bytes = report.bytes.to_f64()
+    let out = report.left_out
+    say("${report.source}: ${report.ticks} ticks, ${std.text.fmt_f64_fixed(count / ticks, 2)} allocations of ${size_text(bytes / ticks)} per tick")?
+    say("left out: ${out.count} allocations of ${size_text(out.bytes.to_f64())} for starting and for reading the recording")?
+    if report.lost > 0 { say("${report.lost} allocations are missing, because blood could not note all places")? }
+    say("\n${right("per tick", 10)}${right("bytes", 10)}${right("all", 10)}${right("share", 8)}  ${left("where", 34)}in")?
+    let shown: u64 = 0
+    for site in report.sites {
+        let of_count = site.count.to_f64()
+        let of_bytes = site.bytes.to_f64()
+        if shown == limit || std.num.max(of_bytes / bytes, of_count / count) < LEAST_SHARE { continue }
+        shown += 1
+        let numbers = "${right(std.text.fmt_f64_fixed(of_count / ticks, 3), 10)}${right(size_text(of_bytes / ticks), 10)}${right(size_text(of_bytes), 10)}"
+        let caller = if site.caller.is_empty() { "" } else { " from ${site.caller}" }
+        say("$numbers${right(percent(of_bytes / bytes), 8)}  ${left(site.place, 34)}${site.function}$caller")?
+    }
+    if report.sites.len() > shown { say("and ${report.sites.len() - shown} smaller ones, see --json")? }
+}

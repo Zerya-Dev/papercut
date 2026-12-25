@@ -1,0 +1,148 @@
+namespace dev
+
+/// Only so many heavy commands run at the same time, over all worktrees of a repository. Each holds a lock on a file in
+/// a folder that the worktrees share. The kernel drops a lock when its process ends, however it ends.
+const DEFAULT_SLOTS: u64 = 2
+const INSIDE: str = "PAPERCUT_QUEUED"
+const LOOK_AGAIN: std.time.Duration = std.time.millis(100)
+const SAY_AGAIN_NS: u64 = 60000000000
+
+/// What a slot says about the command that holds it.
+@derive(std.Json)
+struct Holder { name: str, place: str, pid: u32, started_ms: i64 }
+
+fn queue(name: str, command: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { Trouble, std.sys.IoError }
+{
+    if command.is_empty() { fail Trouble { message: "$name has no command, expected: queue NAME COMMAND..." } }
+    let asked = std.sys.Env.var("PAPERCUT_SLOTS") ?? ""
+    let slots = if asked.is_empty() { DEFAULT_SLOTS } else {
+        std.num.parse_u64(asked) ?? { fail Trouble { message: "PAPERCUT_SLOTS is not a number: $asked" } }
+    }
+    let is_free = slots == 0 || std.sys.Env.var(INSIDE) is .Some(_) || std.sys.Env.var("CI") is .Some(_)
+    if is_free || command.contains("-h") || command.contains("--help") { return run_at_once(command)? }
+    let (tree, folder) = tree_and_folder() ?? {
+        std.sys.Stdio.eprintln("no queue outside of a Git repository, this runs at once")
+        return run_at_once(command)?
+    }
+    let slot = try {
+        std.sys.Fs.make_dir_all(folder)?
+        take_slot(folder, slots)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("no queue, this runs at once: $path: $kind")
+            return run_at_once(command)?
+        }
+    }
+    defer std.sys.Fs.close_quiet(move slot)
+    let place = std.path.file_name(tree) ?? tree.clone()
+    let holder = Holder { name: name.clone(), place, pid: std.sys.Process.pid(), started_ms: now_ms() }
+    std.sys.Fs.truncate(slot, 0)?
+    std.sys.Fs.write_all(slot, std.json.encode(holder))?
+    supervise(command)?
+}
+
+fn run_at_once(command: Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let run = std.sys.argv_command(command)
+    run.stdout = .Inherit
+    run.stderr = .Inherit
+    status_of(std.sys.Process.run_status(run)?.status)
+}
+
+/// This worktree, and the folder for the locks, which is in the Git folder of the main one. It is the worktree of this
+/// program, because `just mpt` works from anywhere.
+fn tree_and_folder() -> (str, str) needs { std.sys.Process } fails { std.sys.IoError, Trouble } {
+    let here = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let lines = output_of(["git", "-C", here, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])?.lines()
+    (lines[0].clone(), "${lines[1]}/papercut-queue")
+}
+
+/// Waits until one of the slots is free, and gives its locked file. Of those who wait, the one with `turn` is next, and
+/// the kernel hands that on in the order in which they asked.
+fn take_slot(folder: str, slots: u64) -> std.os.Fd
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError }
+{
+    let began = std.sys.Clock.now()
+    let has_waited = false
+    let turn = std.sys.Fs.open("$folder/turn", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move turn)
+    if !try_lock(turn)? {
+        say_who_runs(folder, slots)
+        has_waited = true
+        std.sys.Fs.lock(turn, .Exclusive)?
+    }
+    let say_at = if has_waited { std.sys.Clock.now() + SAY_AGAIN_NS } else { 0 }
+    loop {
+        for number in 1..=slots {
+            let slot = std.sys.Fs.open("$folder/slot-$number", .ReadWriteCreate)?
+            errdefer std.sys.Fs.close_quiet(move slot)
+            if try_lock(slot)? {
+                if has_waited { std.sys.Stdio.eprintln("waited ${duration((std.sys.Clock.now() - began) / 1000000000)}") }
+                return slot
+            }
+            std.sys.Fs.close_quiet(move slot)
+        }
+        if std.sys.Clock.now() >= say_at {
+            say_who_runs(folder, slots)
+            has_waited = true
+            say_at = std.sys.Clock.now() + SAY_AGAIN_NS
+        }
+        std.sys.Clock.sleep(LOOK_AGAIN)
+    }
+}
+
+fn try_lock(file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.lock(file, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
+        _ => ?,
+    }
+}
+
+fn say_who_runs(folder: str, slots: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let running: Vec<str> = []
+    for number in 1..=slots {
+        let text = std.sys.Fs.read_text("$folder/slot-$number") ?? { continue }
+        let holder = std.json.decode<Holder>(text) ?? { continue }
+        let seconds = std.num.max(now_ms() - holder.started_ms, 0).to_u64() / 1000
+        running.push("${holder.name} in ${holder.place}, process ${holder.pid}, running for ${duration(seconds)}")
+    }
+    std.sys.Stdio.eprintln("waiting for one of $slots slots for heavy commands: ${std.text.join(running, "; ")}")
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+fn duration(seconds: u64) -> str { if seconds < 100 { "$seconds s" } else { "${(seconds + 30) / 60} min" } }
+
+const GUARD: str = "read -r _; kill -TERM -- \"-$$0\""
+const FORWARD: str = "kill -s \"$$0\" -- \"-$$1\""
+
+/// Runs the command in a process group of its own, so that a signal reaches everything in it: a shell waits for what it
+/// runs before it looks at its own signals. It has no input, because reading from a terminal would stop such a group.
+fn supervise(command: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.SignalWatcher.close(move signals) ?? ()
+    let marked: Vec<str> = ["env", "$INSIDE=1"]
+    marked.append_cloned(command)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: false }
+    let child = std.sys.spawn_io(std.sys.argv_command(marked), options)?
+    defer std.sys.IoChild.abort(move child)
+    let group = "${child.pid()}"
+    let guard = start_guard(group)?
+    defer std.sys.PipeChild.abort(move guard)
+    loop {
+        if child.wait_within(50000000)? is .Some(exit) { return status_of(exit) }
+        if std.sys.Signals.try_recv(signals)? is .Some(signal) {
+            let name = match signal { .Term => "TERM", .Hup => "HUP", _ => "INT" }
+            let _ = output_of(["bash", "-c", FORWARD, name, group.clone()]) ?? ""
+        }
+    }
+}
+
+/// Ends the group when its own input ends. That happens when the queue is gone, also after `kill -9`.
+fn start_guard(group: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_stdin(std.sys.argv_command(["bash", "-c", GUARD, group.clone()]))?
+}

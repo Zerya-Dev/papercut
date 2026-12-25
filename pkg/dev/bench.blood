@@ -1,0 +1,305 @@
+namespace dev
+
+const BUILDS: str = ".blood/bench"
+/// Every sandbox and worktree sees the same file. `mpt bench` locks it too.
+const MACHINE: str = "/etc/machine-id"
+const LOADS: [str; 4] = ["wires", "repeaters", "players", "idle"]
+const IDLE_TICKS: u64 = 4000000
+const CONFIDENCE: f64 = 0.99
+
+/// Both versions repeat the same recordings, in turns. docs/profiling.md says what this counts.
+@derive(cli.Command)
+struct Comparison {
+    /// A commit, "." for the working tree, or a program
+    @cli.Command(positional: true, default: "HEAD")
+    base: str,
+    @cli.Command(positional: true, default: ".")
+    new: str,
+    /// A recording, or one of wires, repeaters, players and idle, an empty world. All four if not given, without idle
+    /// when one side is a program or a commit that cannot tick an empty world
+    load: Vec<str>,
+    /// At least this many, four times as many when it is noisy
+    @cli.Command(default: "15")
+    rounds: u64,
+    /// The smallest difference that counts, in percent
+    @cli.Command(default: "5")
+    least: f64,
+    /// Print the result as JSON
+    json: bool,
+}
+
+/// A build and the folder it runs in, because it reads the block rules of its own version.
+struct Program { name: str, path: str, folder: str, ticker: str }
+
+/// The idle world ticks without a recording, because reading one costs five times as much as the tick itself.
+struct Load { name: str, recording: Option<str> }
+
+struct Cost { cycles: f64, instructions: f64, output: str }
+
+@derive(std.Json)
+struct Verdict {
+    load: str,
+    verdict: str,
+    rounds: u64,
+    ratio: f64,
+    from: f64,
+    to: f64,
+    instructions: Option<f64>,
+}
+
+@derive(std.Json)
+struct Report { base: str, new: str, slower: bool, loads: Vec<Verdict> }
+
+fn bench(asked: Comparison) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Trouble, std.sys.IoError }
+{
+    if asked.rounds < 8 { fail Trouble { message: "fewer than 8 rounds cannot tell anything" } }
+    expect_perf()?
+    let base = program_of(asked.base)?
+    let new = program_of(asked.new)?
+    let can_idle = !base.ticker.is_empty() && !new.ticker.is_empty()
+    if !can_idle && asked.load.is_empty() {
+        let side = if base.ticker.is_empty() { asked.base } else { asked.new }
+        std.sys.Stdio.eprintln("without idle, because $side cannot tick an empty world")
+    }
+    let loads = loads_of(asked.load, can_idle)?
+    let machine = std.sys.Fs.open(MACHINE, .Read)?
+    defer std.sys.Fs.close_quiet(move machine)
+    if !try_lock(machine)? {
+        std.sys.Stdio.eprintln("waiting for another benchmark on this machine to end")
+        std.sys.Fs.lock(machine, .Exclusive)?
+    }
+    let has_counters = counted("cycles", output_of(["bash", "-c", "perf stat -x, -e cycles:u true 2>&1"])?) is .Some(_)
+    let least = if has_counters { asked.least } else { std.num.max(asked.least, 10.0) }
+    if !has_counters { std.sys.Stdio.eprintln("no hardware counters, so this compares CPU time, which varies more") }
+    let cores = fast_cores()?
+    let found: Vec<Verdict> = []
+    for load in loads {
+        let verdict = compare(base, new, load, cores, asked.rounds, least / 100.0, has_counters)?
+        if !asked.json { say(verdict_line(verdict, if has_counters { "cycles" } else { "CPU time" }))? }
+        found.push(verdict)
+    }
+    let is_slower = found.any({ v => v.verdict == "slower" })
+    let is_noisy = !is_slower && found.any({ v => v.verdict == "too noisy" })
+    if asked.json {
+        say(std.json.encode(Report { base: asked.base.clone(), new: asked.new.clone(), slower: is_slower, loads: found }))?
+    } else {
+        let busy = std.sys.Fs.read_text("/proc/loadavg") ?? "unknown"
+        let answer = if is_noisy { "too noisy to tell" } else {
+            "${asked.new} is ${if is_slower { "slower" } else { "not slower" }} than ${asked.base}"
+        }
+        say("$answer (machine load ${busy.split(" ")[0]})")?
+    }
+    if is_slower { 1 } else if is_noisy { 3 } else { 0 }
+}
+
+fn program_of(name: str) -> Program needs { std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let here = std.sys.Fs.resolve(".")?
+    if name != "." && std.sys.Fs.exists(name)? && std.sys.Fs.stat(name)?.kind is .File {
+        return Program { name: name.clone(), path: std.sys.Fs.resolve(name)?, folder: here, ticker: "" }
+    }
+    if name == "." { return build(name, here, "$here/$BUILDS/working-tree")? }
+    let tree = output_of(["git", "rev-parse", "--verify", "$name^{tree}"])?.trim().clone()
+    let folder = "$here/$BUILDS/${tree[..16]}"
+    if !std.sys.Fs.exists("$folder/papercut")? {
+        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = output_of(["bash", "-c", "set -o pipefail; git archive $$0 | tar -x -C $$1", tree, folder.clone()])?
+        std.sys.Fs.symlink(std.sys.Fs.resolve(".mc")?, "$folder/.mc")?
+    }
+    build(name, folder, "$folder/papercut")?
+}
+
+fn build(name: str, folder: str, path: str) -> Program
+    needs { std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError }
+{
+    let built = Program { name: name.clone(), path: path.clone(), folder: folder.clone(), ticker: "" }
+    build_in(folder, "papercut.main", path)?
+    // Commits from before `measure.main idle` cannot tick an empty world.
+    if (std.sys.Fs.read_text("$folder/pkg/measure/measure.blood") ?? "").contains("fn tick_idle(") {
+        built.ticker = "$path-ticker"
+        build_in(folder, "measure.main", built.ticker)?
+    }
+    built
+}
+
+fn build_in(folder: str, entry: str, to: str) needs { std.sys.Process } fails { Trouble, std.sys.IoError } {
+    // Below another .blood folder Blood 0.0.22 takes its own store for a link, from the second build on, unless told.
+    let store = "$folder/.blood/bench-store"
+    let _ = output_in(folder, ["blood", "build", "--release", entry.clone(), "-o", to.clone(), "--db", store])?
+}
+
+fn is_ours(load: str) -> bool { LOADS[..].any({ name => name == load }) }
+
+fn loads_of(names: Vec<str>, can_idle: bool) -> Vec<Load>
+    needs { std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError }
+{
+    let wanted = if names.is_empty() { [name.clone() for name in LOADS if can_idle || name != "idle"] } else { names.clone() }
+    let folder = std.sys.Fs.resolve(".")?
+    folder.push("/$BUILDS/loads")
+    if wanted.any({ name => name != "idle" && is_ours(name) }) {
+        let recorder = program_of(".")?.ticker
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = output_of([recorder, "record", folder.clone()])?
+    }
+    let loads: Vec<Load> = []
+    for name in move wanted {
+        if name == "idle" {
+            if !can_idle { fail Trouble { message: "idle needs two commits that can tick an empty world, not a program" } }
+            loads.push(Load { name, recording: .None })
+        } else if is_ours(name) {
+            let recording = "$folder/$name.rec"
+            loads.push(Load { name, recording: .Some(recording) })
+        } else {
+            loads.push(Load { name: std.path.file_name(name) ?? name.clone(), recording: .Some(std.sys.Fs.resolve(name)?) })
+        }
+    }
+    loads
+}
+
+/// The numbers of a list like `0-3,8`.
+fn numbers_of(list: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for part in list.trim().split(",") {
+        let ends = part.split("-")
+        let first = std.num.parse_u64(ends[0]) ?? { continue }
+        let last = std.num.parse_u64(ends[ends.len() - 1]) ?? { continue }
+        for n in first..=last { found.push(n) }
+    }
+    found
+}
+
+/// Cores of one kind. Cycles of a small core are worth less than those of a big one.
+fn fast_cores() -> Vec<u64> needs { std.sys.Fs } fails { Trouble } {
+    let status = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    let line = status.lines().find({ l => l.starts_with("Cpus_allowed_list:") }) ?? {
+        fail Trouble { message: "/proc does not say which cores this may use" }
+    }
+    let allowed = numbers_of(line.split("\t")[1])
+    let big = numbers_of(std.sys.Fs.read_text("/sys/devices/cpu_core/cpus") ?? "")
+    let fast = [core for core in allowed if big.contains(core)]
+    if fast.is_empty() { allowed } else { fast }
+}
+
+/// The core whose hardware thread and the one beside it had the least to do for a moment.
+fn idle_core(cores: Vec<u64>) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let before = idle_times()
+    std.sys.Clock.sleep(std.time.millis(50))
+    let after = idle_times()
+    let best = cores[0]
+    let most: u64 = 0
+    for core in cores {
+        let twins = std.sys.Fs.read_text("/sys/devices/system/cpu/cpu$core/topology/thread_siblings_list") ?? "$core"
+        let idle: u64 = 0
+        for twin in numbers_of(twins) { idle += std.u64.saturating_sub(after.get(twin) ?? 0, before.get(twin) ?? 0) }
+        if idle > most {
+            best = core
+            most = idle
+        }
+    }
+    best
+}
+
+fn idle_times() -> Map<u64, u64> needs { std.sys.Fs } {
+    let found: Map<u64, u64> = Map.new()
+    for line in (std.sys.Fs.read_text("/proc/stat") ?? "").lines() {
+        let fields = line.split(" ")
+        if !fields[0].starts_with("cpu") || fields.len() < 5 { continue }
+        let core = std.num.parse_u64(fields[0][3..]) ?? { continue }
+        found.insert(core, std.num.parse_u64(fields[4]) ?? 0)
+    }
+    found
+}
+
+/// A number from the lines that `perf stat -x,` prints, one for each kind of core.
+fn counted(event: str, printed: str) -> Option<f64> {
+    let sum: Option<f64> = .None
+    for line in printed.lines() {
+        let fields = line.split(",")
+        if fields.len() < 3 || !fields[2].contains(event) { continue }
+        let value = std.num.parse_u64(fields[0]) ?? { continue }
+        sum = .Some((sum ?? 0.0) + value.to_f64())
+    }
+    sum
+}
+
+fn measure(p: Program, load: Load, core: u64, has_counters: bool) -> Cost
+    needs { std.sys.Process } fails { Trouble, std.sys.IoError }
+{
+    let events = if has_counters { "cycles:u,instructions:u" } else { "user_time" }
+    let command: Vec<str> = if load.recording is .Some(path) { [p.path.clone(), "diff", path.clone()] } else { [p.ticker.clone(), "idle", "$IDLE_TICKS"] }
+    let words: Vec<str> = ["-c", "$core", "perf", "stat", "--no-scale", "-x,", "-e", events, "--"]
+    words.append_move(move command)
+    let run = std.sys.command("taskset")
+    run.args = words
+    run.cwd = p.folder.clone()
+    let done = std.sys.Process.run_status(run)?
+    if status_of(done.status) != 0 {
+        fail Trouble { message: "${load.name} does not end as it was recorded with ${p.name}, so the two cannot be compared:\n${done.stdout}${done.stderr}" }
+    }
+    let instructions = counted("instructions", done.stderr) ?? 0.0
+    let .Some(cycles) = counted(if has_counters { "cycles" } else { "user_time" }, done.stderr) else {
+        fail Trouble { message: "perf counted nothing:\n${done.stderr}" }
+    }
+    Cost { cycles, instructions, output: done.stdout }
+}
+
+/// The median, and a range that holds the true one with `CONFIDENCE`, whatever the noise looks like.
+fn middle_and_range(values: Vec<f64>) -> (f64, f64, f64) {
+    let ordered = values.clone()
+    std.perf.stats.sort_f64(mut ordered)
+    let n = ordered.len()
+    // How likely the true median lies outside of the values that are left after cutting `cut` from both ends.
+    let ways: f64 = 2.0
+    for _ in 0..n { ways /= 2.0 }
+    let outside = ways
+    let cut: u64 = 0
+    while outside <= 1.0 - CONFIDENCE {
+        cut += 1
+        ways = ways * (n - cut + 1).to_f64() / cut.to_f64()
+        outside += ways
+    }
+    if cut > 0 { cut -= 1 }
+    (std.perf.stats.median_sorted(ordered), ordered[cut], ordered[n - 1 - cut])
+}
+
+fn compare(base: Program, new: Program, load: Load, cores: Vec<u64>, rounds: u64, least: f64, has_counters: bool) -> Verdict
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Trouble, std.sys.IoError }
+{
+    let ratios: Vec<f64> = []
+    let instructions: Vec<f64> = []
+    loop {
+        let core = idle_core(cores)
+        let is_base_first = ratios.len() % 2 == 0
+        let first = measure(if is_base_first { base } else { new }, load, core, has_counters)?
+        let second = measure(if is_base_first { new } else { base }, load, core, has_counters)?
+        if first.output != second.output {
+            fail Trouble { message: "the two do not do the same with ${load.name}:\n${first.output}${second.output}" }
+        }
+        let (a, b) = if is_base_first { (first, second) } else { (second, first) }
+        ratios.push(b.cycles / a.cycles)
+        if has_counters { instructions.push(b.instructions / a.instructions) }
+        if ratios.len() < rounds { continue }
+        let (ratio, from, to) = middle_and_range(ratios)
+        let is_visible = (from > 1.0 && ratio >= 1.0 + least) || (to < 1.0 && ratio <= 1.0 - least)
+        let is_equal = from > 1.0 - 2.0 * least && to < 1.0 + 2.0 * least
+        if !is_visible && !is_equal && ratios.len() < 4 * rounds { continue }
+        let verdict = if is_visible { if ratio > 1.0 { "slower" } else { "faster" } } else if is_equal { "no visible difference" } else { "too noisy" }
+        break Verdict {
+            load: load.name.clone(), verdict: verdict.clone(), rounds: ratios.len(), ratio, from, to,
+            instructions: if has_counters { .Some(middle_and_range(instructions).0) } else { .None },
+        }
+    }
+}
+
+fn verdict_line(v: Verdict, unit: str) -> str {
+    let more = if v.instructions is .Some(ratio) { ", instructions ${change(ratio, 2)}" } else { "" }
+    let range = "${change(v.from, 1)} to ${change(v.to, 1)}, ${v.rounds} rounds"
+    "${left(v.load, 12)} ${left(v.verdict, 22)} $unit ${change(v.ratio, 1)} ($range)$more"
+}
+
+/// A ratio as a difference in percent, with its sign.
+fn change(ratio: f64, digits: u64) -> str {
+    let number = std.text.fmt_f64_fixed((ratio - 1.0) * 100.0, digits)
+    if number.starts_with("-") { "$number%" } else { "+$number%" }
+}

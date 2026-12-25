@@ -4,6 +4,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 
 - `app`: the program. `pkg/world`: state, tick, recording. `pkg/net`: packets and connections. They meet only through
   the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server. `pkg/tool`: the commands.
+  `pkg/dev`: what the justfile runs for you while you develop, not a part of the server.
 - `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
   `mpt/docs/protocol.md` and `mpt/src/protocol.ts`.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
@@ -28,6 +29,9 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   `just proxy-test` after edits in `mpt/proxy`. CI on GitHub cannot compare with vanilla, so only your own run shows such
   a mistake. `just ci` leaves out MPT's own tests if they passed here with the same files, `just mpt-check` always runs
   them. `just doctor` says what is missing.
+- Heavy commands take turns over all worktrees, two at a time: `ci`, `mpt-check`, `mpt-calibrate`, `bench`,
+  `mpt-bench` and recording. One that waits says for what. Do not start it again, and give it time or run it in the
+  background. `PAPERCUT_SLOTS=3` changes the number, 0 turns the queue off. `just mpt-test` never waits.
 
 ## Looking into a server
 
@@ -37,6 +41,11 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `papercut profile` shows where ticks spend their time, on a running server or on a recording. `--timeline FILE` writes
   every piece of work for Perfetto. It also counts what each part asks the heap for.
 - `papercut memory` shows what holds the memory of a running server, and what rises steadily, which needs two minutes.
+- `just profile` names the functions that take the time of a tick, from the newest recording or another one;
+  `--callers NAME` shows how a tick gets there, `--memory` shows the lines that ask the heap for memory.
+  [docs/profiling.md](docs/profiling.md) says what these numbers mean and what they cannot tell.
+- `just bench` says whether the working tree is slower than HEAD, `just bench A B` compares two commits. Exit status 1 means
+  slower. It works on a busy machine, `blood bench --compare` gives no verdict.
 - A found bug becomes a test: `papercut export --tick FROM TO --area X Y Z X Y Z` writes a run file of MPT, which
   `just mpt replay .papercut/run.json -e vanilla` plays on vanilla. `papercut inputs` and `changes` find the ticks.
 - After a crash: `papercut status --recording FILE`, then `inputs`, `changes` and `diff`. The recording of a server is in
