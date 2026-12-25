@@ -1,0 +1,151 @@
+namespace world
+
+const BELL_FLOOR: u8 = 0
+const BELL_CEILING: u8 = 1
+const BELL_ONE_WALL: u8 = 2
+const BELL_TWO_WALLS: u8 = 3
+
+/// The flag for this side of a block that has one for each side.
+fn Kind.side_flag(kind: Kind, side: Face) -> view Property {
+    match side { .Up => kind.post, .Down => kind.mark, _ => kind.sides[side_index(side)] }
+}
+
+/// With the flags of all sides looked at.
+fn World.sided(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> BlockState {
+    let next = state
+    for side in ALL_FACES {
+        if blocks.kind(state).behavior == .Tripwire && !side.is_horizontal() { continue }
+        next = blocks.sided_at(next, side, w.chunks.get(pos.step(side)))
+    }
+    next
+}
+
+/// What this side shows beside the block that is there.
+fn Blocks.sided_at(blocks: Blocks, state: BlockState, side: Face, beside: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    let other = blocks.kind(beside)
+    let flag = kind.side_flag(side)
+    let on = match kind.behavior {
+        // The skin between two of the same goes and does not come back.
+        .MushroomBlock => other.block != kind.block && kind.is(flag, state),
+        .ChorusPlant => other.block == kind.block || other.block == kind.partner || (side == .Down && other.has_link(HOLDS_CHORUS)),
+        _ => other.block == kind.block || (other.block == kind.partner && other.face(beside) == side.opposite()),
+    }
+    kind.with_flag(state, flag, on)
+}
+
+/// Whether vines and lichen can hold on to the block at this side.
+fn World.can_cling(w: World, blocks: Blocks, pos: BlockPos, side: Face) -> bool {
+    let beside = pos.step(side)
+    let state = w.chunks.get(beside)
+    w.is_firm(blocks, beside, state, side.opposite()) || blocks.facts(state).collision == CUBE_SHAPE
+}
+
+/// A vine also hangs from the same side of a vine above it, and never lies on the ground.
+fn World.can_vine_cling(w: World, blocks: Blocks, pos: BlockPos, block: u16, side: Face) -> bool {
+    if side == .Down { return false }
+    if w.can_cling(blocks, pos, side) { return true }
+    let above = w.chunks.get(pos.step(.Up))
+    let kind = blocks.kind(above)
+    side.is_horizontal() && kind.block == block && kind.is(kind.side_flag(side), above)
+}
+
+fn World.can_kind_cling(w: World, blocks: Blocks, pos: BlockPos, kind: Kind, side: Face) -> bool {
+    if kind.behavior == .Vine { w.can_vine_cling(blocks, pos, kind.block, side) } else { w.can_cling(blocks, pos, side) }
+}
+
+/// One more side of the plant that is there, or the first one of a new plant: the first way the player looks that is free.
+fn World.placed_clinging(w: World, blocks: Blocks, held: BlockState, at: Placement) -> Option<BlockState> {
+    let kind = blocks.kind(held)
+    let there = w.chunks.get(at.pos)
+    let state = if blocks.block_of(there) == kind.block { there } else { held }
+    for side in at.order {
+        if !kind.is(kind.side_flag(side), state) && w.can_kind_cling(blocks, at.pos, kind, side) {
+            return .Some(kind.with_flag(state, kind.side_flag(side), true))
+        }
+    }
+    .None
+}
+
+/// A vine looks again at all its sides, lichen only at the one that the news is about. Air when no side is left.
+fn World.shaped_clinging(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, news: Face) -> BlockState {
+    let kind = blocks.kind(state)
+    if kind.behavior == .Vine && news == .Down { return state }
+    let next = state
+    let is_left = false
+    for side in ALL_FACES {
+        let flag = kind.side_flag(side)
+        if !kind.is(flag, state) { continue }
+        let is_asked = kind.behavior == .Vine || news == side
+        if is_asked && !w.can_kind_cling(blocks, pos, kind, side) { next = kind.with_flag(next, flag, false) } else { is_left = true }
+    }
+    if is_left { next } else { BlockState.AIR }
+}
+
+/// Whether the player can add a side to this plant.
+fn Kind.has_free_side(kind: Kind, state: BlockState) -> bool {
+    for side in ALL_FACES {
+        if (kind.behavior != .Vine || side != .Down) && !kind.is(kind.side_flag(side), state) { return true }
+    }
+    false
+}
+
+fn World.placed_bell(w: World, blocks: Blocks, state: BlockState, at: Placement) -> Option<BlockState> {
+    let kind = blocks.kind(state)
+    let turned = kind.with(state, kind.facing, at.looks.index())
+    if at.face.is_horizontal() {
+        let wall = at.face.opposite()
+        let is_between = w.is_firm_at(blocks, at.pos.step(wall), at.face) && w.is_firm_at(blocks, at.pos.step(at.face), wall)
+        let hung = kind.with(kind.with(state, kind.facing, wall.index()), kind.form, if is_between { BELL_TWO_WALLS } else { BELL_ONE_WALL })
+        if w.is_bell_held(blocks, at.pos, hung) { return .Some(hung) }
+    }
+    let first: [u8] = if at.face == .Down { [BELL_CEILING] } else if at.face == .Up { [BELL_FLOOR] } else { [BELL_FLOOR, BELL_CEILING] }
+    for form in first {
+        let next = kind.with(turned, kind.form, form)
+        if w.is_bell_held(blocks, at.pos, next) { return .Some(next) }
+    }
+    .None
+}
+
+fn Kind.bell_holder(kind: Kind, state: BlockState) -> Face {
+    match kind.get(kind.form, state) { BELL_FLOOR => .Down, BELL_CEILING => .Up, _ => kind.face(state) }
+}
+
+fn World.is_bell_held(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let side = blocks.kind(state).bell_holder(state)
+    if side == .Up { return w.has_firm_center(blocks, pos.step(.Up), .Down) }
+    w.is_firm_at(blocks, pos.step(side), side.opposite())
+}
+
+/// A bell between two walls hangs on one of them when the other one goes.
+fn World.shaped_bell(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    let form = kind.get(kind.form, state)
+    let holder = kind.bell_holder(state)
+    let is_firm = w.is_firm(blocks, pos.step(side), told, side.opposite())
+    if form == BELL_TWO_WALLS && side.is_same_axis(holder) {
+        if is_firm { return state }
+        return kind.with(kind.with(state, kind.form, BELL_ONE_WALL), kind.facing, side.opposite().index())
+    }
+    if side == holder && !w.is_bell_held(blocks, pos, state) { return BlockState.AIR }
+    if form == BELL_ONE_WALL && side == holder.opposite() && is_firm { return kind.with(state, kind.form, BELL_TWO_WALLS) }
+    state
+}
+
+/// The place in `ORIENTATIONS` of a block with a front and a top.
+fn orientation(front: Face, top: Face) -> u8 {
+    match front {
+        .West => 8,
+        .East => 9,
+        .North => 10,
+        .South => 11,
+        _ => (if front == .Up { 4u8 } else { 0 }) + (match top { .East => 0u8, .North => 1, .South => 2, _ => 3 }),
+    }
+}
+
+/// Whether a portal goes on after news from this side: there is more of it, or its frame, the partner.
+fn Blocks.is_portal_frame(blocks: Blocks, kind: Kind, side: Face, state: BlockState, told: BlockState) -> bool {
+    let block = blocks.block_of(told)
+    let across = if kind.get(kind.axis, state) == AXIS_X { Face.East } else { Face.South }
+    (side.is_horizontal() && !side.is_same_axis(across)) || block == kind.block || block == kind.partner
+}

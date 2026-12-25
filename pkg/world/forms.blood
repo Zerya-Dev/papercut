@@ -1,0 +1,176 @@
+namespace world
+
+/// How a block turns when a player places it.
+@derive(Copy, Eq, Show)
+enum Turn {
+    Never,
+    /// Along the axis of the clicked face.
+    AlongFace,
+    /// Out of the clicked face, or into it.
+    FromFace, IntoFace,
+    /// Out of the clicked face, but against another block of its kind that looks at the player.
+    FromFaceAgainstOwn,
+    /// By the direction of the player's body.
+    AsPlayer, ToPlayer, ClockwiseOfPlayer, StepsAsPlayer, StepsToPlayer,
+    /// By the look, also up and down.
+    AsLook, ToLook,
+    /// Away from the first side, or towards it, where the block is held.
+    FromHolder, IntoHolder,
+    /// Away from the first side where the next block stays when something is placed there.
+    FromBlock,
+}
+
+/// What a block has to do with the water in the cell where it is placed.
+@derive(Copy, Eq)
+enum Wetness {
+    /// `waterlogged` where a source was.
+    Ignored,
+    /// `waterlogged` in falling water too, or in any.
+    Full, Any,
+    /// Only in full water, or only where no fluid is.
+    Only, Never,
+    /// Anywhere, but it never keeps the water.
+    Dry,
+}
+
+fn wetness_named(name: str) -> Option<Wetness> {
+    .Some(match name {
+        "" => .Ignored, "full" => .Full, "any" => .Any, "only" => .Only, "never" => .Never, "none" => .Dry, _ => { return .None }
+    })
+}
+
+fn Facts.is_full_water(facts: Facts) -> bool { facts.fluid is .Water | .FlowingWater && facts.fluid_level == 8 }
+
+/// Whether the block can go into this cell, and whether it takes the water there.
+fn Kind.fits_water(kind: Kind, cell: Facts) -> bool {
+    match kind.wetness { .Only => cell.is_full_water(), .Never => cell.fluid == .None, _ => true }
+}
+
+fn Kind.takes_water(kind: Kind, cell: Facts) -> bool {
+    match kind.wetness {
+        .Full => cell.is_full_water(),
+        .Any => cell.fluid is .Water | .FlowingWater,
+        .Dry => false,
+        _ => cell.fluid == .Water,
+    }
+}
+
+fn turn_named(name: str) -> Option<Turn> {
+    .Some(match name {
+        "" => .Never,
+        "along_face" => .AlongFace,
+        "from_face" => .FromFace,
+        "into_face" => .IntoFace,
+        "from_face_against_own" => .FromFaceAgainstOwn,
+        "as_player" => .AsPlayer,
+        "to_player" => .ToPlayer,
+        "clockwise_of_player" => .ClockwiseOfPlayer,
+        "steps_as_player" => .StepsAsPlayer,
+        "steps_to_player" => .StepsToPlayer,
+        "as_look" => .AsLook,
+        "to_look" => .ToLook,
+        "from_holder" => .FromHolder,
+        "into_holder" => .IntoHolder,
+        "from_block" => .FromBlock,
+        _ => { return .None }
+    })
+}
+
+/// The block turned for this place, or nothing when nothing there can hold it.
+fn World.turned(w: World, blocks: Blocks, state: BlockState, at: Placement) -> Option<BlockState> {
+    let kind = blocks.kind(state)
+    let facing = match kind.turn {
+        .Never => { return .Some(state) }
+        .AlongFace => { return .Some(kind.with(state, kind.axis, at.face.index() / 2)) }
+        .StepsAsPlayer => { return .Some(kind.with(state, kind.steps, sixteenth(at.yaw))) }
+        .StepsToPlayer => { return .Some(kind.with(state, kind.steps, sixteenth(at.yaw) ^ 8)) }
+        .FromHolder | .IntoHolder | .FromBlock => { return w.turned_by_side(blocks, state, at) }
+        .FromFace => at.face,
+        .IntoFace => at.face.opposite(),
+        .FromFaceAgainstOwn => {
+            let clicked = w.chunks.get(at.pos.step(at.face.opposite()))
+            let is_facing = blocks.block_of(clicked) == kind.block && kind.face(clicked) == at.face
+            if is_facing { at.face.opposite() } else { at.face }
+        }
+        .AsPlayer => at.looks,
+        .ToPlayer => at.looks.opposite(),
+        .ClockwiseOfPlayer => at.looks.clockwise(),
+        .AsLook => at.look,
+        .ToLook => at.look.opposite(),
+    }
+    .Some(kind.with(state, kind.facing, facing.index()))
+}
+
+fn World.turned_by_side(w: World, blocks: Blocks, state: BlockState, at: Placement) -> Option<BlockState> {
+    let kind = blocks.kind(state)
+    for face in at.order {
+        let facing = if kind.turn == .IntoHolder { face } else { face.opposite() }
+        if !kind.facing.has(facing.index()) { continue }
+        let next = kind.with(state, kind.facing, facing.index())
+        let fits = if kind.turn == .FromBlock { !blocks.facts(w.chunks.get(at.pos.step(face))).is_replaceable() }
+            else { w.is_held(blocks, at.pos, next) }
+        if fits { return .Some(next) }
+    }
+    .None
+}
+
+/// The direction in 16 steps, 0 is south and 4 is west.
+fn sixteenth(yaw: f32) -> u8 {
+    let steps = (yaw.to_f64() / 22.5 + 0.5).floor()
+    (steps - (steps / 16.0).floor() * 16.0).to_u8()
+}
+
+/// An item with two blocks stands one of them up or fixes the other one to a wall. The look decides which is tried first.
+fn World.placed_form(w: World, blocks: Blocks, held: BlockState, at: Placement) -> Option<BlockState> {
+    let standing = w.own_state(blocks, held, at)
+    let wall = w.own_state(blocks, blocks.kind_at(blocks.kind(held).wall_kind).default, at)
+    let left_out: Face = if blocks.kind(held).behavior == .HangingSign { .Down } else { .Up }
+    for face in at.order {
+        if face == left_out { continue }
+        let state = (if face.is_horizontal() { wall } else { standing }) ?? continue
+        if w.is_held(blocks, at.pos, state) { return .Some(state) }
+    }
+    .None
+}
+
+/// What the held block makes of the same block in a cell, for example the second slab, or nothing. `inside` says that the
+/// player clicked this very block.
+fn World.added(w: World, blocks: Blocks, held: BlockState, there: BlockState, click: Click, inside: bool) -> Option<BlockState> {
+    let kind = blocks.kind(there)
+    if kind.block != blocks.block_of(held) { return .None }
+    match kind.behavior {
+        .Slab => {
+            let form = kind.get(kind.form, there)
+            let fits = if inside { form == (if click.is_upper() { SLAB_BOTTOM } else { SLAB_TOP }) } else { form != SLAB_DOUBLE }
+            if !fits { return .None }
+            .Some(kind.with_flag(kind.with(there, kind.form, SLAB_DOUBLE), kind.water, false))
+        }
+        .Snow => if inside && click.face != .Up { .None } else { kind.with_one_more(there) },
+        _ => if kind.adds && !click.sneaks { kind.with_one_more(there) } else { .None },
+    }
+}
+
+fn Kind.with_one_more(kind: Kind, state: BlockState) -> Option<BlockState> {
+    let next = kind.get(kind.steps, state) + 1
+    if kind.steps.has(next) { .Some(kind.with(state, kind.steps, next)) } else { .None }
+}
+
+/// Whether another block may take the place of this one.
+fn Blocks.makes_room(blocks: Blocks, there: BlockState, held: BlockState) -> bool {
+    if there == BlockState.AIR { return true }
+    let kind = blocks.kind(there)
+    if kind.block == blocks.block_of(held) { return kind.behavior is .Clinging | .Vine && kind.has_free_side(there) }
+    if kind.behavior == .Clinging { return true }
+    if !blocks.facts(there).is_replaceable() { return false }
+    kind.behavior != .Snow || kind.get(kind.steps, there) == 1
+}
+
+/// The upper half, unless the lower face was clicked or a side at the middle or below.
+fn Click.is_upper(click: Click) -> bool {
+    match click.face { .Up => true, .Down => false, _ => click.point.is_toward(.Up) }
+}
+
+/// The half of its cell that a slab, stairs or a trapdoor take: the lower one on top of a block.
+fn Placement.is_top(at: Placement) -> bool {
+    match at.face { .Up => false, .Down => true, _ => at.point.is_toward(.Up) }
+}

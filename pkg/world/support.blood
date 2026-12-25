@@ -7,6 +7,95 @@ const HALF_UPPER: u8 = 3
 const HINGE_LEFT: u8 = 0
 const HINGE_RIGHT: u8 = 1
 
+/// Where the block is that holds another one, seen from the held block. `Front` and `Behind` go by its `facing`.
+@derive(Copy, Eq)
+enum HeldFrom { Nowhere, Below, Above, Front, Behind }
+
+const NEEDS_FULL: u8 = 1
+const NEEDS_CENTER: u8 = 2
+const NEEDS_RIGID: u8 = 4
+const NEEDS_LEGACY_SOLID: u8 = 8
+const NEEDS_ANYTHING: u8 = 16
+const NEEDS_WATER: u8 = 32
+/// The part that nobody can walk through covers the upper side, or touches it.
+const NEEDS_FLOOR: u8 = 64
+const NEEDS_TOP: u8 = 128
+
+/// What a block needs to stay. One of the needs is enough, or a block of the ground.
+@derive(Copy)
+struct Support {
+    holder: HeldFrom = .Nowhere,
+    needs: u8 = 0,
+    /// Numbers in `Blocks.grounds`, 0 for none: blocks that hold it whatever their sides are, and blocks that never do.
+    ground: u16 = 0,
+    refused: u16 = 0,
+    /// It breaks so many ticks after its holder is gone.
+    delay: u32 = 0,
+    /// It only asks for a holder when it is placed.
+    stays: bool = false,
+    /// It looks at its holder again whichever neighbour changes.
+    any_side: bool = false,
+}
+
+/// `{ "below": ["center", "#minecraft:dirt"], "except": [...] }`
+fn read_support(sheet: Sheet, tags: pack.Tags, numbers: Map<str, u32>, mut grounds: Vec<Vec<bool>>) -> Support fails { pack.BadPack } {
+    let support = Support { delay: (sheet.count("breaks_after")? ?? 0).to_u32(), stays: sheet.bool("stays", false)?, any_side: sheet.bool("any_side", false)? }
+    let .Some(value) = sheet.get("support") else { return support }
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let names = text_list(values[i]) ?? fail sheet.bad("support", "${keys[i]} is no list of texts")
+            let (needs, ground) = read_needs(sheet, names, tags, numbers, mut grounds)?
+            if keys[i] == "except" {
+                support.refused = ground
+                continue
+            }
+            if support.holder != .Nowhere { fail sheet.bad("support", "it names two sides") }
+            support.holder = holder_named(keys[i]) ?? fail sheet.bad("support", "there is no side ${keys[i]}")
+            support.needs = needs
+            support.ground = ground
+        },
+        _ => fail sheet.bad("support", "it is no object"),
+    }
+    support
+}
+
+fn holder_named(name: str) -> Option<HeldFrom> {
+    .Some(match name { "below" => .Below, "above" => .Above, "front" => .Front, "behind" => .Behind, _ => { return .None } })
+}
+
+fn read_needs(sheet: Sheet, names: [str], tags: pack.Tags, numbers: Map<str, u32>, mut grounds: Vec<Vec<bool>>) -> (u8, u16)
+    fails { pack.BadPack }
+{
+    let needs: u8 = 0
+    let ground: Vec<bool> = Vec.filled(numbers.len(), false)
+    let has_ground = false
+    for name in names {
+        needs |= match name {
+            "full" => NEEDS_FULL,
+            "center" => NEEDS_CENTER,
+            "rigid" => NEEDS_RIGID,
+            "legacy_solid" => NEEDS_LEGACY_SOLID,
+            "anything" => NEEDS_ANYTHING,
+            "water" => NEEDS_WATER,
+            "floor" => NEEDS_FLOOR,
+            "top" => NEEDS_TOP,
+            _ => 0,
+        }
+        if !name.contains(":") { continue }
+        has_ground = true
+        if name.starts_with("#") {
+            let members = tags.get(name[1..]) ?? fail sheet.bad("support", "there is no block tag $name")
+            for member in members { ground[member.to_u64()] = true }
+        } else {
+            ground[(numbers.get_cloned_str(name) ?? fail sheet.bad("support", "there is no block $name")).to_u64()] = true
+        }
+    }
+    if needs == 0 && !has_ground { fail sheet.bad("support", "it needs nothing that is known") }
+    if !has_ground { return (needs, 0) }
+    grounds.push(ground)
+    (needs, (grounds.len() - 1).to_u16())
+}
+
 /// Whether this side of the block is full, so that something can stand on it or hang from it.
 fn World.is_firm(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face) -> bool {
     match blocks.kind(state).behavior {
@@ -19,12 +108,12 @@ fn World.is_firm_at(w: World, blocks: Blocks, pos: BlockPos, side: Face) -> bool
     w.is_firm(blocks, pos, w.chunks.get(pos), side)
 }
 
-/// A standing torch needs only the middle of the block below, which more blocks have than a firm top.
-fn World.carries_torch(w: World, blocks: Blocks, pos: BlockPos) -> bool {
+/// More blocks can hold something in the middle of a side than everywhere.
+fn World.has_firm_center(w: World, blocks: Blocks, pos: BlockPos, side: Face) -> bool {
     let state = w.chunks.get(pos)
     match blocks.kind(state).behavior {
-        .MovingPiston => w.pistons.is_returning_base(pos) || w.is_moving_firm(blocks, pos, .Up),
-        _ => blocks.facts(state).center & side_bit(.Up) != 0,
+        .MovingPiston => (side == .Up && w.pistons.is_returning_base(pos)) || w.is_moving_firm(blocks, pos, side),
+        _ => blocks.facts(state).center & side_bit(side) != 0,
     }
 }
 
@@ -36,8 +125,61 @@ fn World.is_held(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> 
             let side = kind.holder_side(state)
             w.is_firm_at(blocks, pos.step(side), side.opposite())
         }
-        .Torch => w.carries_torch(blocks, pos.step(.Down)),
+        .Torch => w.has_firm_center(blocks, pos.step(.Down), .Up),
         .Door => kind.get(kind.half, state) != HALF_LOWER || w.is_firm_at(blocks, pos.step(.Down), .Up),
-        _ => true,
+        .DoublePlant => {
+            if kind.get(kind.half, state) == HALF_LOWER {
+                if w.is_carried(blocks, pos, state) { return true }
+                // A small dripleaf in water also stands where every plant can.
+                return kind.is(kind.water, state) && blocks.kind(w.chunks.get(pos.step(.Down))).has_link(HOLDS_PLANTS)
+            }
+            let below = w.chunks.get(pos.step(.Down))
+            blocks.block_of(below) == kind.block && kind.get(kind.half, below) == HALF_LOWER
+        }
+        .Rail | .StraightRail => w.is_rail_held(blocks, pos, state),
+        .Snow => w.is_carried(blocks, pos, state) || w.has_full_snow_below(blocks, pos),
+        .WallHangingSign => w.hangs_at_side(blocks, pos, state),
+        .Cactus => w.is_carried(blocks, pos, state) && w.is_cactus_free(blocks, pos),
+        .SugarCane => w.is_carried(blocks, pos, state) && w.is_cane_wet(blocks, pos, kind.block),
+        .Spike => w.is_spike_held(blocks, pos, state),
+        .Scaffolding => kind.get(kind.steps, w.scaffolded(blocks, pos, state)) < MOST_DISTANCE,
+        .DripleafStem => {
+            let above = blocks.block_of(w.chunks.get(pos.step(.Up)))
+            w.is_carried(blocks, pos, state) && (above == kind.block || above == kind.partner)
+        }
+        .Bell => w.is_bell_held(blocks, pos, state),
+        .PitcherCrop => w.is_pitcher_held(blocks, pos, state),
+        .Propagule => if kind.face(state) == .Down {
+            blocks.kind(w.chunks.get(pos.step(.Up))).has_link(HOLDS_PROPAGULE)
+        } else {
+            w.is_carried(blocks, pos, state)
+        },
+        .ChorusPlant => w.is_chorus_held(blocks, pos, state),
+        .ChorusFlower => w.is_chorus_flower_held(blocks, pos, state),
+        .OpenAbove => {
+            !blocks.facts(w.chunks.get(pos.step(.Up))).is_legacy_solid() || w.is_carried(blocks, pos, state)
+        }
+        _ => kind.support.holder == .Nowhere || w.is_carried(blocks, pos, state),
     }
+}
+
+/// Whether the block at the side of the holder gives what the pack asks for.
+fn World.is_carried(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let kind = blocks.kind(state)
+    let side = kind.holder_side(state)
+    let place = pos.step(side)
+    let holder = w.chunks.get(place)
+    let facts = blocks.facts(holder)
+    let block = blocks.block_of(holder).to_u64()
+    let needs = kind.support.needs
+    if kind.support.refused != 0 && blocks.grounds[kind.support.refused.to_u64()][block] { return false }
+    (kind.support.ground != 0 && blocks.grounds[kind.support.ground.to_u64()][block])
+        || (needs & NEEDS_FULL != 0 && w.is_firm(blocks, place, holder, side.opposite()))
+        || (needs & NEEDS_CENTER != 0 && w.has_firm_center(blocks, place, side.opposite()))
+        || (needs & NEEDS_RIGID != 0 && facts.rigid & side_bit(side.opposite()) != 0)
+        || (needs & NEEDS_LEGACY_SOLID != 0 && facts.is_legacy_solid())
+        || (needs & NEEDS_ANYTHING != 0 && !facts.is_air())
+        || (needs & NEEDS_WATER != 0 && facts.fluid == .Water)
+        || (needs & NEEDS_FLOOR != 0 && blocks.shapes.floors[facts.collision.to_u64()] & FLOOR_TOP != 0)
+        || (needs & NEEDS_TOP != 0 && blocks.shapes.floors[facts.collision.to_u64()] & FLOOR_TOUCHED != 0)
 }

@@ -1,0 +1,224 @@
+namespace world
+
+/// In the order of `RAIL_SHAPES`.
+const RAIL_NORTH_SOUTH: u8 = 0
+const RAIL_EAST_WEST: u8 = 1
+const RISING_EAST: u8 = 2
+const RISING_WEST: u8 = 3
+const RISING_NORTH: u8 = 4
+const RISING_SOUTH: u8 = 5
+const CURVE_SOUTH_EAST: u8 = 6
+const CURVE_SOUTH_WEST: u8 = 7
+const CURVE_NORTH_WEST: u8 = 8
+const CURVE_NORTH_EAST: u8 = 9
+
+const CURVES: [(u8, Face, Face); 4] = [
+    (CURVE_SOUTH_EAST, .South, .East), (CURVE_SOUTH_WEST, .South, .West), (CURVE_NORTH_EAST, .North, .East),
+    (CURVE_NORTH_WEST, .North, .West),
+]
+
+/// How many powered rails bring the power on.
+const RAIL_REACH: u8 = 8
+
+fn rail_sides(shape: u8) -> (Face, Face) {
+    match shape {
+        RAIL_NORTH_SOUTH | RISING_NORTH | RISING_SOUTH => (.North, .South),
+        RAIL_EAST_WEST | RISING_EAST | RISING_WEST => (.West, .East),
+        CURVE_SOUTH_EAST => (.East, .South),
+        CURVE_SOUTH_WEST => (.West, .South),
+        CURVE_NORTH_WEST => (.West, .North),
+        _ => (.East, .North),
+    }
+}
+
+/// The side at which the rail is one block higher.
+fn raised_side(shape: u8) -> Option<Face> {
+    match shape {
+        RISING_EAST => .Some(.East), RISING_WEST => .Some(.West), RISING_NORTH => .Some(.North), RISING_SOUTH => .Some(.South),
+        _ => .None,
+    }
+}
+
+fn rail_end(pos: BlockPos, shape: u8, side: Face) -> BlockPos {
+    let beside = pos.step(side)
+    if raised_side(shape) == .Some(side) { beside.step(.Up) } else { beside }
+}
+
+fn BlockPos.is_above_or_below(pos: BlockPos, other: BlockPos) -> bool { pos.x == other.x && pos.z == other.z }
+
+fn Blocks.is_rail(blocks: Blocks, state: BlockState) -> bool { blocks.kind(state).behavior is .Rail | .StraightRail }
+
+fn World.is_rail_at(w: World, blocks: Blocks, pos: BlockPos) -> bool { blocks.is_rail(w.chunks.get(pos)) }
+
+fn World.is_rail_held(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let kind = blocks.kind(state)
+    if !w.has_firm_rim(blocks, pos.step(.Down)) { return false }
+    match raised_side(kind.get(kind.form, state)) { .Some(side) => w.has_firm_rim(blocks, pos.step(side)), .None => true }
+}
+
+fn World.has_firm_rim(w: World, blocks: Blocks, pos: BlockPos) -> bool {
+    blocks.facts(w.chunks.get(pos)).rigid & side_bit(.Up) != 0
+}
+
+/// The rail at this place, or one above or below it.
+fn World.find_rail(w: World, blocks: Blocks, pos: BlockPos) -> Option<BlockPos> {
+    for place in [pos, pos.step(.Up), pos.step(.Down)] { if w.is_rail_at(blocks, place) { return .Some(place) } }
+    .None
+}
+
+/// The rails at the ends of the one at `pos` that point back to it.
+fn World.joined_rails(w: World, blocks: Blocks, pos: BlockPos) -> Vec<BlockPos> {
+    let joined: Vec<BlockPos> = []
+    for end in w.rail_ends(blocks, pos) {
+        let other = w.find_rail(blocks, end) ?? continue
+        if std.slice.any(w.rail_ends(blocks, other), { e => e.is_above_or_below(pos) }) { joined.push(other) }
+    }
+    joined
+}
+
+fn World.rail_ends(w: World, blocks: Blocks, pos: BlockPos) -> [BlockPos; 2] {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let shape = kind.get(kind.form, state)
+    let (first, second) = rail_sides(shape)
+    [rail_end(pos, shape, first), rail_end(pos, shape, second)]
+}
+
+/// Whether the rail at this side can lead to `pos`.
+fn World.is_rail_open(w: World, blocks: Blocks, pos: BlockPos, side: Face) -> bool {
+    let other = w.find_rail(blocks, pos.step(side)) ?? { return false }
+    has_rail_room(w.joined_rails(blocks, other), pos)
+}
+
+fn has_rail_room(joined: [BlockPos], pos: BlockPos) -> bool {
+    joined.len() != 2 || std.slice.any(joined, { e => e.is_above_or_below(pos) })
+}
+
+/// The shape for the rails around it. `now` stays where they do not decide.
+fn World.rail_shape(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> u8 {
+    let kind = blocks.kind(state)
+    let now = kind.get(kind.form, state)
+    let is_open = [w.is_rail_open(blocks, pos, .North), w.is_rail_open(blocks, pos, .South), w.is_rail_open(blocks, pos, .West), w.is_rail_open(blocks, pos, .East)]
+    let on_z = is_open[0] || is_open[1]
+    let on_x = is_open[2] || is_open[3]
+    if !on_z && !on_x { return w.risen(blocks, pos, now) }
+    if !on_x { return w.risen(blocks, pos, RAIL_NORTH_SOUTH) }
+    if !on_z { return w.risen(blocks, pos, RAIL_EAST_WEST) }
+    if kind.behavior == .StraightRail { return w.risen(blocks, pos, now) }
+    let is_single = is_open[0] != is_open[1] && is_open[2] != is_open[3]
+    let is_reversed = !is_single && w.is_powered(blocks, pos)
+    for i in 0..4u64 {
+        let (curve, first, second) = CURVES[if is_reversed { 3 - i } else { i }]
+        if is_open[side_index(first)] && is_open[side_index(second)] { return curve }
+    }
+    now
+}
+
+/// A straight rail rises to a rail that lies one above its end.
+fn World.risen(w: World, blocks: Blocks, pos: BlockPos, shape: u8) -> u8 {
+    let rises = match shape {
+        RAIL_NORTH_SOUTH => [(RISING_SOUTH, Face.South), (RISING_NORTH, .North)],
+        RAIL_EAST_WEST => [(RISING_WEST, Face.West), (RISING_EAST, .East)],
+        _ => { return shape }
+    }
+    for (risen, side) in rises { if w.is_rail_at(blocks, pos.step(side).step(.Up)) { return risen } }
+    shape
+}
+
+/// Fits a new rail, or a switch that heard a signal, to the rails around it, and those to it.
+fn World.fit_rail(mut w: World, blocks: Blocks, pos: BlockPos, is_new: bool) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let next = kind.with(state, kind.form, w.rail_shape(blocks, pos, state))
+    if next == state && !is_new { return }
+    w.change(blocks, pos, next, .Ordinary)
+    if !w.is_rail_at(blocks, pos) { return }
+    for end in w.rail_ends(blocks, pos) {
+        let other = w.find_rail(blocks, end) ?? continue
+        let joined = w.joined_rails(blocks, other)
+        if has_rail_room(joined, pos) { w.lead_rail_to(blocks, other, joined, pos) }
+    }
+}
+
+/// Turns the rail so that it leads to `to` and to those that it is already joined to.
+fn World.lead_rail_to(mut w: World, blocks: Blocks, pos: BlockPos, joined: [BlockPos], to: BlockPos) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let is_led: [bool; 4] = [false; 4]
+    for i in 0..4u8 {
+        let beside = pos.step(Face.from_index(i + 2))
+        is_led[i.to_u64()] = beside.is_above_or_below(to) || std.slice.any(joined, { e => beside.is_above_or_below(e) })
+    }
+    let shape = if is_led[2] || is_led[3] { RAIL_EAST_WEST } else { RAIL_NORTH_SOUTH }
+    if kind.behavior == .Rail && is_led[0] != is_led[1] && is_led[2] != is_led[3] {
+        for (curve, first, second) in CURVES {
+            if is_led[side_index(first)] && is_led[side_index(second)] { shape = curve }
+        }
+    }
+    w.change(blocks, pos, kind.with(state, kind.form, w.risen(blocks, pos, shape)), .Ordinary)
+}
+
+/// `by` is the block that tells the news.
+fn World.hear_power_rail(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, by: u16) {
+    let kind = blocks.kind(state)
+    if !w.is_rail_held(blocks, pos, state) {
+        w.fall_off(blocks, pos)
+        return
+    }
+    if kind.behavior == .StraightRail {
+        w.look_at_rail(blocks, pos, state)
+        return
+    }
+    if by != A_SIGNAL && !blocks.gives_signal(by) { return }
+    let count: u8 = 0
+    for i in 2..6u8 { if w.find_rail(blocks, pos.step(Face.from_index(i))).is_some() { count += 1 } }
+    if count == 3 { w.fit_rail(blocks, pos, false) }
+}
+
+/// A powered or an activator rail follows the signal. A detector rail waits for a cart.
+fn World.look_at_rail(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    if kind.gives_signal { return }
+    let on = w.is_powered(blocks, pos) || w.is_rail_fed(blocks, pos, state, .North) || w.is_rail_fed(blocks, pos, state, .South)
+    if on == kind.is(kind.powered, state) { return }
+    w.change(blocks, pos, kind.with_flag(state, kind.powered, on), .Ordinary)
+    w.tell_round(blocks, pos.step(.Down))
+    if raised_side(kind.get(kind.form, state)).is_some() { w.tell_round(blocks, pos.step(.Up)) }
+}
+
+/// Whether a powered rail with a signal of its own is in reach. `way` is one of the two directions along the line, north
+/// also stands for west and south for east.
+fn World.is_rail_fed(w: World, blocks: Blocks, start: BlockPos, first: BlockState, way: Face) -> bool {
+    let kind = blocks.kind(first)
+    let pos = start
+    let shape = kind.get(kind.form, first)
+    let is_on_z = rail_sides(shape).0 == .North
+    let side: Face = if is_on_z { way } else if way == .North { .West } else { .East }
+    for _ in 0..RAIL_REACH {
+        let rises = raised_side(shape) == .Some(side)
+        let ahead = rail_end(pos, shape, side)
+        let next = if w.is_line_rail(blocks, ahead, kind, is_on_z) { ahead } else if rises { return false } else { ahead.step(.Down) }
+        if next != ahead && !w.is_line_rail(blocks, next, kind, is_on_z) { return false }
+        let state = w.chunks.get(next)
+        if !kind.is(kind.powered, state) { return false }
+        if w.is_powered(blocks, next) { return true }
+        pos = next
+        shape = kind.get(kind.form, state)
+    }
+    false
+}
+
+fn World.is_line_rail(w: World, blocks: Blocks, pos: BlockPos, kind: Kind, is_on_z: bool) -> bool {
+    let state = w.chunks.get(pos)
+    blocks.block_of(state) == kind.block && (rail_sides(kind.get(kind.form, state)).0 == .North) == is_on_z
+}
+
+/// What a rail tells because it goes away.
+fn World.speak_leaving_rail(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState) {
+    let kind = blocks.kind(old)
+    if raised_side(kind.get(kind.form, old)).is_some() { w.tell_round(blocks, pos.step(.Up)) }
+    if kind.behavior == .StraightRail {
+        w.tell_round(blocks, pos)
+        w.tell_round(blocks, pos.step(.Down))
+    }
+}
