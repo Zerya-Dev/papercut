@@ -1,0 +1,304 @@
+namespace worldgen
+
+struct ColumnCluster {
+    provider: Provider,
+    open: Predicate,
+    through: Predicate,
+    no_ground: u32,
+    cluster_reach: IntSource,
+    count: IntSource,
+    column_reach: IntSource,
+    height: IntSource,
+}
+
+struct Fungus { ground: u16, stem: u16, hat: u16, decor: u16, open: Predicate, is_planted: bool }
+
+struct Pillar { provider: Provider, open: Predicate, side: u64, chance: f32, cap: Option<u32> }
+
+fn FeatureLoader.read_column_cluster(mut l: FeatureLoader, json: Json) -> ColumnCluster needs { std.sys.Fs } fails { pack.BadPack } {
+    ColumnCluster {
+        provider: l.provider(json.get("block")?)?, open: l.predicate(json.get("can_replace")?)?, through: l.predicate(json.get("continue_through")?)?,
+        no_ground: l.block_set(json.get("cannot_place_on")?)?, cluster_reach: IntSource.read(json.get("cluster_reach")?)?,
+        count: IntSource.read(json.get("column_count")?)?, column_reach: IntSource.read(json.get("column_reach")?)?,
+        height: IntSource.read(json.get("height")?)?,
+    }
+}
+
+fn FeatureLoader.read_fungus(mut l: FeatureLoader, json: Json) -> Fungus fails { pack.BadPack } {
+    Fungus {
+        ground: l.blocks.state(json.get("valid_base_block")?)?, stem: l.blocks.state(json.get("stem_state")?)?, hat: l.blocks.state(json.get("hat_state")?)?,
+        decor: l.blocks.state(json.get("decor_state")?)?, open: l.predicate(json.get("replaceable_blocks")?)?,
+        is_planted: json.bool_or("planted", false)?,
+    }
+}
+
+fn FeatureLoader.read_pillar(mut l: FeatureLoader, json: Json) -> Pillar needs { std.sys.Fs } fails { pack.BadPack } {
+    let cap: Option<u32> = .None
+    if json.find("cap_feature") is .Some(given) { cap = .Some(l.placed_feature(given)?) }
+    Pillar {
+        provider: l.provider(json.get("block")?)?, open: l.predicate_or_always(json, "can_replace")?, side: read_side(json.get("direction")?)?,
+        chance: float_or(json, "chance_to_continue", 1.0)?, cap,
+    }
+}
+
+/// The steps to all blocks at most `most` steps away, the near ones first.
+fn near_steps(x_reach: i32, y_reach: i32, z_reach: i32, most: i32) -> Vec<Pos> {
+    let steps: Vec<Pos> = []
+    for far in 0..most + 1 {
+        let wide = std.num.min(x_reach, far)
+        for x in 0 - wide..wide + 1 {
+            let high = std.num.min(y_reach, far - x.abs())
+            for y in 0 - high..high + 1 {
+                let z = far - x.abs() - y.abs()
+                if z > z_reach { continue }
+                steps.push(Pos { x, y, z })
+                if z != 0 { steps.push(Pos { x, y, z: 0 - z }) }
+            }
+        }
+    }
+    steps
+}
+
+fn Area.highest(a: Area) -> i32 { a.lowest + a.height - 1 }
+
+fn Decorator.replace_blob(d: Decorator, mut a: Area, target: u16, state: u16, radius: IntSource, from: Pos) -> bool {
+    let top = from.at_height(std.num.min(a.highest(), from.y))
+    let .Some(at) = first_below(top, a.lowest + 2, { place => d.states.is_same_block(a.at(place), target) }) else { return false }
+    let x = radius.draw(mut a.random)
+    let y = radius.draw(mut a.random)
+    let z = radius.draw(mut a.random)
+    let worked = false
+    for step in near_steps(x, y, z, std.num.max(x, std.num.max(y, z))) {
+        let place = at.plus(step.x, step.y, step.z)
+        if !d.states.is_same_block(a.at(place), target) { continue }
+        let _ = d.write(mut a, place, state)
+        worked = true
+    }
+    worked
+}
+
+struct NeighborSpread { provider: Provider, neighbors: u32, open: Predicate, tries: IntSource, wide: IntSource, high: IntSource }
+
+fn FeatureLoader.read_neighbor_spread(mut l: FeatureLoader, json: Json) -> NeighborSpread needs { std.sys.Fs } fails { pack.BadPack } {
+    NeighborSpread {
+        provider: l.provider(json.get("block")?)?, neighbors: l.block_set(json.get("accepted_neighbors")?)?, open: l.predicate(json.get("can_replace")?)?,
+        tries: IntSource.read(json.get("attempts")?)?, wide: IntSource.read(json.get("xz_offset")?)?, high: IntSource.read(json.get("y_offset")?)?,
+    }
+}
+
+fn Decorator.neighbor_spread(d: Decorator, mut a: Area, s: NeighborSpread, at: Pos) -> bool {
+    if d.provide(mut a, s.provider, at) is .Some(state) { let _ = d.write(mut a, at, state) }
+    for _ in 0..s.tries.draw(mut a.random) {
+        let x = s.wide.draw(mut a.random)
+        let y = s.high.draw(mut a.random)
+        let place = at.plus(x, y, s.wide.draw(mut a.random))
+        if !d.holds(mut a, s.open, place) { continue }
+        let count: i32 = 0
+        for side in 0..6u64 { if d.has(s.neighbors, a.at(place.to(side))) { count += 1 } }
+        if count != 1 { continue }
+        if d.provide(mut a, s.provider, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+    }
+    true
+}
+
+fn Decorator.can_be_delta(d: Decorator, mut a: Area, contents: u16, at: Pos) -> bool {
+    let own = a.at(at)
+    if d.states.is_same_block(own, contents) || d.has(d.names.kept_by_deltas, own) { return false }
+    for side in 0..6u64 { if d.is_air_at(mut a, at.to(side)) != (side == UP) { return false } }
+    true
+}
+
+fn Decorator.delta(d: Decorator, mut a: Area, contents: u16, rim: u16, size: IntSource, rim_size: IntSource, at: Pos) -> bool {
+    let (dx, dz) = (0i32, 0i32)
+    if a.random.double() < 0.9 {
+        dx = rim_size.draw(mut a.random)
+        dz = rim_size.draw(mut a.random)
+    }
+    let x = size.draw(mut a.random)
+    let z = size.draw(mut a.random)
+    let worked = false
+    for step in near_steps(x, 0, z, std.num.max(x, z)) {
+        let place = at.plus(step.x, 0, step.z)
+        if !d.can_be_delta(mut a, contents, place) { continue }
+        if dx != 0 && dz != 0 {
+            let _ = d.write(mut a, place, rim)
+            worked = true
+        }
+        let inner = place.plus(dx, 0, dz)
+        if !d.can_be_delta(mut a, contents, inner) { continue }
+        let _ = d.write(mut a, inner, contents)
+        worked = true
+    }
+    worked
+}
+
+fn Decorator.stands_column(d: Decorator, mut a: Area, c: ColumnCluster, at: Pos) -> bool {
+    if !d.holds(mut a, c.open, at) { return false }
+    let below = a.at(at.up(-1))
+    !d.fact(below).is_air && !d.has(c.no_ground, below)
+}
+
+fn Decorator.find_column_foot(d: Decorator, mut a: Area, c: ColumnCluster, from: Pos, tries: i32) -> Option<Pos> {
+    let at = from
+    let is_open = d.holds(mut a, c.open, at)
+    for _ in 0..tries {
+        if is_open {
+            if at.y <= a.lowest + 1 { return .None }
+            if d.stands_column(mut a, c, at) { return .Some(at) }
+            at = at.up(-1)
+        } else {
+            let own = a.at(at)
+            if at.y > a.highest() || d.has(c.no_ground, own) { return .None }
+            if d.fact(own).is_air { return .Some(at) }
+            at = at.up(1)
+        }
+    }
+    .None
+}
+
+fn Decorator.column_cluster(d: Decorator, mut a: Area, c: ColumnCluster, at: Pos) -> bool {
+    if !d.stands_column(mut a, c, at) { return false }
+    let height = c.height.draw(mut a.random)
+    let reach = std.num.min(height, c.cluster_reach.draw(mut a.random))
+    let worked = false
+    for _ in 0..c.count.draw(mut a.random) {
+        let dx = a.random.below(2 * reach + 1) - reach
+        let _ = a.random.below(1)
+        let dz = a.random.below(2 * reach + 1) - reach
+        let own_height = height - dx.abs() - dz.abs()
+        if own_height < 0 { continue }
+        let wide = c.column_reach.draw(mut a.random)
+        for z in 0 - wide..wide + 1 {
+            for x in 0 - wide..wide + 1 {
+                let far = x.abs() + z.abs()
+                let .Some(foot) = d.find_column_foot(mut a, c, at.plus(dx + x, 0, dz + z), far) else { continue }
+                for up in 0..own_height - far / 2 + 1 {
+                    let place = foot.up(up)
+                    if d.holds(mut a, c.open, place) {
+                        if d.provide(mut a, c.provider, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+                        worked = true
+                    } else if !d.holds(mut a, c.through, place) { break }
+                }
+            }
+        }
+    }
+    worked
+}
+
+fn Decorator.is_soft(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let own = d.facts_at(mut a, at)
+    own.is_air || own.is_replaceable
+}
+
+fn Decorator.fungus(d: Decorator, mut a: Area, f: Fungus, at: Pos) -> bool {
+    if !d.states.is_same_block(a.at(at.up(-1)), f.ground) { return false }
+    let height = a.random.below(10) + 4
+    if a.random.below(12) == 0 { height *= 2 }
+    // Vanilla compares a place with a size here, which only differs if the noise does not start at 0.
+    if !f.is_planted && at.y + height + 1 >= d.noise_height { return false }
+    let is_big = !f.is_planted && a.random.float() < 0.06
+    let _ = d.write(mut a, at, d.names.air)
+    let wide: i32 = if is_big { 1 } else { 0 }
+    for x in 0 - wide..wide + 1 {
+        for z in 0 - wide..wide + 1 {
+            for y in 0..height {
+                let place = at.plus(x, y, z)
+                if !d.is_soft(mut a, place) && !d.holds(mut a, f.open, place) { continue }
+                if is_big && x != 0 && z != 0 && a.random.float() >= 0.1 { continue }
+                let _ = d.write(mut a, place, f.stem)
+            }
+        }
+    }
+    d.fungus_hat(mut a, f, at, height, wide)
+    true
+}
+
+fn Decorator.fungus_hat(d: Decorator, mut a: Area, f: Fungus, at: Pos, height: i32, wide: i32) {
+    let has_vines = d.states.is_same_block(f.hat, d.names.nether_wart_block)
+    let high = std.num.min(a.random.below(1 + height / 3) + 5, height)
+    let from = height - high
+    for y in from..height + 1 {
+        let is_tip = y >= height - a.random.below(3)
+        let radius = wide + if high > 8 && y < from + 4 { 3 } else if is_tip { 1 } else { 2 }
+        if y < from + 3 {
+            d.fungus_skirt(mut a, f, at.up(y), radius, has_vines)
+        } else {
+            d.fungus_cap(mut a, f, at.up(y), radius, y == height, has_vines)
+        }
+    }
+}
+
+/// A layer of the rim that hangs down. It goes on below what is there already, and seldom begins anew.
+fn Decorator.fungus_skirt(d: Decorator, mut a: Area, f: Fungus, at: Pos, radius: i32, has_vines: bool) {
+    for x in 0 - radius..radius + 1 {
+        for z in 0 - radius..radius + 1 {
+            let place = at.plus(x, 0, z)
+            if x.abs() != radius && z.abs() != radius || !d.is_soft(mut a, place) { continue }
+            let goes_on = d.states.is_same_block(a.at(place.up(-1)), f.hat)
+            if !goes_on && a.random.float().to_f64() >= 0.15 { continue }
+            let _ = d.write(mut a, place, f.hat)
+            if !goes_on && has_vines && a.random.below(11) == 0 { d.hang_vines(mut a, place) }
+        }
+    }
+}
+
+fn Decorator.fungus_cap(d: Decorator, mut a: Area, f: Fungus, at: Pos, radius: i32, is_top: bool, has_vines: bool) {
+    for x in 0 - radius..radius + 1 {
+        for z in 0 - radius..radius + 1 {
+            let place = at.plus(x, 0, z)
+            if !d.is_soft(mut a, place) { continue }
+            let (decor, hat, vines): (f32, f32, f32) = match (x.abs() == radius, z.abs() == radius) {
+                (true, true) => (0.01, 0.7, 0.083),
+                (false, false) => if is_top { (0.0005, 0.98, 0.07) } else { (0.1, 0.2, 0.1) },
+                _ => (0.0005, 0.98, 0.07),
+            }
+            if a.random.float() < decor {
+                let _ = d.write(mut a, place, f.decor)
+            } else if a.random.float() < hat {
+                let _ = d.write(mut a, place, f.hat)
+                if a.random.float() < (if has_vines { vines } else { 0.0 }) { d.hang_vines(mut a, place) }
+            }
+        }
+    }
+}
+
+/// Stems down to the last free place, and there the tip.
+fn Decorator.hang_vines(d: Decorator, mut a: Area, from: Pos) {
+    let start = from.up(-1)
+    if !d.is_air_at(mut a, start) { return }
+    let count = a.random.below(5) + 1
+    if a.random.below(7) == 0 { count *= 2 }
+    let last = d.free_run(mut a, start, DOWN, count + 1, true) - 1
+    for i in 0..last { let _ = d.write(mut a, start.up(0 - i), d.names.weeping_vines_plant) }
+    let age = 23 + a.random.below(3)
+    let _ = d.write(mut a, start.up(0 - last), d.states.with(d.names.weeping_vines, "age", "$age"))
+}
+
+fn Decorator.pillar(d: Decorator, mut a: Area, p: Pillar, from: Pos) -> bool {
+    let at = from
+    while d.holds(mut a, p.open, at) && a.random.float() < p.chance && a.has_height(at.y) {
+        if d.provide(mut a, p.provider, at) is .Some(state) { let _ = d.write(mut a, at, state) }
+        at = at.to(p.side)
+    }
+    if p.cap is .Some(cap) { let _ = d.place(mut a, cap, at.to(opposite(p.side))) }
+    true
+}
+
+fn Decorator.patchy_square(d: Decorator, mut a: Area, provider: Provider, through: Predicate, size: IntSource, most: i32, at: Pos) -> bool {
+    let n = size.draw(mut a.random)
+    let limit = n * n + 1
+    for x in 0 - n..n + 1 {
+        for z in 0 - n..n + 1 {
+            if a.random.below(limit) >= limit - x.abs() * z.abs() { continue }
+            let place = at.plus(x, 0, z)
+            let count: i32 = 0
+            while d.holds(mut a, through, place.up(-1)) {
+                place = place.up(-1)
+                count += 1
+                if count >= most { break }
+            }
+            if d.provide(mut a, provider, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+        }
+    }
+    true
+}

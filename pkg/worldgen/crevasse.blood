@@ -1,0 +1,185 @@
+namespace worldgen
+
+struct Crevasse {
+    width: i32,
+    length: i32,
+    least: i32,
+    cursor_range: i32,
+    column_range: i32,
+    twistiness: f32,
+    tapering: f32,
+    turn: f32,
+    depth: IntSource,
+    fill_depth: IntSource,
+    surface: Provider,
+    fill: Provider,
+    ground: Predicate,
+    barrier: Predicate,
+}
+
+fn FeatureLoader.read_crevasse(mut l: FeatureLoader, json: Json) -> Crevasse needs { std.sys.Fs } fails { pack.BadPack } {
+    Crevasse {
+        width: json.get("max_width")?.int()?, length: json.get("max_length")?.int()?, least: json.get("min_footprint")?.int()?,
+        cursor_range: json.get("cursor_surface_search_range")?.int()?, column_range: json.get("column_surface_search_range")?.int()?,
+        twistiness: json.get("twistiness")?.float()?, tapering: json.get("tapering")?.float()?, turn: json.get("turn_factor")?.float()?,
+        depth: IntSource.read(json.get("carve_depth")?)?, fill_depth: IntSource.read(json.get("fill_depth")?)?,
+        surface: l.provider(json.get("surface_block")?)?, fill: l.provider(json.get("fill_block")?)?,
+        ground: l.predicate(json.get("carvable_blocks")?)?, barrier: l.predicate(json.get("acceptable_barrier")?)?,
+    }
+}
+
+/// One column of a trench. `top` was its highest block, of the kind `old`.
+@derive(Copy)
+struct TrenchColumn { x: i32, z: i32, top: i32, depth: i32, old: u16 }
+
+struct Trench { columns: Vec<TrenchColumn>, places: Map<i64, u64> }
+
+fn column_key(x: i32, z: i32) -> i64 { x.to_i64() * 4294967296 + z.to_i64() }
+
+fn Trench.find(t: Trench, x: i32, z: i32) -> Option<TrenchColumn> {
+    let .Some(place) = t.places.get_cloned(column_key(x, z)) else { return .None }
+    .Some(t.columns[place])
+}
+
+fn Trench.add(mut t: Trench, column: TrenchColumn) {
+    t.places.insert(column_key(column.x, column.z), t.columns.len())
+    t.columns.push(column)
+}
+
+fn Trench.is_steep(t: Trench, column: TrenchColumn) -> bool {
+    for side in AROUND {
+        let step = STEPS[side]
+        if t.find(column.x + step.x, column.z + step.z) is .Some(beside) { if (beside.top - column.top).abs() > 1 { return true } }
+    }
+    false
+}
+
+/// The columns that can be reached from one of them without a steep one.
+fn Trench.connected(t: Trench, x: i32, z: i32) -> Trench {
+    let reached = Trench { columns: [], places: Map.new() }
+    let .Some(first) = t.find(x, z) else { return reached }
+    if t.is_steep(first) { return reached }
+    reached.add(first)
+    let edge: Vec<TrenchColumn> = [first]
+    while !edge.is_empty() {
+        let beyond: Vec<TrenchColumn> = []
+        for own in edge {
+            for side in AROUND {
+                let step = STEPS[side]
+                let .Some(beside) = t.find(own.x + step.x, own.z + step.z) else { continue }
+                if reached.find(beside.x, beside.z).is_some() || t.is_steep(beside) { continue }
+                reached.add(beside)
+                beyond.push(beside)
+            }
+        }
+        edge = beyond
+    }
+    reached
+}
+
+fn Decorator.find_ground(d: Decorator, mut a: Area, c: Crevasse, x: i32, y: i32, z: i32, range: i32) -> Option<i32> {
+    let top = y + range / 2
+    for down in 0..range + 1 {
+        let at = Pos { x, y: top - down, z }
+        if at.y < a.lowest { return .None }
+        if d.holds(mut a, c.ground, at) && d.is_air_at(mut a, at.up(1)) { return .Some(at.y) }
+    }
+    .None
+}
+
+/// The middle of each step of an arm.
+fn Crevasse.draw_path(c: Crevasse, mut random: StageRandom, at: Pos, from_angle: f32) -> Vec<(i32, i32)> {
+    let (x, z, bend, angle) = (at.x.to_f64(), at.z.to_f64(), 0.0f32, from_angle)
+    let path: Vec<(i32, i32)> = []
+    for _ in 0..c.length / 2 {
+        let (sin, cos) = sine_cosine(angle.to_f64())
+        x += cos
+        z += sin
+        let push = random.gaussian().to_f32()
+        bend = bend * 0.5 + push * random.float() * c.twistiness
+        angle += bend * c.turn
+        path.push((std.f64.floor(x).to_i32(), std.f64.floor(z).to_i32()))
+    }
+    path
+}
+
+fn Decorator.dig_arm(d: Decorator, mut a: Area, c: Crevasse, mut t: Trench, at: Pos, depth: i32, from_angle: f32) {
+    let path = c.draw_path(mut a.random, at, from_angle)
+    let y = at.y
+    for i in 0..path.len() {
+        let (middle_x, middle_z) = path[i]
+        let .Some(found) = d.find_ground(mut a, c, middle_x, y, middle_z, c.cursor_range) else { continue }
+        let share = 1.0 - i.to_f32() / path.len().to_f32() * c.tapering
+        let radius = std.f32.max(c.width.to_f32() * 0.5 * share, 0.5)
+        let most = std.num.max((depth.to_f32() * share).to_i32(), 1)
+        let wide = std.f32.ceil(radius).to_i32()
+        for dx in 0 - wide..wide + 1 {
+            for dz in 0 - wide..wide + 1 {
+                if (dx * dx + dz * dz).to_f32() > radius * radius || t.find(middle_x + dx, middle_z + dz).is_some() { continue }
+                let .Some(top) = d.find_ground(mut a, c, middle_x + dx, found, middle_z + dz, c.column_range) else { continue }
+                let place = Pos { x: middle_x + dx, y: top, z: middle_z + dz }
+                let own_depth: i32 = 0
+                while own_depth < most - 1 && d.holds(mut a, c.ground, place.up(-1 - own_depth)) { own_depth += 1 }
+                t.add(TrenchColumn { x: place.x, z: place.z, top, depth: own_depth, old: a.at(place) })
+            }
+        }
+        y = found
+    }
+}
+
+fn Decorator.crevasse(d: Decorator, mut a: Area, c: Crevasse, at: Pos) -> bool {
+    let depth = c.depth.draw(mut a.random)
+    if at.y <= a.lowest + depth { return false }
+    let angle = a.random.float() * TWO_PI
+    let fill_depth = c.fill_depth.draw(mut a.random)
+    let all = Trench { columns: [], places: Map.new() }
+    d.dig_arm(mut a, c, mut all, at, depth, angle)
+    d.dig_arm(mut a, c, mut all, at, depth, angle + PI)
+    let trench = all.connected(at.x, at.z)
+    if trench.columns.len().to_i32() < c.least || trench.columns.is_empty() { return false }
+    let lowest_top = std.i32.MAX
+    for column in trench.columns { lowest_top = std.num.min(lowest_top, column.top) }
+    let level = std.num.min(at.y - fill_depth, lowest_top - 1)
+    let order = trench.columns.clone()
+    std.slice.sort_by_key(mut order, { column => column_key(column.x, column.z) })
+    for column in order { d.carve_column(mut a, c, trench, column, level) }
+    true
+}
+
+fn Decorator.carve_column(d: Decorator, mut a: Area, c: Crevasse, trench: Trench, column: TrenchColumn, level: i32) {
+    let top = Pos { x: column.x, y: column.top, z: column.z }
+    let carved: i32 = 0
+    let filled_with: Option<u16> = .None
+    while carved <= column.depth {
+        let at = top.up(0 - carved)
+        // The fill may look at the blocks above, so it is asked after they were written, and too high up for its numbers only.
+        let fill = d.provide(mut a, c.fill, at)
+        filled_with = if at.y <= level { fill } else { .None }
+        if filled_with.is_none() && d.is_beside_fluid(mut a, at) { break }
+        let state = filled_with ?? d.names.air
+        for side in AROUND { d.close_trench(mut a, c, trench, column.old, state, at.to(side)) }
+        let _ = d.write(mut a, at, state)
+        carved += 1
+    }
+    if carved == 0 { return }
+    if carved > column.depth && filled_with is .Some(state) { d.close_trench_floor(mut a, c, column.old, state, top.up(0 - carved)) }
+    if d.provide(mut a, c.surface, top) is .Some(state) { let _ = d.write(mut a, top, state) }
+}
+
+fn Decorator.is_beside_fluid(d: Decorator, mut a: Area, at: Pos) -> bool {
+    for side in AROUND {
+        let beside = d.facts_at(mut a, at.to(side))
+        if beside.has_water || beside.has_lava { return true }
+    }
+    false
+}
+
+fn Decorator.close_trench(d: Decorator, mut a: Area, c: Crevasse, trench: Trench, old: u16, state: u16, at: Pos) {
+    if trench.find(at.x, at.z) is .Some(beside) { if at.y <= beside.top && at.y >= beside.top - beside.depth { return } }
+    d.close_trench_floor(mut a, c, old, state, at)
+}
+
+fn Decorator.close_trench_floor(d: Decorator, mut a: Area, c: Crevasse, old: u16, state: u16, at: Pos) {
+    if d.holds(mut a, c.barrier, at) || d.states.is_same_block(a.at(at), state) { return }
+    let _ = d.write(mut a, at, old)
+}

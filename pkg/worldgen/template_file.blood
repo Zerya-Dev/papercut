@@ -1,0 +1,174 @@
+namespace worldgen
+
+/// A stored piece of a world, see `structure` in a data pack.
+struct Template {
+    size: Pos,
+    palettes: Vec<Vec<u16>>,
+    /// In the order in which they are written.
+    blocks: Vec<TemplateBlock>,
+    /// Blocks that tell a structure what to do at their place, by y, x and z.
+    markers: Vec<(Pos, str)> = [],
+    /// Jigsaw blocks and what they become.
+    joints: Vec<(Pos, u16)> = [],
+}
+
+@derive(Copy)
+struct TemplateBlock { at: Pos, state: u32, has_data: bool }
+
+/// What a structure needs of the data of a block.
+@derive(std.Default)
+struct BlockData { mode: str = "", metadata: str = "", final_state: str = "" }
+
+fn NbtReader.place_of(mut r: NbtReader, tag: u8) -> Pos fails { pack.BadPack } {
+    let (x, y, z) = r.position(tag)?
+    Pos { x, y, z }
+}
+
+/// The state of an entry of the palette. Unknown blocks are air, and unknown properties are left out.
+fn FeatureLoader.read_template_state(l: FeatureLoader, mut r: NbtReader) -> u16 fails { pack.BadPack } {
+    let id = ""
+    let properties: Vec<(str, str)> = []
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if (name == "id" || name == "Name") && tag == TAG_TEXT {
+            id = pack.full_id(r.text()?)
+        } else if (name == "properties" || name == "Properties") && tag == TAG_OBJECT {
+            let kind = r.tag()?
+            while kind != 0 {
+                let property = r.text()?
+                if kind == TAG_TEXT {
+                    let value = r.text()?
+                    properties.push((property, value))
+                } else { r.skip(kind, 0)? }
+                kind = r.tag()?
+            }
+        } else { r.skip(tag, 0)? }
+        tag = r.tag()?
+    }
+    let state = l.blocks.defaults.get(id) ?? 0
+    for (property, value) in properties { state = l.states.with(state, property, value) }
+    state
+}
+
+fn FeatureLoader.read_palette(mut l: FeatureLoader, mut r: NbtReader, tag: u8) -> Vec<u16> fails { pack.BadPack } {
+    let palette: Vec<u16> = []
+    for _ in 0..r.list(tag, TAG_OBJECT)? {
+        let state = l.read_template_state(mut r)?
+        l.remember(state)
+        palette.push(state)
+    }
+    palette
+}
+
+fn read_block_data(mut r: NbtReader) -> BlockData fails { pack.BadPack } {
+    let data = BlockData {}
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if tag != TAG_TEXT { r.skip(tag, 0)? } else {
+            let text = r.text()?
+            match name {
+                "mode" => data.mode = text,
+                "metadata" => data.metadata = text,
+                "final_state" => data.final_state = text,
+                _ => {},
+            }
+        }
+        tag = r.tag()?
+    }
+    data
+}
+
+/// Reads a state as in commands: `oak_stairs[facing=east]`. Unknown blocks are air.
+fn FeatureLoader.state_of_text(l: FeatureLoader, text: str) -> u16 {
+    let state = l.blocks.defaults.get(pack.full_id(id_of(text).to_owned())) ?? 0
+    for part in property_parts(text) {
+        let pair = part.split("=")
+        if pair.len() == 2 { state = l.states.with(state, pair[0], pair[1]) }
+    }
+    state
+}
+
+fn read_template_block(mut r: NbtReader, mut data: Vec<(Pos, BlockData)>) -> TemplateBlock fails { pack.BadPack } {
+    let block = TemplateBlock { at: Pos { x: 0, y: 0, z: 0 }, state: 0, has_data: false }
+    let own: Option<BlockData> = .None
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if name == "pos" { block.at = r.place_of(tag)? } else if name == "state" && tag == TAG_INT { block.state = r.number(4)?.to_u32() } else {
+            if name == "nbt" { block.has_data = true }
+            if name == "nbt" && tag == TAG_OBJECT { own = .Some(read_block_data(mut r)?) } else { r.skip(tag, 0)? }
+        }
+        tag = r.tag()?
+    }
+    if own is .Some(found) { data.push((block.at, found)) }
+    block
+}
+
+/// Reads a template. One that is missing or broken places nothing, and a note names it.
+fn FeatureLoader.template(mut l: FeatureLoader, id: str) -> Template needs { std.sys.Fs } {
+    try {
+        let file = l.packs.read_file(TEMPLATE_FOLDER, id, ".nbt")?
+        l.read_template(file)?
+    } catch {
+        bad => {
+            l.notes.push("template $id: ${bad.text()}")
+            Template { size: Pos { x: 0, y: 0, z: 0 }, palettes: [], blocks: [] }
+        }
+    }
+}
+
+fn FeatureLoader.read_template(mut l: FeatureLoader, file: pack.File) -> Template fails { pack.BadPack } {
+    let r = NbtReader { bytes: unpack_gzip(file)?, at: 0, place: file.place.clone() }
+    if r.tag()? != TAG_OBJECT { fail r.bad("it does not start with an object") }
+    let _ = r.text()?
+    let (size, palettes, blocks): (Pos, Vec<Vec<u16>>, Vec<TemplateBlock>) = (Pos { x: 0, y: 0, z: 0 }, [], [])
+    let data: Vec<(Pos, BlockData)> = []
+    let tag = r.tag()?
+    while tag != 0 {
+        let name = r.text()?
+        if name == "size" { size = r.place_of(tag)? } else if name == "palette" {
+            let palette = l.read_palette(mut r, tag)?
+            palettes.push(palette)
+        } else if name == "palettes" {
+            for _ in 0..r.list(tag, TAG_LIST)? {
+                let palette = l.read_palette(mut r, TAG_LIST)?
+                palettes.push(palette)
+            }
+        } else if name == "blocks" {
+            for _ in 0..r.list(tag, TAG_OBJECT)? {
+                let block = read_template_block(mut r, mut data)?
+                blocks.push(block)
+            }
+        } else { r.skip(tag, 0)? }
+        tag = r.tag()?
+    }
+    if palettes.is_empty() { return Template { size, palettes, blocks: [] } }
+    for block in blocks {
+        for palette in palettes { if block.state.to_u64() >= palette.len() { fail r.bad("a block has a state that no palette has") } }
+    }
+    let keys = [l.template_key(palettes[0][block.state.to_u64()], block) for block in blocks]
+    let order = [i for i in 0..keys.len()]
+    order.sort_by { a, b => compare(keys[a], keys[b]) }
+    data.sort_by { a, b => compare(place_key(a.0), place_key(b.0)) }
+    let (markers, joints): (Vec<(Pos, str)>, Vec<(Pos, u16)>) = ([], [])
+    for (at, own) in data {
+        if own.mode == "DATA" { markers.push((at, own.metadata.clone())) }
+        if own.final_state != "" {
+            let state = l.state_of_text(own.final_state)
+            l.remember(state)
+            joints.push((at, state))
+        }
+    }
+    Template { size, palettes, blocks: [blocks[i] for i in order], markers, joints }
+}
+
+/// Full cubes come first, then the other blocks, then those with data. Each group goes by y, x and z.
+fn FeatureLoader.template_key(l: FeatureLoader, state: u16, block: TemplateBlock) -> i64 {
+    let group: i64 = if block.has_data { 2 } else if l.facts[state.to_u64()].is_full { 0 } else { 1 }
+    group * 4096 * 4096 * 4096 + place_key(block.at)
+}
+
+/// Sorts places of a template by y, x and z.
+fn place_key(at: Pos) -> i64 { (at.y.to_i64() * 4096 + at.x.to_i64()) * 4096 + at.z.to_i64() }

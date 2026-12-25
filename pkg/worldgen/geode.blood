@@ -1,0 +1,196 @@
+namespace worldgen
+
+const FILLING: u64 = 0
+const INNER: u64 = 1
+const OUTER: u64 = 3
+
+struct Geode {
+    /// The filling, the inner, the middle and the outer layer. `sizes` goes with it.
+    layers: Vec<Provider>,
+    other_inner: Provider,
+    crystals: Vec<u16>,
+    kept: u32,
+    invalid: u32,
+    most_invalid: i32,
+    sizes: [f64; 4],
+    crack_chance: f32,
+    crack_size: f64,
+    crack_offset: i32,
+    crystal_chance: f64,
+    other_chance: f64,
+    needs_other: bool,
+    distance: IntSource,
+    points: IntSource,
+    offset: IntSource,
+    low: i32,
+    high: i32,
+    noise: f64,
+}
+
+fn double_or(json: Json, name: str, default: f64) -> f64 fails { pack.BadPack } {
+    match json.find(name) { .None => default, .Some(given) => given.double()? }
+}
+
+fn int_source_or(json: Json, name: str, min: i32, max: i32) -> IntSource fails { pack.BadPack } {
+    match json.find(name) { .None => .Uniform { min, max }, .Some(given) => IntSource.read(given)? }
+}
+
+fn FeatureLoader.read_geode(mut l: FeatureLoader, json: Json) -> Geode needs { std.sys.Fs } fails { pack.BadPack } {
+    let blocks = json.get("blocks")?
+    let layers = json.get("layers")?
+    let crack = json.get("crack")?
+    let list = blocks.get("inner_placements")?
+    let crystals: Vec<u16> = []
+    for i in 0..list.count()? { crystals.push(l.blocks.state(list.at(i)?)?) }
+    if crystals.is_empty() { fail list.bad("the list is empty") }
+    Geode {
+        layers: [
+            l.provider(blocks.get("filling_provider")?)?, l.provider(blocks.get("inner_layer_provider")?)?,
+            l.provider(blocks.get("middle_layer_provider")?)?, l.provider(blocks.get("outer_layer_provider")?)?,
+        ],
+        other_inner: l.provider(blocks.get("alternate_inner_layer_provider")?)?, crystals, kept: l.block_set(blocks.get("cannot_replace")?)?,
+        invalid: l.block_set(blocks.get("invalid_blocks")?)?, most_invalid: json.get("invalid_blocks_threshold")?.int()?,
+        sizes: [
+            double_or(layers, "filling", 1.7)?, double_or(layers, "inner_layer", 2.2)?, double_or(layers, "middle_layer", 3.2)?,
+            double_or(layers, "outer_layer", 4.2)?,
+        ],
+        crack_chance: float_or(crack, "generate_crack_chance", 1.0)?, crack_size: double_or(crack, "base_crack_size", 2.0)?,
+        crack_offset: crack.int_or("crack_point_offset", 2)?, crystal_chance: double_or(json, "use_potential_placements_chance", 0.35)?,
+        other_chance: double_or(json, "use_alternate_layer0_chance", 0.0)?, needs_other: json.bool_or("placements_require_layer0_alternate", true)?,
+        distance: int_source_or(json, "outer_wall_distance", 4, 5)?, points: int_source_or(json, "distribution_points", 3, 4)?,
+        offset: int_source_or(json, "point_offset", 1, 2)?, low: json.int_or("min_gen_offset", -16)?, high: json.int_or("max_gen_offset", 16)?,
+        noise: double_or(json, "noise_multiplier", 0.05)?,
+    }
+}
+
+fn exact_inverse_root(value: f64) -> f64 { 1.0 / std.f64.sqrt(value) }
+
+/// A point that pulls blocks into the geode.
+@derive(Copy)
+struct Pull { at: Pos, offset: i32 }
+
+fn sum_pulls(pulls: Vec<Pull>, at: Pos, noise: f64) -> f64 {
+    let sum: f64 = 0.0
+    for pull in pulls {
+        let (x, y, z) = (at.x - pull.at.x, at.y - pull.at.y, at.z - pull.at.z)
+        sum += exact_inverse_root((x * x + y * y + z * z + pull.offset).to_f64()) + noise
+    }
+    sum
+}
+
+/// The noise of all places of a geode, with y fastest, then z.
+fn geode_noises(noise: Noise, geode: Geode, at: Pos, side: u64) -> Vec<f64> {
+    let grid = Grid {
+        x: Line { from: at.x + geode.low, count: side, step: 1 }, y: Line { from: at.y + geode.low, count: side, step: 1 },
+        z: Line { from: at.z + geode.low, count: side, step: 1 },
+    }
+    let values: Vec<f32> = Vec.filled(grid.len(), 0.0)
+    let places = Places3 {}
+    for layer in noise.layers {
+        layer.noise.locate(grid, layer.frequency, layer.frequency, .None, mut places)
+        layer.noise.add(mut places, layer.amplitude, grid, [], mut values)
+    }
+    [value.to_f64() * geode.noise for value in values]
+}
+
+/// `sum_pulls` for all places, from the lowest corner. The additions keep their order, so the results are the same.
+fn all_pulls(pulls: Vec<Pull>, noises: Vec<f64>, corner: Pos, side: u64) -> Vec<f64> {
+    let sums: Vec<f64> = Vec.filled(noises.len(), 0.0)
+    for column in 0..side * side {
+        let (x, z) = (corner.x + (column / side).to_i32(), corner.z + (column % side).to_i32())
+        let noise = noises[column * side..(column + 1) * side]
+        let to = sums.slice_mut(column * side, (column + 1) * side)
+        for pull in pulls {
+            let (dx, dz) = (x - pull.at.x, z - pull.at.z)
+            add_pull(dx * dx + dz * dz + pull.offset, corner.y - pull.at.y, noise, mut to)
+        }
+    }
+    sums
+}
+
+fn add_pull(flat: i32, low: i32, noise: [f64], mut to: [f64]) {
+    for i in 0..to.len() {
+        let y = low + i.to_i32()
+        to[i] = to[i] + (exact_inverse_root((flat + y * y).to_f64()) + noise[i])
+    }
+}
+
+fn Decorator.put_layer_block(d: Decorator, mut a: Area, geode: Geode, provider: Provider, at: Pos) {
+    let state = d.provide(mut a, provider, at)
+    if state is .Some(own) && !d.has(geode.kept, a.at(at)) { let _ = d.write(mut a, at, own) }
+}
+
+fn Decorator.open_crack(d: Decorator, mut a: Area, geode: Geode, at: Pos) {
+    if !d.has(geode.kept, a.at(at)) { let _ = d.write(mut a, at, d.names.air) }
+    for side in 0..6u64 {
+        let beside = d.facts_at(mut a, at.to(side))
+        if beside.has_water || beside.has_lava { a.wake(at.to(side), 0, true) }
+    }
+}
+
+fn Decorator.geode(d: Decorator, mut a: Area, geode: Geode, at: Pos) -> bool {
+    let count = geode.points.draw(mut a.random)
+    let growth = count.to_f64() / geode.distance.limits().1.to_f64()
+    let limits = [exact_inverse_root(geode.sizes[i] + if i == FILLING { 0.0 } else { growth }) for i in 0..geode.sizes.len()]
+    let crack = exact_inverse_root(geode.crack_size + a.random.double() / 2.0 + if count > 3 { growth } else { 0.0 })
+    let is_cracked = a.random.float() < geode.crack_chance
+    let pulls: Vec<Pull> = []
+    let cracks: Vec<Pull> = []
+    let invalid: i32 = 0
+    for _ in 0..count {
+        let x = geode.distance.draw(mut a.random)
+        let y = geode.distance.draw(mut a.random)
+        let place = at.plus(x, y, geode.distance.draw(mut a.random))
+        let own = a.at(place)
+        if d.fact(own).is_air || d.has(geode.invalid, own) {
+            invalid += 1
+            if invalid > geode.most_invalid { return false }
+        }
+        pulls.push(Pull { at: place, offset: geode.offset.draw(mut a.random) })
+    }
+    if is_cracked {
+        let far = 2 * count + 1
+        let (x, z): (i32, i32) = match a.random.below(4) { 0 => (far, 0), 1 => (0, far), 2 => (far, far), _ => (0, 0) }
+        for y in [7i32, 5, 1] { cracks.push(Pull { at: at.plus(x, y, z), offset: geode.crack_offset }) }
+    }
+    if a.geode_noise.is_empty() {
+        let source = rng.Random.legacy(a.world_seed)
+        a.geode_noise.push(Noise.new(NoiseShape { base_octave: -4, modifiers: [1.0], base_amplitude: 0.955388882960065 }, mut source))
+    }
+    let crystals: Vec<Pos> = []
+    let side = std.num.max(geode.high - geode.low + 1, 0).to_u64()
+    let noises = geode_noises(a.geode_noise[0], geode, at, side)
+    let sums = all_pulls(pulls, noises, at.plus(geode.low, geode.low, geode.low), side)
+    for z in geode.low..geode.high + 1 {
+        for y in geode.low..geode.high + 1 {
+            for x in geode.low..geode.high + 1 {
+                let i = ((x - geode.low).to_u64() * side + (z - geode.low).to_u64()) * side + (y - geode.low).to_u64()
+                let pull = sums[i]
+                if pull < limits[OUTER] { continue }
+                let place = at.plus(x, y, z)
+                let layer = FILLING
+                while pull < limits[layer] { layer += 1 }
+                if layer != FILLING && is_cracked && sum_pulls(cracks, place, noises[i]) >= crack {
+                    d.open_crack(mut a, geode, place)
+                    continue
+                }
+                let is_other = layer == INNER && a.random.float().to_f64() < geode.other_chance
+                d.put_layer_block(mut a, geode, if is_other { geode.other_inner } else { geode.layers[layer] }, place)
+                if layer == INNER && (is_other || !geode.needs_other) && a.random.float().to_f64() < geode.crystal_chance { crystals.push(place) }
+            }
+        }
+    }
+    for place in crystals {
+        let state = geode.crystals[a.random.below(geode.crystals.len().to_i32()).to_u64()]
+        for side in 0..6u64 {
+            let beside = a.at(place.to(side))
+            let own = d.fact(beside)
+            let is_full_water = d.is_water(beside) && (own.is_source || d.states.is(beside, "level", "8"))
+            if !own.is_air && !is_full_water { continue }
+            let crystal = d.states.in_water(d.states.with(state, "facing", SIDE_NAMES[side]), own.has_water && own.is_source)
+            if !d.has(geode.kept, beside) { let _ = d.write(mut a, place.to(side), crystal) }
+            break
+        }
+    }
+    true
+}

@@ -1,0 +1,214 @@
+namespace worldgen
+
+struct SculkPatch { charges: i32, amount: i32, tries: i32, growth_rounds: i32, spread_rounds: i32, vein: Lichen }
+
+fn FeatureLoader.read_sculk(mut l: FeatureLoader, json: Json) -> SculkPatch fails { pack.BadPack } {
+    let block = l.blocks.number("minecraft:sculk_vein")?
+    SculkPatch {
+        charges: json.get("charge_count")?.int_between(1, 32)?, amount: json.get("amount_per_charge")?.int_between(1, 500)?, tries: json.get("spread_attempts")?.int()?,
+        growth_rounds: json.get("growth_rounds")?.int()?, spread_rounds: json.get("spread_rounds")?.int()?,
+        vein: Lichen { block, sides: [], chance: 1.0, ground: 0, is_sculk: true },
+    }
+}
+
+/// Some sculk that walks around. `sides` keeps the sides of the vein that it came from.
+@derive(Copy)
+struct Charge { at: Pos, amount: i32, wait: i32, fade: i32, sides: Option<u8> }
+
+@derive(Copy, Eq)
+enum SculkKind { Sculk, Vein, Other }
+
+fn Decorator.sculk_kind(d: Decorator, state: u16) -> SculkKind {
+    if state == d.names.sculk { .Sculk } else if d.states.is_same_block(state, d.names.sculk_vein) { .Vein } else { .Other }
+}
+
+fn Decorator.sculk_patch(d: Decorator, mut a: Area, s: SculkPatch, at: Pos) -> bool {
+    let own = a.at(at)
+    if d.sculk_kind(own) == .Other {
+        if !d.fact(own).is_air && own != d.names.water { return false }
+        let has_wall = false
+        for side in 0..6u64 { if d.facts_at(mut a, at.to(side)).full_collision == ALL_SIDES { has_wall = true } }
+        if !has_wall { return false }
+    }
+    for round in 0..s.spread_rounds + s.growth_rounds {
+        let charges = [Charge { at, amount: s.amount, wait: 0, fade: 1, sides: .None } for _ in 0..s.charges]
+        for _ in 0..s.tries {
+            for charge in mut charges { charge = d.step_charge(mut a, s, at, round < s.spread_rounds, charge) }
+            charges = [charge for charge in charges if charge.amount > 0]
+        }
+    }
+    true
+}
+
+fn Decorator.step_charge(d: Decorator, mut a: Area, s: SculkPatch, from: Pos, has_veins: bool, before: Charge) -> Charge {
+    let charge = before
+    if charge.wait > 0 {
+        charge.wait -= 1
+        return charge
+    }
+    let state = a.at(charge.at)
+    let kind = d.sculk_kind(state)
+    if has_veins && d.spread_veins(mut a, s, charge, state, kind) && kind != .Sculk {
+        state = a.at(charge.at)
+        kind = d.sculk_kind(state)
+    }
+    charge.amount = match kind {
+        .Sculk => d.use_sculk(mut a, from, charge),
+        .Vein => d.use_vein(mut a, s, has_veins, charge),
+        .Other => if charge.fade > 0 { charge.amount } else { 0 },
+    }
+    d.clean_vein(mut a, charge.at, state)
+    if charge.amount <= 0 { return charge }
+    let .Some(next) = d.next_place(mut a, from, charge.at) else {
+        charge.amount = 0
+        return charge
+    }
+    charge.at = next
+    let there = a.at(next)
+    match d.sculk_kind(there) {
+        .Sculk => { charge.sides = .Some(0) },
+        .Vein => { charge.sides = .Some(d.states.sides[there.to_u64()]) },
+        .Other => {},
+    }
+    charge.fade = if kind == .Other { std.num.max(charge.fade - 1, 0) } else { 1 }
+    charge.wait = 1
+    charge
+}
+
+/// Spreads from all sides of a block. True if something grew.
+fn Decorator.spread_all(d: Decorator, mut a: Area, vein: Lichen, state: u16, at: Pos, goals: u64) -> bool {
+    let is_vein = d.sculk_kind(state) == .Vein
+    let worked = false
+    for side in 0..6u64 {
+        if is_vein && !d.states.has_side(state, side) { continue }
+        for towards in 0..6u64 { if d.spread_lichen(mut a, vein, state, at, side, towards, goals) { worked = true } }
+    }
+    worked
+}
+
+fn Decorator.spread_veins(d: Decorator, mut a: Area, s: SculkPatch, charge: Charge, state: u16, kind: SculkKind) -> bool {
+    if kind != .Other || charge.sides == .Some(0) { return d.spread_all(mut a, s.vein, state, charge.at, ALL_GOALS) }
+    let .Some(sides) = charge.sides else { return d.spread_all(mut a, s.vein, state, charge.at, 1) }
+    let own = d.fact(state)
+    if !own.is_air && !(own.has_water && own.is_source) { return false }
+    let vein = d.names.sculk_vein
+    for side in 0..6u64 { if has_side(sides, side) && d.attaches(mut a, charge.at, side) { vein = d.states.with_side(vein, side, true) } }
+    if vein == d.names.sculk_vein { return false }
+    let _ = d.write(mut a, charge.at, d.states.in_water(vein, own.has_water))
+    true
+}
+
+fn Decorator.use_sculk(d: Decorator, mut a: Area, from: Pos, charge: Charge) -> i32 {
+    let amount = charge.amount
+    if a.random.below(5) != 0 { return amount }
+    let is_near = charge.at == from
+    if !is_near && d.can_sculk_grow(mut a, charge.at) {
+        if a.random.below(50) < amount {
+            let grown = if a.random.below(11) == 0 { d.states.with(d.names.shrieker, "can_summon", "true") } else { d.names.sensor }
+            let above = charge.at.up(1)
+            let is_wet = d.facts_at(mut a, above).has_water
+            let _ = d.write(mut a, above, d.states.in_water(grown, is_wet))
+        }
+        return std.num.max(0, amount - 50)
+    }
+    if a.random.below(10) != 0 { return amount }
+    if is_near { return amount - 1 }
+    let (x, y, z) = (charge.at.x - from.x, charge.at.y - from.y, charge.at.z - from.z)
+    let far = std.f32.sqrt((x * x + y * y + z * z).to_f32()) - 1.0
+    let share = std.f32.min(1.0, far * far / 529.0)
+    amount - std.num.max(1, (amount.to_f32() * share * 0.5).to_i32())
+}
+
+fn Decorator.can_sculk_grow(d: Decorator, mut a: Area, at: Pos) -> bool {
+    // The block itself must be water: something else that stands in water leaves no room.
+    let above = a.at(at.up(1))
+    if !d.fact(above).is_air && above != d.names.water { return false }
+    let count: i32 = 0
+    for x in -4i32..5 {
+        for y in 0..3i32 {
+            for z in -4i32..5 {
+                if d.has(d.names.sculk_growths, a.at(at.plus(x, y, z))) { count += 1 }
+                if count > 2 { return false }
+            }
+        }
+    }
+    true
+}
+
+fn Decorator.use_vein(d: Decorator, mut a: Area, s: SculkPatch, has_veins: bool, charge: Charge) -> i32 {
+    if has_veins {
+        let sides: Vec<u64> = [0, 1, 2, 3, 4, 5]
+        shuffle(mut sides, mut a.random)
+        for side in sides {
+            if !d.states.has_side(a.at(charge.at), side) { continue }
+            let ground = charge.at.to(side)
+            if !d.has(d.names.sculk_ground_early, a.at(ground)) { continue }
+            let _ = d.write(mut a, ground, d.names.sculk)
+            let _ = d.spread_all(mut a, s.vein, d.names.sculk, ground, ALL_GOALS)
+            for other in 0..6u64 {
+                if other == opposite(side) { continue }
+                let state = a.at(ground.to(other))
+                d.clean_vein(mut a, ground.to(other), state)
+            }
+            return charge.amount - 1
+        }
+    }
+    if a.random.below(5) == 0 { std.f32.floor(charge.amount.to_f32() * 0.5).to_i32() } else { charge.amount }
+}
+
+/// Takes away the sides of a vein that lie on sculk.
+fn Decorator.clean_vein(d: Decorator, mut a: Area, at: Pos, state: u16) {
+    if d.sculk_kind(state) != .Vein || d.sculk_kind(a.at(at)) != .Vein { return }
+    let next = state
+    for side in 0..6u64 { if a.at(at.to(side)) == d.names.sculk { next = d.states.with_side(next, side, false) } }
+    if d.states.sides[next.to_u64()] == 0 { next = if d.facts_at(mut a, at).has_water { d.names.water } else { d.names.air } }
+    let _ = d.write(mut a, at, next)
+}
+
+/// The 18 neighbours that share a face or an edge.
+fn face_and_edge_steps() -> Vec<Pos> {
+    let steps: Vec<Pos> = []
+    for z in -1i32..2 {
+        for y in -1i32..2 {
+            for x in -1i32..2 {
+                let far = x.abs() + y.abs() + z.abs()
+                if far == 1 || far == 2 { steps.push(Pos { x, y, z }) }
+            }
+        }
+    }
+    steps
+}
+
+/// The first of the sculk places around that has ground beside it, or else the last one.
+fn Decorator.next_place(d: Decorator, mut a: Area, from: Pos, at: Pos) -> Option<Pos> {
+    let steps = face_and_edge_steps()
+    shuffle(mut steps, mut a.random)
+    let last: Option<Pos> = .None
+    let places: Vec<Pos> = []
+    for step in steps {
+        let next = at.plus(step.x, step.y, step.z)
+        let (x, z) = (next.x - from.x, next.z - from.z)
+        if x * x + z * z > 144 || d.sculk_kind(a.at(next)) == .Other || d.is_way_blocked(mut a, at, step) { continue }
+        places.push(next)
+        last = .Some(next)
+    }
+    for place in places { if d.is_vein_on_ground(mut a, place) { return .Some(place) } }
+    last
+}
+
+fn Decorator.is_vein_on_ground(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let state = a.at(at)
+    if d.sculk_kind(state) != .Vein { return false }
+    for side in 0..6u64 { if d.states.has_side(state, side) && d.has(d.names.sculk_ground, a.at(at.to(side))) { return true } }
+    false
+}
+
+fn Decorator.is_way_blocked(d: Decorator, mut a: Area, at: Pos, step: Pos) -> bool {
+    if step.x.abs() + step.y.abs() + step.z.abs() == 1 { return false }
+    for side in 0..6u64 {
+        let along = STEPS[side]
+        if along.x * step.x + along.y * step.y + along.z * step.z != 1 { continue }
+        if !has_side(d.facts_at(mut a, at.to(side)).sturdy, opposite(side)) { return false }
+    }
+    true
+}

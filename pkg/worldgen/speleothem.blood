@@ -1,0 +1,385 @@
+namespace worldgen
+
+/// A pointed block and the block that it grows on: dripstone, icicles or sulfur spikes.
+@derive(Copy)
+struct Points { base: u16, pointed: u16, replaceable: u32 }
+
+@derive(Copy)
+struct Speleothem { points: Points, taller: f32, spread: f32, spread_two: f32, spread_three: f32 }
+
+@derive(Copy, Eq)
+enum ClusterMode { Both, Floor, Ceiling }
+
+struct Cluster {
+    points: Points,
+    range: i32,
+    height: IntSource,
+    radius: IntSource,
+    most_difference: i32,
+    deviation: f32,
+    thickness: IntSource,
+    density: FloatSource,
+    wetness: FloatSource,
+    edge_chance: f32,
+    edge_distance: i32,
+    centre_distance: i32,
+    mode: ClusterMode,
+    is_attached: bool,
+    needs_air: bool,
+}
+
+struct LargeSpeleothem {
+    base: u16,
+    replaceable: u32,
+    range: i32,
+    radius: IntSource,
+    scale: FloatSource,
+    ratio: f32,
+    upper_bluntness: FloatSource,
+    lower_bluntness: FloatSource,
+    wind: FloatSource,
+    wind_radius: i32,
+    wind_bluntness: f32,
+}
+
+fn FeatureLoader.read_points(mut l: FeatureLoader, json: Json) -> Points fails { pack.BadPack } {
+    Points {
+        base: l.blocks.number(json.get("base_block")?.id()?)?, pointed: l.blocks.number(json.get("pointed_block")?.id()?)?,
+        replaceable: l.block_set(json.get("replaceable_blocks")?)?,
+    }
+}
+
+fn float_or(json: Json, name: str, default: f32) -> f32 fails { pack.BadPack } {
+    match json.find(name) { .None => default, .Some(given) => given.float()? }
+}
+
+fn FeatureLoader.read_speleothem(mut l: FeatureLoader, json: Json) -> Speleothem fails { pack.BadPack } {
+    Speleothem {
+        points: l.read_points(json)?, taller: float_or(json, "chance_of_taller_generation", 0.2)?,
+        spread: float_or(json, "chance_of_directional_spread", 0.7)?, spread_two: float_or(json, "chance_of_spread_radius2", 0.5)?,
+        spread_three: float_or(json, "chance_of_spread_radius3", 0.5)?,
+    }
+}
+
+fn FeatureLoader.read_cluster(mut l: FeatureLoader, json: Json) -> Cluster fails { pack.BadPack } {
+    let (mode, is_attached, needs_air) = (ClusterMode.Both, false, false)
+    if json.find("placement_options") is .Some(options) {
+        if options.find("placement_mode") is .Some(given) {
+            mode = match given.text()? {
+                "floor_and_ceiling" => .Both,
+                "floor_only" => .Floor,
+                "ceiling_only" => .Ceiling,
+                other => fail given.bad("we do not know the mode $other"),
+            }
+        }
+        if options.find("base_block_transformer") is .Some(given) { is_attached = given.text()? == "set_attached" }
+        needs_air = !options.bool_or("allow_water_placement", true)?
+    }
+    Cluster {
+        points: l.read_points(json)?, range: json.get("floor_to_ceiling_search_range")?.int()?, height: IntSource.read(json.get("height")?)?,
+        radius: IntSource.read(json.get("radius")?)?, most_difference: json.get("max_stalagmite_stalactite_height_diff")?.int()?,
+        deviation: json.get("height_deviation")?.float()?, thickness: IntSource.read(json.get("speleothem_block_layer_thickness")?)?,
+        density: FloatSource.read(json.get("density")?)?, wetness: FloatSource.read(json.get("wetness")?)?,
+        edge_chance: json.get("chance_of_speleothem_at_max_distance_from_center")?.float()?,
+        edge_distance: json.get("max_distance_from_edge_affecting_chance_of_speleothem")?.int()?,
+        centre_distance: json.get("max_distance_from_center_affecting_height_bias")?.int()?, mode, is_attached, needs_air,
+    }
+}
+
+fn FeatureLoader.read_large_speleothem(mut l: FeatureLoader, json: Json) -> LargeSpeleothem fails { pack.BadPack } {
+    LargeSpeleothem {
+        base: l.blocks.number(json.get("base_block")?.id()?)?, replaceable: l.block_set(json.get("replaceable_blocks")?)?,
+        range: json.int_or("floor_to_ceiling_search_range", 30)?, radius: IntSource.read(json.get("column_radius")?)?,
+        scale: FloatSource.read(json.get("height_scale")?)?, ratio: json.get("max_column_radius_to_cave_height_ratio")?.float()?,
+        upper_bluntness: FloatSource.read(json.get("stalactite_bluntness")?)?, lower_bluntness: FloatSource.read(json.get("stalagmite_bluntness")?)?,
+        wind: FloatSource.read(json.get("wind_speed")?)?, wind_radius: json.get("min_radius_for_wind")?.int()?,
+        wind_bluntness: json.get("min_bluntness_for_wind")?.float()?,
+    }
+}
+
+/// The smallest and the largest number that can come out.
+fn IntSource.limits(source: IntSource) -> (i32, i32) {
+    match source {
+        .One { value } => (value, value),
+        .Uniform { min, max } => (min, max),
+        .Biased { min, max, .. } => (min, max),
+        .Trapezoid { min, max, .. } => (min, max),
+        .Clamped { min, max, .. } => (min, max),
+        .Normal { min, max, .. } => (min, max),
+        .Weighted { choices, .. } => {
+            let (low, high) = choices[0].source.limits()
+            for choice in choices {
+                let (own_low, own_high) = choice.source.limits()
+                low = std.num.min(low, own_low)
+                high = std.num.max(high, own_high)
+            }
+            (low, high)
+        },
+    }
+}
+
+fn Decorator.turn_into_base(d: Decorator, mut a: Area, points: Points, at: Pos) -> bool {
+    if !d.has(points.replaceable, a.at(at)) { return false }
+    let _ = d.write(mut a, at, points.base)
+    true
+}
+
+fn Decorator.is_base(d: Decorator, points: Points, state: u16) -> bool { d.states.is_same_block(state, points.base) || d.has(points.replaceable, state) }
+
+fn thickness_of(i: i32, count: i32, is_merged: bool) -> str {
+    if i == count - 1 { if is_merged { "tip_merge" } else { "tip" } } else if i == count - 2 { "frustum" } else if i == 0 { "base" } else { "middle" }
+}
+
+/// Writes a row of pointed blocks from the base to the tip.
+fn Decorator.grow_points(d: Decorator, mut a: Area, points: Points, from: Pos, side: u64, count: i32, is_merged: bool, is_attached: bool) {
+    if !d.is_base(points, a.at(from.to(opposite(side)))) { return }
+    for i in 0..count {
+        let at = from.steps(side, i)
+        let state = d.states.with(d.states.with(points.pointed, "vertical_direction", SIDE_NAMES[side]), "thickness", thickness_of(i, count, is_merged))
+        if is_attached && i == 0 { state = d.states.with(state, "attached", "true") }
+        let is_wet = d.facts_at(mut a, at).has_water
+        let _ = d.write(mut a, at, d.states.in_water(state, is_wet))
+    }
+}
+
+fn Decorator.speleothem(d: Decorator, mut a: Area, s: Speleothem, at: Pos) -> bool {
+    let hangs = d.is_base(s.points, a.at(at.up(1)))
+    let stands = d.is_base(s.points, a.at(at.up(-1)))
+    if !hangs && !stands { return false }
+    let side = if hangs && (!stands || a.random.bool()) { DOWN } else { UP }
+    let root = at.to(opposite(side))
+    let _ = d.turn_into_base(mut a, s.points, root)
+    for around in AROUND {
+        if a.random.float() > s.spread { continue }
+        let first = root.to(around)
+        let _ = d.turn_into_base(mut a, s.points, first)
+        if a.random.float() > s.spread_two { continue }
+        let second = first.to(a.random.below(6).to_u64())
+        let _ = d.turn_into_base(mut a, s.points, second)
+        if a.random.float() > s.spread_three { continue }
+        let third = second.to(a.random.below(6).to_u64())
+        let _ = d.turn_into_base(mut a, s.points, third)
+    }
+    let is_tall = a.random.float() < s.taller && d.is_free_at(mut a, at.to(side), false)
+    d.grow_points(mut a, s.points, at, side, if is_tall { 2 } else { 1 }, false, false)
+    true
+}
+
+/// The height of the first block at this side that is not free, if there is one within the range.
+fn Decorator.scan_free(d: Decorator, mut a: Area, from: Pos, side: u64, range: i32, needs_air: bool) -> Option<i32> {
+    let at = from.steps(side, d.free_run(mut a, from, side, range - 1, needs_air))
+    if d.is_free_at(mut a, at, false) { .None } else { .Some(at.y) }
+}
+
+/// What a cluster draws once for all its columns.
+@derive(Copy)
+struct ClusterDraw { height: i32, wetness: f32, density: f32 }
+
+fn Decorator.cluster(d: Decorator, mut a: Area, c: Cluster, at: Pos) -> bool {
+    if !d.is_free_at(mut a, at, false) { return false }
+    let height = c.height.draw(mut a.random)
+    let wetness = c.wetness.draw(mut a.random)
+    let density = c.density.draw(mut a.random)
+    let wide = c.radius.draw(mut a.random)
+    let long = c.radius.draw(mut a.random)
+    for x in 0 - wide..wide + 1 {
+        for z in 0 - long..long + 1 {
+            let edge = std.num.min(wide - x.abs(), long - z.abs())
+            let share = clamp_float(edge.to_f32() / c.edge_distance.to_f32(), 0.0, 1.0)
+            let chance = c.edge_chance + share * (1.0 - c.edge_chance)
+            d.cluster_column(mut a, c, ClusterDraw { height, wetness, density }, at.plus(x, 0, z), x.abs() + z.abs(), chance)
+        }
+    }
+    true
+}
+
+fn Decorator.cluster_column(d: Decorator, mut a: Area, c: Cluster, drawn: ClusterDraw, at: Pos, distance: i32, chance: f32) {
+    if !d.is_free_at(mut a, at, c.needs_air) { return }
+    let ceiling = d.scan_free(mut a, at, UP, c.range, c.needs_air)
+    let floor = d.scan_free(mut a, at, DOWN, c.range, c.needs_air)
+    let most = drawn.height
+    if c.mode != .Both && ceiling is .Some(high) && floor is .Some(low) { most = std.num.min(most, high - low - 1) }
+    if c.mode == .Ceiling { floor = .None }
+    if c.mode == .Floor { ceiling = .None }
+    if ceiling.is_none() && floor.is_none() { return }
+    let is_wet = a.random.float() < drawn.wetness
+    if is_wet && floor is .Some(low) && d.takes_pool(mut a, c.points, at.at_height(low)) {
+        let _ = d.write(mut a, at.at_height(low), d.names.water)
+        floor = .Some(low - 1)
+    }
+    let (upper_layer, hanging) = (0i32, 0i32)
+    let hangs = a.random.double() < chance.to_f64()
+    if hangs && ceiling is .Some(high) && !d.facts_at(mut a, at.at_height(high)).has_lava {
+        upper_layer = c.thickness.draw(mut a.random)
+        let room = most
+        if c.mode == .Both && floor is .Some(low) { room = std.num.min(most, high - low) }
+        hanging = c.draw_height(mut a.random, drawn.density, distance, room)
+    }
+    let (lower_layer, standing) = (0i32, 0i32)
+    let stands = a.random.double() < chance.to_f64()
+    if stands && floor is .Some(low) && !d.facts_at(mut a, at.at_height(low)).has_lava {
+        lower_layer = c.thickness.draw(mut a.random)
+        standing = if ceiling.is_some() {
+            std.num.max(0, hanging + a.random.below(2 * c.most_difference + 1) - c.most_difference)
+        } else { c.draw_height(mut a.random, drawn.density, distance, most) }
+    }
+    if ceiling is .Some(high) && floor is .Some(low) && high - hanging <= low + standing {
+        let from = std.num.max(high - hanging, low + 1)
+        let to = std.num.min(low + standing, high - 1) + 1
+        let meeting = from + a.random.below(to - from + 1)
+        hanging = high - meeting
+        standing = meeting - 1 - low
+    }
+    if ceiling is .Some(high) { hanging = d.free_run(mut a, at.at_height(high - 1), DOWN, hanging, c.needs_air) }
+    if floor is .Some(low) { standing = d.free_run(mut a, at.at_height(low + 1), UP, standing, c.needs_air) }
+    let is_merged = a.random.bool() && hanging > 0 && standing > 0 && ceiling is .Some(high) && floor is .Some(low) && hanging + standing == high - low - 1
+
+    for (end, side, layer, length) in [(ceiling, DOWN, upper_layer, hanging), (floor, UP, lower_layer, standing)] {
+        let .Some(y) = end else { continue }
+        let rock = at.at_height(y)
+        d.base_layer(mut a, c.points, rock, opposite(side), layer)
+        d.grow_points(mut a, c.points, rock.to(side), side, length, is_merged, c.is_attached)
+    }
+}
+
+fn Decorator.takes_pool(d: Decorator, mut a: Area, points: Points, floor: Pos) -> bool {
+    let own = a.at(floor)
+    if d.is_water(own) || d.states.is_same_block(own, points.base) || d.states.is_same_block(own, points.pointed) { return false }
+    if d.facts_at(mut a, floor.up(1)).has_water { return false }
+    for side in [NORTH, EAST, SOUTH, WEST, DOWN] {
+        let beside = a.at(floor.to(side))
+        if !d.has(d.names.base_stone, beside) && !d.fact(beside).has_water { return false }
+    }
+    true
+}
+
+fn Decorator.base_layer(d: Decorator, mut a: Area, points: Points, from: Pos, side: u64, count: i32) {
+    for i in 0..count { if !d.turn_into_base(mut a, points, from.steps(side, i)) { return } }
+}
+
+fn Cluster.draw_height(c: Cluster, mut random: StageRandom, density: f32, distance: i32, most: i32) -> i32 {
+    if random.float() > density { return 0 }
+    let share = clamp_double(distance.to_f64() / c.centre_distance.to_f64(), 0.0, 1.0)
+    let mean = mix_double(share, most.to_f64() / 2.0, 0.0).to_f32()
+    clamp_float(mean + random.gaussian().to_f32() * c.deviation, 0.0, most.to_f32()).to_i32()
+}
+
+/// How far the wind bends a large speleothem.
+@derive(Copy)
+struct Wind { x: f32, z: f32, level: i32, most: i32 }
+
+fn Wind.move_place(wind: Wind, at: Pos) -> Pos {
+    let rise = (wind.level - at.y).to_f32()
+    let dx = std.num.max(0 - wind.most, std.num.min(wind.most, std.f32.floor(wind.x * rise).to_i32()))
+    let dz = std.num.max(0 - wind.most, std.num.min(wind.most, std.f32.floor(wind.z * rise).to_i32()))
+    at.plus(dx, 0, dz)
+}
+
+/// One half of a large speleothem.
+@derive(Copy)
+struct Cone { from: Pos, side: u64, radius: i32, bluntness: f64, scale: f64 }
+
+fn Cone.height_at(c: Cone, distance: f64) -> i32 {
+    let radius = c.radius.to_f64()
+    let k = std.f64.max(distance, c.bluntness) / radius * 0.384
+    let height = c.scale * (0.75 * std.f64.pow(k, 4.0 / 3.0) - std.f64.pow(k, 2.0 / 3.0) - ln(k) / 3.0)
+    (std.f64.max(height, 0.0) / 0.384 * radius).to_i32()
+}
+
+fn Decorator.is_open_cave(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let own = d.facts_at(mut a, at)
+    own.is_air || own.is_liquid
+}
+
+fn Decorator.is_embedded(d: Decorator, mut a: Area, at: Pos, radius: i32) -> bool {
+    if d.is_open_cave(mut a, at) { return false }
+    let step = 6.0 / radius.to_f32()
+    let angle: f32 = 0.0
+    while angle < TWO_PI {
+        let (x, z) = ((d.sines.cos(angle) * radius.to_f32()).to_i32(), (d.sines.sin(angle) * radius.to_f32()).to_i32())
+        if d.is_open_cave(mut a, at.plus(x, 0, z)) { return false }
+        angle += step
+    }
+    true
+}
+
+/// The part with its foot inside the rock, thinner if it has to be.
+fn Decorator.find_foot(d: Decorator, mut a: Area, cone: Cone, wind: Wind) -> Option<Cone> {
+    let into_rock = opposite(cone.side)
+    let room: i32 = 0
+    while room < 10 && !d.facts_at(mut a, cone.from.steps(into_rock, room)).has_lava { room += 1 }
+    let own = cone
+    while own.radius > 1 {
+        let height = own.height_at(0.0)
+        for i in 0..std.num.min(room, height) {
+            own.from = cone.from.steps(into_rock, i)
+            if d.is_embedded(mut a, wind.move_place(own.from), own.radius) { return .Some(own) }
+        }
+        // Lava comes before the end of this one.
+        if room < std.num.min(10, height) { return .None }
+        own.radius = own.radius / 2
+    }
+    .None
+}
+
+fn Decorator.build_cone(d: Decorator, mut a: Area, base: u16, cone: Cone, wind: Wind) {
+    let r = cone.radius
+    for x in 0 - r..r + 1 {
+        for z in 0 - r..r + 1 {
+            let distance = std.f32.sqrt((x * x + z * z).to_f32())
+            if distance > r.to_f32() { continue }
+            let count = cone.height_at(distance.to_f64())
+            if count <= 0 { continue }
+            if a.random.float().to_f64() < 0.2 { count = (count.to_f32() * (a.random.float() * (1.0f32 - 0.8) + 0.8)).to_i32() }
+            let at = cone.from.plus(x, 0, z)
+            // One that stands does not grow out of the ground.
+            if cone.side == UP { count = std.num.min(count, a.height_of(WORLD_SURFACE_WG, at.x, at.z) - at.y) }
+            d.build_cone_line(mut a, base, at, cone.side, count, wind)
+        }
+    }
+}
+
+/// Fills what is open along a line, from the first open place up to the rock on the other side.
+fn Decorator.build_cone_line(d: Decorator, mut a: Area, base: u16, from: Pos, side: u64, count: i32, wind: Wind) {
+    let first: i32 = 0
+    while first < count && !d.is_open_cave(mut a, wind.move_place(from.steps(side, first))) { first += 1 }
+    for i in first..count {
+        let place = wind.move_place(from.steps(side, i))
+        if d.is_open_cave(mut a, place) {
+            let _ = d.write(mut a, place, base)
+        } else if d.has(d.names.base_stone, a.at(place)) { return }
+    }
+}
+
+fn Decorator.large_speleothem(d: Decorator, mut a: Area, s: LargeSpeleothem, at: Pos) -> bool {
+    if !d.is_free_at(mut a, at, false) { return false }
+    let .Some(ceiling) = d.scan_free(mut a, at, UP, s.range, false) else { return false }
+    let .Some(floor) = d.scan_free(mut a, at, DOWN, s.range, false) else { return false }
+    for y in [ceiling, floor] {
+        let end = a.at(at.at_height(y))
+        if !d.states.is_same_block(end, s.base) && !d.has(s.replaceable, end) && !d.fact(end).has_lava { return false }
+    }
+    let gap = ceiling - floor - 1
+    if gap < 4 { return false }
+    let (low, high) = s.radius.limits()
+    let widest = std.num.max(low, std.num.min(high, (gap.to_f32() * s.ratio).to_i32()))
+    let radius = low + a.random.below(widest - low + 1)
+    let upper_blunt = s.upper_bluntness.draw(mut a.random)
+    let upper_scale = s.scale.draw(mut a.random)
+    let lower_blunt = s.lower_bluntness.draw(mut a.random)
+    let lower_scale = s.scale.draw(mut a.random)
+    let upper = Cone { from: at.at_height(ceiling - 1), side: DOWN, radius, bluntness: upper_blunt.to_f64(), scale: upper_scale.to_f64() }
+    let lower = Cone { from: at.at_height(floor + 1), side: UP, radius, bluntness: lower_blunt.to_f64(), scale: lower_scale.to_f64() }
+    let wind = Wind { x: 0.0, z: 0.0, level: at.y, most: 16 - radius }
+    if radius >= s.wind_radius && upper_blunt >= s.wind_bluntness && lower_blunt >= s.wind_bluntness {
+        let speed = s.wind.draw(mut a.random)
+        let angle = a.random.float() * PI
+        wind.x = d.sines.cos(angle) * speed
+        wind.z = d.sines.sin(angle) * speed
+    }
+    let hanging = d.find_foot(mut a, upper, wind)
+    let standing = d.find_foot(mut a, lower, wind)
+    if hanging is .Some(cone) { d.build_cone(mut a, s.base, cone, wind) }
+    if standing is .Some(cone) { d.build_cone(mut a, s.base, cone, wind) }
+    true
+}

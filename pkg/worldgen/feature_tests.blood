@@ -1,0 +1,396 @@
+namespace worldgen
+
+/// One line for each placed feature that ran alone on bare terrain: dimension, seed, chunk, name, step, place in the order,
+/// changed blocks and their hash, the next number of its source, ticks and their hash, marks and their hash.
+const RECORDED_FEATURES: str = "pkg/worldgen/data/features.txt"
+/// The same for features without placement, with a block and a seed instead of step and place. The last word is their answer.
+const RECORDED_SINGLES: str = "pkg/worldgen/data/single_features.txt"
+
+fn push_number(mut bytes: Vec<u8>, value: u64, size: u64) { for i in 0..size { bytes.push((value >> (8 * i)).to_u8()) } }
+
+/// What a feature did: changed blocks, ticks and marks, each with a hash.
+struct Effect { words: Vec<str>, first: str }
+
+/// The chunks fill a square and stand by x, then by z.
+fn effect_of(before: Vec<Chunk>, after: Vec<Chunk>, blocks: Blocks, names: Vec<u64>) -> Effect {
+    let (bytes, count, first): (Vec<u8>, u64, str) = ([], 0, "")
+    let height = before[0].room.height.to_u64()
+    let (marks, mark_count): (Vec<u8>, u64) = ([], 0)
+    let ticks: Vec<str> = []
+    let side: u64 = 1
+    while side * side < before.len() { side += 1 }
+    for x in 0..16 * side {
+        for z in 0..16 * side {
+            let (chunk, column) = (x / 16 * side + z / 16, x % 16 * 16 + z % 16)
+            let (block_x, block_z) = (before[0].x * 16 + x.to_i32(), before[0].z * 16 + z.to_i32())
+            for row in 0..height {
+                let state = after[chunk].blocks[column * height + row]
+                if before[chunk].blocks[column * height + row] == state { continue }
+                count += 1
+                let y = before[0].room.lowest + row.to_i32()
+                for value in [block_x, y, block_z] { push_number(mut bytes, value.to_u32().to_u64(), 4) }
+                push_number(mut bytes, names[state.to_u64()], 8)
+                if count <= 4 { first.push("$block_x,$y,$block_z ${blocks.states[state.to_u64()]} ") }
+            }
+            let own = after[chunk]
+            let rows: Vec<i64> = []
+            for i in before[chunk].updates.len()..own.updates.len() {
+                if own.updates[i].to_u64() / height == column { rows.push((own.updates[i].to_u64() % height).to_i64()) }
+            }
+            rows.sort_by { a, b => compare(a, b) }
+            for row in rows {
+                mark_count += 1
+                for value in [block_x, block_z, before[0].room.lowest + row.to_i32()] { push_number(mut marks, value.to_u32().to_u64(), 4) }
+            }
+        }
+    }
+    for chunk in after {
+        let known: Map<u64, bool> = Map.new()
+        for tick in chunk.wakeups {
+            let key = tick.at.to_u64() * 65536 + if tick.is_fluid { 65535 } else { blocks.default_of[tick.state.to_u64()].to_u64() }
+            if known.get_cloned(key) is .Some(_) { continue }
+            known.insert(key, true)
+            let column = tick.at.to_u64() / height
+            let place = "${chunk.x * 16 + (column / 16).to_i32()},${chunk.room.lowest + (tick.at.to_u64() % height).to_i32()},${chunk.z * 16 + (column % 16).to_i32()}"
+            let state = blocks.states[tick.state.to_u64()]
+            let fluid = if state.starts_with("minecraft:lava") { "lava" } else { "water" }
+            let id = if !tick.is_fluid { id_of(state).to_owned() } else { "minecraft:$fluid" }
+            ticks.push("${if tick.is_fluid { "fluid" } else { "block" }} $place $id ${tick.delay}")
+        }
+    }
+    ticks.sort()
+    let lines = ""
+    for tick in ticks { lines.push("$tick\n") }
+    let tick_hash = if ticks.is_empty() { "-" } else { hash_bytes(std.bytes.of_str(lines)) }
+    let mark_hash = if mark_count == 0 { "-" } else { hash_bytes(marks) }
+    Effect { words: ["$count", hash_bytes(bytes), "${ticks.len()}", tick_hash, "$mark_count", mark_hash], first }
+}
+
+@derive(Copy)
+struct Score { right: u64 = 0, wrong: u64 = 0, missing: u64 = 0 }
+
+/// Runs all lines of a file. Features without all their types are left out.
+fn check_recorded(path: str, singles: bool) -> Score needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
+    let score = Score {}
+    let packs = vanilla()?
+    let blocks = Blocks.read(BLOCK_REPORT)?
+    let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+    let lines = std.sys.Fs.read_text(path)?.lines()
+    for dimension in ["overworld", "the_nether", "the_end"] {
+        let more: Vec<str> = []
+        for line in lines {
+            if !singles || !line.starts_with("$dimension ") { continue }
+            let name = "minecraft:${line.split(" ")[4]}"
+            if !more.contains(name) { more.push(name) }
+        }
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:$dimension")?, 42)
+        let d = try { Decorator.load_with(packs, blocks, g.dimension, more)? } catch {
+            bad => {
+                std.sys.Stdio.eprintln(bad.text())
+                fail bad
+            }
+        }
+        assert d.skipped.is_empty()
+        let w = Worker.new(g)
+        let (known, chunks): (str, Vec<Chunk>) = ("", [])
+        for line in lines {
+            if !line.starts_with("$dimension ") { continue }
+            let words = line.split(" ")
+            let (x, z) = ((std.num.parse_i64(words[2]) ?? 0).to_i32(), (std.num.parse_i64(words[3]) ?? 0).to_i32())
+            let id = "minecraft:${words[4]}"
+            let (step, place) = if singles { (0u64, 0u64) } else { (std.num.parse_u64(words[5]) ?? 0, std.num.parse_u64(words[6]) ?? 0) }
+            let is_ready = if singles { d.has_type(d.named.get(id) ?? 0) } else { d.is_complete(d.order[step][place]) }
+            if !is_ready {
+                score.missing += 1
+                continue
+            }
+            if known != "$x $z" {
+                chunks.clear()
+                for dx in -1i32..2 {
+                    for dz in -1i32..2 {
+                        w.generate(g, x + dx, z + dz)
+                        chunks.push(w.take_chunk(g, x + dx, z + dz))
+                    }
+                }
+                known = "$x $z"
+            }
+            let area = Area.new(chunks.clone())
+            let seed = area.begin(g)
+            let answer = ""
+            if singles {
+                let at = [(std.num.parse_i64(number) ?? 0).to_i32() for number in words[5].split(",")]
+                area.random.seed(std.num.parse_i64(words[6]) ?? 0)
+                answer = " ${d.run(mut area, d.named.get(id) ?? 0, Pos { x: at[0], y: at[1], z: at[2] })}"
+            } else { let _ = d.decorate_with(mut area, seed, step, place) }
+            let next = area.random.long()
+            let lost = area.lost_reads
+            let effect = effect_of(chunks, area.into_chunks(), blocks, names)
+            let w = effect.words
+            let found = "${w[0]} ${w[1]} $next ${w[2]} ${w[3]} ${w[4]} ${w[5]}$answer"
+            let wanted = std.text.join([words[i].clone() for i in 7..words.len()], " ")
+            if found == wanted { score.right += 1 } else {
+                score.wrong += 1
+                std.sys.Stdio.eprintln("WRONG $id at ${words[5]} in $x $z: $found, not $wanted, lost $lost, ${effect.first}")
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("$path: ${score.right} right, ${score.wrong} wrong, ${score.missing} of missing types")
+    score
+}
+
+/// Chunks with all their features one after the other. `grid` starts with bare terrain, `chunk` begins to decorate, `feature`
+/// has the name, step, place in the order, changed blocks, their hash and the next number, and `after` the hash of a chunk.
+const RECORDED_DECORATIONS: str = "pkg/worldgen/data/chunk_features.txt"
+
+struct TestGrid { x: i32, z: i32, size: i32, chunks: Vec<Chunk>, is_whole: bool }
+
+fn TestGrid.place(grid: TestGrid, x: i32, z: i32) -> u64 { ((x - grid.x) * grid.size + z - grid.z).to_u64() }
+
+fn TestGrid.around(grid: TestGrid, x: i32, z: i32) -> Vec<u64> { [grid.place(x + i / 3 - 1, z + i % 3 - 1) for i in 0..9i32] }
+
+fn TestGrid.put(mut grid: TestGrid, x: i32, z: i32, done: Vec<Chunk>) {
+    let places = grid.around(x, z)
+    for i in 0..9u64 { grid.chunks[places[i]] = done[i].clone() }
+}
+
+@tag("slow")
+@tag("minecraft")
+test "whole chunks as in vanilla" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
+        let d = Decorator.load(packs, blocks, g.dimension)?
+        let w = Worker.new(g)
+        let grid = TestGrid { x: 0, z: 0, size: 0, chunks: [], is_whole: true }
+        let (x, z, seed, score, whole): (i32, i32, i64, Score, u64) = (0, 0, 0, Score {}, 0)
+        for line in std.sys.Fs.read_text(RECORDED_DECORATIONS)?.lines() {
+            let words = line.split(" ")
+            if words[0] != "feature" {
+                x = (std.num.parse_i64(words[1]) ?? 0).to_i32()
+                z = (std.num.parse_i64(words[2]) ?? 0).to_i32()
+            }
+            if words[0] == "grid" {
+                grid = TestGrid { x, z, size: (std.num.parse_i64(words[3]) ?? 0).to_i32(), chunks: [], is_whole: true }
+                for dx in 0..grid.size {
+                    for dz in 0..grid.size {
+                        w.generate(g, x + dx, z + dz)
+                        grid.chunks.push(w.take_chunk(g, x + dx, z + dz))
+                    }
+                }
+            } else if words[0] == "chunk" {
+                let area = Area.new([grid.chunks[place].clone() for place in grid.around(x, z)])
+                seed = area.begin(g)
+            } else if words[0] == "after" {
+                if !grid.is_whole { continue }
+                assert hash_names(blocks.states, grid.chunks[grid.place(x, z)].blocks) == words[3]
+                whole += 1
+            } else {
+                let (step, place) = (std.num.parse_u64(words[2]) ?? 0, std.num.parse_u64(words[3]) ?? 0)
+                if !d.is_complete(d.order[step][place]) {
+                    score.missing += 1
+                    if words[4] != "0" { grid.is_whole = false }
+                    continue
+                }
+                if !grid.is_whole { continue }
+                let before = [grid.chunks[place].clone() for place in grid.around(x, z)]
+                let area = Area.new(before.clone())
+                let _ = area.begin(g)
+                let _ = d.decorate_with(mut area, seed, step, place)
+                let next = area.random.long()
+                let done = area.into_chunks()
+                let effect = effect_of(before, done, blocks, names)
+                if effect.words[0] == words[4] && effect.words[1] == words[5] && "$next" == words[6] { score.right += 1 } else {
+                    score.wrong += 1
+                    grid.is_whole = false
+                    std.sys.Stdio.eprintln("WRONG $line in $x $z: ${effect.words[0]} ${effect.first}")
+                }
+                grid.put(x, z, done)
+            }
+        }
+        std.sys.Stdio.eprintln("${score.right} right, ${score.wrong} wrong, ${score.missing} of missing types, $whole whole chunks")
+        assert score.wrong == 0
+    }
+}
+
+@tag("slow")
+@tag("minecraft")
+test "placed features as in vanilla" {
+    provide { std.sys.Host } { assert check_recorded(RECORDED_FEATURES, false)?.wrong == 0 }
+}
+
+@tag("slow")
+@tag("minecraft")
+test "single features as in vanilla" {
+    provide { std.sys.Host } { assert check_recorded(RECORDED_SINGLES, true)?.wrong == 0 }
+}
+
+const REGION: i32 = 9
+
+/// Decorates the middle 7 x 7 of 9 x 9 chunks, the classes one after the other. `backwards` turns the order within a class.
+fn decorate_region(d: Decorator, g: Generator, bare: Vec<Chunk>, backwards: bool) -> (Vec<Chunk>, u64) {
+    let chunks = bare.clone()
+    let lost: u64 = 0
+    for class in 0..9i32 {
+        for n in 0..49i32 {
+            let i = if backwards { 48 - n } else { n }
+            let (x, z) = (i / 7 + 1, i % 7 + 1)
+            let at = (x * REGION + z).to_u64()
+            if order_class(chunks[at].x, chunks[at].z) != class { continue }
+            let places = [((x + k / 3 - 1) * REGION + z + k % 3 - 1).to_u64() for k in 0..9i32]
+            let area = Area.new([chunks[place].clone() for place in places])
+            d.decorate(g, mut area)
+            lost += area.lost_reads + area.lost_writes
+            let done = area.into_chunks()
+            for k in 0..9u64 { chunks[places[k]] = done[k].clone() }
+        }
+    }
+    (chunks, lost)
+}
+
+@tag("slow")
+@tag("minecraft")
+test "the order within a class of chunks does not matter" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
+        let d = Decorator.load(packs, blocks, g.dimension)?
+        let w = Worker.new(g)
+        let bare: Vec<Chunk> = []
+        for x in 0..REGION {
+            for z in 0..REGION {
+                w.generate(g, x + 494, z - 860)
+                bare.push(w.take_chunk(g, x + 494, z - 860))
+            }
+        }
+        let start = std.perf.now_ns()
+        let (one, lost) = decorate_region(d, g, bare, false)
+        std.sys.Stdio.eprintln("49 chunks in ${(std.perf.now_ns() - start) / 1000000} ms, lost $lost")
+        let (other, _) = decorate_region(d, g, bare, true)
+        for i in 0..bare.len() {
+            assert one[i].blocks == other[i].blocks
+            assert one[i].heightmaps == other[i].heightmaps
+        }
+        assert one[40].blocks != bare[40].blocks
+    }
+}
+
+test "all chunks that a decorated one depends on" {
+    for x in 0..3i32 {
+        for z in 0..3i32 {
+            let needed = decorations_for(x, z)
+            assert needed.len() <= 130
+            assert needed.contains((x, z))
+            for i in 1..needed.len() { assert !is_decorated_before(needed[i].0, needed[i].1, needed[i - 1].0, needed[i - 1].1) }
+        }
+    }
+}
+
+@tag("minecraft")
+test "water runs into dry blocks that have room for it" {
+    provide { std.sys.Host } {
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let states = States.new(blocks)
+        for (name, wanted) in [("top", true), ("bottom", true), ("double", false)] {
+            let slab = states.with(blocks.defaults.get("minecraft:stone_slab") ?? fail pack.BadPack { place: name.clone(), why: "no such block" }, "type", name)
+            assert states.takes_water(slab) == wanted
+            assert !states.takes_water(states.in_water(slab, true))
+        }
+        assert !states.takes_water(0)
+    }
+}
+
+@tag("minecraft")
+test "states after quarter turns and mirrors as in vanilla" {
+    provide { std.sys.Host } {
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let states = States.new(blocks)
+        let turner = Turner { blocks, states }
+        for (turns, wanted) in [(1i32, "8597b4f3d76cc3a5"), (2, "6023e64a1104de0d"), (3, "3168c4875d106be5")] {
+            let lines = ["${blocks.states[i]} ${blocks.states[turner.turn(i.to_u16(), turns).to_u64()]}\n" for i in 0..blocks.states.len()]
+            lines.sort()
+            assert hash_bytes(std.bytes.of_str(std.text.join(lines, ""))) == wanted
+        }
+        for (mirror, wanted) in [(Mirror.LeftRight, "d84811a8967e5519"), (.FrontBack, "d10dfb6f661e0a15")] {
+            let lines = ["${blocks.states[i]} ${blocks.states[turner.mirrored(i.to_u16(), mirror).to_u64()]}\n" for i in 0..blocks.states.len()]
+            lines.sort()
+            assert hash_bytes(std.bytes.of_str(std.text.join(lines, ""))) == wanted
+        }
+    }
+}
+
+/// The pillars of the end with seed 42, without their crystals: chunk, changed blocks and their hash.
+const PILLARS: [((i32, i32), str, str); 10] = [
+    ((2, 0), "5700", "6d2a388221e5e855"), ((2, 1), "9167", "d38edd94ea69c321"), ((0, 2), "3145", "a1859722233ed368"),
+    ((-1, 2), "1795", "d3982404c0cefc31"), ((-3, 1), "1732", "2cbaacfb6c245889"), ((-3, -1), "3256", "3da6581b1957bb0d"),
+    ((-3, -2), "3367", "600f01126d2af461"), ((-1, -3), "5358", "68ca1368734696b4"), ((0, -3), "5529", "76895db89945c8d8"),
+    ((2, -2), "1596", "bab13ed2708299a5"),
+]
+
+@tag("slow")
+@tag("minecraft")
+test "the pillars of the end as in vanilla" {
+    provide { std.sys.Host } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:the_end")?, 42)
+        let d = Decorator.load(packs, blocks, g.dimension)?
+        let w = Worker.new(g)
+        for (chunk, count, hash) in PILLARS {
+            let chunks: Vec<Chunk> = []
+            for i in 0..9i32 {
+                w.generate(g, chunk.0 + i / 3 - 1, chunk.1 + i % 3 - 1)
+                chunks.push(w.take_chunk(g, chunk.0 + i / 3 - 1, chunk.1 + i % 3 - 1))
+            }
+            let area = Area.new(chunks.clone())
+            for spike in drawn_spikes(42) { if spike.x >> 4 == chunk.0 && spike.z >> 4 == chunk.1 { d.build_spike(mut area, spike) } }
+            let words = effect_of(chunks, area.into_chunks(), blocks, names).words
+            assert words[0] == count
+            assert words[1] == hash
+        }
+    }
+}
+
+/// A pack with pillars of our own: low ones, and thin ones with a cage.
+const PILLAR_PACK: str = r#"{"type":"minecraft:end_spike","crystal_invulnerable":false,"spikes":[
+{"centerX":8,"centerZ":8,"radius":1,"height":50,"guarded":true},{"centerX":40,"centerZ":8,"radius":3,"height":50,"guarded":false},
+{"centerX":8,"centerZ":40,"radius":1,"height":80,"guarded":true},{"centerX":40,"centerZ":40,"radius":3,"height":64,"guarded":true}]}"#
+
+/// What vanilla makes of `PILLAR_PACK`: chunk, changed blocks and their hash.
+const OWN_PILLARS: [((i32, i32), str, str); 4] = [((0, 0), "525", "220bf5d9233c008a"), ((2, 0), "1852", "c26727cd317c2c20"), ((0, 2), "795", "6cf250f0ecf52c61"), ((2, 2), "2443", "8397da9884f5d971")]
+
+@tag("slow")
+@tag("minecraft")
+test "low and thin pillars from a pack as in vanilla" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let notes: Vec<str> = []
+        let vanilla = pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?
+        std.sys.write_text("${folder.path()}/pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}")?
+        std.sys.Fs.make_dir_all("${folder.path()}/data/minecraft/worldgen/feature")?
+        std.sys.write_text("${folder.path()}/data/minecraft/worldgen/feature/end_spike.json", PILLAR_PACK)?
+        let own = pack.Pack.open("own", folder.path(), false, mut notes)?
+        let packs = pack.Packs.new([vanilla, own], mut notes)
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:the_end")?, 42)
+        let d = Decorator.load_with(packs, blocks, g.dimension, ["minecraft:end_spike"])?
+        let w = Worker.new(g)
+        for (chunk, count, hash) in OWN_PILLARS {
+            let chunks: Vec<Chunk> = []
+            for i in 0..9i32 {
+                w.generate(g, chunk.0 + i / 3 - 1, chunk.1 + i % 3 - 1)
+                chunks.push(w.take_chunk(g, chunk.0 + i / 3 - 1, chunk.1 + i % 3 - 1))
+            }
+            let area = Area.new(chunks.clone())
+            assert d.run(mut area, d.named.get("minecraft:end_spike") ?? 0, Pos { x: chunk.0 * 16, y: 0, z: chunk.1 * 16 })
+            let words = effect_of(chunks, area.into_chunks(), blocks, names).words
+            std.test.assert_eq("changed blocks in $chunk", words[0], count)
+            std.test.assert_eq("their hash", words[1], hash)
+        }
+    }
+}

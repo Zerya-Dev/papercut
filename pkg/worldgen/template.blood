@@ -1,0 +1,580 @@
+namespace worldgen
+
+/// Changes the blocks of a template on their way into the world, or drops them.
+enum Processor {
+    Rot { integrity: f32, set: Option<u32> },
+    Protected { set: u32 },
+    Rules { rules: Vec<TemplateRule> },
+    /// Drops the blocks of a set.
+    Ignore { set: u32 },
+    Jigsaw,
+    Gravity { kind: u64, offset: i32 },
+    /// Lava stays where a block does not fill its place.
+    KeepsLava,
+    /// What each state becomes.
+    Swap { states: Vec<u16> },
+    Age { mossiness: f32, names: AgeNames },
+    /// Changes only so many blocks, chosen once all others are done. It is a list of one.
+    Capped { delegate: Vec<Processor>, limit: i32 },
+}
+
+@derive(Copy)
+struct TemplateRule { input: RuleTest, place: RuleTest, position: PositionTest, output: u16 }
+
+/// Accepts a place more or less often by how far it is from the template.
+@derive(Copy)
+enum PositionTest {
+    Always,
+    Distance { axis: Option<u64>, low: f32, high: f32, chance_low: f32, chance_high: f32 },
+}
+
+/// Blocks that old walls turn into.
+@derive(Copy)
+struct AgeNames {
+    stone: u32, stairs: u32, slabs: u32, walls: u32, obsidian: u32,
+    brick_stairs: u16, mossy_stairs: u16, mossy_bricks: u16, cracked_bricks: u16, mossy_slab: u16, stone_slab: u16, brick_slab: u16, mossy_wall: u16, crying: u16,
+}
+
+/// How a template stands in the world.
+@derive(Copy)
+struct Stance {
+    at: Pos,
+    /// Where position rules measure from, if not from `at`.
+    middle: Option<Pos> = .None,
+    turns: i32 = 0,
+    mirror: Mirror = .None,
+    /// Where the template turns.
+    pivot_x: i32 = 0,
+    pivot_z: i32 = 0,
+    limits: Option<TreeBox> = .None,
+    /// Features draw from their own source here, structures from new ones that only depend on the place.
+    draws: bool = true,
+    takes_water: bool = true,
+    /// Whether the blocks keep their state whatever is beside them. They leave no marks then.
+    is_final: bool = false,
+}
+
+/// A block of a template on its way.
+@derive(Copy)
+struct Carried { at: Pos, own: Pos, state: u16, has_data: bool }
+
+struct TemplateChoice { weight: i32, template: u32, turns: Vec<i32> }
+
+struct TemplatePick { choices: Vec<TemplateChoice>, total: i32, processors: Vec<u32> }
+
+struct Fossil { bones: Vec<u32>, ores: Vec<u32>, bone_processors: Vec<u32>, ore_processors: Vec<u32>, most_empty: i32 }
+
+const PROCESSOR_FOLDER: str = "worldgen/processor_list"
+
+/// Reads a list of processors, in a file or in place, and gives its number. Nothing if it has a kind that is still missing.
+fn FeatureLoader.processors(mut l: FeatureLoader, json: Json) -> Option<u32> needs { std.sys.Fs } fails { pack.BadPack } {
+    if json.node.is_str() {
+        let id = json.id()?
+        if l.processor_files.get_cloned(id) is .Some(known) { return known }
+        let file = try { l.packs.read(PROCESSOR_FOLDER, id)? } catch { bad => fail json.bad(bad.text()) }
+        let doc = file.json()?
+        let number = l.processors(Json.of(file, doc))?
+        l.processor_files.insert(id, number)
+        return number
+    }
+    if !json.node.is_array() { return l.processors(json.get("processors")?)? }
+    let list = l.read_processors(json)? ?? return .None
+    .Some(l.add_processors(move list))
+}
+
+fn FeatureLoader.add_processors(mut l: FeatureLoader, move list: Vec<Processor>) -> u32 {
+    l.processors.push(move list)
+    (l.processors.len() - 1).to_u32()
+}
+
+fn FeatureLoader.read_processors(mut l: FeatureLoader, json: Json) -> Option<Vec<Processor>> fails { pack.BadPack } {
+    let processors: Vec<Processor> = []
+    for i in 0..json.count()? {
+        let own = json.at(i)?
+        let known = l.one_processor(own)? ?? return .None
+        for processor in move known { processors.push(processor) }
+    }
+    .Some(processors)
+}
+
+/// A list of one, or an empty one for a processor that does nothing.
+fn FeatureLoader.one_processor(mut l: FeatureLoader, own: Json) -> Option<Vec<Processor>> fails { pack.BadPack } {
+    let processors: Vec<Processor> = []
+    {
+        let kind = own.get("processor_type")?.id()?
+        match kind {
+            "minecraft:nop" => {},
+            "minecraft:block_rot" => {
+                let set: Option<u32> = .None
+                if own.find("rottable_blocks") is .Some(blocks) { set = .Some(l.block_set(blocks)?) }
+                processors.push(.Rot { integrity: own.get("integrity")?.float()?, set })
+            },
+            "minecraft:protected_blocks" => {
+                let set = l.block_set(own.get("value")?)?
+                processors.push(.Protected { set })
+            },
+            "minecraft:block_ignore" => {
+                let set = l.state_set(own.get("blocks")?)?
+                processors.push(.Ignore { set })
+            },
+            "minecraft:jigsaw_replacement" => processors.push(.Jigsaw),
+            "minecraft:gravity" => {
+                let height = if own.find("heightmap") is .Some(given) { heightmap_kind(given)? } else { WORLD_SURFACE_WG }
+                processors.push(.Gravity { kind: height, offset: if own.find("offset") is .Some(given) { given.int()? } else { 0 } })
+            },
+            "minecraft:lava_submerged_block" => processors.push(.KeepsLava),
+            "minecraft:blackstone_replace" => processors.push(l.blackstone(own)?),
+            "minecraft:block_age" => {
+                let names = l.age_names(own)?
+                processors.push(.Age { mossiness: own.get("mossiness")?.float()?, names })
+            },
+            "minecraft:capped" => {
+                let inner = own.get("delegate")?
+                let delegate = l.one_processor(inner)? ?? return .None
+                let limit = own.get("limit")?
+                if limit.node.as_i64().is_none() {
+                    l.skip_type("$kind with a drawn limit")
+                    return .None
+                }
+                processors.push(.Capped { delegate, limit: limit.int()? })
+            },
+            "minecraft:rule" => {
+                let list = own.get("rules")?
+                let rules: Vec<TemplateRule> = []
+                for j in 0..list.count()? {
+                    let rule = list.at(j)?
+                    let output = l.blocks.state(rule.get("output_state")?)?
+                    l.remember(output)
+                    let input = l.rule_test(rule.get("input_predicate")?)?
+                    let place = l.rule_test(rule.get("location_predicate")?)?
+                    let position = if rule.find("position_predicate") is .Some(given) { read_position_test(given)? } else { PositionTest.Always }
+                    rules.push(TemplateRule { input, place, position, output })
+                }
+                processors.push(.Rules { rules })
+            },
+            other => {
+                l.skip_type(other)
+                return .None
+            },
+        }
+    }
+    .Some(processors)
+}
+
+/// The states of a list of blocks or states.
+fn FeatureLoader.state_set(mut l: FeatureLoader, json: Json) -> u32 fails { pack.BadPack } {
+    if json.node.is_str() { return l.block_set(json)? }
+    let members = Vec.filled(l.facts.len(), false)
+    for i in 0..json.count()? {
+        let given = json.at(i)?
+        if given.node.is_str() {
+            let own = l.block_set(given)?
+            for state in 0..members.len() { members[state] = members[state] || l.sets[own.to_u64()][state] }
+        } else { members[l.blocks.state(given)?.to_u64()] = true }
+    }
+    l.add_set("list ${l.sets.len()}", members)
+}
+
+fn heightmap_kind(json: Json) -> u64 fails { pack.BadPack } {
+    match json.text()? {
+        "WORLD_SURFACE_WG" => WORLD_SURFACE_WG,
+        "OCEAN_FLOOR_WG" => OCEAN_FLOOR_WG,
+        "MOTION_BLOCKING" => MOTION_BLOCKING,
+        "MOTION_BLOCKING_NO_LEAVES" => MOTION_BLOCKING_NO_LEAVES,
+        other => fail json.bad("we do not know the height $other"),
+    }
+}
+
+fn read_position_test(json: Json) -> PositionTest fails { pack.BadPack } {
+    let kind = json.get("predicate_type")?
+    let axis: Option<u64> = match kind.id()? {
+        "minecraft:always_true" => return .Always,
+        "minecraft:linear_pos" => .None,
+        "minecraft:axis_aligned_linear_pos" => .Some(match (if json.find("axis") is .Some(given) { given.text()? } else { "y" }) {
+            "x" => 0,
+            "y" => 1,
+            "z" => 2,
+            other => fail json.bad("we do not know the axis $other"),
+        }),
+        other => fail kind.bad("we do not know the test $other"),
+    }
+    let numbers: [f32; 4] = [0.0; 4]
+    for (i, name) in [(0u64, "min_dist"), (1, "max_dist"), (2, "min_chance"), (3, "max_chance")] {
+        if json.find(name) is .Some(given) { numbers[i] = given.float()? }
+    }
+    .Distance { axis, low: numbers[0], high: numbers[1], chance_low: numbers[2], chance_high: numbers[3] }
+}
+
+/// Kinds of stone and what stands for them in the Nether. Moss is lost.
+const BLACKSTONES: [(str, str); 3] = [("cobblestone", "blackstone"), ("stone", "polished_blackstone"), ("stone_brick", "polished_blackstone_brick")]
+const STONE_FORMS: [str; 5] = ["", "s", "_stairs", "_slab", "_wall"]
+const OTHER_BLACKSTONES: [(str, str); 4] = [
+    ("smooth_stone_slab", "polished_blackstone_slab"), ("chiseled_stone_bricks", "chiseled_polished_blackstone"),
+    ("cracked_stone_bricks", "cracked_polished_blackstone_bricks"), ("iron_bars", "iron_chain"),
+]
+
+fn FeatureLoader.blackstone(mut l: FeatureLoader, json: Json) -> Processor fails { pack.BadPack } {
+    let states = [i.to_u16() for i in 0..l.facts.len()]
+    let pairs: Vec<(str, str)> = []
+    for pair in OTHER_BLACKSTONES { pairs.push(pair.clone()) }
+    for (old, new) in BLACKSTONES {
+        for form in STONE_FORMS {
+            for age in ["", "mossy_"] { if l.blocks.defaults.contains("minecraft:$age$old$form") { pairs.push(("$age$old$form", "$new$form")) } }
+        }
+    }
+    for (old, new) in pairs {
+        let (from, to) = (l.block_set_of(old, json)?, l.default_state(new, json)?)
+        for state in 0..states.len() {
+            if !l.sets[from.to_u64()][state] { continue }
+            let next = to
+            for property in ["facing", "half", "type"] { if l.states.value(state.to_u16(), property) is .Some(value) { next = l.states.with(next, property, value) } }
+            states[state] = next
+            l.remember(next)
+        }
+    }
+    .Swap { states }
+}
+
+fn FeatureLoader.age_names(mut l: FeatureLoader, json: Json) -> AgeNames fails { pack.BadPack } {
+    let names = AgeNames {
+        stone: l.set_of(["minecraft:stone_bricks", "minecraft:stone", "minecraft:chiseled_stone_bricks"], json)?,
+        stairs: l.tag_set("minecraft:stairs", json)?, slabs: l.tag_set("minecraft:slabs", json)?, walls: l.tag_set("minecraft:walls", json)?,
+        obsidian: l.block_set_of("obsidian", json)?,
+        brick_stairs: l.default_state("stone_brick_stairs", json)?, mossy_stairs: l.default_state("mossy_stone_brick_stairs", json)?,
+        mossy_bricks: l.default_state("mossy_stone_bricks", json)?, cracked_bricks: l.default_state("cracked_stone_bricks", json)?,
+        mossy_slab: l.default_state("mossy_stone_brick_slab", json)?, stone_slab: l.default_state("stone_slab", json)?,
+        brick_slab: l.default_state("stone_brick_slab", json)?, mossy_wall: l.default_state("mossy_stone_brick_wall", json)?,
+        crying: l.default_state("crying_obsidian", json)?,
+    }
+    for name in ["stone_brick_stairs", "mossy_stone_brick_stairs", "mossy_stone_bricks", "cracked_stone_bricks", "mossy_stone_brick_slab", "stone_slab", "stone_brick_slab", "mossy_stone_brick_wall", "crying_obsidian"] {
+        l.remember_set(l.block_set_of(name, json)?)
+    }
+    names
+}
+
+fn FeatureLoader.template_number(mut l: FeatureLoader, id: str) -> u32 needs { std.sys.Fs } {
+    if l.template_files.get_cloned(id) is .Some(known) { return known }
+    let template = l.template(id)
+    let number = l.templates.len().to_u32()
+    l.templates.push(move template)
+    l.template_files.insert(id.clone(), number)
+    number
+}
+
+fn read_turns(data: Json) -> Vec<i32> fails { pack.BadPack } {
+    let .Some(names) = data.find("rotations") else { return [0, 1, 2, 3] }
+    let turns: Vec<i32> = []
+    for i in 0..names.count()? {
+        let name = names.at(i)?.text()?
+        for turn in 0..4u64 { if TURN_NAMES[turn] == name { turns.push(turn.to_i32()) } }
+    }
+    if turns.is_empty() { fail data.bad("it has no rotation") }
+    turns
+}
+
+fn FeatureLoader.read_template_pick(mut l: FeatureLoader, json: Json) -> Feature needs { std.sys.Fs } fails { pack.BadPack } {
+    let list = json.get("templates")?
+    let choices: Vec<TemplateChoice> = []
+    let total: i32 = 0
+    for i in 0..list.count()? {
+        let choice = list.at(i)?
+        let data = choice.get("data")?
+        let weight = choice.get("weight")?.int_between(0, 1000000)?
+        total += weight
+        choices.push(TemplateChoice { weight, template: l.template_number(data.get("id")?.id()?), turns: read_turns(data)? })
+    }
+    if total == 0 { fail list.bad("nothing has a weight") }
+    let processors: Vec<u32> = []
+    if json.find("processors") is .Some(given) { processors.push(l.processors(given)? ?? return .Unknown) }
+    .Template { pick: TemplatePick { choices, total, processors } }
+}
+
+fn FeatureLoader.template_numbers(mut l: FeatureLoader, json: Json) -> Vec<u32> needs { std.sys.Fs } fails { pack.BadPack } {
+    let numbers: Vec<u32> = []
+    for i in 0..json.count()? { numbers.push(l.template_number(json.at(i)?.id()?)) }
+    numbers
+}
+
+fn FeatureLoader.read_fossil(mut l: FeatureLoader, json: Json) -> Feature needs { std.sys.Fs } fails { pack.BadPack } {
+    let bone_processors = l.processors(json.get("fossil_processors")?)? ?? return .Unknown
+    let ore_processors = l.processors(json.get("overlay_processors")?)? ?? return .Unknown
+    let bones = l.template_numbers(json.get("fossil_structures")?)?
+    let ores = l.template_numbers(json.get("overlay_structures")?)?
+    if bones.is_empty() || bones.len() != ores.len() { fail json.bad("it needs as many overlays as fossils") }
+    .Fossil { fossil: Fossil { bones, ores, bone_processors: [bone_processors], ore_processors: [ore_processors], most_empty: json.get("max_empty_corners_allowed")?.int()? } }
+}
+
+/// The way from the position of the template to one of its blocks.
+fn Stance.way(s: Stance, at: Pos) -> Pos {
+    let (x, z) = match s.mirror { .None => (at.x, at.z), .LeftRight => (at.x, 0 - at.z), .FrontBack => (0 - at.x, at.z) }
+    let (px, pz) = (s.pivot_x, s.pivot_z)
+    match s.turns {
+        0 => Pos { x, y: at.y, z },
+        1 => Pos { x: px + pz - z, y: at.y, z: pz - px + x },
+        2 => Pos { x: 2 * px - x, y: at.y, z: 2 * pz - z },
+        _ => Pos { x: px - pz + z, y: at.y, z: px + pz - x },
+    }
+}
+
+fn Stance.place(s: Stance, at: Pos) -> Pos {
+    let way = s.way(at)
+    s.at.plus(way.x, way.y, way.z)
+}
+
+fn source_at(at: Pos) -> StageRandom { StageRandom.new(rng.Random.legacy(rng.place_seed(at.x, at.y, at.z))) }
+
+fn PositionTest.accepts(own: PositionTest, mut random: StageRandom, at: Pos, from: Pos) -> bool {
+    match own {
+        .Always => true,
+        .Distance { axis, low, high, chance_low, chance_high } => {
+            let ways = [(at.x - from.x).abs(), (at.y - from.y).abs(), (at.z - from.z).abs()]
+            let far = match axis { .None => ways[0] + ways[1] + ways[2], .Some(way) => ways[way] }
+            let share = (far.to_f32() - low) / (high - low)
+            let chance = if share < 0.0 { chance_low } else if share > 1.0 { chance_high } else { chance_low + share * (chance_high - chance_low) }
+            random.float() <= chance
+        },
+    }
+}
+
+/// Lets a processor change a block. The answer is whether the block stays.
+fn Decorator.process(d: Decorator, mut a: Area, stance: Stance, processor: Processor, joints: Vec<(Pos, u16)>, mut block: Carried) -> bool {
+    match processor {
+        .Rot { integrity, set } => {
+            if set is .Some(rotting) { if !d.has(rotting, block.state) { return true } }
+            let own = source_at(block.at)
+            let draw = if stance.draws { a.random.float() } else { own.float() }
+            draw <= integrity
+        },
+        .Protected { set } => !d.has(set, a.at(block.at)),
+        .Ignore { set } => !d.has(set, block.state),
+        .Rules { rules } => {
+            let random = source_at(block.at)
+            let now = a.at(block.at)
+            for rule in rules {
+                if !d.accepts(mut random, rule.input, block.state, block.at.y) || !d.accepts(mut random, rule.place, now, block.at.y) { continue }
+                if !rule.position.accepts(mut random, block.at, stance.middle ?? stance.at) { continue }
+                block.state = rule.output
+                return true
+            }
+            true
+        },
+        .Jigsaw => {
+            for (at, state) in joints {
+                if at != block.own { continue }
+                block.state = state
+                block.has_data = false
+                return !d.has(d.names.structure_void, state)
+            }
+            true
+        },
+        .Gravity { kind, offset } => {
+            block.at = Pos { x: block.at.x, y: a.height_of(kind, block.at.x, block.at.z) + offset + block.own.y, z: block.at.z }
+            true
+        },
+        .KeepsLava => {
+            if d.facts_at(mut a, block.at).has_lava && !d.fact(block.state).is_full { block.state = d.names.lava }
+            true
+        },
+        .Swap { states } => {
+            block.state = states[block.state.to_u64()]
+            true
+        },
+        .Age { mossiness, names } => {
+            let random = if stance.draws { std.mem.replace(mut a.random, StageRandom.new(rng.Random.legacy(0))) } else { source_at(block.at) }
+            block.state = d.aged(mut random, names, mossiness, block.state)
+            if stance.draws { a.random = random }
+            true
+        },
+        .Capped { .. } => true,
+    }
+}
+
+fn Decorator.aged(d: Decorator, mut random: StageRandom, n: AgeNames, mossiness: f32, state: u16) -> u16 {
+    if d.has(n.stone, state) {
+        if random.float() >= 0.5 { return state }
+        let plain = d.drawn_stairs(mut random, n.brick_stairs)
+        let mossy = d.drawn_stairs(mut random, n.mossy_stairs)
+        let (first, second) = if random.float() < mossiness { (n.mossy_bricks, mossy) } else { (n.cracked_bricks, plain) }
+        return if random.below(2) == 0 { first } else { second }
+    }
+    if d.has(n.stairs, state) {
+        if random.float() >= 0.5 { return state }
+        let (first, second) = if random.float() < mossiness { (d.states.with_all_of(n.mossy_stairs, state), n.mossy_slab) } else { (n.stone_slab, n.brick_slab) }
+        return if random.below(2) == 0 { first } else { second }
+    }
+    if d.has(n.slabs, state) { return if random.float() < mossiness { d.states.with_all_of(n.mossy_slab, state) } else { state } }
+    if d.has(n.walls, state) { return if random.float() < mossiness { d.states.with_all_of(n.mossy_wall, state) } else { state } }
+    if d.has(n.obsidian, state) && random.float() < 0.15 { n.crying } else { state }
+}
+
+fn Decorator.drawn_stairs(d: Decorator, mut random: StageRandom, stairs: u16) -> u16 {
+    let side = AROUND[random.below(4).to_u64()]
+    d.states.with(d.states.with(stairs, "facing", SIDE_NAMES[side]), "half", if random.below(2) == 0 { "top" } else { "bottom" })
+}
+
+/// Changes a few of the blocks that are left, in an order that only depends on the world and the template.
+fn Decorator.process_capped(d: Decorator, mut a: Area, stance: Stance, delegate: Processor, limit: i32, mut kept: Vec<Carried>) {
+    if limit < 1 || kept.is_empty() { return }
+    let source = rng.Random.legacy(a.world_seed)
+    let places = source.places()
+    let random = StageRandom.new(places.at(stance.at.x, stance.at.y, stance.at.z))
+    let order: Vec<u64> = [i for i in 0..kept.len()]
+    shuffle(mut order, mut random)
+    let changed: i32 = 0
+    for number in order {
+        if changed == limit { return }
+        let block = kept[number]
+        let before = block.state
+        if d.process(mut a, stance, delegate, [], mut block) && block.state != before {
+            kept[number] = block
+            changed += 1
+        }
+    }
+}
+
+/// Writes a template, as far as it lies within the limits. `lists` are the numbers of the processors to go through.
+fn Decorator.put_template(d: Decorator, mut a: Area, template: Template, lists: Vec<u32>, stance: Stance) -> bool {
+    if template.blocks.is_empty() || template.size.x < 1 || template.size.y < 1 || template.size.z < 1 { return false }
+    let count = template.palettes.len().to_i32()
+    let source = source_at(stance.at)
+    let palette = (if stance.draws { a.random.below(count) } else { source.below(count) }).to_u64()
+    let is_capped = std.slice.any(lists, { list => std.slice.any(d.processors[list.to_u64()], { p => match p { .Capped { .. } => true, _ => false } }) })
+    let kept: Vec<Carried> = []
+    for block in template.blocks {
+        let own = Carried { at: stance.place(block.at), own: block.at, state: template.palettes[palette][block.state.to_u64()], has_data: block.has_data }
+        if !is_capped && !stance.allows(own.at) { continue }
+        let stays = true
+        for list in lists {
+            for processor in d.processors[list.to_u64()] { if stays { stays = d.process(mut a, stance, processor, template.joints, mut own) } }
+        }
+        if stays { kept.push(own) }
+    }
+    for list in lists {
+        for processor in d.processors[list.to_u64()] {
+            match processor { .Capped { delegate, limit } => d.process_capped(mut a, stance, delegate[0], limit, mut kept), _ => {} }
+        }
+    }
+    let written: Vec<Pos> = []
+    let wet: Vec<Pos> = []
+    let dry: Vec<Pos> = []
+    for block in kept {
+        let place = block.at
+        if !stance.allows(place) { continue }
+        let state = d.variants.of(block.state, stance.mirror, stance.turns)
+        let before = d.facts_at(mut a, place)
+        let is_written = if stance.is_final { a.set(d.facts, place, state) } else { d.write(mut a, place, state) }
+        if !is_written { continue }
+        if block.has_data && d.has(d.names.containers, state) { let _ = a.random.long() }
+        let own = d.fact(state)
+        if !stance.is_final && a.add_part(place, LOG) { written.push(place) }
+        if !stance.takes_water { continue }
+        if (own.has_water || own.has_lava) && own.is_source { wet.push(place) } else if d.states.takes_water(state) {
+            if before.has_water && before.is_source { d.flood(mut a, place) } else if !before.is_source { dry.push(place) }
+        }
+    }
+    d.flood_from_beside(mut a, dry, wet)
+    d.settle_template(mut a, written)
+    a.forget(written)
+    true
+}
+
+fn Stance.allows(s: Stance, at: Pos) -> bool { match s.limits { .None => true, .Some(limits) => limits.has(at) } }
+
+fn Decorator.flood(d: Decorator, mut a: Area, at: Pos) {
+    let state = a.at(at)
+    let _ = d.write(mut a, at, d.states.in_water(state, true))
+    a.wake(at, 5, true)
+}
+
+/// Lets water run into the blocks that can hold it. Water that came with the template stays where it is.
+fn Decorator.flood_from_beside(d: Decorator, mut a: Area, dry: Vec<Pos>, wet: Vec<Pos>) {
+    let left = dry.clone()
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        let still: Vec<Pos> = []
+        for at in left {
+            let source: Option<bool> = .None
+            for side in [UP, NORTH, EAST, SOUTH, WEST] {
+                let beside = d.facts_at(mut a, at.to(side))
+                if source.is_none() && beside.is_source && (beside.has_water || beside.has_lava) && !wet.contains(at.to(side)) { source = .Some(beside.has_water) }
+            }
+            if source.is_none() {
+                still.push(at)
+                continue
+            }
+            if source == .Some(true) { d.flood(mut a, at) }
+            has_changed = true
+        }
+        left = still.clone()
+    }
+}
+
+/// Lets the blocks at the edge of a template adapt to their neighbours, then all of its blocks.
+fn Decorator.settle_template(d: Decorator, mut a: Area, written: Vec<Pos>) {
+    if written.is_empty() { return }
+    let bounds = TreeBox { low: written[0], high: written[0] }
+    for at in written { bounds = bounds.with(at) }
+    d.settle_edges(mut a, bounds)
+    for at in written {
+        let before = a.at(at)
+        let state = before
+        for side in [WEST, EAST, NORTH, SOUTH, DOWN, UP] {
+            let neighbour = a.at(at.to(side))
+            state = d.adapt(mut a, state, at, side, neighbour)
+        }
+        if state != before { let _ = d.write(mut a, at, state) }
+    }
+}
+
+fn Decorator.pick_template(d: Decorator, mut a: Area, pick: TemplatePick, at: Pos) -> bool {
+    let left = a.random.below(pick.total)
+    for choice in pick.choices {
+        if left >= choice.weight {
+            left -= choice.weight
+            continue
+        }
+        let turns = choice.turns[a.random.below(choice.turns.len().to_i32()).to_u64()]
+        let size = d.templates[choice.template.to_u64()].size
+        let stance = Stance { at, turns }
+        let corner = stance.place(Pos { x: 0 - size.x / 2, y: 0, z: 0 - size.z / 2 })
+        return d.put_template(mut a, d.templates[choice.template.to_u64()], pick.processors, Stance { at: corner, ..stance })
+    }
+    false
+}
+
+/// How far a fossil stays above the lowest block of the world.
+const DEEPEST_FOSSIL: i32 = 10
+
+fn Decorator.fossil(d: Decorator, mut a: Area, f: Fossil, at: Pos) -> bool {
+    let turns = a.random.below(4)
+    let chosen = a.random.below(f.bones.len().to_i32()).to_u64()
+    let size = d.templates[f.bones[chosen].to_u64()].size
+    let (wide, long) = if turns % 2 == 0 { (size.x, size.z) } else { (size.z, size.x) }
+    let corner = at.plus(0 - wide / 2, 0, 0 - long / 2)
+    let low = at.y
+    for x in 0..wide { for z in 0..long { low = std.num.min(low, a.height_of(OCEAN_FLOOR_WG, corner.x + x, corner.z + z)) } }
+    corner = corner.at_height(std.num.max(low - 15 - a.random.below(10), a.lowest + DEEPEST_FOSSIL))
+    let empty: i32 = 0
+    for x in [0i32, wide - 1] {
+        for y in [0i32, size.y - 1] {
+            for z in [0i32, long - 1] {
+                let own = d.facts_at(mut a, corner.plus(x, y, z))
+                if own.is_air || own.is_liquid { empty += 1 }
+            }
+        }
+    }
+    if empty > f.most_empty { return false }
+    let first = Pos { x: (at.x >> 4) * 16 - 16, y: a.lowest, z: (at.z >> 4) * 16 - 16 }
+    let limits = TreeBox { low: first, high: first.plus(47, a.height - 1, 47) }
+    let start = match turns {
+        0 => corner,
+        1 => corner.plus(size.z - 1, 0, 0),
+        2 => corner.plus(size.x - 1, 0, size.z - 1),
+        _ => corner.plus(0, 0, size.x - 1),
+    }
+    let stance = Stance { at: start, turns, limits: .Some(limits) }
+    let _ = d.put_template(mut a, d.templates[f.bones[chosen].to_u64()], f.bone_processors, stance)
+    let _ = d.put_template(mut a, d.templates[f.ores[chosen].to_u64()], f.ore_processors, stance)
+    true
+}
