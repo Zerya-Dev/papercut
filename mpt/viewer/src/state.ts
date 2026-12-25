@@ -21,6 +21,8 @@ export interface AppState {
   job: Job | null
   about: About
   connected: boolean
+  /** `mpt worldgen` saved chunks, which have a page of their own. */
+  hasChunks: boolean
   filter: Filter
   /** The server that a person chose for the page. */
   main: string | undefined
@@ -84,6 +86,7 @@ export const EMPTY: Readonly<AppState> = {
   job: null,
   about: {},
   connected: true,
+  hasChunks: false,
   filter: NO_FILTER,
   main: undefined,
   others: [],
@@ -154,36 +157,42 @@ export function stepsShown({ opened, name, beside }: Pick<AppState, "opened" | "
   return beside && name !== undefined && name !== RECORDING && beside.name !== RECORDING ? bothSteps(opened, name, beside.opened, beside.name) : opened.steps
 }
 
-type Listener = (state: Readonly<AppState>, changed: (...keys: (keyof AppState)[]) => boolean) => void
+/** For the store of the page with tests. */
+export function withRange(state: Readonly<AppState>, before: Readonly<AppState>): Readonly<AppState> {
+  const range = rangeAfter(state, before)
+  return range === state.range ? state : { ...state, range }
+}
 
-export class Store {
-  state: Readonly<AppState>
-  private readonly listeners: Listener[] = []
-  private before: Readonly<AppState>
+type Listener<State> = (state: Readonly<State>, changed: (...keys: (keyof State)[]) => boolean) => void
+
+export class Store<State extends object = AppState> {
+  state: Readonly<State>
+  private readonly listeners: Listener<State>[] = []
+  private before: Readonly<State>
   private scheduled = false
+  private readonly settle: (state: Readonly<State>, before: Readonly<State>) => Readonly<State>
 
-  constructor(state: AppState) {
+  /** `settle` works out what depends on the rest, before anybody hears of the change. */
+  constructor(state: State, settle: Store<State>["settle"] = (state) => state) {
     this.state = state
     this.before = state
+    this.settle = settle
   }
 
   /** Listeners run once, after all changes of the current task. */
-  set(patch: Partial<AppState>) {
+  set(patch: Partial<State>) {
     this.state = { ...this.state, ...patch }
     if (this.scheduled) return
     this.scheduled = true
     queueMicrotask(() => {
       this.scheduled = false
       const { before } = this
-      const range = rangeAfter(this.state, before)
-      if (range !== this.state.range) this.state = { ...this.state, range }
-      const { state } = this
-      this.before = state
+      const state = (this.before = this.state = this.settle(this.state, before))
       for (const listener of this.listeners) listener(state, (...keys) => keys.some((key) => state[key] !== before[key]))
     })
   }
 
-  listen(listener: Listener) {
+  listen(listener: Listener<State>) {
     this.listeners.push(listener)
     listener(this.state, () => true)
   }

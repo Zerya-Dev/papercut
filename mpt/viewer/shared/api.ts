@@ -5,6 +5,8 @@ import type { TestList } from "./runner.ts"
 
 // GET  /api/runs                 RunEntry[]
 // GET  /api/run?id=              RunFile, as it is on disk
+// GET  /api/terrain              TerrainEntry[], see terrain.ts
+// GET  /api/terrain-file?id=     SavedTerrain, as it is on disk
 // GET  /api/tests                Tests
 // GET  /api/source?file=         text
 // GET  /api/about                About
@@ -71,6 +73,7 @@ export type AssetStatus =
 
 export type ServerEvent =
   | { kind: "runs" }
+  | { kind: "terrain" }
   | { kind: "job"; job: Job | null }
   | { kind: "job-update"; update: JobUpdate }
   /** The files in `.mpt/bench` changed. */

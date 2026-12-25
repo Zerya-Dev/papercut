@@ -18,7 +18,7 @@ import { RECORDING, rightOf, serversOf, serversToMeasure } from "./model/servers
 import { listenToKeys, playback, sceneKeys } from "./playback.ts"
 import { Looks } from "./scene/looks.ts"
 import { Resources } from "./scene/resources.ts"
-import { type AppState, EMPTY, needOf, pageServers, serverShown, serversToRun, Store, type View, VIEWS } from "./state.ts"
+import { type AppState, EMPTY, needOf, pageServers, serverShown, serversToRun, Store, type View, VIEWS, withRange } from "./state.ts"
 import { signalsView } from "./ui/analyser.ts"
 import { benchMain, benchSide, scenesToMeasure } from "./ui/bench.ts"
 import { border } from "./ui/border.ts"
@@ -46,7 +46,7 @@ const WITHOUT_RUN: readonly View[] = ["source", "servers", "network"]
 
 const savedNames = (key: string): string[] | undefined => localStorage.getItem(key)?.split("\n").filter(Boolean)
 const start = readAddress(location.search)
-const store = new Store({
+const store = new Store<AppState>({
   ...EMPTY,
   isBench: start.bench !== undefined,
   benchId: start.bench || undefined,
@@ -65,7 +65,7 @@ const store = new Store({
   filter: start.filter,
   textures: localStorage.getItem("textures") !== "off",
   consentClosed: localStorage.getItem("consent") !== "open",
-})
+}, withRange)
 
 // ---- Runs
 
@@ -290,6 +290,11 @@ async function refreshTests() {
   const tests = await client.tests()
   // The same list again would redraw everything that depends on it.
   if (JSON.stringify(tests) !== JSON.stringify(store.state.tests)) store.set({ tests })
+}
+
+async function refreshChunks() {
+  const hasChunks = (await client.terrain()).length > 0
+  store.set({ hasChunks })
 }
 
 /** Every commit makes the results that are there older. */
@@ -544,7 +549,7 @@ const message = h("p", { class: "message", role: "alert", hidden: true })
 const output = outputDialog(store)
 const offline = h("p", { class: "message", role: "status", hidden: true }, "Lost connection to the viewer. Run mpt view again, and this page reconnects automatically.")
 const scene = sceneView(store, actions)
-const secondStore = new Store({ ...EMPTY })
+const secondStore = new Store<AppState>({ ...EMPTY }, withRange)
 const second = sceneView(secondStore, actions, scene.camera)
 const texturesChoice = texturesCard(store, actions, (version) =>
   `Block models and textures of Minecraft ${version} can be downloaded from Mojang's servers into your cache folder, about 43 MB.`)
@@ -725,6 +730,8 @@ client.listen((event) => {
   switch (event.kind) {
     case "runs":
       return void refreshRuns().catch(report)
+    case "terrain":
+      return void refreshChunks().catch(report)
     case "benches":
       return void (store.state.isBench && refreshBenches().catch(report))
     case "bench":
@@ -758,5 +765,5 @@ client.listen((event) => {
 }, (connected) => {
   store.set({ connected })
   // Also after a connection that was lost or let go, when anything may have changed.
-  if (connected) void refreshTests().then(() => Promise.all([refreshRuns(), store.state.isBench && refreshBenches()])).catch(report)
+  if (connected) void refreshTests().then(() => Promise.all([refreshRuns(), refreshChunks(), store.state.isBench && refreshBenches()])).catch(report)
 })

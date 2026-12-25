@@ -1,8 +1,10 @@
 import type { BenchFile } from "../../src/bench/result.ts"
+import type { SavedTerrain } from "../../src/worldgen/saved.ts"
 import type { About, AssetStatus, RunEntry, ServerEvent, Tests } from "../shared/api.ts"
 import type { Benches, BenchWish } from "../shared/bench.ts"
 import type { Network, NetworkRequest } from "../shared/network.ts"
 import type { JobRequest } from "../shared/runner.ts"
+import type { TerrainEntry } from "../shared/terrain.ts"
 
 async function get(path: string, query: Record<string, string> = {}): Promise<Response> {
   const response = await fetch(`${path}?${new URLSearchParams(query)}`)
@@ -18,6 +20,8 @@ async function post(path: string, body: unknown): Promise<void> {
 export const client = {
   runs: async (): Promise<RunEntry[]> => (await get("/api/runs")).json(),
   run: async (id: string): Promise<string> => (await get("/api/run", { id })).text(),
+  terrain: async (): Promise<TerrainEntry[]> => (await get("/api/terrain")).json(),
+  chunk: async (id: string): Promise<SavedTerrain> => (await get("/api/terrain-file", { id })).json(),
   tests: async (): Promise<Tests> => (await get("/api/tests")).json(),
   source: async (file: string): Promise<string> => (await get("/api/source", { file })).text(),
   about: async (): Promise<About> => (await get("/api/about")).json(),

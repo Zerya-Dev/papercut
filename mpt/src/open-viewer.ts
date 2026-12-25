@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { BenchRunner } from "./bench/runner.ts"
 import type { Captures } from "./captures.ts"
@@ -14,7 +14,7 @@ interface ViewerModule {
   startViewer(options: { runs: string; runner?: Runner; benches?: BenchRunner; packets?: Captures; project?: string }): Promise<{ url: string }>
 }
 
-/** Shows a folder with runs, or a schematic file. */
+/** Shows a folder with runs, a schematic file or a chunk that `mpt worldgen` saved. */
 export async function view(target?: string): Promise<undefined> {
   const entry = join(PACKAGE, "viewer/server/start.ts")
   if (!existsSync(entry)) throw new Failure("error", "the viewer is missing from mpt/viewer")
@@ -29,8 +29,10 @@ export async function view(target?: string): Promise<undefined> {
   const { Runner } = await import("./runner.ts")
   const { Captures } = await import("./captures.ts")
   const { BenchRunner } = await import("./bench/runner.ts")
-  const runs = resolve(target ?? join(projectOf(process.cwd()), ".mpt"))
+  const chunk = target && /\.json$/.test(target) ? resolve(target) : undefined
+  if (chunk && (!existsSync(chunk) || basename(dirname(chunk)) !== "terrain")) throw new Failure("error", `${target} is not a chunk in the folder .mpt/terrain`)
+  const runs = chunk ? dirname(dirname(chunk)) : resolve(target ?? join(projectOf(process.cwd()), ".mpt"))
   const runner = new Runner()
   const { url } = await startViewer({ runs, runner, benches: new BenchRunner(), packets: new Captures(), project: runner.project })
-  console.log(`viewer: ${url}`)
+  console.log(`viewer: ${url}${chunk ? `terrain.html?chunk=${encodeURIComponent(basename(chunk))}` : ""}`)
 }

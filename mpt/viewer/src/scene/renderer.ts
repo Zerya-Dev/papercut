@@ -9,7 +9,12 @@ import { type Cell, farToNear } from "./order.ts"
 export interface Mark {
   key: string
   color: Rgb
+  /** One block without it. */
+  size?: Pos
 }
+
+/** The faces of some blocks and where each of them is. */
+export type Placed = Parameters<typeof place>[0][number]
 
 const VERTEX = `#version 300 es
 layout(location = 0) in vec3 position;
@@ -133,7 +138,7 @@ export class SceneRenderer {
   setMarks(marks: readonly Mark[], thickness: number) {
     if (this.marksShown?.marks === marks && this.marksShown.thickness === thickness) return
     this.marksShown = { marks, thickness }
-    const boxes = marks.flatMap(({ key, color }) => frame(posOf(key), color, thickness))
+    const boxes = marks.flatMap(({ key, color, size }) => frame(posOf(key), size ?? [1, 1, 1], color, thickness))
     this.fill(this.marks, plainFaces(boxes, this.looks.atlas.tile))
   }
 
@@ -185,7 +190,7 @@ export class SceneRenderer {
   }
 
   private build(section: string, blocks: [string, string][]) {
-    const [solid, seeThrough]: Parameters<typeof place>[0][number][][] = [[], []]
+    const [solid, seeThrough]: [Placed[], Placed[]] = [[], []]
     for (const [key, state] of blocks) {
       const [x, y, z] = posOf(key)
       const hidden: Hidden = {}
@@ -194,20 +199,25 @@ export class SceneRenderer {
         hidden[side] = neighbour !== undefined && this.looks.hides(neighbour, state)
       }
       const look = this.looks.faces(state, hidden)
-      if (look.solid.length > 0) solid!.push({ faces: look.solid, x, y, z })
-      if (look.seeThrough.length > 0) seeThrough!.push({ faces: look.seeThrough, x, y, z })
+      if (look.solid.length > 0) solid.push({ faces: look.solid, x, y, z })
+      if (look.seeThrough.length > 0) seeThrough.push({ faces: look.seeThrough, x, y, z })
     }
-    if (solid!.length > 0) {
+    this.setSection(section, solid, seeThrough)
+  }
+
+  /** For worlds that are too large for `setWorld`. The section is its place in the grid of sections, such as `0 -1 3`. */
+  setSection(section: string, solid: readonly Placed[], seeThrough: readonly Placed[]) {
+    if (solid.length > 0) {
       const buffer = this.solid.get(section) ?? new Buffer(this.gl, this.indices)
       this.solid.set(section, buffer)
-      this.fill(buffer, place(solid!))
+      this.fill(buffer, place(solid))
     } else {
       this.solid.get(section)?.delete()
       this.solid.delete(section)
     }
     this.seeThrough.get(section)?.delete()
     this.seeThrough.delete(section)
-    if (seeThrough!.length > 0) this.seeThrough.set(section, new SeeThrough(this.gl, section.split(" ").map(Number) as Pos, seeThrough!))
+    if (seeThrough.length > 0) this.seeThrough.set(section, new SeeThrough(this.gl, section.split(" ").map(Number) as Pos, seeThrough))
   }
 
   private fill(buffer: Buffer, faces: Faces) {
@@ -344,15 +354,15 @@ function compile(gl: WebGL2RenderingContext): WebGLProgram {
 const cellOf = (pos: Pos, size: number): Pos => pos.map((value) => Math.floor(value / size)) as Pos
 const sectionOf = (pos: Pos): string => cellOf(pos, SECTION).join(" ")
 
-/** The twelve edges of a block, slightly outside of it. */
-function frame([x, y, z]: Pos, color: Rgb, thickness: number): Box[] {
-  const [near, far] = [-thickness, 1 + thickness]
-  const spans: [number, number][] = [[near, near + thickness], [far - thickness, far]]
+/** The twelve edges of a box, slightly outside of it. */
+function frame([x, y, z]: Pos, size: Pos, color: Rgb, thickness: number): Box[] {
+  const ends = size.map((length): [number, number][] => [[-thickness, 0], [length, length + thickness]])
+  const [alongX, alongY, alongZ] = size.map((length): [number, number] => [-thickness, length + thickness]) as [[number, number], [number, number], [number, number]]
+  const [xs, ys, zs] = ends as [[number, number][], [number, number][], [number, number][]]
   const boxes: Box[] = []
-  for (const a of spans) {
-    for (const b of spans) {
-      const along: [number, number] = [near, far]
-      for (const [ex, ey, ez] of [[along, a, b], [a, along, b], [a, b, along]] as const) {
+  for (const a of [0, 1]) {
+    for (const b of [0, 1]) {
+      for (const [ex, ey, ez] of [[alongX, ys[a]!, zs[b]!], [xs[a]!, alongY, zs[b]!], [xs[a]!, ys[b]!, alongZ]] as const) {
         boxes.push({ from: [x + ex[0], y + ey[0], z + ez[0]], to: [x + ex[1], y + ey[1], z + ez[1]], color })
       }
     }

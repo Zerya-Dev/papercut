@@ -14,6 +14,7 @@ import { findEditor } from "./editor.ts"
 import { refusal, secure } from "./guard.ts"
 import { Jobs, type ShownJob } from "./jobs.ts"
 import { Runs } from "./runs.ts"
+import { Terrain } from "./terrain.ts"
 
 export interface ViewerOptions {
   /** The folder with run files, or the `.mpt` folder that has them in `runs`. It is created when it does not exist. */
@@ -60,6 +61,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
   }
 
   const runs = new Runs(folder, isHome ? join(given, "viewer.json") : undefined)
+  const terrain = new Terrain(join(isHome ? given : folder, "terrain"))
   const assets = new Assets(
     { ...(minecraft && { minecraft }), ...(options.cache && { cache: options.cache }) },
     (version, status) => send({ kind: "assets", version, status }),
@@ -110,6 +112,12 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
       case "GET /api/run": {
         const text = await runs.read(query("id"))
         return text === undefined ? fail(response, 404, "no such run") : reply(response, "application/json", text)
+      }
+      case "GET /api/terrain":
+        return json(response, await terrain.list())
+      case "GET /api/terrain-file": {
+        const text = await terrain.read(query("id"))
+        return text === undefined ? fail(response, 404, "no such chunk") : reply(response, "application/json", text)
       }
       case "GET /api/tests":
         return json(response, await tests())
@@ -220,6 +228,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
 
   await runs.watch(() => send({ kind: "runs" }))
   await benches.watch()
+  if (isHome) await terrain.watch(() => send({ kind: "terrain" }))
   await listen(server, options.port ?? DEFAULT_PORT)
   return {
     url: `http://127.0.0.1:${portOf(server)}/`,
@@ -228,6 +237,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
       jobs.stop()
       benches.close()
       runs.close()
+      terrain.close()
       server.closeAllConnections()
       await new Promise((done) => server.close(done))
       await vite.close()
