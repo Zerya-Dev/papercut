@@ -1,14 +1,14 @@
 import type { Pos } from "../../../src/protocol.ts"
 import { parseBlock } from "../model/block.ts"
 import type { Bounds } from "../scene/camera.ts"
-import { boxFaces, type Hidden, type Rgb } from "../scene/faces.ts"
-import type { Looks } from "../scene/looks.ts"
-import type { Placed } from "../scene/renderer.ts"
+import { nameOf, SECTION, SIDES } from "../scene/blocks.ts"
+import { boxFaces, type Rgb } from "../scene/faces.ts"
+import type { Look, Looks } from "../scene/looks.ts"
+import type { PlacedSection } from "../scene/renderer.ts"
 import type { BlockFaces } from "../scene/resources.ts"
 import { simpleShape } from "../scene/shapes.ts"
 import { indexOf, type Volume } from "./model.ts"
 
-const SECTION = 16
 const AIR = /^(air|cave_air|void_air)$/
 /** Of the layers that are not made of blocks. */
 const STANDS_FOR: Record<string, string> = { solid: "stone", carved: "smooth_quartz", water: "water[level=0]", lava: "lava[level=0]" }
@@ -22,47 +22,36 @@ export class Palette {
   readonly names: readonly string[]
   readonly looks: Looks
   readonly air: Uint8Array
-  private readonly opaque: Uint8Array
-  /** Blocks of the same kind that hide the sides between them, such as water. */
-  private readonly joined: Uint16Array
-  private readonly faces = new Map<number, BlockFaces>()
+  private readonly blocks: readonly Look[]
+  private readonly painted = new Map<string, BlockFaces>()
 
   constructor(names: readonly string[], looks: Looks) {
     this.names = names
     this.looks = looks
-    const blocks = names.map(blockOf)
-    const kinds = new Map<string, number>()
     this.air = Uint8Array.from(names, (name) => Number(isAir(name)))
-    this.opaque = Uint8Array.from(blocks, (block, index) => Number(!this.air[index] && looks.hides(block, "air")))
-    this.joined = Uint16Array.from(blocks, (block, index) => {
-      if (this.air[index] || this.opaque[index] || !looks.hides(block, block)) return 0
-      const { name } = parseBlock(block)
-      if (!kinds.has(name)) kinds.set(name, kinds.size + 1)
-      return kinds.get(name)!
-    })
+    this.blocks = names.map((name) => looks.of(blockOf(name)))
   }
 
   hides(name: number, behind: number): boolean {
-    return this.opaque[name] === 1 || (this.joined[name] !== 0 && this.joined[name] === this.joined[behind])
+    if (this.air[name]) return false
+    const { isFull, joins } = this.blocks[name]!
+    return isFull || (joins !== undefined && joins === this.blocks[behind]!.joins)
   }
 
   /** `paint` replaces the look of the block with a colour. */
   look(name: number, hidden: number, paint: { id: number; color: Rgb } | undefined): BlockFaces {
-    const key = ((paint?.id ?? 0) * this.names.length + name) * (ALL_HIDDEN + 1) + hidden
-    let faces = this.faces.get(key)
+    if (!paint) return this.blocks[name]!.faces(hidden)
+    const key = `${paint.id} ${name} ${hidden}`
+    let faces = this.painted.get(key)
     if (!faces) {
-      const block = blockOf(this.names[name]!)
-      const sides: Hidden = { up: bit(hidden, 0), down: bit(hidden, 1), north: bit(hidden, 2), south: bit(hidden, 3), west: bit(hidden, 4), east: bit(hidden, 5) }
-      faces = paint
-        ? { solid: boxFaces(simpleShape(parseBlock(block)).boxes.map((box) => ({ ...box, color: paint.color })), this.looks.atlas.tile, sides), seeThrough: new Float32Array() }
-        : this.looks.faces(block, sides)
-      this.faces.set(key, faces)
+      const boxes = simpleShape(parseBlock(blockOf(this.names[name]!))).boxes.map((box) => ({ ...box, color: paint.color }))
+      const sides = Object.fromEntries(SIDES.map(({ side }, bit) => [side, ((hidden >> bit) & 1) === 1]))
+      faces = { solid: boxFaces(boxes, this.looks.atlas.tile, sides), seeThrough: new Float32Array() }
+      this.painted.set(key, faces)
     }
     return faces
   }
 }
-
-const bit = (bits: number, index: number): boolean => ((bits >> index) & 1) === 1
 
 export interface Picture {
   volume: Volume
@@ -75,14 +64,8 @@ export interface Picture {
   paint?: { volume: Volume; side: 0 | 1; colors: ReadonlyMap<number, Rgb> }
 }
 
-export interface Section {
-  id: string
-  solid: Placed[]
-  seeThrough: Placed[]
-}
-
 /** The visible faces, one section after another so that the page can rest in between. */
-export function* sectionsOf({ volume, side, bounds: { min, max }, hollow, onlyDifferent, paint }: Picture, palette: Palette): Generator<Section> {
+export function* sectionsOf({ volume, side, bounds: { min, max }, hollow, onlyDifferent, paint }: Picture, palette: Palette): Generator<PlacedSection> {
   const { sides, size: [, height, depth] } = volume
   const [shown, other] = [sides[side], sides[1 - side]!]
   const at = onlyDifferent
@@ -94,7 +77,7 @@ export function* sectionsOf({ volume, side, bounds: { min, max }, hollow, onlyDi
   for (let sectionY = high[1]; sectionY >= low[1]; sectionY--) {
     for (let sectionX = low[0]; sectionX <= high[0]; sectionX++) {
       for (let sectionZ = low[2]; sectionZ <= high[2]; sectionZ++) {
-        const section: Section = { id: `${sectionX} ${sectionY} ${sectionZ}`, solid: [], seeThrough: [] }
+        const section: PlacedSection = { name: nameOf(sectionX, sectionY, sectionZ), pos: [sectionX, sectionY, sectionZ], solid: [], seeThrough: [] }
         const start = [sectionX, sectionY, sectionZ].map((value, axis) => Math.max(min[axis]!, value * SECTION)) as Pos
         const end = [sectionX, sectionY, sectionZ].map((value, axis) => Math.min(max[axis]!, (value + 1) * SECTION)) as Pos
         for (let x = start[0]; x < end[0]; x++) {

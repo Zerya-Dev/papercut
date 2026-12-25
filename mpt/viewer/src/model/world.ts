@@ -9,10 +9,12 @@ export interface Change {
   after: BlockState
 }
 
+type History = readonly { tick: number; state: BlockState }[]
+
 /** What one player saw of the scene, or should have seen. */
 export interface Timeline {
   /** For each position its states in order. The scene itself is at `SCENE_TICK`. */
-  history: ReadonlyMap<string, { tick: number; state: BlockState }[]>
+  history: ReadonlyMap<string, History>
   events: ReadonlyMap<number, Event[]>
   /** For each tick what is different than before, by position. */
   changes: ReadonlyMap<number, Change[]>
@@ -76,18 +78,12 @@ export function stateAt(timeline: Timeline, key: string, tick: number): BlockSta
   return timeline.history.get(key)?.findLast((step) => step.tick <= tick)?.state ?? AIR
 }
 
-/** Every part of the page asks for the same moment, and the pointer asks again with every move. */
-const lastWorlds = new WeakMap<Timeline, { tick: number; world: World }>()
-
 export function worldAt(timeline: Timeline, tick: number): World {
-  const last = lastWorlds.get(timeline)
-  if (last?.tick === tick) return last.world
   const world = new Map<string, BlockState>()
   for (const key of timeline.history.keys()) {
     const state = stateAt(timeline, key, tick)
     if (state !== AIR) world.set(key, state)
   }
-  lastWorlds.set(timeline, { tick, world })
   return world
 }
 
@@ -95,6 +91,24 @@ export const changesAt = ({ changes }: Timeline, tick: number): readonly Change[
 
 export function differences(a: World, b: World): string[] {
   return [...new Set([...a.keys(), ...b.keys()])].filter((key) => a.get(key) !== b.get(key)).sort(byPosition)
+}
+
+const partings = new WeakMap<Timeline, WeakMap<Timeline, string[]>>()
+
+/** The same as `differences` of both worlds in this tick, without going through all of their blocks. */
+export function differencesAt(a: Timeline, b: Timeline, tick: number): string[] {
+  const known = partings.get(a) ?? new WeakMap<Timeline, string[]>()
+  partings.set(a, known)
+  let keys = known.get(b)
+  if (!keys) {
+    keys = [...new Set([...a.history.keys(), ...b.history.keys()])].filter((key) => !isSameHistory(a.history.get(key), b.history.get(key))).sort(byPosition)
+    known.set(b, keys)
+  }
+  return keys.filter((key) => stateAt(a, key, tick) !== stateAt(b, key, tick))
+}
+
+function isSameHistory(a: History | undefined, b: History | undefined): boolean {
+  return a?.length === b?.length && (a ?? []).every(({ tick, state }, index) => tick === b![index]!.tick && state === b![index]!.state)
 }
 
 /** The nearest tick after (or before) `from`. `ticks` is sorted. */
