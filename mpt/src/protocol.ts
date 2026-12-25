@@ -79,6 +79,7 @@ export type PlayerRequest =
   // A test player may answer `unsupported` to the ones below.
   | { id: number; method: "status"; params: { port: number } }
   | { id: number; method: "player:welcome" | "player:received"; params: { player: string } }
+  | { id: number; method: "player:column"; params: { player: string; chunk: [x: number, z: number] } }
   /** Packets as they are, in base64, each with its id. They may be broken. */
   | { id: number; method: "player:send"; params: { player: string; packets: string[] } }
 

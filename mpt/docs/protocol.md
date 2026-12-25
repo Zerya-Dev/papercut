@@ -55,6 +55,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
   shows its own guess. The probe `acknowledged` holds what the player had been told about the block at that moment.
 - `player:received` lists what breaks these rules although it can be read: a chunk that comes twice or was never there, a
   wrong count of blocks, light for other sections than announced, an entity that appears twice. `reset` empties the list.
+- `player:column` returns every block of the chunk `chunk: [x, z]` that this player has, y fastest, then z, then x: `states`,
+  and in `runs` a number of a state and how often it follows, in turns. Both are empty for a chunk that is not there.
 - `player:send` sends bytes as packets, broken ones too. They count in `sent`.
 - Test players are operators, so the action `command` can do anything.
 - Requests for different players may be in flight together. Answers carry the `id` and come in any order.

@@ -187,6 +187,33 @@ final class Chunks {
         return blocks;
     }
 
+    /** Runs of equal states with y fastest, then z, then x: a number in `states` and how often it follows, in turns. */
+    record Column(List<String> states, List<Integer> runs) {}
+
+    /** Without states if the player does not have this chunk. */
+    Column column(int x, int z) {
+        var column = new Column(new ArrayList<>(), new ArrayList<>());
+        LevelChunkSection[] sections = loaded.get(ChunkPos.pack(x, z));
+        for (int at = 0; sections != null && at < 256 * height(); at++) {
+            int y = at % height();
+            BlockState state = sections[y >> 4].getBlockState(at / height() >> 4, y & 15, at / height() & 15);
+            String name = describe(state);
+            int number = column.states.indexOf(name);
+            if (number < 0) {
+                number = column.states.size();
+                column.states.add(name);
+            }
+            int last = column.runs.size() - 1;
+            if (last > 0 && column.runs.get(last - 1) == number) {
+                column.runs.set(last, column.runs.get(last) + 1);
+            } else {
+                column.runs.add(number);
+                column.runs.add(1);
+            }
+        }
+        return column;
+    }
+
     /** `lever[face=floor,facing=north,powered=false]` */
     static String describe(BlockState state) {
         return DESCRIPTIONS.computeIfAbsent(state, s -> {
