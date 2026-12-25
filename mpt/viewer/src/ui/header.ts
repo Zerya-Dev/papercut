@@ -49,5 +49,5 @@ export function runButton(state: AppState, actions: Actions): HTMLElement | fals
 }
 
 export function backButton(back: () => void): HTMLElement {
-  return h("button", { class: "back", "data-key": "back", "aria-label": "Back to the tests", onclick: back }, icon("previous"))
+  return h("button", { class: "back", "data-key": "back", "aria-label": "Back to the list", onclick: back }, icon("previous"))
 }

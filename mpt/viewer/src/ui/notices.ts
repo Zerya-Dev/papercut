@@ -61,8 +61,10 @@ export function resultLine(opened: Opened, tick: number, last: number, actions: 
   ]
 }
 
+type TextureState = Pick<AppState, "assets" | "consentClosed" | "textures"> & { opened: { minecraft: string } | undefined }
+
 /** Asks before anything of Mojang's is downloaded. `how` says from where to where, and how much. */
-export function texturesCard(store: Store, actions: TextureActions, how: (version: string) => string): HTMLElement {
+export function texturesCard<State extends TextureState>(store: Store<State>, actions: TextureActions, how: (version: string) => string): HTMLElement {
   const card = h("div", { class: "textures" })
   store.listen((state, changed) => {
     if (changed("assets", "consentClosed", "opened", "textures")) render(card, state.assets && state.opened && drawingSelect(state, actions), textures(state, actions, how))
@@ -76,7 +78,7 @@ export function chooseDrawing(isReady: boolean, textured: boolean, actions: Text
 }
 
 /** How the scene is drawn. Without the textures, choosing them asks first. */
-function drawingSelect({ assets, textures }: AppState, actions: TextureActions): HTMLElement {
+function drawingSelect({ assets, textures }: TextureState, actions: TextureActions): HTMLElement {
   const isTextured = assets?.state === "ready" && textures
   const select = h("select", { "data-key": "drawing", "aria-label": "How the scene is drawn", title: "How the scene is drawn (B)", onchange: () => {
     const wanted = select.value === "textures"
@@ -86,9 +88,9 @@ function drawingSelect({ assets, textures }: AppState, actions: TextureActions):
   return select
 }
 
-function textures({ assets, consentClosed, opened }: AppState, actions: TextureActions, how: (version: string) => string): Node | false {
+function textures({ assets, consentClosed, opened }: TextureState, actions: TextureActions, how: (version: string) => string): Node | false {
   if (!assets || !opened) return false
-  const version = opened.run.engine.minecraft
+  const { minecraft: version } = opened
   const card = (...content: Parameters<typeof h>[2][]) => h("section", { class: "card", "aria-label": "Block textures" }, ...content)
   switch (assets.state) {
     case "ready":

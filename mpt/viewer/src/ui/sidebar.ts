@@ -48,6 +48,7 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
     },
     oninput: () => actions.setFilter({ text: search.value }),
   })
+  const chunks = h("a", { class: "to-page", href: "/terrain.html", title: "Generated chunks side by side" }, "Chunks")
   const commit = h("span", { class: "commit" })
   const counts = h("div", { class: "filters", role: "group", "aria-label": "Show only" })
   const none = h("div", { class: "panel", hidden: true })
@@ -87,6 +88,7 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
   }
 
   store.listen((state, changed) => {
+    chunks.hidden = !state.hasChunks
     if (changed("about")) render(commit, commitMark(state))
     if (!changed("runs", "tests", "job", "benchJob", "filter", "main", "others", "runId", "test", "about")) return
     const all = catalog(state.tests, state.runs)
@@ -126,7 +128,7 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
   return {
     element: h("aside", {},
       h("header", { class: "side-bar" },
-        h("h1", {}, "Minecraft Platform Test"), commit,
+        h("h1", {}, "Minecraft Platform Test"), commit, chunks,
         h("button", { class: "help", "aria-label": "Keyboard shortcuts", title: "Keyboard shortcuts (?)", onclick: () => actions.help() }, "?")),
       switcher, tests, benches),
     focus: tree.focus,

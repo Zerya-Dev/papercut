@@ -1,5 +1,6 @@
 import type { Pos } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
+import type { Camera } from "../scene/camera.ts"
 import { FLIGHT_KEYS, glide, heading, nextSpeed, START_SPEED } from "../model/flight.ts"
 import type { Store } from "../state.ts"
 import { h, render } from "./dom.ts"
@@ -11,8 +12,31 @@ const TURN = 0.0022
 const WIDEST_MOVE = 300
 const LONGEST_FRAME = 0.1
 
-/** The scenes in `surface` on the whole screen with a camera that flies as a spectator does, and the timeline below. */
-export function flight(store: Store, actions: SceneActions, scene: SceneView, surface: HTMLElement, stage: HTMLElement): { toggle(): void } {
+interface Flown {
+  /** Where the mouse steers. */
+  element: HTMLElement
+  camera: Camera
+  redraw(): void
+}
+
+export interface Flight {
+  toggle(): void
+  leave(): void
+  showHint(): void
+  /** The camera catches up with this way by itself. */
+  drift(way: Pos): void
+}
+
+interface FlightOptions {
+  isReady(): boolean
+  /** What else the keys do, by the code of the key. */
+  keys: Record<string, () => void>
+  hints(): string[]
+  started?(): void
+}
+
+/** The scene on the whole screen with a camera that flies as a spectator does. `stage` is what stays in view. */
+export function fly(scene: Flown, stage: HTMLElement, options: FlightOptions): Flight {
   const { camera } = scene
   const hint = h("p", { class: "fly-hint", hidden: true })
   const button = h("button", { class: "fly", title: "Full screen (V)", "aria-label": "Full screen", onclick: () => toggle() }, icon("fullscreen"))
@@ -21,17 +45,14 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
   let last = 0
   let speed = START_SPEED
   let velocity: Pos = [0, 0, 0]
-  let isFollowing = false
-  let followed: Pos | undefined
   /** What the camera still has to catch up with. */
   let behind: Pos = [0, 0, 0]
-  /** The person lets the mouse go to use the timeline. */
+  /** The person lets the mouse go to use what is around the scene. */
   let isMouseFree = false
   let isMouseHeld = false
 
   const showHint = () => render(hint, [
-    "W A S D, Space and Shift to fly", `wheel for speed: ${speed.toFixed(0)}`, "P to play", "arrows for ticks and changes",
-    ...(scene.middle(store.state.tick) ? [`F to ${isFollowing ? "stay here" : "follow the machine"}`] : []),
+    "W A S D, Space and Shift to fly", `wheel for speed: ${speed.toFixed(0)}`, ...options.hints(),
     isMouseFree ? "click to look around" : "Tab to use the mouse", "Esc to leave",
   ].map((text) => h("span", {}, text)))
 
@@ -49,31 +70,18 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
     clock = requestAnimationFrame(beat)
   }
 
-  const follow = () => {
-    isFollowing = !isFollowing
-    followed = scene.middle(store.state.tick)
-    showHint()
-  }
   const lockMouse = async () => {
     isMouseFree = false
     showHint()
     // Without the lock, for example right after the last one, dragging still turns the camera.
-    await Promise.resolve(surface.requestPointerLock()).catch(() => {})
+    await Promise.resolve(scene.element.requestPointerLock()).catch(() => {})
     if (!camera.isFlying) document.exitPointerLock()
   }
 
   const keys: Record<string, () => void> = {
     Escape: () => leave(),
     KeyV: () => leave(),
-    KeyP: () => actions.play(!store.state.playing),
-    Enter: () => actions.play(!store.state.playing),
-    ArrowLeft: () => actions.seek(store.state.tick - 1),
-    ArrowRight: () => actions.seek(store.state.tick + 1),
-    ArrowUp: () => actions.jump(1),
-    ArrowDown: () => actions.jump(-1),
-    Home: () => actions.seek(0),
-    End: () => actions.seek(store.state.opened?.lastTick ?? 0),
-    KeyF: () => scene.middle(store.state.tick) && follow(),
+    ...options.keys,
     Tab: () => {
       if (isMouseFree) return void lockMouse()
       isMouseFree = true
@@ -93,7 +101,7 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
     else keys[event.code]!()
   }
   const onMove = (event: PointerEvent) => {
-    const isLooking = document.pointerLockElement === surface || (event.buttons === 1 && surface.contains(event.target as Node))
+    const isLooking = document.pointerLockElement === scene.element || (event.buttons === 1 && scene.element.contains(event.target as Node))
     if (!isLooking || Math.abs(event.movementX) > WIDEST_MOVE || Math.abs(event.movementY) > WIDEST_MOVE) return
     camera.look(-event.movementX * TURN, event.movementY * TURN)
     scene.redraw()
@@ -105,11 +113,11 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
   }
   const onClick = (event: MouseEvent) => {
     if ((event.target as Element).closest("button, header")) return
-    if (document.pointerLockElement !== surface) void lockMouse()
+    if (document.pointerLockElement !== scene.element) void lockMouse()
   }
   const onLock = () => {
     const wasHeld = isMouseHeld
-    isMouseHeld = document.pointerLockElement === surface
+    isMouseHeld = document.pointerLockElement === scene.element
     if (wasHeld && !isMouseHeld && !isMouseFree) leave()
   }
   const onScreen = () => {
@@ -124,15 +132,16 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
     document[how]("pointermove", onMove as EventListener)
     document[how]("pointerlockchange", onLock)
     document[how]("fullscreenchange", onScreen)
-    surface[how]("wheel", onWheel as EventListener, { passive: false })
-    surface[how]("click", onClick as EventListener)
+    scene.element[how]("wheel", onWheel as EventListener, { passive: false })
+    scene.element[how]("click", onClick as EventListener)
   }
 
   async function start() {
-    if (camera.isFlying || !store.state.opened || stage.classList.contains("no-scene")) return
+    if (camera.isFlying || !options.isReady()) return
     camera.takeOff()
     velocity = behind = [0, 0, 0]
-    isFollowing = isMouseFree = isMouseHeld = false
+    isMouseFree = isMouseHeld = false
+    options.started?.()
     showHint()
     stage.classList.add("flying")
     hint.hidden = false
@@ -160,14 +169,44 @@ export function flight(store: Store, actions: SceneActions, scene: SceneView, su
 
   const toggle = () => (camera.isFlying ? leave() : void start())
 
+  scene.element.append(button, hint)
+  return { toggle, leave, showHint, drift: (way) => (behind = behind.map((each, axis) => each + way[axis]!) as Pos) }
+}
+
+/** Flying through the scenes of a test in `surface`, with the timeline below. */
+export function flight(store: Store, actions: SceneActions, scene: SceneView, surface: HTMLElement, stage: HTMLElement): Flight {
+  let isFollowing = false
+  let followed: Pos | undefined
+  const play = () => actions.play(!store.state.playing)
+  const flying = fly({ element: surface, camera: scene.camera, redraw: scene.redraw }, stage, {
+    isReady: () => store.state.opened !== undefined && !stage.classList.contains("no-scene"),
+    started: () => (isFollowing = false),
+    hints: () => ["P to play", "arrows for ticks and changes", ...(scene.middle(store.state.tick) ? [`F to ${isFollowing ? "stay here" : "follow the machine"}`] : [])],
+    keys: {
+      KeyP: play,
+      Enter: play,
+      ArrowLeft: () => actions.seek(store.state.tick - 1),
+      ArrowRight: () => actions.seek(store.state.tick + 1),
+      ArrowUp: () => actions.jump(1),
+      ArrowDown: () => actions.jump(-1),
+      Home: () => actions.seek(0),
+      End: () => actions.seek(store.state.opened?.lastTick ?? 0),
+      KeyF() {
+        const middle = scene.middle(store.state.tick)
+        if (!middle) return
+        isFollowing = !isFollowing
+        followed = middle
+        flying.showHint()
+      },
+    },
+  })
   store.listen(({ opened, tick }, changed) => {
-    if (!camera.isFlying) return
-    if (!opened) return leave()
+    if (!scene.camera.isFlying) return
+    if (!opened) return flying.leave()
     if (!isFollowing || !changed("tick")) return
     const middle = scene.middle(tick)
-    if (middle && followed) behind = behind.map((way, axis) => way + middle[axis]! - followed![axis]!) as Pos
+    if (middle && followed) flying.drift(middle.map((value, axis) => value - followed![axis]!) as Pos)
     followed = middle
   })
-  surface.append(button, hint)
-  return { toggle }
+  return flying
 }

@@ -7,6 +7,7 @@ import { effectTick, keyOf, lastTickOf, playersOf, stateAt, timeline, type Timel
 /** A run as one player saw it, with everything that does not depend on the current tick. */
 export interface Opened {
   id: string
+  minecraft: string
   run: RunFile
   players: string[]
   player: string
@@ -54,6 +55,7 @@ export function openRun(id: string, run: RunFile, wanted?: string): Opened {
   const stops = [...new Set([...actual.changeTicks, ...(expected?.changeTicks ?? []), ...acted])].sort((a, b) => a - b)
   return {
     id,
+    minecraft: run.engine.minecraft,
     run,
     players,
     player,

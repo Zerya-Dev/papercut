@@ -11,10 +11,9 @@ import { pick } from "../scene/pick.ts"
 import { type Mark, SceneRenderer } from "../scene/renderer.ts"
 import type { AppState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
+import { mouse, placeTip, rayAt } from "./mouse.ts"
 
-const TURN = 0.008
 const KEY_TURN = 0.18
-const CLICK_DISTANCE = 4
 
 export interface SceneView {
   element: HTMLElement
@@ -149,59 +148,31 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   const blockUnder = (event: PointerEvent): string | undefined => {
     const { opened } = store.state
     if (!opened) return undefined
-    const { left, top, width, height } = canvas.getBoundingClientRect()
-    const ray = camera.ray(((event.clientX - left) / width) * 2 - 1, 1 - ((event.clientY - top) / height) * 2, aspect())
     const world = worldAt(opened.actual, store.state.tick)
-    const found = pick(camera.position(), ray, bounds, (pos) => world.has(keyOf(pos)))
+    const found = pick(camera.position(), rayAt(canvas, camera, event), bounds, (pos) => world.has(keyOf(pos)))
     return found && keyOf(found)
   }
 
-  let drag: { x: number; y: number; moved: number } | undefined
-  canvas.addEventListener("contextmenu", (event) => event.preventDefault())
-  canvas.addEventListener("pointerdown", (event) => {
-    if (camera.isFlying) return
-    canvas.setPointerCapture(event.pointerId)
-    drag = { x: event.clientX, y: event.clientY, moved: 0 }
-    tip.hidden = true
-  })
-  canvas.addEventListener("pointermove", (event) => {
-    if (camera.isFlying) return
-    if (!drag) return showTip(event)
-    const [dx, dy] = [event.clientX - drag.x, event.clientY - drag.y]
-    drag = { x: event.clientX, y: event.clientY, moved: drag.moved + Math.abs(dx) + Math.abs(dy) }
-    camera.isMoved = true
-    if (event.buttons === 2 || event.shiftKey) {
-      camera.isFollowing = false
-      camera.pan(-dx / canvas.clientHeight, dy / canvas.clientHeight)
-    } else camera.turn(-dx * TURN, dy * TURN)
-    redraw()
-  })
-  canvas.addEventListener("pointerup", (event) => {
-    if (drag && drag.moved < CLICK_DISTANCE && event.button === 0) {
+  mouse(canvas, camera, {
+    redraw,
+    moved(isPan) {
+      camera.isMoved = true
+      if (isPan) camera.isFollowing = false
+    },
+    click(event) {
       const key = blockUnder(event)
       actions.select(key === store.state.selected ? undefined : key)
-    }
-    drag = undefined
+    },
+    hover: showTip,
   })
-  canvas.addEventListener("pointercancel", () => (drag = undefined))
-  canvas.addEventListener("pointerleave", () => (tip.hidden = true))
-  canvas.addEventListener("wheel", (event) => {
-    event.preventDefault()
-    if (camera.isFlying) return
-    camera.isMoved = true
-    camera.zoom(Math.exp(event.deltaY * 0.0012))
-    redraw()
-  }, { passive: false })
 
-  function showTip(event: PointerEvent) {
-    const key = blockUnder(event)
+  function showTip(event: PointerEvent | undefined) {
+    const key = event && blockUnder(event)
     const { opened, tick } = store.state
     tip.hidden = key === undefined
-    if (key === undefined || !opened) return
+    if (!event || key === undefined || !opened) return
     tip.textContent = `${key}  ${stateAt(opened.actual, key, tick)}`
-    const { left, top, width } = canvas.getBoundingClientRect()
-    tip.style.left = `${Math.min(event.clientX - left + 14, width - tip.offsetWidth - 8)}px`
-    tip.style.top = `${event.clientY - top + 18}px`
+    placeTip(tip, canvas, event)
   }
 
   return {
