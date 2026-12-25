@@ -177,7 +177,8 @@ glowstone shine less:
 Clients take the entries of vanilla's registries (biomes, dimension types, enchantments and so on) from their own copy.
 For those that another pack adds or changes the server sends the content, without what only a server needs.
 **Known gap:** the server does not check these entries before it sends them. With a wrong or missing field in a biome or an
-enchantment nobody can join. The log only names files that are no JSON, have a null in a list, or are too large to send.
+enchantment nobody can join, and after a `/reload` everybody loses the connection, until the file is repaired and the packs
+are loaded again. The log only names files that are no JSON, have a null in a list, or are too large to send.
 
 A block that Minecraft does not have needs `looks_like` and has no `first_state`. For now it only comes into the world by
 `/setblock`, because clients have no item for it:
@@ -186,10 +187,23 @@ A block that Minecraft does not have needs `looks_like` and has no `first_state`
 { "family": "papercut:plain", "looks_like": "minecraft:diamond_block", "light_emission": 15 }
 ```
 
+`/reload` reads all packs again while the game goes on, also packs that are new in the folder. The new blocks come in
+between two ticks. With a mistake in any file everything stays as it was, and so it does when a pack in use is still there
+but cannot be read, such as a broken zip or `pack.mcmeta`. A pack that was not in use and cannot be read is left out. The
+player who asked is told which pack it is and why.
+
+Blocks keep their state numbers: one whose pack is gone stays in the world, does nothing and cannot be placed until the pack
+is back, and one that gets other properties needs a restart. Players in the game get new tags at once. Chunks that a client
+already has keep their old height maps when only the tag `blocks_motion_in_heightmap` or the fluid of a block changes. For
+new biomes and other registries they see a short loading screen and are back in the same place, with what was in their
+hotbar.
+
 Vanilla's pack is thousands of files, so the first start writes what every start reads into `.papercut/vanilla.ready`. It
 belongs to one extract and is written again after the next one. Other packs are always read as they are.
 
 Commands about a recording need the packs of its world: `papercut diff FILE --world FOLDER`. A running server names its own.
+**Known limit:** a recording holds the files that a `/reload` changed, but not the packs from its start. Once those are
+edited, it cannot be repeated.
 
 A mistake stops the loading, with the pack, the file and the field:
 `file/mine: data/minecraft/papercut/block/glowstone.json: light_emission: its value is wrong`.

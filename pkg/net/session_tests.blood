@@ -28,7 +28,12 @@ priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.N
     }
     assert compressed == p.threshold.is_some()
     c.threshold = p.threshold
-    out.clear()
+    c.configure(data)?
+}
+
+priv fn Client.configure(mut c: Client, data: GameData) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    let p = data.packets
+    let out = std.bytes.Bytes.new()
     p.configuration_in.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
     p.configuration_in.put(mut out, .FinishConfiguration)
     c.send(out)?
@@ -99,11 +104,21 @@ priv fn wait_for_players(network: Network, count: u64) needs { std.sys.Clock } {
     while network.received().len() < count { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
+priv fn wait_for_return(network: Network) needs { std.sys.Clock } {
+    while !network.inbox.with({ mut inbox => inbox.mailboxes.any({ m => m.returned }) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
 priv fn counts(alice: u64, bob: u64) -> Option<Map<str, u64>> {
     let all: Map<str, u64> = Map.new()
     all.insert("Alice", alice)
     all.insert("Bob", bob)
     .Some(all)
+}
+
+priv fn alice_sent(count: u64) -> Map<str, u64> {
+    let all: Map<str, u64> = Map.new()
+    all.insert("Alice", count)
+    all
 }
 
 priv const PATIENCE_NS: u64 = 10000000000
@@ -130,7 +145,8 @@ priv fn check_steps(threshold: Option<u64>)
     let engine = world.Engine.new(world.Blocks.sample()?, 0)?
     let lever = engine.blocks.parse("lever[face=floor]")?
     scope {
-        let io = fork { network.run(data) ?? () }
+        network.load(data.clone(), false)
+        let io = fork { network.run() ?? () }
         defer std.tasks.Task.join_ok(move io)
         defer network.stop()
         let alice = Client.open(network.port)?
@@ -201,6 +217,61 @@ priv fn check_steps(threshold: Option<u64>)
     }
 }
 
+test "new registries send a player through the configuration and back into the same place" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { network.run() ?? () }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            engine.tick(network.take_inputs(.None))?
+            network.publish(engine, engine.take_outputs())
+            assert alice.tick(data)?.1 == 1
+
+            let out = std.bytes.Bytes.new()
+            data.packets.play_in.put(mut out, .SetCreativeModeSlot { slot: 37, item: Items { count: 3, item: 2 }, components: Rest { bytes: [0, 0] } })
+            data.packets.play_in.put(mut out, .SetCarriedItem { slot: HotbarSlot(1) })
+            alice.send(out)?
+            assert network.wait_received(alice_sent(2), PATIENCE_NS)
+            engine.tick(network.take_inputs(.None))?
+            network.publish(engine, engine.take_outputs())
+            assert alice.tick(data)?.1 == 2
+
+            let other = data.clone()
+            other.entries = 1
+            other.tags.push_bytes(SWING)
+            network.load(other, false)
+            engine.tick([])?
+            network.publish(engine, engine.take_outputs())
+            // Nothing of the tick may follow, because the client already waits for other packets.
+            assert data.packets.play_out.read(alice.next()?)? == .Some(.StartConfiguration)
+            out.clear()
+            data.packets.play_in.put(mut out, .ConfigurationAcknowledged)
+            alice.send(out)?
+            alice.configure(data)?
+
+            wait_for_return(network)
+            engine.tick(network.take_inputs(.None))?
+            network.publish(engine, engine.take_outputs())
+            let (seen, _) = alice.tick(data)?
+            assert seen[0] is .Login { .. }
+            assert seen.any({ p => p is .PlayerPosition { .. } })
+            assert seen.any({ p => p == .SetPlayerInventory { slot: VarInt(1), item: PlainItems { items: Items { count: 3, item: 2 } } } })
+            assert seen.any({ p => p == .SetHeldSlot { slot: VarInt(1) } })
+            assert seen.any({ p => p is .ChunkBatchFinished { .. } })
+            assert engine.world.players.len() == 1
+        }
+    }
+}
+
 test "packets that arrive in pieces stay with their connection" {
     provide { std.tasks.PoolTasks, std.sys.Host } {
         let data = fake_data()?
@@ -208,7 +279,8 @@ test "packets that arrive in pieces stay with their connection" {
         let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
         defer Network.close(move network)
         scope {
-            let io = fork { network.run(data) ?? () }
+            network.load(data.clone(), false)
+            let io = fork { network.run() ?? () }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
             let alice = Client.open(network.port)?

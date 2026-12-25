@@ -100,13 +100,14 @@ replay. Content comes from data packs, and vanilla is one of them.
 ### Reload and restart
 
 - **Data packs reload on a live server.** The new version is loaded and checked in the background and swapped in between
-  two ticks. If it has an error, the old one stays.
+  two ticks. If it has an error, the old one stays. What only clients read, such as biomes, is not checked yet.
 - **Players stay connected.** Most changes are invisible to them. Things the client must know, such as biomes and
   enchantments, show a short loading screen.
 - **A removed block stays in the world** as an unknown block and works again when its pack returns.
-- **A reload is part of the recording**, with the changed files.
-- **Blood code changes through a fast restart**, not a swap in a running server. Packs are built once into one ready
-  file, which is rebuilt when a pack changes. The goal is a start below one second without plugins.
+- **A reload is part of the recording**, with the changed files. The packs from its start are not, so a recording cannot
+  be repeated once they were edited.
+- **Blood code changes through a fast restart**, not a swap in a running server. The vanilla pack is built once into
+  one ready file, and other packs are read at every start. The goal is a start below one second without plugins.
 
 ## Why
 

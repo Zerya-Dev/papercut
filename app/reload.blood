@@ -1,0 +1,144 @@
+namespace papercut
+
+/// Between the thread of the game and the one that reads packs.
+struct Exchange {
+    /// The numbers of the blocks that the world has when somebody asks.
+    asked: std.sync.Channel<world.Numbering>,
+    done: std.sync.Channel<Reloaded>,
+}
+
+/// The game goes on while the packs are read. What was read comes in between two ticks, or not at all when something in
+/// it is wrong.
+struct Reloads {
+    /// Who waits for the running reload, and who asked too late for it.
+    waiting: Vec<world.PlayerId> = [],
+    late: Vec<world.PlayerId> = [],
+}
+
+enum Reloaded {
+    /// `left_out` are packs that nobody used before and that cannot be read.
+    Fresh { game: Game, change: pack.Change, left_out: Vec<str> },
+    Broken { why: str },
+}
+
+/// Everything that comes from the packs.
+struct Game { blocks: world.Blocks, data: net.GameData, notes: Vec<str> }
+
+fn Exchange.new() -> Exchange { Exchange { asked: std.sync.Channel.new(1), done: std.sync.Channel.new(1) } }
+
+fn Exchange.release(move x: Exchange) {
+    let Exchange { asked, done } = move x
+    std.sync.Channel.release(move asked)
+    std.sync.Channel.release(move done)
+}
+
+/// Returns after `asked` is closed. `first` are the marks of the packs that the server started with.
+fn read_when_asked(settings: Settings, x: Exchange, first: pack.Marks) needs { std.sys.Fs } {
+    let marks = first.clone()
+    while true {
+        let numbering = x.asked.recv() ?? { return }
+        let _ = x.done.send(read_again(settings.world, settings.compression, numbering, mut marks))
+    }
+}
+
+/// `marks` belong to the last packs that had no mistake.
+fn read_again(folder: str, compression: Option<u64>, numbering: world.Numbering, mut marks: pack.Marks) -> Reloaded needs { std.sys.Fs } {
+    try {
+        let notes: Vec<str> = []
+        let left_out: Vec<str> = []
+        let packs = pack.Packs.reopen_world(".", folder, marks.packs, mut left_out, mut notes)?
+        let (game, kept) = Game.load(packs, compression, numbering, notes)?
+        let change = kept.change_since(marks)
+        marks = kept.marks()
+        .Fresh { game, change, left_out }
+    } catch {
+        net.DataError { what } => .Broken { why: what },
+        pack.BadPack { place, why } => .Broken { why: pack.BadPack { place, why }.text() },
+        std.sys.IoError { path, kind } => .Broken { why: "$path: $kind" },
+    }
+}
+
+/// The world and the clients go on with other packs.
+fn Game.start(move game: Game, move change: pack.Change, mut engine: world.Engine, network: net.Network)
+    needs { std.sys.Stdio, world.Journal } fails { std.sys.IoError }
+{
+    let Game { blocks, data, notes } = move game
+    for note in notes { std.sys.Stdio.eprintln(note) }
+    let looks_anew = !blocks.look_like(engine.blocks)
+    engine.reload(blocks, change)?
+    network.load(data, looks_anew)
+}
+
+fn answer_failure(mut engine: world.Engine, player: world.PlayerId) {
+    engine.tell(.Reply { player, key: "commands.reload.failure", words: [], failed: true })
+}
+
+/// For a server under test: a reload is over when the tick with the command is. `marks` as in `read_again`.
+layer driver.Reloader.AtOnce(network: view net.Network, folder: str, marks: view Mutex<pack.Marks>): driver.Reloader
+    needs { std.sys.Fs, std.sys.Stdio, world.Journal }
+{
+    fn reload(mut engine: world.Engine, player: world.PlayerId) fails { std.sys.IoError } {
+        engine.tell(.Reply { player, key: "commands.reload.success", words: [], failed: false })
+        let numbering = engine.blocks.numbering()
+        let answer = marks.with { mut m => read_again(folder, .None, numbering, mut m) }
+        match move answer {
+            .Fresh { game, change, left_out } => {
+                for pack in left_out { std.sys.Stdio.eprintln("Left out: $pack") }
+                game.start(change, mut engine, network)?
+            }
+            .Broken { why } => {
+                std.sys.Stdio.eprintln("Nothing is reloaded: $why")
+                answer_failure(mut engine, player)
+            }
+        }
+    }
+}
+
+/// Also gives the files that the blocks came from.
+fn Game.load(packs: pack.Packs, compression: Option<u64>, numbering: world.Numbering, move notes: Vec<str>) -> (Game, pack.Packs)
+    needs { std.sys.Fs } fails { pack.BadPack, net.DataError }
+{
+    let kept = packs.keep(world.REGISTRIES)?
+    let blocks = world.Blocks.load_after(numbering, kept, mut notes)?
+    let data = net.GameData.load(".mc", FACTS, packs, blocks, mut notes)?
+    if compression is .Some(threshold) { data.compress(threshold)? }
+    (Game { blocks, data, notes }, kept)
+}
+
+/// Between two ticks: starts a reload that somebody asked for, and takes over what is ready.
+fn Reloads.follow(mut r: Reloads, x: Exchange, mut engine: world.Engine, network: net.Network)
+    needs { std.sys.Stdio, world.Journal } fails { std.sys.IoError }
+{
+    let wishes = engine.take_reload_wishes()
+    for player in wishes { engine.tell(.Reply { player, key: "commands.reload.success", words: [], failed: false }) }
+    r.late.append_move(move wishes)
+    if x.done.try_recv() is .Ok(answer) { r.take_over(move answer, mut engine, network)? }
+    if r.waiting.is_empty() && !r.late.is_empty() {
+        r.waiting = std.mem.take(mut r.late)
+        let _ = x.asked.send(engine.blocks.numbering())
+    }
+}
+
+fn Reloads.take_over(mut r: Reloads, move answer: Reloaded, mut engine: world.Engine, network: net.Network)
+    needs { std.sys.Stdio, world.Journal } fails { std.sys.IoError }
+{
+    let waiting = std.mem.take(mut r.waiting)
+    match move answer {
+        .Fresh { game, change, left_out } => {
+            let texts: Vec<str> = ["Reloaded ${change.packs.len()} data packs"]
+            for pack in left_out { texts.push("Left out: $pack") }
+            for text in texts {
+                std.sys.Stdio.eprintln(text)
+                for player in waiting { engine.tell(.Message { player, text: text.clone() }) }
+            }
+            game.start(change, mut engine, network)?
+        }
+        .Broken { why } => {
+            std.sys.Stdio.eprintln("Nothing is reloaded: $why")
+            for player in waiting {
+                answer_failure(mut engine, player)
+                engine.tell(.Message { player, text: why.clone() })
+            }
+        }
+    }
+}

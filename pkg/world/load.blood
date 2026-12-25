@@ -3,6 +3,7 @@ namespace world
 const BLOCKS: str = "papercut/block"
 const SHAPES: str = "papercut/block_shape"
 const ITEMS: str = "papercut/item"
+const CUBE: str = "minecraft:cube"
 /// State ids have two bytes.
 const MAX_STATES: u64 = 65536
 const MAX_ITEMS: u64 = 65536
@@ -12,24 +13,45 @@ const NOT_FOR_CLIENTS: u64 = 1000000
 /// The facts of a shape file for the blocks that have the same properties.
 struct KnownShape { id: str, block: u64, facts: ShapeFacts }
 
+/// Which numbers the blocks have, so that the blocks of a reload fit into the same world.
+pub struct Numbering {
+    client_states: u64 = 0,
+    /// The blocks that Minecraft does not have, in their order.
+    others: Vec<Sheet> = [],
+}
+
+pub fn Blocks.numbering(blocks: Blocks) -> Numbering { Numbering { client_states: blocks.client_states, others: blocks.others.clone() } }
+
 /// What `Blocks.load` reads.
 pub const REGISTRIES: [str; 2] = ["papercut", "tags/block"]
 
 /// Reads every block with its facts, its shapes and what it does. Notes are for faults that do no harm.
 pub fn Blocks.load(packs: pack.Packs, mut notes: Vec<str>) -> Blocks needs { std.sys.Fs } fails { pack.BadPack } {
+    Blocks.load_after(Numbering {}, packs, mut notes)?
+}
+
+/// The same for a world with blocks of an earlier load. One that is in no pack any more stays as an unknown block.
+pub fn Blocks.load_after(before: Numbering, packs: pack.Packs, mut notes: Vec<str>) -> Blocks
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
     let blocks = Blocks { fingerprint: 0 }
-    let sheets = blocks.number_blocks(packs)?
+    let lost: Set<u64> = Set.new()
+    let sheets = blocks.number_blocks(before, packs, mut lost)?
     if blocks.blocks.is_empty() || blocks.blocks[0].name != "air" {
         fail pack.BadPack { place: "", why: "no pack has the block minecraft:air as state 0" }
     }
     let numbers: Map<str, u32> = Map.with_capacity(sheets.len())
-    for i in 0..sheets.len() { numbers.insert(sheets[i].id.clone(), i.to_u32()) }
+    for i in 0..sheets.len() { if !lost.contains(i) { numbers.insert(sheets[i].id.clone(), i.to_u32()) } }
     blocks.tags = packs.tags("block", numbers, .Drop, mut notes)?
-    // The number 0 stands for no ground.
-    blocks.grounds.push([])
+    // The number 0 stands for no ground, and the others are as long. `numbers` leaves out blocks whose pack is gone.
+    blocks.grounds.push(Vec.filled(sheets.len(), false))
     let families = read_families(packs)?
     for family in families { blocks.sign(family.sheet) }
     let chosen = match_families(families, sheets, numbers)?
+    for i in lost.items_view() {
+        chosen[i] = .None
+        notes.push("${sheets[i].id} is in no pack any more and stays where it is as an unknown block")
+    }
     for i in 0..sheets.len() {
         let block = blocks.blocks[i]
         let lack = ""
@@ -49,7 +71,7 @@ pub fn Blocks.load(packs: pack.Packs, mut notes: Vec<str>) -> Blocks needs { std
         blocks.lacks.push(lack)
     }
     if blocks.kinds[0].behavior != .Air { fail pack.BadPack { place: "", why: "minecraft:air needs the behavior air" } }
-    blocks.read_all_facts(packs, sheets)?
+    blocks.read_all_facts(packs, sheets, lost)?
     blocks.read_looks(sheets)?
     blocks.mark_replaceable()
     blocks.mark_links(numbers)
@@ -71,28 +93,54 @@ fn Blocks.sign(mut blocks: Blocks, sheet: Sheet) { blocks.fingerprint = mix2(blo
 
 /// Reads the names, properties and state numbers. The sheets come back in the order of the blocks: first those that
 /// clients know with their own numbers, then the blocks of other packs.
-fn Blocks.number_blocks(mut blocks: Blocks, packs: pack.Packs) -> Vec<Sheet> needs { std.sys.Fs } fails { pack.BadPack } {
+fn Blocks.number_blocks(mut blocks: Blocks, before: Numbering, packs: pack.Packs, mut lost: Set<u64>) -> Vec<Sheet>
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
     let found: Vec<(u64, Sheet)> = []
-    for id in packs.list(BLOCKS) {
+    let ids = packs.list(BLOCKS)
+    for id in ids {
         let sheet = Sheet.read(packs, BLOCKS, id)?
-        found.push((sheet.count("first_state")? ?? NOT_FOR_CLIENTS, move sheet))
+        let first = sheet.count("first_state")?
+        found.push((first ?? before.place_of(id), move sheet))
+    }
+    for i in 0..before.others.len() {
+        let sheet = before.others[i]
+        if !ids.contains(sheet.id) { found.push((NOT_FOR_CLIENTS + i, sheet.clone())) }
     }
     found.sort_by { a, b => a.0.cmp(b.0) }
     let sheets: Vec<Sheet> = []
     for (first, sheet) in move found {
         blocks.sign(sheet)
         let count = blocks.block_of.len()
-        if first != count && first != NOT_FOR_CLIENTS { fail sheet.bad("first_state", "the block before ends at state $count") }
+        let is_other = first >= NOT_FOR_CLIENTS
+        if first != count && !is_other { fail sheet.bad("first_state", "the block before ends at state $count") }
         let block = read_block(sheet, count)?
-        if first != NOT_FOR_CLIENTS { blocks.client_states = count + block.count.to_u64() }
         let number = blocks.blocks.len().to_u16()
+        if is_other {
+            let place = first - NOT_FOR_CLIENTS
+            if place < before.others.len() && !block.has_properties_of(read_block(before.others[place], count)?) {
+                fail sheet.bad("properties", "they cannot change while the server runs")
+            }
+            if !ids.contains(sheet.id) { let _ = lost.insert(number.to_u64()) }
+            blocks.others.push(sheet.clone())
+        } else {
+            blocks.client_states = count + block.count.to_u64()
+        }
         for _ in 0..block.count { blocks.block_of.push(number) }
         blocks.by_name.insert(block.name.clone(), number)
         blocks.matter.push(read_matter(sheet)?)
         blocks.blocks.push(move block)
         sheets.push(move sheet)
     }
+    if before.client_states != 0 && before.client_states != blocks.client_states {
+        fail pack.BadPack { place: "", why: "Minecraft's own blocks cannot change while the server runs" }
+    }
     sheets
+}
+
+/// New blocks come after all that have a number.
+fn Numbering.place_of(n: Numbering, id: str) -> u64 {
+    NOT_FOR_CLIENTS + (n.others.find_index({ sheet => sheet.id == id }) ?? n.others.len())
 }
 
 fn read_block(sheet: Sheet, first: u64) -> Block fails { pack.BadPack } {
@@ -140,7 +188,9 @@ fn read_properties(sheet: Sheet) -> Vec<NamedProperty> fails { pack.BadPack } {
     properties
 }
 
-fn Blocks.read_all_facts(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet]) needs { std.sys.Fs } fails { pack.BadPack } {
+fn Blocks.read_all_facts(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], lost: Set<u64>)
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
     let instruments: Vec<str> = []
     for i in 0..sheets.len() {
         if blocks.kinds[i].behavior != .NoteBlock { continue }
@@ -148,7 +198,8 @@ fn Blocks.read_all_facts(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet])
     }
     let known: Vec<KnownShape> = []
     for i in 0..sheets.len() {
-        let id = pack.full_id(sheets[i].text("shape", "minecraft:cube")?)
+        // The pack of a lost block may have had its shape too.
+        let id = if lost.contains(i) { CUBE } else { pack.full_id(sheets[i].text("shape", CUBE)?) }
         let at = known.find_index({ k => k.id == id && blocks.blocks[k.block].has_properties_of(blocks.blocks[i]) }) ?? {
             let sheet = try { Sheet.read(packs, SHAPES, id)? } catch {
                 pack.BadPack { place, why } => fail (if place.is_empty() { sheets[i].bad("shape", why) } else { pack.BadPack { place, why } })
