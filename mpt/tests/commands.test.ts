@@ -1,0 +1,328 @@
+import { test, type Context } from "mpt"
+
+/** What the player reads after each command. Every command has a tick of its own. */
+async function answers({ player, step }: Context, commands: readonly string[]): Promise<Record<string, string>> {
+  const read: Record<string, string> = {}
+  for (const command of commands) {
+    const before = player.messageKeys().length
+    await player.command(command, { mayBeUnknown: true })
+    await step()
+    read[command] = player.messageKeys().slice(before).join(" | ") || "nothing"
+  }
+  return read
+}
+
+test("command: what is wrong and where", async (context) => {
+  context.check("answers", await answers(context, [
+    "nothing", "nothing here", "setblock", "setblock ", "setblockx", "setblock 1", "setblock 1 ", "setblock 1 100", "setblock 1 100 1", "setblock 1 100 1 ",
+    "setblock 1  100 1 stone", "setblock a 100 1 stone", "setblock 1 100 b stone", "setblock 1.5 100 1 stone", "setblock 1 100.0 1 stone",
+    "setblock ~ ~5 ~.5 stone", "setblock ~a 100 1 stone", "setblock 1- 100 1 stone", "setblock 1x 100 1 stone", "setblock - 100 1 stone",
+    "setblock ^ 100 1 stone", "setblock 1 ^ 1 stone", "setblock ~ ^ ~ stone", "setblock ^ ^5 ^ stone", "setblock ^ ~5 ^ stone",
+    "setblock 1 100 1 nothing", "setblock 1 100 1 Stone", "setblock 1 100 1 minecraft:nothing", "setblock 1 100 1 a:b", "setblock 1 100 1 stone:",
+    "setblock 1 100 1 :stone", "setblock 1 100 1 #planks", "setblock 1 100 1 stone[", "setblock 1 100 1 stone]", "setblock 1 100 1 stone[]",
+    "setblock 1 100 1 stone[lit=true]", "setblock 1 100 1 lever[", "setblock 1 100 1 lever[face", "setblock 1 100 1 lever[face=", "setblock 1 100 1 lever[face=roof]",
+    "setblock 1 100 1 lever[face=floor", "setblock 1 100 1 lever[face=floor,", "setblock 1 100 1 lever[face=floor,]", "setblock 1 100 1 lever[face=floor,face=wall]",
+    "setblock 1 100 1 lever[ face = floor , facing = north ]", "setblock 1 100 1 lever[face=floor]x", "setblock 1 100 1 lever[face=floor] x",
+    "setblock 1 100 1 stone soon", "setblock 1 100 1 stone keep ", "setblock 1 100 1 stone keep more",
+    "setblock 1 100 1 glass  ", "setblock 1 9000 1 stone", "setblock 1 100 1 dirt", "setblock 1 100 1 dirt",
+    " setblock 1 100 1 stone", "minecraft:setblock 1 100 1 stone", "SETBLOCK 1 100 1 stone",
+  ]))
+})
+
+test("command: teleports and what they say", async (context) => {
+  context.check("answers", await answers(context, [
+    "tp", "tp ", "tp 1", "tp 1 70", "tp 10 70 -20.5", "tp 10 70 10 ", "tp @s", "tp @s 1", "tp @s 1 70", "tp @s 1 70 1", "tp @s 1 70 1 45", "tp @s 1 70 1 45 ", "tp @s 1 70 1 45 10",
+    "tp @s 1 70 1 45 10 5", "tp @s 1 70 1 facing", "tp @s 1 70 1 facing 5 70 5", "tp @s 1 70 1 facing 5 70", "tp @s 1 70 1 facing entity", "tp @s 1 70 1 facing entity @s",
+    "tp @s 1 70 1 facing entity @s eyes", "tp @s 1 70 1 facing entity @s nose", "tp 1 70 1 45 10", "tp @s ~ ~1 ~-0.25 270 0", "tp @s ~ ~ ~ ~10 ~-5",
+    "tp @s ~ ~ ~ ~ x", "tp @s ~ ~ ~ ^ ^", "tp @s ^ ^ ^1", "tp ^ ^1 ^", "tp @s ^1 ~ ~", "tp @s 0.5 70 -0", "tp @s 1.0 70 1.",
+    "tp Nobody", "tp Nobody 1 70 1", "tp @s Nobody", "tp Tester Tester", "tp @a", "tp @a 1 70 1", "tp @e 1 70 1", "tp @s @a", "tp @s @s @s",
+    "execute run tp @s 1 70 1 45", "execute run tp @s 1 70 1 45 10 5", "execute run tp @s 1 70 1 facing 5 70", "execute run tp @s 1 70 1 facing entity @s nose", "execute run tp 1 70 1 45 10", "execute run tp @s ~ ~ ~ ~ x", "execute run tp @s ~ ~ ~ ^ ^", "execute run tp @s ^1 ~ ~",
+    "execute run tp @a", "execute run tp @s @a", "execute run tp @s @s @s", "execute run tp a b c d", "execute run tp a_very_long_name_for_a_player", "execute run tp @x", "execute run tp @x 1 2 3", "execute run tp @s @x", "execute run tp ", "execute run tp @s ", "execute run teleport ",
+    "execute rotated 0 12 run tp @s ^ ^ ^1", "execute rotated 12 0 run tp @s ^ ^ ^1", "execute rotated -12 0 run tp @s ^ ^ ^1", "execute rotated 12 -12 run tp @s ^1 ^2 ^3", "execute rotated 0 0 run tp @s ^1 ^ ^", "execute rotated 123.4 56.7 run tp @s ^ ^1 ^", "execute rotated 0 90 run tp @s ^ ^1 ^1",
+    "tp 1 40000000 1", "tp 1 70 30000001", "tp -30000000 70 1", "tp @s 1 70 1 720 100", "tp @s 1 70 1 -200.5 -100", "teleport @s 1 70 1", "teleport", "tp a b c d", "tp a_very_long_name_for_a_player",
+  ]))
+})
+
+test("command: what is wrong in a selector", async (context) => {
+  const wrong = [
+    "@", "@x", "@ss", "@s[", "@s[a", "@s[a=1]", "@s[a]", "@s[name", "@s[name=", "@s[name='Tes", "@s[name=a b]", "@s[name=a,name=b]", "@s[name=!a,name=b]", "@s[name=a,name=!b]", "@s[name=Tester", "@s[name=Tester,", "@s[name=Tester;", "@s[]x",
+    "@s[,]", "@s[name=a,,]", "@s[Name=a]", "@s[ name = a", "@s[distance=5..1]", "@s[distance=-1]", "@s[distance=-1..1]", "@s[distance=..]", "@s[distance=]", "@s[distance=a]", "@s[distance=1.5.5]", "@s[distance=1..2..3]", "@s[distance=1,distance=1]", "@s[limit=1]",
+    "@e[limit=0]", "@e[limit=-1]", "@e[limit=a]", "@e[limit=]", "@e[limit=1.5]", "@e[limit=1,limit=1]", "@e[sort=wrong]", "@e[sort=]", "@s[sort=nearest]", "@e[sort=nearest,sort=nearest]", "@a[gamemode=wrong]", "@a[gamemode=]", "@a[gamemode=creative,gamemode=creative]",
+    "@a[gamemode=creative,gamemode=!creative]", "@a[gamemode=!creative,gamemode=creative]", "@e[type=wrong]", "@e[type=]", "@e[type=!wrong]", "@e[type=player,type=player]", "@e[type=!cow,type=player]", "@e[type=player,type=!cow]", "@e[type=Player]", "@s[x=0,x=0]", "@s[x=a]", "@s[x=]", "@s[dx=1,dx=1]",
+    "@s[x=~1]", "a_very_long_name_for_a_player", "sixteen_letters_", "seventeen_letters", "", "Tester[name=a]", "Tester[", "a.b", "\"Tester\"", "0-0-0-0-1", "00000000-0000-0000-0000-00000000000g",
+  ]
+  context.check("answers", await answers(context, wrong.flatMap((text) => [`execute as ${text}`, `execute as ${text} run tp @s ~ ~ ~`])))
+  context.check("players only", await answers(context, ["@e", "@n", "@s", "@e[type=player]", "@e[type=!cow]", "@e[type=cow]", "@a[name=Nobody]", "Nobody", "@e[gamemode=creative]", "@e[limit=1]", "0-0-0-0-1"].map((text) => `gamemode creative ${text}`)))
+  context.check("one only", await answers(context, ["@e", "@a", "@s", "@p", "@n", "@r", "@p[limit=2]", "@e[limit=1]", "@a[limit=2]", "@a[limit=1,name=Nobody]", "Nobody"].map((text) => `execute run tp @s ${text}`)))
+})
+
+test("command: whom a selector finds", async (context) => {
+  await context.server.visit(["Guest"])
+  await context.player.command("tp @s 0 70 0")
+  await context.player.command("tp Guest 10 70 0")
+  await context.step()
+  const found = [
+    "@s", "@p", "@a", "@e", "@n", "@s[]", "@s[ ]", "@s[name=]", "@a[name=Tester]", "@a[name=!Tester]", "@a[name=\"Tester\"]", "@a[name='Tester']", "@a[name=!A,name=!B]", "@a[name=Tester,]", "@a[ name = Tester , distance = ..5 ]", "@a[name=tester]",
+    "@a[distance=0]", "@a[distance=1..]", "@a[distance=..1]", "@a[distance=10]", "@a[distance=9.5..10.5]", "@a[x=10,distance=..1]", "@a[x=10.5,distance=..1]", "@a[x=10,y=70,z=0,distance=..1]", "@p[x=10]", "@p[limit=2]", "@p[limit=2,x=20]", "@a[limit=1]", "@a[limit=1,sort=nearest]", "@a[limit=1,sort=furthest]", "@e[limit=1,sort=furthest]", "@a[sort=nearest,x=20]",
+    "@a[sort=arbitrary]", "@a[gamemode=creative]", "@a[gamemode=!creative]", "@a[gamemode=!survival,gamemode=!adventure]", "@e[type=player]", "@e[type=minecraft:player]", "@e[type=!player]", "@e[type=cow]", "@e[type=!cow,type=!pig]", "@a[type=player]", "@p[type=player]", "@s[type=player]", "@e[type=#skeletons]", "@e[type=!#skeletons]", "@e[type=#wrong]", "@e[type=!#wrong]",
+    "@a[x=0]", "@a[dx=5]", "@a[dx=9]", "@a[dx=8.6]", "@a[dx=8.9]", "@a[x=0,dx=0]", "@a[x=1,dx=0]", "@a[x=9,dx=0]", "@a[x=9,dx=0,dy=0,dz=0]", "@a[x=9,dz=1]", "@a[x=20,dx=-10]", "@a[x=20,dx=-8]", "@a[y=60,dy=9]", "@a[y=60,dy=8]", "@a[y=71,dy=0]", "@a[y=72,dy=0]", "@a[x=-100,y=-100,z=-100,dx=300,dy=300,dz=300]", "@a[x=1000,dx=1]",
+    "@a[tag=a]", "@a[tag=!a]", "@a[tag=]", "@a[tag=!]", "@a[tag=!a,tag=!b]", "Tester", "Guest", "tester", "@e[name=Guest,limit=1]",
+  ]
+  context.check("found", await answers(context, found.map((text) => `execute at ${text} run setblock ~ 0 ~ stone replace`).flatMap((command) => [command, "fill 0 0 0 10 0 0 air"])))
+})
+
+test("command: execute changes who runs it and where", async (context) => {
+  await context.server.visit(["Guest"])
+  const { player, step, check } = context
+  await player.command("tp @s 100 70 100 0 0")
+  await step()
+  check("answers", await answers(context, [
+    "execute", "execute ", "execute run", "execute run ", "execute run nothing", "execute nothing", "execute as", "execute as @s", "execute as @s ", "execute as @s at", "execute as @s run", "execute as @s run setblock 1 100",
+    "execute run execute run setblock 1 100 1 dirt", "execute positioned 5 100 5 run setblock ~ ~ ~ stone", "execute positioned 5 100 5 run setblock ~ ~ ~", "execute if block 5 100 5 stone",
+    "execute unless block 5 100 5 stone", "execute if block 5 100 5 stone run setblock 6 100 5 stone", "execute if block 5 100 5 dirt run setblock 7 100 5 stone", "execute if block 5 100 5 stone ", "execute if block 5 100 5 stone x",
+    "execute if", "execute if block", "execute if block 5 100 5", "execute if block 5 100 5 #planks", "execute if block 5 100 5 #wrong", "execute if block 5 100 5 stone[a=b]", "execute if block 5 100 5 #planks[a=b]", "execute if entity @s", "execute if entity @a", "execute unless entity @s", "execute if entity Nobody",
+    "execute positioned 0 0 0 if entity @s[distance=..5]", "execute positioned as @s if entity @s[distance=..5]", "execute at @s positioned ~ ~5 ~ run tp @s ~ ~ ~", "execute rotated 90 0 run tp @s ^ ^ ^5", "execute rotated as @s run tp @s ^ ^ ^5",
+    "execute as @s run tp @s ~ ~ ~", "execute positioned 100 70 100 run tp @s ~ ~ ~", "execute as @a run setblock 20 100 20 stone", "execute as @a run setblock 20 100 20 stone", "execute at @a run setblock ~ 100 ~ glass", 
+    "execute as Nobody run setblock 20 100 21 stone", "execute as @a if block 20 100 22 air run setblock 20 100 22 stone", "execute in overworld run setblock 20 100 23 stone", 
+    "execute if entity @s if block 5 100 5 stone if entity @a", "execute as @a if entity @s", "execute as @a unless entity @s", "execute positioned 1 2 run setblock 1 100 1 stone",
+    "execute as @s run setblock 20 100 20 stone", "execute at @s run setblock 20 100 20 stone", "execute positioned as @s run setblock 20 100 20 stone", "execute rotated as @s run setblock 20 100 20 stone", "execute if entity @a run setblock 20 100 20 stone", "execute run setblock 20 100 20 stone", "execute as @s run setblock 1 9000 1 stone", "execute as @s if block 1 9000 1 stone", "execute if block 1 9000 1 stone",
+    "execute as @a run tp @s ~ ~ ~", "execute as @a at @s run tp @s ~ ~1 ~", "execute as @a run gamemode creative", "execute as @s run time query time", "execute if", "execute if ", "execute if x", "execute if block x", "execute as @s positioned", "execute positioned x", "execute positioned as x x", "execute as Nobody if entity @s", "execute align", "execute align x", "execute align xx run tp @s ~ ~ ~", "execute align q run tp @s ~ ~ ~", "execute align xzy run tp @s ~ ~ ~", "execute anchored nose run tp @s ~ ~ ~",
+    "execute anchored eyes positioned ^ ^ ^1 run tp @s ~ ~ ~", "execute anchored eyes positioned ~ ~ ~ run tp @s ^ ^ ^", "execute anchored eyes positioned as @s run tp @s ^ ^ ^",
+    "execute positioned ~ ~ ~5 positioned ~ ~ ~5 run setblock ~ 100 ~ dirt", "execute align xz run tp @s ~ ~ ~", "execute anchored eyes run tp @s ^ ^ ^", "execute facing 0 70 0 run tp @s ^ ^ ^1", "execute as @s as @s run setblock 1 100 1 nothing",
+  ]))
+})
+
+test("command: fill, gamemode and time", async (context) => {
+  context.check("answers", await answers(context, [
+    "fill 0 90 0 3 90 3 stone", "fill 0 90 0 3 90 3 stone", "fill 0 90 0 3 90 3 dirt keep", "fill 0 90 0 1 91 0 dirt keep", "fill 0 90 0 3 90 3 glass replace dirt", "fill 0 90 0 3 90 3 glass replace", "fill 0 90 0 3 90 3 dirt replace #wrong", "fill 0 90 0 3 90 3 dirt replace wrong", "fill 0 90 0 3 90 3 dirt replace glass soon", "fill 0 90 0 3 90 3 dirt replace glass keep",
+    "fill 0 90 0 3 90 3 dirt destroy", "fill -20 70 -20 20 100 20 stone", "fill 0 90 0 0 9000 0 stone", "fill 0 90 0 3 90", "fill 0 90 0 3 90 3", "fill 0 90 0 3 90 3 stone x", "fill 0 90 0 3 90 3 air",
+    "gamemode", "gamemode ", "gamemode wrong", "gamemode survivals @s", "gamemode spectator", "gamemode spectator", "gamemode creative Tester", "gamemode creative Tester x",
+    "time", "time set", "time set x", "time set x y", "time set 5x", "time set 5", "time set -5", "time set 1.5d", "time set 1d", "time set 1s", "time set 20t", "time set 1D", "time set day", "time set day", "time set minecraft:noon", "time set a:b", "time set 99999999999", "time set 0", "time set 0", "time add", "time add 5", "time add -5", "time add -99999999d", "time add x", "time add 5 5", "time query time", "time query", "time query gametime x", "time wrong", "time set Day", "time set 1.5", "time set .5s", "time set 5 5", "time set day 5",
+  ]))
+})
+
+test("command: execute turns to a place", async (context) => {
+  context.check("answers", await answers(context, [
+    "execute positioned 0 70 0 facing 10 80 10 run tp @s ~ ~ ~ ~ ~", "execute positioned 0 70 0 facing entity @s eyes run tp @s ~ ~ ~ ~ ~", "execute positioned 0 70 0 facing entity @s feet run tp @s ~ ~ ~ ~ ~", "execute positioned 0 70 0 anchored eyes facing 0 71.62 5 run tp @s ~ ~ ~ ~ ~",
+    "execute positioned 0 70 0 facing entity @a eyes run setblock 0 0 0 stone", "execute positioned 0 70 0 facing entity @a eyes run setblock 0 0 0 stone", "execute positioned 0 70 0 facing 0 90 0 run tp @s ~ ~ ~ ~ ~", "execute positioned 0 70 0 facing 0 70 0 run tp @s ~ ~ ~ ~ ~",
+  ]))
+})
+
+test("command: more ways to be wrong", async (context) => {
+  context.check("answers", await answers(context, [
+    "execute run setblock ^ 100 1 stone", "execute run setblock ^1 ^ 1 stone", "execute run setblock 1  1 glass", "execute positioned 0 70 0 run tp @s ~  ~", "execute rotated 45", "execute rotated 45 ", "execute rotated 45 x", "execute rotated ^ ^", "execute rotated 45  run tp @s ~ ~ ~ ~ ~",
+    "execute positioned 1 2 ", "execute positioned ^ ^ ", "execute positioned ^ ^ 1 run tp @s ~ ~ ~", "execute positioned ^a ^ ^ run tp @s ~ ~ ~", "time add 5x", "execute run time add 5x", "execute run time add 5t5", "time add 0.5", "time add 0.4", "time add 100000d",
+    "execute if block 0 0 0 air run setblock 0 0 0 air", "execute if entity @s run setblock 0 0 0 air", "execute unless entity Nobody run setblock 0 0 0 air", "execute positioned 0 0 0 run setblock 0 0 0 air", "execute in overworld run setblock 0 0 0 air", "execute align x run setblock 0 0 0 air", "execute anchored eyes run setblock 0 0 0 air", "execute facing 0 0 0 run setblock 0 0 0 air", "execute rotated 0 0 run setblock 0 0 0 air",
+    "execute run setblock 1 100 1 lever[face=floor;", "execute run setblock 1 100 1 lever[face=floor facing=north]", "execute run setblock 1 100 1 lever[,]", "execute run setblock 1 100 1 lever[\"face\"=\"floor\"]", "execute run setblock 1 100 1 a:b:c", "execute if block 0 0 0 #planks[", "execute if block 0 0 0 #planks[a", "execute if block 0 0 0 #planks[a=b,a=c]", "execute if block 0 0 0 #Planks", "execute if block 0 0 0 #",
+    "execute as @s[name=\"a\\\"b\"]", "execute as @s[name=\"a\\cb\"]", "execute as \"a b\" run setblock 0 0 0 stone", "execute as 'Tester' run setblock 0 0 0 stone", "execute as @s[name =a]", "execute as @s[tag=a,tag=b,tag=!c] run setblock 0 0 0 stone", "execute as @s[distance=1..,distance=1]", "execute as @s[limit=2147483648]", "execute as @s[x=1e5]", "execute as @s[x=.5] run setblock 0 0 0 stone", "execute as @s[x=-.5] run setblock 0 0 0 stone",
+    "execute if  entity @s", "execute  if entity @s", "execute if entity  @s", "execute if entity @s  run setblock 0 0 0 stone", "execute run  setblock 0 0 0 stone", "execute run setblock 0 0 0  stone", "execute run execute", "execute run execute ", "execute run execute run", "execute run execute run ", "execute run execute run tp ", "execute as @s as", "execute as @s as ", "execute as @s x", "execute as @s x y", "execute positioned as", "execute positioned as ", "execute if entity", "execute if entity ", "execute unless", "execute run tp @s ~ ~ ~ ~", "execute run tp @s ~ ~ ~ ~ ", "execute run gamemode ", "execute run gamemode creative ", "execute run reload x", "execute run time ", "execute run time set ", "execute run time add ",
+  ]))
+})
+
+test("command: functions of a data pack", async (context) => {
+  const { server, player, step, check } = context
+  await server.visit(["Guest"])
+  await player.command("tp Guest 10 70 0")
+  const lines = (...text: string[]) => text.join("\n")
+  await server.addPack("functions", {
+    "data/f/function/one.mcfunction": lines("# a comment", "", "  time add 1  ", "time \\", "   add 10"),
+    "data/f/function/empty.mcfunction": "# nothing",
+    "data/f/function/caller.mcfunction": lines("time add 100", "function f:one", "time add 1000", "setblock 0 70 0 air", "tp Nobody ~ ~ ~", "time add 10000"),
+    "data/f/function/slash.mcfunction": lines("time add 1", "/time add 1"),
+    "data/f/function/broken.mcfunction": lines("time add 1", "no_such_command"),
+    "data/f/function/calls_broken.mcfunction": lines("time add 1", "function f:broken", "time add 2"),
+    "data/f/function/loop.mcfunction": lines("time add 1", "function f:loop"),
+    "data/f/function/for_each.mcfunction": lines("execute as @a at @s run function f:mark", "time add 5"),
+    "data/f/function/mark.mcfunction": "time add 1",
+    "data/f/function/loop_for_each.mcfunction": lines("execute as @a run time add 1", "function f:loop_for_each"),
+    "data/f/function/loop_for_nobody.mcfunction": lines("execute as Nobody run time add 1", "time add 1", "function f:loop_for_nobody"),
+    "data/f/function/loop_failing.mcfunction": lines("tp Nobody ~ ~ ~", "time add 1", "function f:loop_failing"),
+    "data/f/function/in/folder.mcfunction": "time add 7",
+    "data/f/function/upper.txt": "time add 7",
+    "data/f/tags/function/two.json": { values: ["f:one", "f:in/folder", "f:one"] },
+    "data/f/tags/function/nested.json": { values: ["#f:two", "f:mark"] },
+    "data/f/tags/function/none.json": { values: [] },
+    "data/f/tags/function/with_broken.json": { values: ["f:one", "f:broken"] },
+    "data/f/tags/function/with_optional.json": { values: ["f:one", { id: "f:broken", required: false }] },
+  })
+  await player.command("reload")
+  await step()
+  const reset = ["time set 0"]
+  const seen: Record<string, string> = {}
+  for (const name of [
+    "f:one", "f:empty", "f:caller", "f:slash", "f:broken", "f:calls_broken", "f:loop", "f:loop_for_each", "f:loop_for_nobody", "f:loop_failing", "f:for_each", "f:in/folder", "f:upper", "f:nowhere", "one", "F:one", "f:one ", 
+    "#f:two", "#f:nested", "#f:none", "#f:with_broken", "#f:with_optional", "#f:nowhere", "#", "", "f:", "#F", "f:one!",
+  ]) {
+    for (const command of reset) await player.command(command)
+    await step()
+    const before = player.messageKeys().length
+    await player.command(`function ${name}`)
+    await player.command("time query time")
+    await step()
+    seen[name] = player.messageKeys().slice(before).join(" | ")
+  }
+  for (const command of ["execute as @a run function f:one", "execute as Nobody run function f:one", "execute if entity @s run function f:nowhere", "execute run function f:nowhere", "execute if entity @s run function #f:none", `execute ${"as @a ".repeat(17)}run time add 1`, `execute ${"as @a ".repeat(16)}run time add 1`, "execute as @a run time add 1"]) {
+    for (const command of reset) await player.command(command)
+    await step()
+    const before = player.messageKeys().length
+    await player.command(command)
+    await player.command("time query time")
+    await step()
+    const said = player.messageKeys().slice(before)
+    seen[command] = said.length > 6 ? `${said.length} messages, the last ones ${said.slice(-2).join(" | ")}` : said.join(" | ")
+  }
+  check("answers", seen)
+})
+
+test("command: teleports that turn to something", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  const seen: Record<string, string> = {}
+  for (const [index, command] of [
+    "tp Guest 1 70 1 facing 5 72 9", "tp Guest 1 70 1 facing 5 70 5", "execute anchored eyes run tp Guest 1 70 1 facing 5 70 5", "tp Guest 1 70 1 facing 1 70 1", "tp Guest 1 70 1 facing 1 80 1",
+    "tp Guest 1 70 1 facing entity @s", "tp Guest 1 70 1 facing entity @s eyes", "tp Guest 1 70 1 facing entity @s feet", "execute anchored eyes run tp Guest 1 70 1 facing entity @s eyes",
+    "tp Guest ~ ~ ~ facing entity Guest", "execute as Guest run tp Guest 1 70 1 facing entity @s eyes", "execute at Guest run tp Guest 3 70 1 facing ~ ~ ~", "execute rotated as Guest run tp Guest 3 70 1 facing ^ ^ ^5",
+  ].entries()) {
+    await player.command("tp @s 4 71 -3 0 0")
+    await player.command("tp Guest 9 70 9 10 20")
+    await step()
+    const before = player.messageKeys().length
+    await player.command(command)
+    await player.command("execute as Guest at @s run tp @s ^ ^ ^1")
+    await step(3)
+    await player.command("execute as Guest at @s run tp @s ^ ^ ^1")
+    await step()
+    seen[`${index} ${command}`] = player.messageKeys().slice(before).join(" | ")
+  }
+  check("answers", seen)
+})
+
+test("command: turns to a cow, its feet and its eyes", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  const seen: Record<string, string> = {}
+  for (const command of [
+    "tp Guest 1 70 1 facing entity @e[type=cow,limit=1]", "tp Guest 1 70 1 facing entity @e[type=cow,limit=1] feet", "tp Guest 1 70 1 facing entity @e[type=cow,limit=1] eyes", "execute anchored eyes run tp Guest 1 70 1 facing entity @e[type=cow,limit=1] eyes",
+    "rotate Guest facing entity @e[type=cow,limit=1]", "rotate Guest facing entity @e[type=cow,limit=1] eyes", "execute as @e[type=cow] run tp Guest 1 70 1 facing entity @s eyes", "execute as @e[type=cow] run rotate Guest facing entity @s eyes",
+    "execute facing entity @e[type=cow,limit=1] eyes run tp Guest ~ ~ ~ ~ ~", "execute as @e[type=cow] at @s rotated 30 10 anchored eyes run tp Guest ^ ^ ^1",
+  ]) {
+    // All in one tick, because cows walk and look around.
+    await player.command("tp @s 4 71 -3 0 0")
+    await player.command("tp Guest 9 70 9 10 20")
+    await player.command("summon cow 6 70 2")
+    await player.command(command)
+    await player.command("execute as Guest at @s run tp @s ^ ^ ^1")
+    await player.command("kill @e[type=cow]")
+    const before = player.messageKeys().length
+    await step()
+    seen[command] = player.messageKeys().slice(before + 3, -1).join(" | ")
+  }
+  check("answers", seen)
+})
+
+test("command: kinds of entities in a selector", async (context) => {
+  context.check("answers", await answers(context, [
+    "[type=#skeletons,type=player]", "[type=!#skeletons,type=player]", "[type=player,type=!#skeletons]", "[type=player,type=#skeletons]", "[type=#skeletons,type=#skeletons]", "[type=!#skeletons,type=#skeletons]", "[type=#skeletons,type=!cow]", "[type=!cow,type=#skeletons]",
+    "[type=#]", "[type=!#]", "[type=! cow]", "[type=player,type=player]", "[type=!player,type=!player]", "[type=!player,type=player]", "[type=]", "[type=!]", "[type=PLAYER]", "[type=minecraft:player]", "[type=a:player]", "[type=cow]", "[type=!cow]", "[type=item]", "[type=lightning_bolt]", "[type=#x:nowhere]", "[type=!#x:nowhere]",
+  ].map((options) => `execute if entity @e${options}`)))
+})
+
+test("command: rotate", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  const seen: Record<string, string> = {}
+  for (const command of [
+    "rotate Guest 90 0", "rotate Guest 450 -100", "rotate Guest -190 100", "rotate Guest ~ ~", "rotate Guest ~10 ~-5", "execute rotated 45 30 run rotate Guest ~10 ~-5", "execute as Guest run rotate @s ~10 ~", "rotate Guest facing 4 80 4",
+    "execute anchored eyes run rotate Guest facing 4 80 4", "rotate Guest facing entity @s", "rotate Guest facing entity @s eyes", "rotate Guest facing entity Guest", "rotate", "rotate Guest", "rotate Guest 90", "rotate Guest ^ ^", "rotate @a 0 0", "rotate Nobody 0 0", "rotate Guest facing", "rotate Guest facing 1 2",
+  ]) {
+    await player.command("tp @s 4 71 -3 20 10")
+    await player.command("tp Guest 9 70 9 10 20")
+    await step()
+    const before = player.messageKeys().length
+    await player.command(command, { mayBeUnknown: true })
+    await player.command("execute as Guest at @s run tp @s ^ ^ ^1")
+    await step(3)
+    await player.command("execute as Guest at @s run tp @s ^ ^ ^1")
+    await step()
+    seen[command] = player.messageKeys().slice(before).join(" | ")
+  }
+  check("answers", seen)
+})
+
+test("command: answers that count", async (context) => {
+  await context.server.visit(["Guest"])
+  const counted = await answers(context, ["tp @a 1 70 1", "tp @a Tester", "gamemode spectator @a", "time query gametime"])
+  // How old the world is depends on how long the visit took.
+  context.check("answers", { ...counted, "time query gametime": counted["time query gametime"]!.replace(/\d+/, "N") })
+})
+
+test("command: execute inside of execute", async (context) => {
+  const { player, server, step, check } = context
+  await server.visit(["Guest"])
+  await server.visit(["Third"])
+  const seen: Record<string, string> = {}
+  for (const command of [
+    "execute as @a run execute if entity @a[x=0,y=70,z=0,distance=..2] run tp @a 100 70 0",
+    "execute as @a if entity @a[x=0,y=70,z=0,distance=..2] run tp @a 100 70 0",
+    "execute as @a run execute as @a if entity @a[x=0,y=70,z=0,distance=..2] run execute run tp @a 100 70 0",
+    "execute as @a run execute if entity @s", "execute as @a run execute if entity @s[name=Guest]", "execute as @a run execute unless entity @s",
+    "execute run execute if entity Nobody", "execute run execute run setblock 1 9000 1 stone", "execute as @a run execute run setblock 1 9000 1 stone", "execute run execute as @s run setblock 1 9000 1 stone",
+  ]) {
+    await player.command("tp @a 50 70 0")
+    await player.command("tp Guest 0 70 0")
+    await step()
+    const before = player.messageKeys().length
+    await player.command(command)
+    await step()
+    seen[command] = player.messageKeys().slice(before).join(" | ")
+  }
+  check("answers", seen)
+})
+
+/** Loops until vanilla stops them. The time says how often: each loop adds 10000000 to it, and what the line itself runs adds 1. */
+async function countLoops({ player, server, step, check }: Context, lines: readonly string[]): Promise<void> {
+  await server.visit(["Guest"])
+  await server.visit(["Third"])
+  const files: Record<string, string> = { "data/f/function/mark.mcfunction": "time add 1" }
+  for (const [index, line] of lines.entries()) files[`data/f/function/loop${index}.mcfunction`] = `${line}\ntime add 10000000\nfunction f:loop${index}`
+  await server.addPack("limits", files)
+  await player.command("reload")
+  await step()
+  const seen: Record<string, string> = {}
+  for (const [index, line] of lines.entries()) {
+    await player.command("time set 0")
+    await step()
+    const before = player.messageKeys().length
+    await player.command(`function f:loop${index}`)
+    await player.command("time query time")
+    await step()
+    seen[line] = player.messageKeys().slice(before + 1).join(" | ")
+  }
+  check("answers", seen)
+}
+
+test("command: how many commands come from one, for other entities", (context) => countLoops(context, [
+  "execute run time add 1", "execute run execute run time add 1", "execute as @s run time add 1", "execute as @s at @s run time add 1", "execute as @s run execute at @s run time add 1",
+  "execute as @a run time add 1", "execute as @a run function f:mark", "execute as @a at @s run time add 1", "execute as @a as @a run time add 1",
+]))
+
+test("command: how many commands come from one, for places and conditions", (context) => countLoops(context, [
+  "execute as Nobody run time add 1", "execute as Nobody at @s run time add 1", "execute positioned 0 70 0 align xz run time add 1", "execute if entity @s run time add 1", "execute unless entity @s run time add 1",
+  "execute if entity @s", "execute as @a if entity @s", "execute as @a unless entity @s", "execute as @a run execute if entity @s",
+]))
+
+test("command: cows", async (context) => {
+  const { player, step, check } = context
+  await player.command("fill -8 69 -8 8 69 8 stone")
+  await step()
+  check("wrong", await answers(context, [
+    "summon", "summon ", "summon nothing", "summon Cow", "summon cow 1", "summon cow 1 70", "summon cow 1 20000000 1", "summon a:cow", "kill Nobody", "kill @e[type=cow]", "kill @e[type=cow] x", "kill @x", "kill @e[type=wrong]",
+  ]))
+  await player.command("tp @s 0 70 0")
+  const seen = await answers(context, [
+    "summon cow 5 70 0", "execute if entity @e[type=cow]", "execute if entity @e", "summon minecraft:cow ~ ~ ~-6", "execute positioned 3 70 3 run summon cow", "execute if entity @e[type=!player]", "execute if entity @a[type=cow]", "execute if entity @e[type=!cow]", "execute if entity @e[type=cow,limit=2]", "execute if entity @e[type=cow,distance=..1]",
+    "execute as @e[type=cow] if entity @s[type=cow]", "execute as @e[type=cow] if entity @s[gamemode=creative]", "execute as @n[type=cow] run tp Tester ~ ~ ~", "execute as @e[type=cow,limit=1] run gamemode creative", "execute as @e[type=cow] run setblock 0 100 0 stone",
+    "gamemode creative @e[type=cow]", "gamemode creative @e[type=cow,limit=1]", "kill @e[type=cow,limit=1]", "execute if entity @e[type=cow]", "kill @e[type=cow]", "execute if entity @e[type=cow]", "kill @e[type=cow]", "summon cow 1 9000 1",
+  ])
+  check("answers", seen)
+})
