@@ -1,0 +1,179 @@
+namespace world
+
+const NONE: u8 = 0
+const SIDE: u8 = 1
+const UP: u8 = 2
+
+/// The connections of a wire: north, south, west, east, like `Kind.sides`.
+@derive(Copy, Eq)
+struct Shape { sides: [u8; 4] = [0; 4] }
+
+const CROSS: Shape = Shape { sides: [1; 4] }
+const DOT: Shape = Shape { sides: [0; 4] }
+/// The order in which wires that are not direct neighbours learn something.
+const COMPASS: [Face; 4] = [.North, .East, .South, .West]
+
+fn side_index(face: Face) -> u64 { (face.index() - 2).to_u64() }
+
+fn Shape.at(shape: Shape, face: Face) -> u8 { shape.sides[side_index(face)] }
+
+fn Shape.count(shape: Shape) -> u8 {
+    let count: u8 = 0
+    for side in shape.sides { if side != NONE { count += 1 } }
+    count
+}
+
+fn Kind.shape(kind: Kind, state: BlockState) -> Shape {
+    let shape = DOT
+    for i in 0..4u64 { shape.sides[i] = kind.get(kind.sides[i], state) }
+    shape
+}
+
+fn Kind.with_shape(kind: Kind, state: BlockState, shape: Shape) -> BlockState {
+    let next = state
+    for i in 0..4u64 { next = kind.with(next, kind.sides[i], shape.sides[i]) }
+    next
+}
+
+/// How a wire at `pos` meets what lies on this side, without a look at its other sides.
+fn World.wire_side(w: World, blocks: Blocks, pos: BlockPos, face: Face, open_above: bool) -> u8 {
+    let beside = pos.step(face)
+    let state = w.chunks.get(beside)
+    let kind = blocks.kind(state)
+    if open_above && blocks.is_wire(w.chunks.get(beside.step(.Up)))
+        && (kind.behavior == .Trapdoor || w.is_firm(blocks, beside, state, .Up))
+    {
+        return if w.is_firm(blocks, beside, state, face.opposite()) { UP } else { SIDE }
+    }
+    let connects = match kind.behavior {
+        .Wire | .Lever | .Button | .Torch | .WallTorch | .PowerSource | .Comparator => true,
+        .Repeater => kind.face(state).is_same_axis(face),
+        .Observer => kind.face(state) == face,
+        _ => false,
+    }
+    if connects || (!kind.conductor && blocks.is_wire(w.chunks.get(beside.step(.Down)))) { SIDE } else { NONE }
+}
+
+fn World.wire_shape(w: World, blocks: Blocks, pos: BlockPos, was_dot: bool) -> Shape {
+    let open_above = !blocks.is_solid(w.chunks.get(pos.step(.Up)))
+    let found = DOT
+    for i in 0..4u8 {
+        found.sides[i.to_u64()] = w.wire_side(blocks, pos, Face.from_index(i + 2), open_above)
+    }
+    let on_z = found.sides[0] != NONE || found.sides[1] != NONE
+    let on_x = found.sides[2] != NONE || found.sides[3] != NONE
+    if !on_z && !on_x { return if was_dot { DOT } else { CROSS } }
+    if on_z && on_x { return found }
+    let first: u64 = if on_z { 0 } else { 2 }
+    for i in first..first + 2 { if found.sides[i] == NONE { found.sides[i] = SIDE } }
+    found
+}
+
+/// The shape after news about one side, except from below.
+fn World.reshaped_wire(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face) -> BlockState {
+    let kind = blocks.kind(state)
+    let now = kind.shape(state)
+    if side == .Up { return kind.with_shape(state, w.wire_shape(blocks, pos, now == DOT)) }
+    let open_above = !blocks.is_solid(w.chunks.get(pos.step(.Up)))
+    let found = w.wire_side(blocks, pos, side, open_above)
+    if (found != NONE) == (now.at(side) != NONE) && now.count() < 4 {
+        return kind.with(state, kind.sides[side_index(side)], found)
+    }
+    kind.with_shape(state, w.wire_shape(blocks, pos, false))
+}
+
+/// What a wire gives to a block that is not wire.
+fn World.wire_out(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, toward: Face) -> u8 {
+    let kind = blocks.kind(state)
+    let power = kind.get(kind.power, state)
+    if power == 0 || toward == .Up { return 0 }
+    if toward == .Down || w.wire_shape(blocks, pos, kind.shape(state) == DOT).at(toward) != NONE { power } else { 0 }
+}
+
+/// 0 for every other block.
+fn Blocks.wire_power(blocks: Blocks, state: BlockState) -> u8 {
+    let kind = blocks.kind(state)
+    if kind.behavior == .Wire { kind.get(kind.power, state) } else { 0 }
+}
+
+fn World.hear_power_wire(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let cell = w.net_cell(blocks, pos)
+    if cell.is_held { w.follow_power(blocks, pos, state, cell) } else { w.remove(blocks, pos) }
+}
+
+fn World.follow_power(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, cell: NetCell) {
+    let kind = blocks.kind(state)
+    let power = w.net_power(blocks, pos, cell)
+    if power == kind.get(kind.power, state) {
+        if cell.is_held { w.net.settle(pos) }
+        return
+    }
+    let next = kind.with(state, kind.power, power)
+    if cell.is_calm && cell.is_held {
+        w.replace(blocks, pos, next, true)
+        w.net.settle(pos)
+    } else {
+        w.change(blocks, pos, next, .Quiet)
+    }
+    w.tell_seven_rounds(blocks, pos)
+}
+
+fn World.speak_new_wire(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let cell = w.net_cell(blocks, pos)
+    w.follow_power(blocks, pos, w.chunks.get(pos), cell)
+    w.tell_round(blocks, pos.step(.Up))
+    w.tell_round(blocks, pos.step(.Down))
+    w.tell_wires_nearby(blocks, pos)
+}
+
+fn World.speak_leaving_wire(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState) {
+    w.tell_six_rounds(blocks, pos)
+    let cell = w.net_cell(blocks, pos)
+    if w.net_power(blocks, pos, cell) != blocks.wire_power(old) { w.tell_seven_rounds(blocks, pos) }
+    w.tell_wires_nearby(blocks, pos)
+}
+
+/// Rounds for the wires that `pos` may be joined to: first those beside it, then those a step up or down.
+fn World.tell_wires_nearby(mut w: World, blocks: Blocks, pos: BlockPos) {
+    for i in 0..8u64 {
+        let wire = pos.step(COMPASS[i % 4])
+        if i >= 4 { wire = wire.step(if blocks.is_solid(w.chunks.get(wire)) { .Up } else { .Down }) }
+        if blocks.is_wire(w.chunks.get(wire)) {
+            w.tell_round(blocks, wire)
+            w.tell_six_rounds(blocks, wire)
+        }
+    }
+}
+
+/// Shape news for wires that a connected wire meets one step up or down. For them the news is about the block between.
+fn World.tell_far_wires(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, reach: Reach) {
+    let shape = blocks.kind(state).shape(state)
+    for face in COMPASS {
+        let beside = pos.step(face)
+        if shape.at(face) == NONE || blocks.is_wire(w.chunks.get(beside)) { continue }
+        for up_or_down in [Face.Down, Face.Up] {
+            let far = beside.step(up_or_down)
+            if blocks.is_wire(w.chunks.get(far)) {
+                let told = w.chunks.get(pos.step(up_or_down))
+                w.tell(blocks, News { kind: .Shape, pos: far, side: face.opposite().index(), told, reach })
+            }
+        }
+    }
+}
+
+/// A click turns a lone wire from a cross into a dot and back. False when nothing changes.
+fn World.click_wire(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    let kind = blocks.kind(state)
+    let before = kind.shape(state)
+    if before.count() != 0 && before.count() != 4 { return false }
+    let after = w.wire_shape(blocks, pos, before != DOT)
+    if after == before { return false }
+    w.change(blocks, pos, kind.with_shape(state, after), .Ordinary)
+    for face in COMPASS {
+        let beside = pos.step(face)
+        if (before.at(face) == NONE) != (after.at(face) == NONE) && blocks.is_solid(w.chunks.get(beside)) {
+            w.tell_round_without(blocks, beside, face.opposite())
+        }
+    }
+    true
+}

@@ -1,0 +1,64 @@
+namespace world
+
+const PIECES: u64 = 40
+
+/// `run` starts only after everything was appended, like a disk that answers late.
+test "a disk that does not answer costs one short wait and loses nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "late.rec"
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let recorder = Recorder.new(RECORDER_LIMIT)
+        defer Recorder.release(move recorder)
+        let expected = ""
+        let start = std.perf.now_ns()
+        provide { Journal.Behind(recorder) } {
+            for i in 0..PIECES {
+                let piece = "piece $i;"
+                Journal.append(piece)?
+                expected = "$expected$piece"
+            }
+            assert Journal.progress() == Progress { bytes: expected.len(), ended: .None }
+        }
+        assert std.perf.now_ns() - start < PIECES * PATIENCE_NS / 2
+        assert std.sys.Fs.read(path)?.is_empty()
+        recorder.waiting.close()
+        recorder.run(file)
+        assert std.sys.Fs.read_text(path)? == expected
+    }
+}
+
+test "a recording ends where too much waits for the disk" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "full.rec"
+        let file = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let recorder = Recorder.new(10)
+        defer Recorder.release(move recorder)
+        // The last one would fit again, but there would be a gap before it.
+        for piece in ["12345", "12345", "123456", "1"] { recorder.accept(piece) }
+        assert recorder.progress().bytes == 10
+        assert recorder.progress().ended == .Some("the disk is too slow: 10 bytes wait for it")
+        recorder.waiting.close()
+        recorder.run(file)
+        assert std.sys.Fs.read_text(path)? == "1234512345"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("The recording has ended")
+    }
+}
+
+test "a write that fails ends the recording at the last byte that arrived" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("read-only.rec", [])?
+        let file = std.sys.Fs.open("read-only.rec", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let recorder = Recorder.new(RECORDER_LIMIT)
+        defer Recorder.release(move recorder)
+        for piece in ["first", "second"] { recorder.accept(piece) }
+        assert recorder.progress().bytes == 11
+        recorder.waiting.close()
+        recorder.run(file)
+        assert recorder.progress().bytes == 0
+        assert recorder.progress().ended is .Some(_)
+        assert recorder.wait_until_written(0)
+    }
+}

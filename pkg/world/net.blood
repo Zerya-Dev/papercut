@@ -1,0 +1,232 @@
+namespace world
+
+const NET_CELLS: u64 = 2048
+const ROUND_PLACES: u8 = 42
+
+/// What a wire needs to know about its surroundings to follow the power, worked out once and then remembered. In a net
+/// that switches, each wire changes several times, because the order of updates is part of the behaviour.
+@derive(Copy)
+struct NetCell {
+    key: u64 = 0xffffffffffffffff,
+    version: u64 = 0,
+    /// The strongest power that does not come from wires.
+    source: u8 = 0,
+    /// The wires it is joined to: three bits for each horizontal side, for beside, above and below.
+    joined: u16 = 0,
+    /// The centers of the seven rounds, three bits each.
+    centers: u32 = 0,
+    /// Who can react in these rounds, one bit for each of the 42 places in the order of the news.
+    listeners: u64 = 0,
+    is_held: bool = false,
+    /// Whether a change of only its power leaves all neighbours cold that hear about shapes.
+    is_calm: bool = false,
+    /// The wires around that may be joined to it, with the bits of `joined`.
+    around: u16 = 0,
+    /// The wire has the power that it should have, and nothing it takes power from has changed since.
+    is_settled: bool = false,
+}
+
+/// `version` counts the changes that can concern many wires. What concerns only the wires close by empties their cells.
+struct Net { version: u64 = 1, cells: Vec<NetCell> = Vec.filled(NET_CELLS, NetCell {}) }
+
+/// Must learn of every change of a block.
+fn World.update_net(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState, new: BlockState) {
+    let kind = blocks.kind(old)
+    if kind.block != blocks.block_of(new) {
+        w.net.version += 1
+        return
+    }
+    match kind.behavior {
+        .Lamp => {}
+        .Wire => {
+            if kind.shape(old) != kind.shape(new) { w.net.version += 1 } else { w.unsettle_around(blocks, pos) }
+        }
+        .Lever | .Button | .Torch | .WallTorch | .Repeater | .Comparator | .Observer => w.net.forget_near(pos),
+        _ => w.net.version += 1,
+    }
+}
+
+/// The power in this wire changed, so every wire that may take power from it has to look again.
+fn World.unsettle_around(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let left = w.net_cell(blocks, pos).around
+    w.net.unsettle(pos)
+    while left != 0 {
+        w.net.unsettle(joined_place(pos, left.trailing_zeros().to_u8()))
+        left &= left - 1
+    }
+}
+
+fn Net.unsettle(mut net: Net, pos: BlockPos) {
+    let key = pos.pack()
+    let at = net_slot(key)
+    if net.cells[at].key == key { net.cells[at].is_settled = false }
+}
+
+fn net_slot(key: u64) -> u64 { spread(key) % NET_CELLS }
+
+/// The place that a bit of `joined` means.
+fn joined_place(pos: BlockPos, bit: u8) -> BlockPos {
+    let beside = pos.step(Face.from_index(bit / 3 + 2))
+    match bit % 3 { 0 => beside, 1 => beside.step(.Up), _ => beside.step(.Down) }
+}
+
+/// Power reaches a wire from at most two blocks away, through a solid one.
+fn Net.forget_near(mut net: Net, pos: BlockPos) {
+    for x in -2..=2i32 {
+        let left = 2 - (if x < 0 { -x } else { x })
+        for y in -left..=left {
+            let rest = left - (if y < 0 { -y } else { y })
+            for z in -rest..=rest {
+                let key = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }.pack()
+                let at = net_slot(key)
+                if net.cells[at].key == key { net.cells[at].version = 0 }
+            }
+        }
+    }
+}
+
+fn Kind.hears_power(kind: Kind) -> bool {
+    match kind.behavior {
+        .Unsupported | .Air | .Cube | .PowerSource | .Lever | .Button | .Observer | .MovingPiston => false,
+        _ => true,
+    }
+}
+
+/// Whether power news can do anything to this block. Wires do not even bring it to one that ignores it.
+pub fn Blocks.hears_power(blocks: Blocks, state: BlockState) -> bool { blocks.kind(state).hears_power() }
+
+/// Whether a look at this wire would find nothing new.
+fn Net.is_settled(net: Net, pos: BlockPos) -> bool {
+    let key = pos.pack()
+    let cell = net.cells[net_slot(key)]
+    cell.is_settled && cell.key == key && cell.version == net.version
+}
+
+fn Net.settle(mut net: Net, pos: BlockPos) {
+    let key = pos.pack()
+    let at = net_slot(key)
+    if net.cells[at].key == key { net.cells[at].is_settled = true }
+}
+
+/// Also for a place without a wire: then it says what a wire would find there.
+fn World.net_cell(mut w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
+    let key = pos.pack()
+    let at = net_slot(key)
+    let known = w.net.cells[at]
+    if known.key == key && known.version == w.net.version { return known }
+    let cell = w.survey(blocks, pos)
+    w.net.cells[at] = cell
+    cell
+}
+
+fn World.survey(w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
+    let cell = NetCell { key: pos.pack(), version: w.net.version, source: w.source_power(blocks, pos) }
+    let open_above = !blocks.is_solid(w.chunks.get(pos.step(.Up)))
+    for i in 0..4u8 {
+        let beside = pos.step(Face.from_index(i + 2))
+        let state = w.chunks.get(beside)
+        let is_solid = blocks.is_solid(state)
+        let around: u16 = 0
+        if blocks.is_wire(state) { around |= 1 }
+        if blocks.is_wire(w.chunks.get(beside.step(.Up))) { around |= 2 }
+        if blocks.is_wire(w.chunks.get(beside.step(.Down))) { around |= 4 }
+        let gives: u16 = if !is_solid { 5 } else if open_above { 3 } else { 1 }
+        cell.around |= around << (i * 3).to_u16()
+        cell.joined |= (around & gives) << (i * 3).to_u16()
+    }
+    let codes = hash_set_codes(pos)
+    let place: u64 = 0
+    for i in 0..7u64 {
+        cell.centers |= codes[i].to_u32() << (i * 3).to_u32()
+        let center = center_of(pos, codes[i])
+        for face in POWER_ORDER {
+            if blocks.kind(w.chunks.get(center.step(face))).hears_power() { cell.listeners |= 1u64 << place }
+            place += 1
+        }
+    }
+    let state = w.chunks.get(pos)
+    if blocks.is_wire(state) {
+        cell.is_held = w.is_held(blocks, pos, state)
+        cell.is_calm = w.is_calm(blocks, pos, state)
+    }
+    cell
+}
+
+/// Whether nobody would react to shape news of this wire, neither its neighbours nor the wires a step up or down.
+fn World.is_calm(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    for face in ALL_FACES {
+        let beside = pos.step(face)
+        let other = w.chunks.get(beside)
+        if blocks.kind(other).behavior == .Observer || w.shaped(blocks, beside, other, face.opposite(), state) != other {
+            return false
+        }
+        if !face.is_horizontal() { continue }
+        for up_or_down in [Face.Down, Face.Up] {
+            let far = beside.step(up_or_down)
+            let far_state = w.chunks.get(far)
+            let told = w.chunks.get(pos.step(up_or_down))
+            if blocks.is_wire(far_state) && w.shaped(blocks, far, far_state, face.opposite(), told) != far_state {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The power that a wire at this place should have now.
+fn World.net_power(w: World, blocks: Blocks, pos: BlockPos, cell: NetCell) -> u8 {
+    if cell.source == FULL_POWER { return cell.source }
+    let strongest: u8 = 1
+    let left = cell.joined
+    while left != 0 {
+        let giver = joined_place(pos, left.trailing_zeros().to_u8())
+        left &= left - 1
+        strongest = std.num.max(strongest, blocks.wire_power(w.chunks.get(giver)))
+    }
+    std.num.max(cell.source, strongest - 1)
+}
+
+/// Power news rounds around the wire and its six neighbours. While nothing but power in wires changes, places without
+/// anything that reacts are skipped.
+fn World.tell_seven_rounds(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let cell = w.net_cell(blocks, pos)
+    w.tell(blocks, News { kind: .SevenRounds, pos, centers: cell.centers, listeners: cell.listeners, version: cell.version })
+}
+
+fn World.run_seven_rounds(mut w: World, blocks: Blocks, at: u32, news: News) {
+    let done = news.done
+    // The 42 places are only 25 different ones. Who did not react need not hear it again in the same world.
+    let heard: u64 = 0
+    while done < ROUND_PLACES && w.agenda.first == at {
+        if news.version == w.net.version {
+            let left = news.listeners >> done.to_u64()
+            if left == 0 {
+                w.agenda.drop_first()
+                return
+            }
+            done += left.trailing_zeros().to_u8()
+        }
+        let code = ((news.centers >> ((done / 6) * 3).to_u32()) & 7).to_u8()
+        let face = POWER_ORDER[(done % 6).to_u64()]
+        done += 1
+        let place = 1u64 << place_number(code, face.index())
+        if heard & place != 0 && done < ROUND_PLACES { continue }
+        heard |= place
+        if done == ROUND_PLACES { w.agenda.drop_first() } else { w.agenda.entries[at.to_u64()].done = done }
+        let version = w.agenda.version
+        let listener = center_of(news.pos, code).step(face)
+        w.begin(blocks, .Neighbour, listener)
+        w.hear_power(blocks, listener, 0)
+        w.meter.end()
+        if w.agenda.version != version { heard = 0 }
+    }
+}
+
+/// The same number for each way to one place: 0 is the wire itself, reached over a neighbour and back.
+fn place_number(code: u8, face: u8) -> u64 {
+    let first = code.to_u64()
+    let second = face.to_u64() + 1
+    if first == 0 { return second }
+    if (first - 1) ^ 1 == second - 1 { return 0 }
+    std.num.min(first, second) * 7 + std.num.max(first, second)
+}

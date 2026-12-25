@@ -1,0 +1,106 @@
+namespace world
+
+@derive(Copy, Eq, Show)
+pub struct Difference { pub tick: u64, pub part: Part }
+
+/// A world that repeats a recording, one entry at a time.
+pub struct Replay {
+    pub engine: Engine,
+    /// Which reset the world comes from, counted from 1. Ticks start again with every reset.
+    pub run: u64 = 0,
+    /// Ticks repeated so far, over all runs.
+    pub ticks: u64 = 0,
+    /// The inputs of the tick that ran last, or after it the ones that wait for the next tick. Once the recording ends,
+    /// the ones whose tick did not finish: after a crash, those that led to it.
+    pub inputs: Vec<Input> = [],
+    priv inputs_used: bool = false,
+    /// What players learned in the last tick, with the blocks that a tool placed right before it.
+    pub outputs: Vec<Output> = [],
+    /// Where the next entry starts in the recording.
+    pub at: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Replayed {
+    Reset { seed: i64 }
+    /// A tool placed this between two ticks.
+    Placed { pos: BlockPos, state: BlockState }
+    /// `difference` names the first part that is not as recorded. Everything after it only follows from it.
+    Ticked { difference: Option<Part> }
+}
+
+/// Checks that these blocks can read the recording.
+pub fn Replay.new(move blocks: Blocks, recording: [u8]) -> Replay fails { BadRecording } {
+    let at: u64 = 0
+    let .Some(.Start { format, blocks: recorded }) = Entry.read(recording, mut at)? else {
+        fail BadRecording { at: 0, message: "this is not a recording" }
+    }
+    if format != RECORDING_FORMAT {
+        fail BadRecording { at: 0, message: "recorded in format $format, but this Papercut reads only format $RECORDING_FORMAT" }
+    }
+    if recorded != blocks.fingerprint { fail BadRecording { at: 0, message: "recorded with other block data" } }
+    Replay { engine: Engine { blocks, world: World { seed: 0 }, log: std.bytes.Bytes.new() }, at }
+}
+
+/// Repeats entries up to the next one that did something, or `.None` at the end of the recording.
+pub fn Replay.next(mut r: Replay, recording: [u8]) -> Option<Replayed> fails { BadRecording } {
+    while Entry.read(recording, mut r.at)? is .Some(entry) {
+        if r.inputs_used {
+            r.inputs.clear()
+            r.inputs_used = false
+        }
+        match move entry {
+            .Start { .. } => fail BadRecording { at: r.at, message: "a second start" },
+            .Received { input } => r.inputs.push(move input),
+            .Reset { seed } => {
+                r.engine.world.reset(seed)
+                r.run += 1
+                return .Some(.Reset { seed })
+            }
+            .Placed { pos, state } => {
+                r.engine.world.put_block(r.engine.blocks, pos, state)
+                return .Some(.Placed { pos, state })
+            }
+            .Ticked { hashes, .. } => {
+                r.engine.begin_tick()
+                r.engine.world.run_tick(r.engine.blocks, r.inputs)
+                r.engine.begin(.Hash)
+                let reached = r.engine.world.hashes()
+                r.engine.end()
+                r.engine.end_tick()
+                r.outputs = r.engine.world.take_outputs()
+                r.inputs_used = true
+                r.ticks += 1
+                return .Some(.Ticked { difference: Hashes.first_difference(reached, hashes) })
+            }
+        }
+    }
+    if r.inputs_used {
+        r.inputs.clear()
+        r.inputs_used = false
+    }
+    .None
+}
+
+/// Runs the tick after the end of the recording, with the inputs that wait there. If the server crashed in it, so does
+/// this.
+pub fn Replay.run_unfinished(mut r: Replay) {
+    r.engine.world.run_tick(r.engine.blocks, r.inputs)
+    r.outputs = r.engine.world.take_outputs()
+    r.inputs_used = true
+}
+
+pub fn Replay.into_engine(move r: Replay) -> Engine {
+    let Replay { engine, .. } = move r
+    engine
+}
+
+/// Repeats the rest of the recording and stops at the first tick that ends differently.
+pub fn Replay.finish(mut r: Replay, recording: [u8]) -> Option<Difference> fails { BadRecording } {
+    while r.next(recording)? is .Some(done) {
+        if done is .Ticked { difference: .Some(part) } {
+            return .Some(Difference { tick: r.engine.world.tick, part })
+        }
+    }
+    .None
+}

@@ -1,0 +1,168 @@
+namespace world
+
+const NOWHERE: u32 = 0xffffffff
+const NO_FACE: u8 = 6
+/// How often shape news may be passed on, and how much news one chain may hold.
+const SHAPE_REACH: u16 = 512
+const CHAIN_LIMIT: u32 = 1000000
+const SETTLED_CELLS: u64 = 256
+
+const POWER_ORDER: [Face; 6] = [.West, .East, .Down, .Up, .North, .South]
+const SHAPE_ORDER: [Face; 6] = [.West, .East, .North, .South, .Down, .Up]
+
+/// How far shape news still travels, and whether players see the shapes that it changes.
+@derive(Copy)
+struct Reach { left: u16 = SHAPE_REACH, hidden: bool = false }
+
+fn Reach.further(reach: Reach) -> Reach { Reach { left: reach.left - 1, hidden: reach.hidden } }
+
+@derive(Copy, Eq)
+enum NewsKind { Power, PowerRound, SevenRounds, Shape, ShapeRound }
+
+/// A round is one entry that remembers how many of its six places have already learned.
+@derive(Copy)
+struct News {
+    kind: NewsKind,
+    pos: BlockPos,
+    /// `Shape`: the side of the receiver that the news is about. `PowerRound`: the side that is left out.
+    side: u8 = NO_FACE,
+    done: u8 = 0,
+    told: BlockState = BlockState.AIR,
+    /// `PowerRound`: the block that went away, because a door does not listen to its own kind.
+    gone: u16 = 0,
+    reach: Reach = Reach {},
+    /// `SevenRounds`: see `NetCell`, and the version of the net that it belongs to.
+    centers: u32 = 0,
+    listeners: u64 = 0,
+    version: u64 = 0,
+    next: u32 = NOWHERE,
+}
+
+@derive(Copy)
+struct Settled { key: u64 = 0xffffffffffffffff, version: u64 = 0 }
+
+/// The one list that decides the order of updates: linked entries in a flat array, the first runs next. What a block
+/// does because of news is written in front of everything that waits, so its consequences end before the rest goes on.
+struct Agenda {
+    entries: Vec<News> = [],
+    first: u32 = NOWHERE,
+    /// The entry behind which the block that reacts now writes, or `NOWHERE` for the front.
+    written: u32 = NOWHERE,
+    free: u32 = NOWHERE,
+    running: bool = false,
+    told: u32 = 0,
+    /// Counts changes of the world. A block that did not react at this version need not look again.
+    version: u64 = 1,
+    settled: [Settled; 256] = [Settled {}; 256],
+}
+
+fn Agenda.write(mut a: Agenda, news: News) {
+    if a.told >= CHAIN_LIMIT { return }
+    a.told += match news.kind { .ShapeRound => 6, .SevenRounds => 7, _ => 1 }
+    let at = a.free
+    if at == NOWHERE {
+        at = a.entries.len().to_u32()
+        a.entries.push(news)
+    } else {
+        a.free = a.entries[at.to_u64()].next
+        a.entries[at.to_u64()] = news
+    }
+    if a.written == NOWHERE {
+        a.entries[at.to_u64()].next = a.first
+        a.first = at
+    } else {
+        let before = a.written.to_u64()
+        a.entries[at.to_u64()].next = a.entries[before].next
+        a.entries[before].next = at
+    }
+    a.written = at
+}
+
+fn Agenda.drop_first(mut a: Agenda) {
+    let at = a.first
+    a.first = a.entries[at.to_u64()].next
+    a.entries[at.to_u64()].next = a.free
+    a.free = at
+}
+
+/// True once for each block and version of the world.
+fn Agenda.must_look(mut a: Agenda, pos: BlockPos) -> bool {
+    let key = pos.pack()
+    let cell = spread(key) % SETTLED_CELLS
+    if a.settled[cell].key == key && a.settled[cell].version == a.version { return false }
+    a.settled[cell] = Settled { key, version: a.version }
+    true
+}
+
+/// Outside a reaction this returns when everything that follows from the news is over. Inside one it only writes it down.
+fn World.tell(mut w: World, blocks: Blocks, news: News) {
+    w.agenda.write(news)
+    if !w.agenda.running { w.run_agenda(blocks) }
+}
+
+fn World.tell_power(mut w: World, blocks: Blocks, pos: BlockPos) { w.tell(blocks, News { kind: .Power, pos }) }
+
+fn World.tell_round(mut w: World, blocks: Blocks, center: BlockPos) {
+    w.tell(blocks, News { kind: .PowerRound, pos: center })
+}
+
+fn World.tell_round_without(mut w: World, blocks: Blocks, center: BlockPos, left_out: Face) {
+    w.tell(blocks, News { kind: .PowerRound, pos: center, side: left_out.index() })
+}
+
+/// A power news round around each of the six neighbours.
+fn World.tell_six_rounds(mut w: World, blocks: Blocks, pos: BlockPos) {
+    for i in 0..6u8 { w.tell_round(blocks, pos.step(Face.from_index(i))) }
+}
+
+fn World.run_agenda(mut w: World, blocks: Blocks) {
+    w.agenda.running = true
+    w.agenda.version += 1
+    while w.agenda.first != NOWHERE {
+        let at = w.agenda.first
+        let news = w.agenda.entries[at.to_u64()]
+        w.agenda.written = NOWHERE
+        match news.kind {
+            .Power => {
+                w.agenda.drop_first()
+                w.begin(blocks, .Neighbour, news.pos)
+                w.hear_power(blocks, news.pos, 0)
+                w.meter.end()
+            }
+            .Shape => {
+                w.agenda.drop_first()
+                w.begin(blocks, .Shape, news.pos)
+                w.hear_shape(blocks, news.pos, Face.from_index(news.side), news.told, news.reach)
+                w.meter.end()
+            }
+            .PowerRound => {
+                let done = news.done
+                while done < 6 && w.agenda.first == at {
+                    let face = POWER_ORDER[done.to_u64()]
+                    done += 1
+                    if done == 6 { w.agenda.drop_first() } else { w.agenda.entries[at.to_u64()].done = done }
+                    if face.index() != news.side {
+                        w.begin(blocks, .Neighbour, news.pos.step(face))
+                        w.hear_power(blocks, news.pos.step(face), news.gone)
+                        w.meter.end()
+                    }
+                }
+            }
+            .SevenRounds => w.run_seven_rounds(blocks, at, news),
+            .ShapeRound => {
+                let done = news.done
+                while done < 6 && w.agenda.first == at {
+                    let face = SHAPE_ORDER[done.to_u64()]
+                    done += 1
+                    if done == 6 { w.agenda.drop_first() } else { w.agenda.entries[at.to_u64()].done = done }
+                    w.begin(blocks, .Shape, news.pos.step(face))
+                    w.hear_shape(blocks, news.pos.step(face), face.opposite(), news.told, news.reach)
+                    w.meter.end()
+                }
+            }
+        }
+    }
+    w.agenda.written = NOWHERE
+    w.agenda.running = false
+    w.agenda.told = 0
+}

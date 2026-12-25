@@ -1,0 +1,129 @@
+namespace world
+
+const SECTION_CELLS: u64 = 4096
+const OUTPUT_SALT: u64 = 0x6f757470
+
+const NEAR_SLOTS: u64 = 8192
+
+/// 16 x 16 x 16 sections, made when the first block is placed in them. A missing section is air.
+pub struct Chunks {
+    /// The cells of all sections, one section after the other.
+    priv cells: Vec<BlockState>,
+    priv origins: Vec<BlockPos>,
+    /// The number of a section plus 1, by its coordinates modulo 256 blocks. Of sections that share a slot, only the
+    /// first is here and the others are in `far`.
+    priv near: Vec<u32>,
+    priv far: Map<u64, u32>,
+    priv outputs: Map<u64, u8>,
+    priv hash: u64,
+}
+
+pub fn Chunks.new() -> Chunks { 
+    Chunks {
+        cells: [],
+        origins: [],
+        near: Vec.filled(NEAR_SLOTS, 0),
+        far: Map.new(),
+        outputs: Map.new(),
+        hash: 0,
+    }
+ }
+
+fn section_origin(pos: BlockPos) -> BlockPos {
+    BlockPos { x: pos.x & -16, y: pos.y & -16, z: pos.z & -16 }
+}
+
+fn cell_of(pos: BlockPos) -> u64 {
+    let x = pos.x & 15
+    let y = pos.y & 15
+    let z = pos.z & 15
+    (y << 8 | z << 4 | x).to_u64()
+}
+
+fn near_slot(origin: BlockPos) -> u64 { (((origin.x >> 4) & 15) | (origin.z & 0xf0) | ((origin.y & 0x1f0) << 4)).to_u64() }
+
+/// The number of the section that holds `pos` plus 1, or 0. Coordinates outside the world never have one.
+fn Chunks.section_of(chunks: Chunks, pos: BlockPos) -> u64 {
+    let origin = section_origin(pos)
+    let number = chunks.near[near_slot(origin)]
+    if number == 0 { return 0 }
+    if chunks.origins[number.to_u64() - 1] == origin { return number.to_u64() }
+    if chunks.far.is_empty() { return 0 }
+    (chunks.far.lookup(origin.pack()) ?? 0).to_u64()
+}
+
+fn block_entry(pos: BlockPos, state: BlockState) -> u64 {
+    if state == BlockState.AIR { 0 } else { mix2(pos.pack(), state.id.to_u64()) }
+}
+
+pub fn Chunks.get(chunks: Chunks, pos: BlockPos) -> BlockState {
+    let number = chunks.section_of(pos)
+    if number == 0 { BlockState.AIR } else { chunks.cells[(number - 1) * SECTION_CELLS + cell_of(pos)] }
+}
+
+fn output_entry(pos: BlockPos, strength: u8) -> u64 {
+    if strength == 0 { 0 } else { mix2(mix2(pos.pack(), OUTPUT_SALT), strength.to_u64()) }
+}
+
+/// The strength a comparator gives, which its block state does not hold.
+pub fn Chunks.output(chunks: Chunks, pos: BlockPos) -> u8 { chunks.outputs.lookup(pos.pack()) ?? 0 }
+
+fn Chunks.set_output(mut chunks: Chunks, pos: BlockPos, strength: u8) {
+    let key = pos.pack()
+    let old = chunks.outputs.lookup(key) ?? 0
+    if old == strength { return }
+    chunks.hash = replaced(chunks.hash, output_entry(pos, old), output_entry(pos, strength))
+    if strength == 0 { let _ = chunks.outputs.remove(key) } else { let _ = chunks.outputs.insert(key, strength) }
+}
+
+/// Appends the 4096 states of the section that holds `pos`, ordered by y, then z, then x. Nothing when it is all air.
+pub fn Chunks.copy_section(chunks: Chunks, pos: BlockPos, mut into: Vec<u16>) {
+    let number = chunks.section_of(pos)
+    if number == 0 { return }
+    for i in (number - 1) * SECTION_CELLS..number * SECTION_CELLS { into.push(chunks.cells[i].id) }
+}
+
+/// Returns the state that was there.
+fn Chunks.set(mut chunks: Chunks, pos: BlockPos, state: BlockState) -> BlockState requires pos.in_world() {
+    let number = chunks.section_of(pos)
+    if number == 0 {
+        if state == BlockState.AIR { return BlockState.AIR }
+        number = chunks.add_section(section_origin(pos))
+    }
+    let cell = (number - 1) * SECTION_CELLS + cell_of(pos)
+    let old = chunks.cells[cell]
+    if old != state {
+        chunks.cells[cell] = state
+        chunks.hash = replaced(chunks.hash, block_entry(pos, old), block_entry(pos, state))
+    }
+    old
+}
+
+fn Chunks.add_section(mut chunks: Chunks, origin: BlockPos) -> u64 {
+    chunks.origins.push(origin)
+    let number = chunks.origins.len()
+    chunks.cells.reserve(SECTION_CELLS)
+    for _ in 0..SECTION_CELLS { chunks.cells.push(BlockState.AIR) }
+    let slot = near_slot(origin)
+    if chunks.near[slot] == 0 {
+        chunks.near[slot] = number.to_u32()
+    } else {
+        chunks.far.insert(origin.pack(), number.to_u32())
+    }
+    number
+}
+
+/// Every position that is not air, section by section in the order they were made.
+pub fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
+    let found: Vec<BlockPos> = []
+    for section in 0..chunks.origins.len() {
+        let o = chunks.origins[section]
+        for i in 0..SECTION_CELLS {
+            if chunks.cells[section * SECTION_CELLS + i] != BlockState.AIR {
+                let n = i.to_i32()
+                found.push(BlockPos { x: o.x + (n & 15), y: o.y + (n >> 8), z: o.z + (n >> 4 & 15) })
+            }
+        }
+    }
+    found
+}

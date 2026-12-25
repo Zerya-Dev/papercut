@@ -1,0 +1,108 @@
+namespace world
+
+const PUSH_LIMIT: u64 = 12
+const LAST: u64 = 0xffffffffffffffff
+
+/// Everything a stroke moves and breaks, each in the order in which it happens.
+struct Push { toward: Face, moved: Vec<BlockPos> = [], broken: Vec<BlockPos> = [] }
+
+/// `ahead` is the cell in front of this one, by its number.
+@derive(Copy)
+struct PushCell { pos: BlockPos, ahead: u64 }
+
+/// The blocks that move, as rows along the push. A row knows its last cell, and each cell the one ahead of it.
+struct PushPlan { toward: Face, piston: BlockPos, head: Option<BlockPos>, cells: Vec<PushCell> = [], rears: Vec<u64> = [], broken: Vec<BlockPos> = [] }
+
+fn PushPlan.find(plan: PushPlan, pos: BlockPos) -> Option<u64> { plan.cells.find_index({ c => c.pos == pos }) }
+
+fn Blocks.can_move(blocks: Blocks, state: BlockState) -> bool {
+    let kind = blocks.kind(state)
+    kind.push == .Moves && kind.behavior != .Air && !(kind.behavior == .Piston && kind.is(kind.extended, state))
+}
+
+/// Whether glue at `pos` takes the block on this side along.
+fn PushPlan.sticks(plan: PushPlan, blocks: Blocks, chunks: Chunks, pos: BlockPos, side: Face) -> bool {
+    let glue = blocks.kind(chunks.get(pos)).glue
+    let other = pos.step(side)
+    if glue == .None || other == plan.piston { return false }
+    let state = chunks.get(other)
+    let other_glue = blocks.kind(state).glue
+    blocks.can_move(state) && (other_glue == .None || other_glue == glue)
+}
+
+/// Adds the row through `start`, which does not move yet. False when something in it cannot move.
+fn PushPlan.add_row(mut plan: PushPlan, blocks: Blocks, chunks: Chunks, start: BlockPos) -> bool {
+    let back = plan.toward.opposite()
+    let at = start
+    let length: u64 = 1
+    while plan.sticks(blocks, chunks, at, back) {
+        at = at.step(back)
+        length += 1
+        if length > PUSH_LIMIT { return false }
+    }
+    let rear = plan.cells.len()
+    loop {
+        if plan.cells.len() == PUSH_LIMIT || !at.step(plan.toward).in_world() { return false }
+        plan.cells.push(PushCell { pos: at, ahead: LAST })
+        at = at.step(plan.toward)
+        if at == plan.piston { return false }
+        if plan.find(at) is .Some(hit) {
+            // This row pushes one that was found earlier from the side: both are one row now.
+            plan.cells[plan.cells.len() - 1].ahead = hit
+            let row = plan.rears.find_index({ r => r == hit }) ?? { return false }
+            plan.rears[row] = rear
+            return true
+        }
+        let state = chunks.get(at)
+        if state == BlockState.AIR || plan.head == .Some(at) { break }
+        if blocks.kind(state).push == .Breaks {
+            plan.broken.push(at)
+            break
+        }
+        if !blocks.can_move(state) { return false }
+        plan.cells[plan.cells.len() - 1].ahead = plan.cells.len()
+    }
+    plan.rears.push(rear)
+    true
+}
+
+/// What a piston would move, or nothing when the stroke cannot happen. When it goes back, the place of its head counts
+/// as empty.
+fn plan_push(blocks: Blocks, chunks: Chunks, piston: BlockPos, facing: Face, extending: bool) -> Option<Push> {
+    let front = piston.step(facing)
+    let head: Option<BlockPos> = if extending { .None } else { .Some(front) }
+    let plan = PushPlan { toward: if extending { facing } else { facing.opposite() }, piston, head }
+    let start = if extending { front } else { front.step(facing) }
+    if !start.in_world() { return .None }
+    let state = chunks.get(start)
+    if extending && state == BlockState.AIR { return .Some(Push { toward: plan.toward }) }
+    if extending && blocks.kind(state).push == .Breaks { return .Some(Push { toward: plan.toward, broken: [start] }) }
+    if !blocks.can_move(state) || !plan.add_row(blocks, chunks, start) { return .None }
+    let next: u64 = 0
+    while next < plan.cells.len() {
+        let pos = plan.cells[next].pos
+        next += 1
+        for side in ALL_FACES {
+            if side.is_same_axis(facing) || !plan.sticks(blocks, chunks, pos, side) { continue }
+            let beside = pos.step(side)
+            if plan.find(beside).is_none() && !plan.add_row(blocks, chunks, beside) { return .None }
+        }
+    }
+    .Some(plan.in_order())
+}
+
+/// A row starts before the row that took it along, and within a row the leading block starts first.
+fn PushPlan.in_order(plan: PushPlan) -> Push {
+    let push = Push { toward: plan.toward }
+    for rear in plan.rears {
+        let at = rear
+        while at != LAST {
+            push.moved.push(plan.cells[at].pos)
+            at = plan.cells[at].ahead
+        }
+    }
+    push.moved.reverse()
+    for pos in plan.broken { push.broken.push(pos) }
+    push.broken.reverse()
+    push
+}

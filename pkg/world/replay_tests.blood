@@ -1,0 +1,206 @@
+namespace world
+
+const LEVER: BlockPos = BlockPos { x: 0, y: 65, z: 0 }
+
+/// A lever for a lamp, a wire, a repeater and a piston, clicked three times in 20 ticks, with a reset before them.
+fn record_session() -> (Vec<Hashes>, Vec<u8>) fails { LoadError, BadState, std.sys.IoError } {
+    provide { Journal.Memory } {
+        let e = Engine.new(Blocks.sample()?, 7)?
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" }])?
+        let hashes: Vec<Hashes> = [e.hashes()]
+        e.reset(-9)?
+        let scene = [
+            (at(0, 64, 0), "stone"),
+            (at(1, 64, 0), "redstone_lamp"),
+            (at(0, 64, 1), "stone"),
+            (at(0, 64, 2), "stone"),
+            (LEVER, "lever[face=floor]"),
+            (at(0, 65, 1), "redstone_wire"),
+            (at(0, 65, 2), "repeater[facing=north]"),
+            (at(-1, 65, 0), "sticky_piston[facing=west]"),
+            (at(-2, 65, 0), "stone"),
+        ]
+        let changes: Vec<(BlockPos, BlockState)> = []
+        for (pos, state) in scene { changes.push((pos, e.blocks.parse(state)?)) }
+        e.place(changes)?
+        for tick in 1..=20u64 {
+            let inputs: Vec<Input> = []
+            if tick == 2 || tick == 6 || tick == 12 { inputs.push(click(LEVER)) }
+            if tick == 9 {
+                inputs.push(.Move { player: CLICKER, x: 1.5, y: 66.0, z: 0.5, yaw: 90.0, pitch: 0.0, on_ground: true, flying: true })
+            }
+            e.tick(inputs)?
+            hashes.push(e.hashes())
+        }
+        e.flush()?
+        (hashes, JournalMemory.recorded())
+    }
+}
+
+fn entries(recording: [u8]) -> Vec<Entry> fails { BadRecording } {
+    let found: Vec<Entry> = []
+    let at: u64 = 0
+    while Entry.read(recording, mut at)? is .Some(entry) { found.push(move entry) }
+    found
+}
+
+/// Replays the session with one entry changed: the first that `change` returns something for.
+fn replay_changed(change: Entry -> Option<Entry>) -> Option<Difference>
+    fails { LoadError, BadState, std.sys.IoError, BadRecording }
+{
+    let session = record_session()?
+    let out = std.bytes.Bytes.new()
+    let done = false
+    for entry in entries(session.1)? {
+        if !done && change(entry) is .Some(changed) {
+            changed.write(mut out)
+            done = true
+        } else {
+            entry.write(mut out)
+        }
+    }
+    assert_changed(done)
+    let r = Replay.new(Blocks.sample()?, out)?
+    r.finish(out)?
+}
+
+fn assert_changed(done: bool) requires done {}
+
+test "a replay ends every tick with the same hashes" {
+    let session = record_session()?
+    let result = Replay.new(Blocks.sample()?, session.1)?
+    assert result.finish(session.1)? is .None
+    assert result.ticks == 21
+    assert result.run == 2
+    let recorded = [h for e in entries(session.1)? if e is .Ticked { hashes: h, .. }]
+    assert recorded == session.0
+    assert result.engine.hashes() == session.0[20]
+    for i in 1..session.0.len() { assert session.0[i] != session.0[i - 1] }
+}
+
+test "a changed click is found in its tick, in the blocks" {
+    let found = replay_changed({ entry =>
+        if entry is .Received { input: .UseBlock { player, face, point, sequence, .. } } {
+            .Some(.Received { input: .UseBlock { player, pos: at(0, 64, 0), face, point, sequence } })
+        } else { .None }
+    })?
+    assert found == .Some(Difference { tick: 2, part: .Blocks })
+}
+
+test "a changed movement is found in its tick, in the players" {
+    let found = replay_changed({ entry =>
+        if entry is .Received { input: .Move { player, x, y, z, yaw, pitch, .. } } {
+            .Some(.Received { input: .Move { player, x, y, z, yaw, pitch, on_ground: false, flying: true } })
+        } else { .None }
+    })?
+    assert found == .Some(Difference { tick: 9, part: .Players })
+}
+
+test "a changed tool action is found in the next tick" {
+    let found = replay_changed({ entry =>
+        if entry is .Placed { pos, state } && pos.x == 1 {
+            .Some(.Placed { pos: at(2, 64, 0), state })
+        } else { .None }
+    })?
+    assert found == .Some(Difference { tick: 1, part: .Blocks })
+}
+
+test "a recording that was cut off replays up to its last whole entry" {
+    let session = record_session()?
+    let cut = session.1[..session.1.len() - 3]
+    let result = Replay.new(Blocks.sample()?, cut)?
+    assert result.finish(cut)? is .None
+    assert result.ticks == 20
+}
+
+test "a recording made with other blocks is refused" {
+    let session = record_session()?
+    let other = Blocks.from_json(r#"{"minecraft:air":{"states":[{"id":0}]}}"#, r#"[{"behavior":"air","blocks":["air"]}]"#)?
+    let message = try {
+        let _ = Replay.new(move other, session.1)?
+        "replayed"
+    } catch { BadRecording { message, .. } => message }
+    assert message == "recorded with other block data"
+}
+
+test "a recording in another format is refused with both formats" {
+    let old: Entry = .Start { format: 2, blocks: 0 }
+    let recording = std.bytes.Bytes.new()
+    old.write(mut recording)
+    let blocks = Blocks.sample()?
+    let message = try {
+        let _ = Replay.new(move blocks, recording.view_of())?
+        ""
+    } catch { BadRecording { message, .. } => message }
+    assert message == "recorded in format 2, but this Papercut reads only format $RECORDING_FORMAT"
+}
+
+test "every part of the state has its own hash" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 65, 0), "redstone_lamp"), (at(0, 66, 0), "lever[face=floor]")])?
+        let start = e.hashes()
+        e.world.players[0].x = 1.0
+        e.world.rehash_player(0)
+        assert Hashes.first_difference(start, e.hashes()) == .Some(.Players)
+        e.world.players[0].x = 0.5
+        e.world.rehash_player(0)
+        assert e.hashes() == start
+        e.world.schedule_tick(at(0, 65, 0), 6, 4, PRIORITY_NORMAL)
+        assert Hashes.first_difference(start, e.hashes()) == .Some(.Ticks)
+        // The same blocks reached in another way have the same hash.
+        let glass = e.blocks.parse("glass")?
+        e.place([(at(9, 9, 9), glass)])?
+        assert e.hashes().blocks != start.blocks
+        e.place([(at(9, 9, 9), BlockState.AIR)])?
+        assert e.hashes().blocks == start.blocks
+    }
+}
+
+test "the hash knows in which order ticks were scheduled and which torches went off" {
+    provide { Journal.Off } {
+        let hashes: Vec<Hashes> = []
+        for first in [1i32, 2] {
+            let e = scene([])?
+            e.world.schedule_tick(at(first, 65, 0), 6, 4, PRIORITY_NORMAL)
+            e.world.schedule_tick(at(3 - first, 65, 0), 6, 4, PRIORITY_NORMAL)
+            hashes.push(e.hashes())
+        }
+        assert hashes[0].ticks != hashes[1].ticks
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), "redstone_torch"), (at(1, 64, 0), "lever[face=wall,facing=east]")])?
+        let start = e.hashes().ticks
+        let _ = changes_until(mut e, 5, at(0, 65, 0), [(1, at(1, 64, 0))])?
+        assert e.scheduled().is_empty()
+        assert e.hashes().ticks != start
+    }
+}
+
+test "a tool action between the clicks of one tick keeps its place" {
+    provide { Journal.Memory } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        let lever = e.blocks.parse("lever[face=floor]")?
+        e.tick([
+            .Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker" },
+            click(LEVER),
+            .ToolSetBlock { pos: LEVER, state: lever },
+        ])?
+        assert text_at(e, LEVER) == "lever[face=floor,facing=north,powered=false]"
+        e.flush()?
+        let recording = JournalMemory.recorded()
+        let result = Replay.new(Blocks.sample()?, recording)?
+        assert result.finish(recording)? is .None
+    }
+}
+
+test "the inputs of a tick that never finished are kept" {
+    provide { Journal.Memory } {
+        let e = Engine.new(Blocks.sample()?, 0)?
+        e.tick([.Leave { player: CLICKER }])?
+        // Nothing was flushed after the tick, as if the server had crashed in it.
+        let recording = JournalMemory.recorded()
+        let result = Replay.new(Blocks.sample()?, recording)?
+        assert result.finish(recording)? is .None
+        assert result.ticks == 0
+        let expected: Vec<Input> = [.Leave { player: CLICKER }]
+        assert result.inputs == expected
+    }
+}

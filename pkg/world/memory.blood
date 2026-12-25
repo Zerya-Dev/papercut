@@ -1,0 +1,146 @@
+namespace world
+
+/// What malloc adds to a block.
+const MALLOC_HEAD: u64 = 16
+/// A `str` up to this long lives inside its owner.
+const INLINE_TEXT: u64 = 23
+
+/// Memory from the heap. `held` is what was asked for, `used` the part of it that has something in it.
+@derive(Copy, Eq, Show)
+pub struct Room { pub count: u64 = 0, pub used: u64 = 0, pub held: u64 = 0 }
+
+pub fn Room.add(mut a: Room, b: Room) {
+    a.count += b.count
+    a.used += b.used
+    a.held += b.held
+}
+
+pub fn Room.sub(mut a: Room, b: Room) {
+    a.count -= b.count
+    a.used -= b.used
+    a.held -= b.held
+}
+
+/// The same bytes, counted as `count` things.
+pub fn Room.counting(room: Room, count: u64) -> Room { Room { count, used: room.used, held: room.held } }
+
+/// Without what the items own themselves.
+pub fn Room.from_vec<T: ?Discard>(v: Vec<T>) -> Room { room_of(v.len(), v.cap(), std.mem.size_of<T>()) }
+
+pub fn Room.from_bytes(b: std.bytes.Bytes) -> Room { room_of(b.len(), b.cap(), 1) }
+
+pub fn Room.from_text(text: str) -> Room { if text.len() > INLINE_TEXT { room_of(text.len(), text.len(), 1) } else { Room {} } }
+
+/// A map tells only the size of its table. Each slot has five bytes, and the rows beside it grow to about half of the
+/// slots, so this is right to about a third.
+pub fn Room.from_map<K, V>(m: Map<K, V>) -> Room { room_of_table<K, V>(m.len(), m.capacity()) }
+
+pub fn Room.from_set<T>(s: Set<T>) -> Room { room_of_table<T, ()>(s.len(), s.capacity()) }
+
+fn room_of_table<K, V>(len: u64, slots: u64) -> Room {
+    let row = std.mem.size_of<K>() + std.mem.size_of<V>() + 4
+    if slots == 0 { return Room {} }
+    Room { count: len, used: len * (row + 5), held: slots * 5 + slots / 2 * row + 5 * MALLOC_HEAD }
+}
+
+fn room_of(len: u64, cap: u64, size: u64) -> Room {
+    if cap == 0 { return Room {} }
+    Room { count: len, used: len * size, held: cap * size + MALLOC_HEAD }
+}
+
+/// One line of what holds the heap.
+@derive(Eq, Show)
+pub struct Holder { pub part: str, pub room: Room }
+
+/// What holds the heap, and how much of that is there because of each player.
+@derive(Eq, Show)
+pub struct MemoryUse { pub parts: Vec<Holder>, pub players: Vec<Holder> }
+
+/// The parts of another side of the server come behind, and its players are the same people.
+pub fn MemoryUse.join(mut all: MemoryUse, move other: MemoryUse) {
+    let MemoryUse { parts, players } = move other
+    all.parts.append_move(move parts)
+    for p in players {
+        if all.players.find_index({ known => known.part == p.part }) is .Some(i) {
+            let room = all.players[i].room
+            room.add(p.room.counting(0))
+            all.players[i].room = room
+        }
+    }
+}
+
+/// What the world keeps, always the same parts in the same order.
+pub fn Engine.memory(e: Engine) -> MemoryUse {
+    let w = e.world
+    let changes = Room.from_vec(w.changed)
+    for room in [Room.from_set(w.changed_keys), Room.from_set(w.unseen), Room.from_vec(w.outputs)] { changes.add(room) }
+    let players = Room.from_vec(w.players)
+    let each: Vec<Holder> = []
+    let size = std.mem.size_of<Player>()
+    for p in w.players {
+        let name = Room.from_text(p.name).counting(0)
+        players.add(name)
+        each.push(Holder { part: p.name.clone(), room: Room { count: 1, used: size + name.used, held: size + name.held } })
+    }
+    let parts: Vec<Holder> = [
+        Holder { part: "world sections", room: w.chunks.room() },
+        Holder { part: "block facts", room: e.blocks.room },
+        Holder { part: "change lists", room: changes },
+        Holder { part: "scheduled ticks", room: w.schedule.room() },
+        Holder { part: "redstone", room: w.redstone_room() },
+        Holder { part: "players in the world", room: players },
+        Holder { part: "recording", room: Room.from_bytes(e.log) },
+        Holder { part: "profile", room: w.meter.room() },
+    ]
+    MemoryUse { parts, players: each }
+}
+
+fn Chunks.room(chunks: Chunks) -> Room {
+    let room = Room.from_vec(chunks.cells)
+    for other in [Room.from_vec(chunks.origins), Room.from_vec(chunks.near), Room.from_map(chunks.far)] { room.add(other) }
+    room.counting(chunks.origins.len())
+}
+
+fn Schedule.room(s: Schedule) -> Room {
+    let size = std.mem.size_of<ScheduledTick>()
+    let room = room_of(s.waiting.len(), s.waiting.capacity(), size)
+    for other in [Room.from_set(s.waiting_keys), Room.from_vec(s.due), Room.from_set(s.due_keys)] { room.add(other) }
+    room.counting(s.waiting.len())
+}
+
+/// The table about wires, the updates that wait, torches, pistons, and what comparators give.
+fn World.redstone_room(w: World) -> Room {
+    let room = Room.from_vec(w.net.cells)
+    let lists = [
+        Room.from_vec(w.agenda.entries), Room.from_vec(w.burnouts.recent), Room.from_vec(w.pistons.strokes),
+        Room.from_vec(w.pistons.moving), Room.from_map(w.chunks.outputs),
+    ]
+    for other in lists { room.add(other) }
+    room.counting(0)
+}
+
+fn Meter.room(m: Meter) -> Room {
+    let room = Room.from_vec(m.rows)
+    let others = [Room.from_vec(m.open), Room.from_vec(m.ticks), Room.from_vec(m.slices), Room.from_vec(m.changes)]
+    for other in others { room.add(other) }
+    room.counting(m.ticks.len())
+}
+
+fn Blocks.measure(blocks: Blocks) -> Room {
+    let room = Room.from_vec(blocks.blocks)
+    let tables = [
+        Room.from_map(blocks.by_name), Room.from_vec(blocks.block_of), Room.from_vec(blocks.kind_of), Room.from_vec(blocks.kinds),
+    ]
+    for table in tables { room.add(table) }
+    for block in blocks.blocks {
+        // The names are here and as keys of `by_name`.
+        for _ in 0..2u8 { room.add(Room.from_text(block.name)) }
+        room.add(Room.from_vec(block.properties))
+        for property in block.properties {
+            room.add(Room.from_text(property.name))
+            room.add(Room.from_vec(property.values))
+            for value in property.values { room.add(Room.from_text(value)) }
+        }
+    }
+    room.counting(blocks.blocks.len())
+}

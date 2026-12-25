@@ -1,0 +1,129 @@
+namespace world
+
+/// Runs one command of the only player and lists what everybody learns from it.
+fn after(mut e: Engine, command: str) -> str needs { Journal } fails { std.sys.IoError } {
+    e.tick([.Command { player: CLICKER, text: command.clone() }])?
+    let lines: Vec<str> = []
+    for output in e.take_outputs() {
+        let line = match output {
+            .Reply { key, words, failed, .. } => "${if failed { "failed " } else { "" }}$key ${written(words)}".trim(),
+            .Mistake { key, words, command: whole, at, .. } => "$key ${written(words)} at '${whole[at..]}'",
+            .BlockChanged { pos, state } => "${pos.x} ${pos.y} ${pos.z}=${e.blocks.format(state)}",
+            .PlayerTeleported { .. } => {
+                let p = e.world.players[0]
+                "to ${p.x} ${p.y} ${p.z} ${p.yaw} ${p.pitch}"
+            },
+            .TimeChanged => "time ${e.world.day_time}",
+            .Message { text, .. } => text.clone(),
+            other => "$other",
+        }
+        lines.push(line)
+    }
+    std.text.join(lines, "; ")
+}
+
+fn written(words: Vec<Word>) -> str {
+    std.text.join([match w { .Text { text } => text.clone(), .Key { key } => "<$key>" } for w in words], ",")
+}
+
+test "/setblock places a block that its neighbours shape and light" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "redstone_lamp"), (at(4, 64, 0), "stone"), (at(5, 64, 0), "stone"), (at(5, 65, 0), "redstone_wire")])?
+        assert after(mut e, "setblock 0 65 0 redstone_block")? ==
+            "commands.setblock.success 0,65,0; 0 65 0=redstone_block; 0 64 0=redstone_lamp[lit=true]"
+        assert after(mut e, "setblock 0 65 0 minecraft:redstone_block")? == "failed commands.setblock.failed"
+        assert after(mut e, "setblock ~ ~2 ~ stone")? == "commands.setblock.success 0,68,0; 0 68 0=stone"
+        assert after(mut e, "setblock 0 68 0 glass keep")? == "failed commands.setblock.failed"
+        let _ = after(mut e, "setblock 4 65 0 redstone_wire")?
+        assert text_at(e, at(4, 65, 0)) == "redstone_wire[east=side,north=none,power=0,south=none,west=side]"
+    }
+}
+
+test "/setblock says what it does not understand" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        assert after(mut e, "setblock 1 65")? == "argument.pos3d.incomplete  at '1 65'"
+        assert after(mut e, "setblock 1 6.5 1 stone")? == "argument.pos.missing.int  at '6.5 1 stone'"
+        assert after(mut e, "setblock 1 65 1")? == "command.unknown.command  at ''"
+        assert after(mut e, "setblock 1 65 1 nothing")? == "argument.block.id.invalid minecraft:nothing at 'nothing'"
+        assert after(mut e, "setblock 1 65 1 stone[lit=true]")? ==
+            "argument.block.property.unknown minecraft:stone,lit at 'lit=true]'"
+        assert after(mut e, "setblock 1 65 1 lever[face=roof]")? ==
+            "argument.block.property.invalid minecraft:lever,roof,face at 'roof]'"
+        assert after(mut e, "setblock 1 65 1 stone soon")? == "command.unknown.argument  at 'soon'"
+        assert after(mut e, "setblock 1 400 1 stone")? == "failed argument.pos.outofworld"
+        assert after(mut e, "setblock 1 65 1 piston")? == "Papercut has no piston yet"
+        assert after(mut e, "nothing here")? == "command.unknown.command  at 'nothing here'"
+        assert after(mut e, "")? == "command.unknown.command  at ''"
+    }
+}
+
+test "/tp moves a player, whose older movement no longer counts" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        assert after(mut e, "tp 10 70 -20.5")? ==
+            "to 10.5 70.0 -20.5 0.0 0.0; commands.teleport.success.location.single Clicker,10.500000,70.000000,-20.500000"
+        assert after(mut e, "teleport Clicker ~ ~1 ~-0.25 270 0")? ==
+            "to 10.5 71.0 -20.75 -90.0 0.0; commands.teleport.success.location.single Clicker,10.500000,71.000000,-20.750000"
+        assert after(mut e, "tp Nobody")? == "failed argument.entity.notfound.entity"
+        assert after(mut e, "tp 1 40000000 1")? == "failed commands.teleport.invalidPosition"
+        e.tick([
+            .Move { player: CLICKER, x: 1.0, y: 2.0, z: 3.0, yaw: 0.0, pitch: 0.0, on_ground: true, flying: true },
+            .Command { player: CLICKER, text: "tp @s 0 66 0" },
+        ])?
+        assert e.world.players[0].y == 66.0
+        e.tick([.Move { player: CLICKER, x: 1.0, y: 62.0, z: 3.0, yaw: 0.0, pitch: 0.0, on_ground: true, flying: true }])?
+        assert e.world.players[0].y == 62.0
+    }
+}
+
+test "/time moves the clock forward to a marker" {
+    provide { Journal.Off } {
+        let e = scene([])?
+        let before = e.hashes()
+        assert after(mut e, "time set 1000")? == "time 1000; commands.time.set.absolute minecraft:overworld,1000"
+        assert before.first_difference(e.hashes()) == .Some(.Time)
+        assert after(mut e, "time set midnight")? ==
+            "time 18000; commands.time.set.time_marker minecraft:overworld,minecraft:midnight"
+        assert after(mut e, "time set midnight")? ==
+            "failed commands.time.set.already_at_time_marker minecraft:overworld,minecraft:midnight"
+        assert after(mut e, "time set day")? == "time 25000; commands.time.set.time_marker minecraft:overworld,minecraft:day"
+        assert after(mut e, "time add 5s")? == "time 25100; commands.time.set.absolute minecraft:overworld,25100"
+        assert after(mut e, "time set x")? == "failed commands.time.no_time_marker_found minecraft:x,minecraft:overworld"
+        e.reset(7)?
+        assert e.world.day_time == NOON
+        assert e.take_outputs().contains(.TimeChanged)
+    }
+}
+
+test "a spectator changes nothing and a reset ends the mode" {
+    provide { Journal.Off } {
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), "lever[face=floor]")])?
+        let _ = after(mut e, "gamemode spectator")?
+        e.tick([click(at(0, 65, 0)), .BreakBlock { player: CLICKER, pos: at(0, 65, 0), sequence: 1 }])?
+        assert text_at(e, at(0, 65, 0)) == "lever[face=floor,facing=north,powered=false]"
+        let _ = e.take_outputs()
+        assert after(mut e, "gamemode spectator")? == ""
+        assert after(mut e, "gamemode wrong")? == "argument.gamemode.invalid wrong at ''"
+        assert after(mut e, "gamemode survival")? == "Papercut has no survival mode yet"
+        e.reset(7)?
+        assert e.take_outputs().contains(.ModeChanged { player: CLICKER, mode: .Creative })
+    }
+}
+
+test "others hear what a player does" {
+    provide { Journal.Off } {
+        let stone = BlockState { id: 1 }
+        let e = scene([(at(0, 64, 0), "stone"), (at(0, 65, 0), "lever[face=floor]")])?
+        let off = e.block(at(0, 65, 0))
+        e.tick([click(at(0, 65, 0)), .HoldBlock { player: CLICKER, state: stone }])?
+        assert e.take_outputs().contains(.SoundPlayed { player: .None, pos: at(0, 65, 0), state: off, sound: .On })
+        e.tick([.UseBlock { player: CLICKER, pos: at(0, 64, 0), face: .East, point: Face.East.middle(), sequence: 1 }])?
+        assert e.take_outputs().contains(.BlockPlaced { player: CLICKER, pos: at(1, 64, 0), state: stone })
+        let lever = e.block(at(0, 65, 0))
+        e.tick([.BreakBlock { player: CLICKER, pos: at(0, 64, 0), sequence: 2 }])?
+        let heard = e.take_outputs()
+        assert heard.contains(.BlockBroken { player: .Some(CLICKER), pos: at(0, 64, 0), state: stone })
+        assert heard.contains(.BlockBroken { player: .None, pos: at(0, 65, 0), state: lever })
+    }
+}

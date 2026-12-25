@@ -1,0 +1,193 @@
+namespace world
+
+/// Where a recording goes.
+pub service Journal {
+    fn append(bytes: [u8]) fails { std.sys.IoError }
+    /// How far the recording has come, for readers who need all of it.
+    fn progress() -> Progress
+}
+
+@derive(Eq, Show)
+pub struct Progress {
+    /// The file will have this size once everything appended so far is written.
+    pub bytes: u64 = 0,
+    /// Why nothing more is recorded.
+    pub ended: Option<str> = .None,
+}
+
+/// Keeps nothing: for replays, which already have a recording.
+pub layer Journal.Off: Journal {
+    fn append(_bytes: [u8]) {}
+    fn progress() -> Progress { Progress {} }
+}
+
+/// Every write is with the operating system when `append` returns, however long the disk takes. For servers that exist
+/// only for a test.
+pub layer Journal.File(move file: std.os.Fd): Journal needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move file)
+    fn append(bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(file, bytes)? }
+    fn progress() -> Progress { Progress {} }
+}
+
+/// How long the first tick of a stall waits for the disk, the ticks after it do not wait. See "Recording" in
+/// docs/decisions/0002-server-core.md.
+const PATIENCE_NS: u64 = 5000000
+/// What may wait in memory for the disk: many minutes of a full server.
+pub const RECORDER_LIMIT: u64 = 67108864
+/// How long the end of a server waits for the disk before it says so.
+const NOTICE_NS: u64 = 500000000
+
+/// Writes a recording on the thread that calls `run`. When a write fails or `limit` bytes wait for the disk, the
+/// recording ends there and the game goes on: a gap would make everything after it useless.
+pub struct Recorder {
+    priv limit: u64,
+    priv waiting: std.sync.Channel<Vec<u8>>,
+    /// Holds an item when something was written since the last look.
+    priv news: std.sync.Channel<()>,
+    priv progress: Mutex<Progress>,
+    priv written: std.sync.Atomic<u64>,
+}
+
+pub fn Recorder.new(limit: u64) -> Recorder {
+    Recorder {
+        limit,
+        waiting: std.sync.Channel.new(0),
+        news: std.sync.Channel.new(1),
+        progress: Mutex.new(Progress {}),
+        written: std.sync.Atomic.new(0),
+    }
+}
+
+/// Returns after `finish`, when everything accepted is written.
+pub fn Recorder.run(r: Recorder, file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    let is_told = false
+    let has_failed = false
+    while true {
+        let bytes = r.waiting.recv() ?? { break }
+        if has_failed { continue }
+        try {
+            std.sys.Fs.write_all(file, bytes)?
+            let _ = r.written.fetch_add(bytes.len(), .Release)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                has_failed = true
+                r.fail_writing("the disk refused it: $kind")
+            }
+        }
+        let _ = r.news.try_send(())
+        if !is_told && r.progress().ended is .Some(why) {
+            std.sys.Stdio.eprintln("The recording has ended, $why")
+            is_told = true
+        }
+    }
+}
+
+/// Lets `run` return after its last write, however long the disk takes for it.
+pub fn Recorder.finish(r: Recorder) needs { std.sys.Stdio } {
+    r.waiting.close()
+    if r.wait_until_written(NOTICE_NS) { return }
+    let left = r.progress().bytes - r.written.load(.Acquire)
+    std.sys.Stdio.eprintln("Waiting for the disk to write the last $left bytes of the recording, Ctrl-C ends the server without them")
+}
+
+pub fn Recorder.release(move r: Recorder) {
+    let Recorder { waiting, news, progress, .. } = move r
+    std.sync.Channel.release(move waiting)
+    std.sync.Channel.release(move news)
+    let _ = Mutex.into_inner(move progress)
+}
+
+fn Recorder.progress(r: Recorder) -> Progress { r.progress.with { mut p => p.clone() } }
+
+fn Recorder.fail_writing(r: Recorder, why: str) {
+    r.progress.with { mut p =>
+        p.bytes = r.written.load(.Acquire)
+        if p.ended.is_none() { p.ended = .Some(why.clone()) }
+    }
+}
+
+fn Recorder.accept(r: Recorder, bytes: [u8]) {
+    let is_behind = false
+    let is_accepted = r.progress.with { mut p =>
+        if p.ended.is_some() { return false }
+        let unwritten = p.bytes - r.written.load(.Acquire)
+        if unwritten + bytes.len() > r.limit {
+            p.ended = .Some("the disk is too slow: ${r.limit} bytes wait for it")
+            return false
+        }
+        is_behind = unwritten > 0
+        p.bytes += bytes.len()
+        true
+    }
+    if !is_accepted { return }
+    let _ = r.waiting.send(bytes.to_vec())
+    if !is_behind { let _ = r.wait_until_written(PATIENCE_NS) }
+}
+
+/// Whether nothing waits for the disk any more.
+fn Recorder.wait_until_written(r: Recorder, patience_ns: u64) -> bool {
+    let deadline = std.perf.now_ns() + patience_ns
+    while r.written.load(.Acquire) < r.progress().bytes {
+        let now = std.perf.now_ns()
+        if now >= deadline { return false }
+        let _ = r.news.recv_timeout(deadline - now)
+    }
+    true
+}
+
+/// Hands everything to a `Recorder`. Normally it is written when `append` returns. Only while the disk does not answer
+/// is it still in memory, and lost if the process crashes just then.
+pub layer Journal.Behind(recorder: view Recorder): Journal {
+    fn append(bytes: [u8]) { recorder.accept(bytes) }
+    fn progress() -> Progress { recorder.progress() }
+}
+
+pub service JournalMemory { fn recorded() -> Vec<u8> }
+
+pub layer Journal.Memory: Journal, JournalMemory {
+    let buffer: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex(std.bytes.Bytes.new())
+    fn append(bytes: [u8]) { buffer.with_mutex { mut b => b.push_bytes(bytes) } }
+    fn progress() -> Progress { Progress {} }
+    fn recorded() -> Vec<u8> { buffer.with_mutex { mut b => b.view_of().to_vec() } }
+}
+
+pub const RECORDING_FORMAT: u32 = 4
+
+@derive(Eq, Show, bind.Pack)
+pub enum Entry {
+    /// `blocks` identifies the block tables: state ids mean something else with other ones.
+    Start { format: u32, blocks: u64 }
+    Reset { seed: i64 }
+    /// A block the tool placed between two ticks.
+    Placed { pos: BlockPos, state: BlockState }
+    /// An input of the tick that comes next.
+    Received { input: Input }
+    /// Everything received before this entry has been used, and the world looked like this after the tick.
+    Ticked { tick: u64, hashes: Hashes }
+}
+
+/// Each entry has its length in front, so a recording that was cut off ends at the last whole entry.
+pub fn Entry.write(entry: Entry, mut out: std.bytes.Bytes) {
+    let packed: Vec<u8> = []
+    entry.pack(mut packed.items)
+    out.push_u32_le(packed.len().to_u32())
+    out.push_bytes(packed)
+}
+
+@derive(Eq, Show)
+pub struct BadRecording { pub at: u64, pub message: str }
+
+/// The entry at `at`, which moves behind it, or nothing at the end of the recording.
+pub fn Entry.read(recording: [u8], mut at: u64) -> Option<Entry> fails { BadRecording } {
+    let left = std.bytes.Reader.new(recording[at..])
+    let .Some(len) = left.u32_le() else { return .None }
+    let .Some(packed) = left.take(len.to_u64()) else { return .None }
+    let entry = try {
+        let r = bind.reader(packed)?
+        let entry = Entry.unpack(packed, mut r)?
+        bind.finished(packed, r)?
+        entry
+    } catch { bind.TooLarge { .. } | std.Malformed { .. } => fail BadRecording { at, message: "broken entry" } }
+    at += 4 + len.to_u64()
+    .Some(entry)
+}
