@@ -43,15 +43,18 @@ check:
 lint:
     blood lint
 
-# Run the tests. Those that need Minecraft's data are left out where it is missing
+# Run the tests, the slow ones in a release build. Those that need Minecraft's data are left out where it is missing
 [group("start here")]
 test: extract
     #!/usr/bin/env sh
+    set -e
     if [ -e .mc/server.jar ]; then
-        blood test
+        blood test --skip-tag slow
+        blood test --release --tag slow --timeout 300
     else
         echo "LEFT OUT: the tests that need Minecraft's data, because there is no .mc (see \`just setup\`)"
-        blood test --skip-tag minecraft
+        blood test --skip-tag minecraft --skip-tag slow
+        blood test --release --tag slow --skip-tag minecraft --timeout 300
     fi
 
 # Everything to run before you finish. GitHub runs the same parts, each in a job of its own
