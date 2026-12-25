@@ -1,0 +1,110 @@
+namespace driver
+
+pub const TICK_NS: u64 = 50000000
+/// How many ticks the reported tick times cover.
+const TIMED_TICKS: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Running, Paused, Stepping { left: u64 } }
+
+/// Decides when a normal server runs its next tick: time lost by a slow tick is not caught up. It also remembers
+/// how long the last ones took.
+pub struct Pace {
+    pub mode: Mode = .Running,
+    /// When the next tick starts, or at once.
+    priv due: Option<u64> = .None,
+    priv started: Option<u64> = .None,
+    priv starts: std.VecDeque<u64> = std.VecDeque.new(),
+    priv took: std.VecDeque<u64> = std.VecDeque.new(),
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TickTimes {
+    pub ticks: u64,
+    @std.Json(rename: "medianMs") pub median_ms: f64,
+    @std.Json(rename: "p95Ms") pub p95_ms: f64,
+    @std.Json(rename: "maxMs") pub max_ms: f64,
+}
+
+/// How long until the next tick, or `.None` while the server is paused.
+fn Pace.until_tick(p: Pace, now: u64) -> Option<u64> {
+    match p.mode {
+        .Running => {
+            let due = p.due ?? now
+            .Some(if due > now { due - now } else { 0 })
+        }
+        .Paused => .None,
+        .Stepping { .. } => .Some(0),
+    }
+}
+
+fn Pace.start_tick(mut p: Pace, now: u64) {
+    p.started = .Some(now)
+    remember(mut p.starts, now)
+    p.due = .Some(std.num.max((p.due ?? now) + TICK_NS, now))
+}
+
+/// Takes back `start_tick`, because the tick has to wait for something.
+fn Pace.put_off_tick(mut p: Pace) {
+    p.started = .None
+    let _ = p.starts.pop_back()
+}
+
+/// Ends the running tick, if there is one. True when it was the last tick of a step.
+fn Pace.end_tick(mut p: Pace, now: u64) -> bool {
+    let .Some(started) = p.started else { return false }
+    p.started = .None
+    remember(mut p.took, now - started)
+    if p.mode is .Stepping { left } {
+        p.mode = if left > 1 { .Stepping { left: left - 1 } } else { .Paused }
+        return left <= 1
+    }
+    false
+}
+
+fn Pace.pause(mut p: Pace) { p.change_mode(.Paused) }
+
+fn Pace.step(mut p: Pace, ticks: u64) requires ticks > 0 { p.change_mode(.Stepping { left: ticks }) }
+
+fn Pace.resume(mut p: Pace) {
+    if p.mode == .Running { return }
+    p.change_mode(.Running)
+    p.due = .None
+}
+
+/// Ticks from before the change say nothing about the new rate.
+fn Pace.change_mode(mut p: Pace, mode: Mode) {
+    p.mode = mode
+    p.starts.clear()
+}
+
+/// Ticks per second, measured. Only a running server has a rate.
+fn Pace.rate(p: Pace) -> Option<f64> {
+    if p.mode != .Running { return .None }
+    let .Some(first) = p.starts.front() else { return .None }
+    let .Some(last) = p.starts.back() else { return .None }
+    if last <= first { return .None }
+    .Some((p.starts.len() - 1).to_f64() * 1000000000.0 / (last - first).to_f64())
+}
+
+fn Pace.times(p: Pace) -> Option<TickTimes> {
+    let sorted: Vec<u64> = []
+    for i in 0..p.took.len() { if p.took.get(i) is .Some(t) { sorted.push(t.to_owned()) } }
+    if sorted.is_empty() { return .None }
+    sorted.sort()
+    let n = sorted.len()
+    .Some(TickTimes {
+        ticks: n,
+        median_ms: milliseconds(sorted[n / 2]),
+        p95_ms: milliseconds(sorted[n * 95 / 100]),
+        max_ms: milliseconds(sorted[n - 1]),
+    })
+}
+
+/// To the microsecond, so that nobody reads meaning into noise.
+fn milliseconds(ns: u64) -> f64 { (ns / 1000).to_f64() / 1000.0 }
+
+fn remember(mut values: std.VecDeque<u64>, value: u64) {
+    if values.len() == TIMED_TICKS { let _ = values.pop_front() }
+    values.push_back(value)
+}

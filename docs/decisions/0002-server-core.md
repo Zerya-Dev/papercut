@@ -53,6 +53,15 @@ replay. Content comes from data packs, and vanilla is one of them.
   from other plugin threads are written when the main thread accepts them.
 - **A replay stops at the first event that does not match**, because the recorded answers no longer fit.
 - The recording must survive a crash of the process. In a power cut we accept losing the last moments.
+- **A thread of its own writes the file**, in order. A tick waits up to 5 ms until its input is written. While the disk
+  does not answer, the first tick waits these 5 ms and the next ones do not wait. A crash in such a moment loses what
+  is still in memory. In every other moment it loses nothing.
+- **The recording never stops the game.** After a write error, or when 64 MiB wait for the disk, the recording ends and
+  the server says so once. What is in the file stays readable, and every answer from it says
+  where it ended. It does not start again, because a replay cannot skip a gap.
+- **Ctrl-C waits for the disk**, and says so after half a second. A second Ctrl-C ends the server without the rest.
+- **Whoever reads a running recording** asks the server first how long the file will be, and waits for that.
+- A test server of MPT writes in the tick instead, since its speed does not matter and it must not lose anything.
 
 ### Snapshots
 
@@ -136,6 +145,8 @@ replay. Content comes from data packs, and vanilla is one of them.
 
 - Writing one entry from Blood with a plain `write`: 64 B about 0.22 µs, 1 KB about 0.25 µs, p99 1–2 µs, worst
   0.1–0.24 ms. The file was complete after a deliberate crash. This was without server load and without a JVM.
+- With other programs writing to the same ext4 disk, a `write` of 37 bytes took up to 8.3 s, because it waits for the
+  file system's journal. Three idle servers stood still at the same moment, with almost no waiting for a core.
 
 ## Open
 

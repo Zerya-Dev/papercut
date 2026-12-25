@@ -1,0 +1,183 @@
+namespace driver
+
+const MS: u64 = 1000000
+
+fn new_engine() -> world.Engine needs { world.Journal } fails { world.LoadError, std.sys.IoError } {
+    world.Engine.new(world.Blocks.sample()?, 0)?
+}
+
+fn tell(mut l: Live, mut engine: world.Engine, method: str, params: str) -> str
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let line = "{\"id\":1,\"method\":\"$method\",\"params\":$params}"
+    let answer = l.answer(1, line, mut engine)? ?? "later}\n"
+    answer.replace("{\"id\":1,", "").replace("}\n", "")
+}
+
+test "a running server ticks every 50 ms and does not rush after lost time" {
+    let p = Pace {}
+    p.start_tick(1000 * MS)
+    assert p.until_tick(1010 * MS) == .Some(40 * MS)
+    p.start_tick(1051 * MS)
+    assert p.until_tick(1051 * MS) == .Some(49 * MS)
+    p.start_tick(5000 * MS)
+    assert p.until_tick(5000 * MS) == .Some(0)
+    p.start_tick(5000 * MS)
+    assert p.until_tick(5000 * MS) == .Some(50 * MS)
+}
+
+test "a paused server runs exactly the ticks of a step" {
+    let p = Pace {}
+    p.start_tick(1 * MS)
+    assert !p.end_tick(2 * MS)
+    p.pause()
+    assert p.until_tick(3 * MS) is .None
+    p.step(2)
+    assert p.until_tick(3 * MS) == .Some(0)
+    p.start_tick(3 * MS)
+    assert !p.end_tick(5 * MS)
+    p.start_tick(5 * MS)
+    assert p.end_tick(8 * MS)
+    assert p.mode == .Paused
+    assert p.times() == .Some(TickTimes { ticks: 3, median_ms: 2.0, p95_ms: 3.0, max_ms: 3.0 })
+    assert p.rate() is .None
+}
+
+test "the rate counts only ticks since the server resumed" {
+    let p = Pace {}
+    p.start_tick(0)
+    p.pause()
+    p.resume()
+    for i in 0..5u64 { p.start_tick(9000 * MS + i * TICK_NS) }
+    assert p.rate() == .Some(20.0)
+}
+
+test "tools pause, step and look at a running server" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        let early = tell(mut l, mut e, "step", r#"{"ticks":3}"#)?
+        assert early == r#""error":{"code":"invalid","message":"the server is running, pause it first"}"#
+        assert tell(mut l, mut e, "papercut:pause", "{}")? == r#""result":{"tick":0}"#
+        let scene = r#"{"blocks":[{"pos":[0,64,0],"state":"stone"},{"pos":[1,65,0],"state":"glass"}]}"#
+        assert tell(mut l, mut e, "scene", scene)? == r#""result":{}"#
+        let area = tell(mut l, mut e, "papercut:area", r#"{"from":[1,65,1],"to":[0,60,0]}"#)?
+        assert area == "\"result\":$scene"
+        assert tell(mut l, mut e, "step", r#"{"ticks":3,"received":{}}"#)? == "later"
+        assert l.pace.mode == .Stepping { left: 3 }
+        assert tell(mut l, mut e, "step", r#"{"ticks":1}"#)?.contains("another step is still running")
+        assert tell(mut l, mut e, "papercut:resume", "{}")? == r#""result":{"tick":0}"#
+        assert l.pace.mode == .Running
+        assert l.step is .None
+        let expected = r#""result":{"tick":0,"mode":"running","ticksPerSecond":null,"tickTimes":null,"players":0,"scheduled":0,"recording":null,"recordingBytes":0,"recordingEnded":null}"#
+        assert tell(mut l, mut e, "papercut:status", "{}")? == expected
+    }
+}
+
+test "a running server refuses what belongs to a test" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        let _ = tell(mut l, mut e, "papercut:pause", "{}")?
+        let cases = [
+            ("reset", r#"{"seed":"1"}"#, "unsupported"),
+            ("step", r#"{"ticks":1,"received":{"Clicker":-1}}"#, "invalid"),
+            ("step", r#"{"ticks":0}"#, "invalid"),
+            ("papercut:area", r#"{"from":[0,0,0],"to":[31,31,32]}"#, "invalid"),
+            ("papercut:area", r#"{"from":[-2147483648,0,0],"to":[2147483647,0,0]}"#, "invalid"),
+        ]
+        for (method, params, code) in cases {
+            assert tell(mut l, mut e, method, params)?.starts_with("\"error\":{\"code\":\"$code\"")
+        }
+    }
+}
+
+test "a step takes exactly the packets it names" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Stub, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        assert (l.take_inputs(mut e)? ?? []).len() == 1
+        l.pace.pause()
+        assert tell(mut l, mut e, "step", r#"{"ticks":2,"received":{"Clicker":3}}"#)? == "later"
+        l.pace.start_tick(0)
+        assert (l.take_inputs(mut e)? ?? []).len() == 3
+        assert !l.pace.end_tick(0)
+        l.pace.start_tick(0)
+        assert (l.take_inputs(mut e)? ?? []).is_empty()
+        assert l.pace.end_tick(0)
+    }
+}
+
+test "a step whose packets do not come runs no tick" {
+    provide { world.Journal.Off, std.sys.Clock.Test, Players.Stub, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        l.pace.pause()
+        let c = Connection { fd: -1 }
+        c.received.push_bytes("{\"id\":7,\"method\":\"step\",\"params\":{\"ticks\":1,\"received\":{\"Clicker\":999}}}\n")
+        l.answer_lines(5, mut c, mut e)?
+        l.connections.insert(5, move c)
+        l.pace.start_tick(0)
+        assert l.take_inputs(mut e)? is .None
+        assert l.pace.mode == .Stepping { left: 1 }
+        assert !l.pace.end_tick(0)
+        std.sys.Clock.Test.advance(std.time.millis(10001))
+        l.pace.start_tick(0)
+        assert l.take_inputs(mut e)? is .None
+        assert l.pace.mode == .Paused
+        let .Some(after) = l.connections.remove(5) else { return }
+        assert after.answers.to_str()?.starts_with("{\"id\":7,\"error\":{\"code\":\"timeout\"")
+        assert e.world.tick == 0
+    }
+}
+
+test "lines behind a step wait for its end" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        l.pace.pause()
+        let c = Connection { fd: -1 }
+        c.received.push_bytes("{\"id\":7,\"method\":\"step\",\"params\":{\"ticks\":1}}\n{\"id\":8,\"method\":\"papercut:pause\",\"params\":{}}\n")
+        l.answer_lines(5, mut c, mut e)?
+        assert c.answers.is_empty()
+        l.connections.insert(5, move c)
+        e.tick([])?
+        l.answer_step(mut e)?
+        let .Some(after) = l.connections.remove(5) else { return }
+        let answers = after.answers.to_str()?
+        assert answers == "{\"id\":7,\"result\":{\"tick\":1}}\n{\"id\":8,\"result\":{\"tick\":1}}\n"
+    }
+}
+
+test "a browser that sends HTTP is cut off before its body is read" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        let c = Connection { fd: -1 }
+        c.received.push_bytes("POST / HTTP/1.1\r\n\r\n{\"id\":1,\"method\":\"papercut:pause\",\"params\":{}}\n")
+        l.answer_lines(5, mut c, mut e)?
+        assert c.is_over
+        assert l.pace.mode == .Running
+    }
+}
+
+test "a profile answers after its ticks, or when the server is paused" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        l.connections.insert(1, Connection { fd: -1 })
+        assert tell(mut l, mut e, "papercut:profile", r#"{"ticks":0}"#)?.contains("1 to 72000 ticks")
+        assert tell(mut l, mut e, "papercut:profile", r#"{"ticks":5}"#)? == "later"
+        assert tell(mut l, mut e, "papercut:profile", r#"{"ticks":5}"#)?.contains("another profile")
+        for _ in 0..3u8 {
+            e.begin_tick()
+            e.tick([])?
+            assert l.deliver(mut e)
+            e.end_tick()
+        }
+        assert tell(mut l, mut e, "papercut:pause", "{}")? == r#""result":{"tick":3}"#
+        let .Some(c) = l.connections.remove(1) else { return }
+        assert c.answers.to_str()?.starts_with("{\"id\":1,\"result\":{\"ticks\":3,\"firstTick\":1,\"lastTick\":3,")
+        assert tell(mut l, mut e, "papercut:profile", r#"{"ticks":5}"#)?.contains("the server is paused")
+    }
+}

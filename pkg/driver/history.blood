@@ -1,0 +1,163 @@
+namespace driver
+
+/// Every look goes into the last hour, and one in a while into the history since the start. The first finds a new
+/// growth on a server that is up for weeks, the second one that is too slow for an hour.
+const LOOK_EVERY: u64 = 5 * SECOND_NS
+const RECENT_TIME: u64 = 3600 * SECOND_NS
+const KEEP_EVERY: u64 = 60 * SECOND_NS
+const MOST_KEPT: u64 = 256
+/// A look may take this part of the time, because the ticks wait for it. So one that takes three ticks comes back
+/// after 25 minutes, and one of the usual 60 us never matters.
+const REST_PER_LOOK: u64 = 10000
+/// The clock cannot tell a slow look from a process that was stopped in the middle of one, so no look is believed for
+/// longer than this: the last hour always holds two, and a heap of 600,000 pieces (180 ms) still gets its full rest.
+const LONGEST_REST: u64 = RECENT_TIME / 2
+/// With fewer samples nobody can tell growth from the ups and downs of a tick.
+const LEAST_SAMPLES: u64 = 24
+/// Less than this is not worth a word.
+const LEAST_RISE: u64 = 65536
+const SECOND_NS: u64 = 1000000000
+/// Stands for a value that this system does not tell, or that a look left out.
+const UNKNOWN: u64 = 18446744073709551615
+
+/// The memory at one moment, as numbers in a fixed order: resident, heap, then for each part count, used and held.
+struct Row { ns: u64, tick: u64, values: Vec<u64> }
+
+struct History {
+    due: u64 = 0,
+    /// Going through the heap has its own time, because only that gets slow, when memory is in many pieces.
+    heap_due: u64 = 0,
+    /// How long the last looks of the server took, which decides when it looks again.
+    took_ns: u64 = 0,
+    heap_took_ns: u64 = 0,
+    recent: Vec<Row> = [],
+    /// Rows of the right size without a use.
+    unused: Vec<Row> = [],
+    /// When it is full, every second one goes and the time between two doubles, so it never grows.
+    kept: Vec<Row> = [],
+    kept_every: u64 = KEEP_EVERY,
+    kept_due: u64 = 0,
+}
+
+fn rest_after(took_ns: u64) -> u64 { std.num.min(std.num.max(LOOK_EVERY, took_ns * REST_PER_LOOK), LONGEST_REST) }
+
+/// Everything the history will ever need is there from its first row on. Else it would watch itself grow for an hour.
+fn History.prepare(mut h: History, width: u64) {
+    let most = RECENT_TIME / LOOK_EVERY + 1
+    h.recent.reserve(most)
+    h.kept.reserve(MOST_KEPT)
+    h.unused = [Row { ns: 0, tick: 0, values: Vec.filled(width, UNKNOWN) } for _ in 0..most + MOST_KEPT]
+}
+
+fn History.reuse(mut h: History, row: Row) -> Row {
+    let .Some(copy) = h.unused.try_pop() else { return row.clone() }
+    copy.ns = row.ns
+    copy.tick = row.tick
+    for i in 0..row.values.len() { copy.values[i] = row.values[i] }
+    copy
+}
+
+fn History.add(mut h: History, row: Row) {
+    if h.recent.is_empty() && h.unused.is_empty() { h.prepare(row.values.len()) }
+    while !h.recent.is_empty() && h.recent[0].ns + RECENT_TIME < row.ns {
+        if h.recent.try_remove(0) is .Some(old) { h.unused.push(move old) }
+    }
+    let copy = h.reuse(row)
+    h.recent.push(move copy)
+    // Rows without the heap would leave holes in the history that has only a few of them.
+    if row.ns >= h.kept_due && (row.values[HEAP] != UNKNOWN || h.heap_due == 0) { h.keep(row) }
+}
+
+fn History.keep(mut h: History, row: Row) {
+    if h.kept.len() == MOST_KEPT {
+        for i in 1..MOST_KEPT / 2 { h.kept.swap(i, i * 2) }
+        while h.kept.len() > MOST_KEPT / 2 {
+            if h.kept.try_pop() is .Some(old) { h.unused.push(move old) }
+        }
+        h.kept_every = h.kept_every * 2
+    }
+    h.kept_due = row.ns + h.kept_every
+    let copy = h.reuse(row)
+    h.kept.push(move copy)
+}
+
+fn History.room(h: History) -> world.Room {
+    let room = world.Room {}
+    for rows in [h.recent.view_of(), h.kept.view_of(), h.unused.view_of()] {
+        for row in rows { room.add(world.Room.from_vec(row.values)) }
+    }
+    for list in [world.Room.from_vec(h.recent), world.Room.from_vec(h.kept), world.Room.from_vec(h.unused)] {
+        room.held += list.held
+        // Its rows only move from one list to another.
+        room.used += list.held
+    }
+    room.counting(h.recent.len() + h.kept.len())
+}
+
+/// How a value rose, and since when.
+struct Rise { over_ns: u64, from: Row, to: Row }
+
+fn History.rise(h: History, at: u64) -> Option<Rise> {
+    if rise_in(h.kept, at) is .Some(rise) { return .Some(rise) }
+    rise_in(h.recent, at)
+}
+
+/// All of these rows, their later half or their last quarter, the longest one in which the value rises.
+fn rise_in(rows: Vec<Row>, at: u64) -> Option<Rise> {
+    let known = known_rows(rows, at)
+    let values = [rows[i].values[at] for i in known]
+    let .Some(from) = rises_since(values) else { return .None }
+    let first = rows[known[from]]
+    let last = rows[known[known.len() - 1]]
+    .Some(Rise { over_ns: last.ns - first.ns, from: first.clone(), to: last.clone() })
+}
+
+fn known_rows(rows: Vec<Row>, at: u64) -> Vec<u64> { [i for i in 0..rows.len() if rows[i].values[at] != UNKNOWN] }
+
+/// The times over which `rise` looked at this value, the shortest first. Those since the start only where they reach
+/// further back than the last hour.
+fn History.checked(h: History, at: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for rows in [h.recent.view_of(), h.kept.view_of()] {
+        let known = [row.ns for row in rows if row.values[at] != UNKNOWN]
+        let longest = if found.is_empty() { 0 } else { found[found.len() - 1] }
+        for part in [4u64, 2, 1] {
+            let from = known.len() - known.len() / part
+            if known.len() / part < LEAST_SAMPLES { continue }
+            let span = known[known.len() - 1] - known[from]
+            if span > longest + longest / 10 { found.push(span) }
+        }
+    }
+    found
+}
+
+/// Since when these values rise and do not come back down, as an index, or `.None`. Whoever joins, builds or fills a
+/// buffer makes a step and then stays level, so the lowest values of four stretches have to rise one after the other. The
+/// stretches grow like the steps of a list that doubles.
+fn rises_since(values: [u64]) -> Option<u64> {
+    let n = values.len()
+    for part in [1u64, 2, 4] {
+        let from = n - n / part
+        let latest: [u64] = values[from..]
+        if latest.len() >= LEAST_SAMPLES && is_rising(latest) { return .Some(from) }
+    }
+    .None
+}
+
+fn is_rising(values: [u64]) -> bool {
+    let n = values.len()
+    // The low points of a slow wave can rise while the wave itself is on its way down.
+    if values[n - 1] < values[0] + LEAST_RISE { return false }
+    let lows = [
+        lowest(values[n / 8..n / 4]), lowest(values[n / 4..n / 2]), lowest(values[n / 2..n * 3 / 4]), lowest(values[n * 7 / 8..]),
+    ]
+    if lows[3] < lows[0] + LEAST_RISE { return false }
+    let step = (lows[3] - lows[0]) / 10
+    lows[1] >= lows[0] + step && lows[2] >= lows[1] + step && lows[3] >= lows[2] + step
+}
+
+fn lowest(values: [u64]) -> u64 {
+    let found = values[0]
+    for v in values { found = std.num.min(found, v) }
+    found
+}

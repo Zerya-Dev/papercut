@@ -1,0 +1,153 @@
+namespace driver
+
+/// Requests that only look at a world. They work the same on a test server, on a running server and on a recording.
+pub const QUESTIONS: [str; 5] =
+    ["papercut:block", "papercut:area", "papercut:ticks", "papercut:players", "papercut:hash"]
+
+/// The most positions one `papercut:area` covers, so that a question never holds up a tick for long.
+pub const AREA_LIMIT: i64 = 32768
+
+@derive(std.Json)
+pub struct Placed { pub pos: Vec<i32>, pub state: str }
+
+/// Has the shape of the parameters of `scene`, so an area can be placed again.
+@derive(std.Json)
+pub struct Area { pub blocks: Vec<Placed> }
+
+@derive(std.Json)
+pub struct Waiting { pub pos: Vec<i32>, pub block: str, pub tick: u64, pub priority: i8 }
+
+@derive(std.Json)
+pub struct PlayerView {
+    pub name: str,
+    pub pos: Vec<f64>,
+    pub yaw: f32,
+    pub pitch: f32,
+    @std.Json(rename: "onGround") pub on_ground: bool,
+    pub held: str,
+}
+
+/// Hashes are text, because JSON numbers lose the low bits of 64.
+@derive(std.Json)
+pub struct StateHash { pub tick: u64, pub blocks: str, pub ticks: str, pub players: str, pub time: str }
+
+/// The answer to a line that asks one of `QUESTIONS`.
+pub fn answer_question(engine: world.Engine, line: [u8]) -> str {
+    let request = std.json.Cursor.new(line)
+    let result: Result<str, Refusal> = try {
+        let method = request.field("method")?.as_str()?
+        let .Some(answer) = question(engine, method, request.field("params")?)? else { fail unknown_method(method) }
+        .Ok(answer)
+    } catch {
+        Refusal { code, message } => .Err(Refusal { code, message }),
+        std.json.Bad { .. } => .Err(wrong_shape()),
+    }
+    reply(id_of(request), result)
+}
+
+fn unknown_method(method: str) -> Refusal { Refusal { code: .Unsupported, message: "unknown method $method" } }
+
+/// The result, or `.None` when the method is not a question.
+fn question(engine: world.Engine, method: str, params: std.json.Cursor) -> Option<str> fails { Refusal, std.json.Bad } {
+    match method {
+        "papercut:block" => {
+            let pos = position(params.field("pos")?.decode<Vec<i32>>()?)?
+            .Some(std.json.encode(placed(engine, pos)))
+        }
+        "papercut:area" => {
+            let from = position(params.field("from")?.decode<Vec<i32>>()?)?
+            let to = position(params.field("to")?.decode<Vec<i32>>()?)?
+            .Some(std.json.encode(area(engine, from, to)?))
+        }
+        "papercut:ticks" => .Some(std.json.encode([
+            Waiting {
+                pos: coordinates(t.pos),
+                block: engine.blocks.name_of(t.block).to_owned(),
+                tick: t.tick,
+                priority: t.priority,
+            }
+            for t in engine.scheduled()
+        ])),
+        "papercut:players" => .Some(std.json.encode([
+            PlayerView {
+                name: p.name.clone(),
+                pos: [p.x, p.y, p.z],
+                yaw: p.yaw,
+                pitch: p.pitch,
+                on_ground: p.on_ground,
+                held: engine.blocks.format(p.held),
+            }
+            for p in engine.world.players
+        ])),
+        "papercut:hash" => {
+            let h = engine.hashes()
+            .Some(std.json.encode(StateHash {
+                tick: engine.world.tick,
+                blocks: hex(h.blocks),
+                ticks: hex(h.ticks),
+                players: hex(h.players),
+                time: hex(h.time),
+            }))
+        }
+        _ => .None,
+    }
+}
+
+/// Every block in the box that is not air, from the bottom up.
+fn area(engine: world.Engine, a: world.BlockPos, b: world.BlockPos) -> Area fails { Refusal } {
+    let low = world.BlockPos { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) }
+    let high = world.BlockPos { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) }
+    let width = high.x.to_i64() - low.x.to_i64() + 1
+    let depth = high.z.to_i64() - low.z.to_i64() + 1
+    let height = (high.y - low.y + 1).to_i64()
+    if width > AREA_LIMIT || depth > AREA_LIMIT || width * depth * height > AREA_LIMIT {
+        fail Refusal { code: .Invalid, message: "an area covers at most $AREA_LIMIT positions" }
+    }
+    let blocks: Vec<Placed> = []
+    for y in low.y..=high.y {
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let pos = world.BlockPos { x, y, z }
+                if engine.block(pos) != world.BlockState.AIR { blocks.push(placed(engine, pos)) }
+            }
+        }
+    }
+    Area { blocks }
+}
+
+/// Places the blocks of a `scene` between two ticks, all or none.
+fn place(mut engine: world.Engine, params: std.json.Cursor)
+    needs { world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+{
+    let changes: Vec<(world.BlockPos, world.BlockState)> = []
+    for block in params.decode<Area>()?.blocks {
+        let pos = position(block.pos)?
+        let state = try { engine.blocks.parse(block.state)? } catch {
+            world.BadState { message } => fail Refusal { code: .Invalid, message }
+        }
+        if !engine.blocks.is_supported(state) {
+            fail Refusal { code: .Unsupported, message: "Papercut does not know how ${block.state} behaves" }
+        }
+        changes.push((pos, state))
+    }
+    engine.place(changes)?
+}
+
+fn placed(engine: world.Engine, pos: world.BlockPos) -> Placed {
+    Placed { pos: coordinates(pos), state: engine.blocks.format(engine.block(pos)) }
+}
+
+fn hex(value: u64) -> str {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_be(value)
+    std.enc.hex_str(bytes)
+}
+
+fn position(at: [i32]) -> world.BlockPos fails { Refusal } {
+    if at.len() != 3 { fail Refusal { code: .Invalid, message: "a position has three coordinates" } }
+    let pos = world.BlockPos { x: at[0], y: at[1], z: at[2] }
+    if !pos.in_world() { fail Refusal { code: .Invalid, message: "${at[0]} ${at[1]} ${at[2]} is outside the world" } }
+    pos
+}
+
+fn coordinates(pos: world.BlockPos) -> Vec<i32> { [pos.x, pos.y, pos.z] }
