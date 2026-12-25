@@ -153,6 +153,7 @@ Our own families are in `packs/papercut/`.
 | `any_side` | false | looks at its support again when any neighbour changes, not only when the support does |
 | `stays` | false | asks for support only when it is placed |
 | `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |
+| `keeps_dry` | false | water never flows into it, although it can be `waterlogged` |
 | `placed` | `""` | what differs from the default state when an item places it, like `age=4` |
 | `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |

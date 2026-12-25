@@ -1,0 +1,238 @@
+namespace world
+
+/// Small worlds inside of stone, each with what vanilla made of it: `TICK HASH WAITING HISSES` for every tick that changed
+/// something.
+@derive(std.Json)
+struct FluidScenes { scenes: Vec<FluidScene> }
+
+@derive(std.Json)
+struct FluidScene {
+    name: str,
+    fast_lava: bool,
+    lava_springs: bool,
+    seed: i64,
+    ticks: u64,
+    palette: Map<str, str>,
+    /// From the lowest one up, rows along x with `/` between them.
+    layers: Vec<str>,
+    /// `TICK X Y Z BLOCK`, after everything else in that tick.
+    actions: Vec<str>,
+    steps: Vec<str>,
+    /// `TICK CELLS HASH`: after that tick, the current in every cell that holds a fluid.
+    currents: Vec<str>,
+    /// Bodies in that tick: whether it is a player, then feet, width, height, eyes, motion before, motion after, depth in water
+    /// and in lava, and whether its eyes are in water.
+    bodies: Vec<str>,
+}
+
+fn recorded_scenes() -> Vec<FluidScene> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let FluidScenes { scenes } = move std.json.decode<FluidScenes>(std.sys.Fs.read_text("pkg/world/recorded/fluids.json")?)?
+    scenes
+}
+
+fn parse_full(blocks: Blocks, name: str) -> BlockState fails { BadState } { blocks.parse(short_name(name))? }
+
+/// The scene with a wall of stone around it. Returns the size of the inside.
+fn World.build(mut w: World, blocks: Blocks, scene: FluidScene) -> (i32, i32, i32) fails { BadState } {
+    let layers: Vec<Vec<str>> = [layer.split("/") for layer in scene.layers]
+    let size = (layers[0][0].len().to_i32(), layers.len().to_i32(), layers[0].len().to_i32())
+    let stone = blocks.parse("stone")?
+    let palette: Map<str, BlockState> = Map.new()
+    for (letter, name) in scene.palette.entries() { palette.insert(letter.clone(), parse_full(blocks, name)?) }
+    for x in -1..=size.0 {
+        for y in -1..=size.1 {
+            for z in -1..=size.2 {
+                let is_inside = x >= 0 && x < size.0 && y >= 0 && y < size.1 && z >= 0 && z < size.2
+                let state = if is_inside {
+                    palette.get_cloned_str(layers[y.to_u64()][z.to_u64()][x.to_u64()..x.to_u64() + 1]) ?? stone
+                } else { stone }
+                w.put_block(blocks, BlockPos { x, y, z }, state)
+            }
+        }
+    }
+    size
+}
+
+fn World.act(mut w: World, blocks: Blocks, actions: Vec<Vec<str>>) fails { BadState, std.Malformed, std.Overflow } {
+    for action in actions {
+        if std.num.parse_u64(action[0])? != w.tick { continue }
+        let place = [std.num.parse_i64(action[i])?.to_i32() for i in 1..4u64]
+        w.change(blocks, BlockPos { x: place[0], y: place[1], z: place[2] }, parse_full(blocks, action[4])?, .Ordinary)
+    }
+}
+
+/// The hash of the hashes of all blocks, x slowest, then z, then y.
+fn World.hash_scene(w: World, names: Vec<u64>, size: (i32, i32, i32)) -> str {
+    let bytes: Vec<u8> = []
+    for x in 0..size.0 {
+        for z in 0..size.2 {
+            for y in 0..size.1 { bytes.push_u64_le(names[w.chunks.get(BlockPos { x, y, z }).id.to_u64()]) }
+        }
+    }
+    hex_hash(bytes)
+}
+
+fn hex_hash(bytes: Vec<u8>) -> str {
+    let hash = std.hash.fnv1a(bytes)
+    let digits: Vec<u8> = []
+    for i in 0..16u64 { digits.push("0123456789abcdef".byte((hash >> (60 - 4 * i).to_u32()) & 15)) }
+    std.text.from_utf8(digits) ?? ""
+}
+
+fn hisses(outputs: [Output]) -> str {
+    let places: Vec<str> = []
+    for output in outputs { if output is .Happened { pos, event: LAVA_HISSES, .. } { places.push("${pos.x}/${pos.y}/${pos.z}") } }
+    places.sort()
+    std.text.join(places, ",")
+}
+
+/// The first tick that ends differently, or nothing.
+fn first_mistake(mut e: Engine, scene: FluidScene, names: Vec<u64>) -> Option<str>
+    needs { Journal } fails { BadState, std.Malformed, std.Overflow, std.sys.IoError }
+{
+    e.reset(scene.seed)?
+    e.world.climate = Climate { fast_lava: scene.fast_lava }
+    e.world.lava_springs = scene.lava_springs
+    e.world.random = entity.Random.new(scene.seed)
+    let size = e.world.build(e.blocks, scene)?
+    let _ = e.take_outputs()
+    let actions: Vec<Vec<str>> = [action.split(" ") for action in scene.actions]
+    e.world.act(e.blocks, actions)?
+    let next: u64 = 0
+    let last = ""
+    let heard: Vec<Output> = e.take_outputs()
+    while true {
+        let tick = e.world.tick
+        let is_end = tick == scene.ticks
+        if next < scene.steps.len() && scene.steps[next].starts_with("$tick ") {
+            let hash = e.world.hash_scene(names, size)
+            let found = "$tick $hash ${e.scheduled().len() + e.flowing().len()} ${hisses(heard)}"
+            if found != scene.steps[next] { return .Some("${scene.name}: $found instead of ${scene.steps[next]}") }
+            heard.clear()
+            last = hash
+            next += 1
+        } else if is_end && e.world.hash_scene(names, size) != last {
+            return .Some("${scene.name}: something else changed after ${scene.steps[next - 1]}")
+        }
+        if is_end { break }
+        e.tick([])?
+        e.world.act(e.blocks, actions)?
+        heard.append_move(e.take_outputs())
+    }
+    if next < scene.steps.len() { return .Some("${scene.name}: no tick for ${scene.steps[next]}") }
+    .None
+}
+
+@tag("minecraft")
+test "fluids flow as in vanilla" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = Engine.new(load_builtin()?, 0)?
+        let names = [std.hash.fnv1a(std.bytes.of_str("minecraft:${e.blocks.format(BlockState { id: i.to_u16() })}")) for i in 0..e.blocks.len()]
+        let wrong: Vec<str> = []
+        for scene in recorded_scenes()? {
+            if first_mistake(mut e, scene, names)? is .Some(mistake) { wrong.push(mistake) }
+        }
+        for mistake in wrong { std.sys.Stdio.eprintln(mistake) }
+        assert wrong.is_empty()
+    }
+}
+
+/// Built-in blocks over a floor of stone, and nobody there.
+fn stone_floor() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = Engine.new(load_builtin()?, 0)?
+    let stone = e.blocks.parse("stone")?
+    let changes: Vec<(BlockPos, BlockState)> = []
+    for x in -8..=8i32 { for z in -8..=8i32 { changes.push((at(x, 64, z), stone)) } }
+    e.place(changes)?
+    e
+}
+
+fn Engine.put_all(mut e: Engine, blocks: [(i32, i32, i32, str)]) fails { BadState } {
+    for (x, y, z, name) in blocks { e.world.put_block(e.blocks, at(x, y, z), e.blocks.parse(name)?) }
+}
+
+/// Changes a block, and all its neighbours hear of it.
+fn Engine.change_at(mut e: Engine, x: i32, y: i32, z: i32, name: str) fails { BadState } {
+    e.world.change(e.blocks, at(x, y, z), e.blocks.parse(name)?, .Ordinary)
+}
+
+@tag("minecraft")
+test "what a flow washes away breaks for everybody" {
+    provide { std.sys.Host, Journal.Off } {
+        for liquid in ["water", "lava"] {
+            let e = stone_floor()?
+            let torch = e.blocks.parse("torch")?
+            e.put_all([(1, 65, 0, "torch")])?
+            e.change_at(0, 65, 0, liquid)?
+            let _ = e.take_outputs()
+            for _ in 0..LAVA_DELAY { e.tick([])? }
+            let outputs = e.take_outputs()
+            let broken = outputs.find_index({ o => o == Output.BlockBroken { player: .None, pos: at(1, 65, 0), state: torch } })
+            let hissed = outputs.find_index({ o => o == Output.Happened { pos: at(1, 65, 0), event: LAVA_HISSES, detail: 0 } })
+            assert broken.is_some()
+            assert hissed.is_some() == (liquid == "lava")
+            if hissed is .Some(first) { assert first < (broken ?? 0) }
+        }
+    }
+}
+
+@tag("minecraft")
+test "water takes the place of flowing lava that stands high, or has lava above" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let water = Flow { liquid: .Water, level: 1 }
+        let pos = at(0, 65, 0)
+        for (level, above, yields) in [(4u8, "air", true), (5, "air", false), (5, "lava", true)] {
+            let lava = e.blocks.parse("lava[level=$level]")?
+            e.world.put_block(e.blocks, pos.step(.Up), e.blocks.parse(above)?)
+            assert e.world.yields(e.blocks, pos, lava, water, .North) == yields
+        }
+    }
+}
+
+@tag("minecraft")
+test "a bubble column changes only up to the first block that is right already" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        e.put_all([(0, 64, 0, "soul_sand"), (0, 65, 0, "water"), (0, 66, 0, "water"), (0, 67, 0, "bubble_column[drag=false]"), (0, 68, 0, "water")])?
+        e.world.run_column(e.blocks, at(0, 65, 0), e.blocks.water)
+        assert [text_at(e, at(0, y, 0)) for y in 66..=68i32] == ["bubble_column[drag=false]", "bubble_column[drag=false]", "water[level=0]"]
+        // The chunk is new, and its marks are followed.
+        e.put_all([(3, 64, 0, "magma_block"), (3, 65, 0, "water"), (3, 66, 0, "water"), (6, 65, 0, "lava")])?
+        for x in [3i32, 6] { e.world.settle_mark(e.blocks, at(x, 65, 0)) }
+        assert text_at(e, at(6, 65, 0)) == "lava[level=0]"
+        assert [text_at(e, at(3, y, 0)) for y in 65..=66i32] == ["bubble_column[drag=true]", "bubble_column[drag=true]"]
+    }
+}
+
+@tag("minecraft")
+test "a fluid gets news from a wire, and none from kelp that grows a new tip" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let slab = at(0, 65, 0)
+        e.put_all([(0, 65, 0, "stone_slab[type=top,waterlogged=true]"), (0, 66, 0, "redstone_wire"), (1, 65, 0, "stone"), (1, 66, 0, "redstone_wire")])?
+        // From the second time on only the power changes, and no longer the shape of the wire.
+        e.change_at(2, 66, 0, "redstone_block")?
+        e.change_at(2, 66, 0, "stone")?
+        for _ in 0..40 { e.tick([])? }
+        assert !std.slice.any(e.flowing(), { t => t.pos == slab })
+        e.change_at(2, 66, 0, "redstone_block")?
+        assert std.slice.any(e.flowing(), { t => t.pos == slab })
+        e.put_all([(5, 65, 5, "kelp_plant"), (5, 66, 5, "kelp")])?
+        e.change_at(5, 66, 5, "air")?
+        e.tick([])?
+        assert text_at(e, at(5, 65, 5)).starts_with("kelp[")
+        assert !std.slice.any(e.flowing(), { t => t.pos == at(5, 65, 5) })
+    }
+}
+
+@tag("minecraft")
+test "a flow puts out what burns" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let fire = at(0, 65, 0)
+        e.put_all([(0, 65, 0, "campfire[lit=true]")])?
+        e.world.flow_into(e.blocks, fire, Flow { liquid: .Water }, .North)
+        assert text_at(e, fire) == "campfire[facing=north,lit=false,signal_fire=false,waterlogged=true]"
+    }
+}
