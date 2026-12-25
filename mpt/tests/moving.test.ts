@@ -380,58 +380,65 @@ test("move: spectators pass through blocks, same distance limit", async ({ scene
 })
 
 /** Tries each way in a mode without flying. A list of places is several moves in one tick. */
-async function walkWays({ player, step }: Doing, ways: Way[], mode = "survival") {
+async function walkWays({ player, step }: Doing, ways: Way[], { mode = "survival", rest = 0, lever = "8 1 0" } = {}) {
   await player.command(`gamemode ${mode}`)
   for (const way of ways) {
     await player.command(`tp @s ${inWorld(START)}`)
     await step(3)
+    // The client's answer to the teleport arrives only now.
+    if (rest) await step(rest)
     for (const place of [way].flat()) await player.tryMoveTo(place)
     await step()
-    await player.use("8 1 0")
+    await player.use(lever)
     await step()
   }
 }
 
-const FAR_LEVER = { "8 1 0": "lever[face=floor]" }
+const STRIP = Object.fromEntries([-1, 0, 1, 2].flatMap((z) => [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8].map((x) => [`${x} 0 ${z}`, "stone"])))
+const FAR_LEVER = { ...STRIP, "8 1 0": "lever[face=floor]" }
 const WALL = Object.fromEntries([-1, 0, 1].flatMap((z) => [1, 2].map((y) => [`4 ${y} ${z}`, "stone"])))
 
 for (const mode of ["survival", "adventure"]) {
   test(`move: walks through a wall or over it (${mode})`, async (doing) => {
-    await doing.scene.floor("stone", { size: 19 })
     await doing.scene.place({ ...FAR_LEVER, ...WALL })
-    await walkWays(doing, ["5.5 1 0.5", ["0.5 3 0.5", "5.5 3 0.5", "5.5 1 0.5"], ["0.5 3 0.5", "5.5 1 0.5"], "5.5 3 0.5", "4.5 3 0.5"], mode)
+    await walkWays(doing, ["5.5 1 0.5", ["0.5 3 0.5", "5.5 3 0.5", "5.5 1 0.5"], ["0.5 3 0.5", "5.5 1 0.5"], "5.5 3 0.5", "4.5 3 0.5"], { mode })
   })
 }
 
 test("move: walks past a pillar and around its corner", async (doing) => {
-  await doing.scene.floor("stone", { size: 19 })
   await doing.scene.place({ ...FAR_LEVER, "4 1 0": "stone", "4 2 0": "stone" })
   await walkWays(doing, [["0.5 1 1.25", "5.5 1 1.25"], ["0.5 1 1.35", "5.5 1 1.35"], "4.5 1 2.5", ["0.5 1 2.5", "4.5 1 2.5"], ["3.5 1 0.5", "4.5 1 2.5"]])
 })
 
 test("move: may be stopped a quarter of a block before the end", async (doing) => {
-  await doing.scene.floor("stone", { size: 19 })
   await doing.scene.place({ ...FAR_LEVER, "4 1 0": "stone", "4 2 0": "stone" })
   await walkWays(doing, ["3.94 1 1.35", "3.96 1 1.35"])
 })
 
 test("move: walks away from a wall that it touches already", async (doing) => {
-  await doing.scene.floor("stone", { size: 19 })
-  await doing.scene.place({ ...FAR_LEVER, ...WALL })
-  await walkWays(doing, [["3.7 1 0.5", "5.5 1 0.5"], ["3.69 1 0.5", "5.5 1 0.5"]])
+  // The lever at 8 1 0 can be reached from this side of the wall.
+  await doing.scene.place({ ...STRIP, "10 0 0": "stone", "10 1 0": "lever[face=floor]", ...WALL })
+  await walkWays(doing, [["3.7 1 0.5", "5.5 1 0.5"], ["3.69 1 0.5", "5.5 1 0.5"]], { lever: "10 1 0" })
 })
 
 for (const block of ["repeater", "oak_trapdoor[half=bottom]", "oak_trapdoor[half=top]"]) {
   test(`move: walks up a step (${block})`, async (doing) => {
-    await doing.scene.floor("stone", { size: 19 })
     await doing.scene.place({ ...FAR_LEVER, "4 1 0": block })
-    await walkWays(doing, ["5.5 1 0.5", ["0.5 1.1 0.5", "5.5 1.1 0.5"], ["0.5 1.2 0.5", "5.5 1.2 0.5"]])
+    // Only who stands steps up, and that begins a tick after the answer to a teleport.
+    await walkWays(doing, ["5.5 1 0.5"])
+    await walkWays(doing, ["5.5 1 0.5", ["0.5 1.1 0.5", "5.5 1.1 0.5"], ["0.5 1.2 0.5", "5.5 1.2 0.5"], ["0.5 2 0.5", "5.5 2 0.5"]], { rest: 1 })
   })
 }
 
+test("move: sneaks from the open into a gap one and a half blocks high", async (doing) => {
+  const roof = Object.fromEntries([-1, 0, 1].flatMap((z) => [4, 5, 6].map((x) => [`${x} 2 ${z}`, "stone_slab[type=top]"])))
+  await doing.scene.place({ ...FAR_LEVER, ...roof })
+  await doing.player.sneak()
+  await walkWays(doing, ["4.5 1 0.5", ["2.5 1 0.5", "5.5 1 0.5"]])
+})
+
 test("move: goes straight up through a ceiling in survival mode", async (doing) => {
-  await doing.scene.floor("stone", { size: 19 })
-  await doing.scene.place({ "0 5 0": "stone", "8 8 0": "stone", "8 9 0": "lever[face=floor]" })
+  await doing.scene.place({ ...STRIP, "0 5 0": "stone", "8 8 0": "stone", "8 9 0": "lever[face=floor]" })
   await doing.player.command("gamemode survival")
   for (const way of [["0.5 6 0.5", "5.5 6 0.5"], ["0.5 4.5 0.5", "5.5 6 0.5"]]) {
     await doing.player.command(`tp @s ${inWorld(START)}`)
