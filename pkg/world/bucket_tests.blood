@@ -1,0 +1,266 @@
+namespace world
+
+const DRINKER: PlayerId = PlayerId { raw: 1 }
+
+fn Engine.hold(mut e: Engine, name: str, count: u8 = 1) needs { Journal } fails { std.sys.IoError } {
+    e.give(DRINKER, 0, item.Stack { item: e.blocks.items.find(name) ?? 0, count })?
+}
+
+fn Engine.in_slot(e: Engine, slot: u64) -> (str, u8) {
+    let stack = e.world.players[0].bag.slots[slot]
+    (if stack.is_empty() { "nothing" } else { e.blocks.items.get(stack.item).name.clone() }, stack.count)
+}
+
+/// Uses the item in the hand while looking there.
+fn Engine.use_at(mut e: Engine, yaw: f32, pitch: f32) needs { Journal } fails { std.sys.IoError } {
+    e.tick([.UseItem { player: DRINKER, is_off_hand: false, yaw, pitch, sequence: 1 }])?
+}
+
+/// A player in the middle of a floor of stone, with a slab one block to the south.
+fn drinker() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = Engine.new(load_builtin()?, 0)?
+    let changes: Vec<(BlockPos, BlockState)> = []
+    for x in -8..=8i32 { for z in -8..=8i32 { changes.push((at(x, 64, z), e.blocks.parse("stone")?)) } }
+    changes.push((at(0, 65, 1), e.blocks.parse("stone_slab")?))
+    e.place(changes)?
+    e.tick([.Join { player: DRINKER, uuid_high: 0, uuid_low: 1, name: "Drinker", level: 4 }])?
+    e.tick([.Move { player: DRINKER, x: 0.5, y: 65.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true, flying: false }])?
+    e
+}
+
+@tag("minecraft")
+test "a bucket pours out and takes back" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let here = at(0, 65, 0)
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "water[level=0]"
+        assert e.flowing().len() == 1
+        e.hold("minecraft:bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "air"
+        e.hold("minecraft:lava_bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "lava[level=0]"
+    }
+}
+
+@tag("minecraft")
+test "a slab takes the water of a bucket, and gives it back" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let slab = at(0, 65, 1)
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 60.0)?
+        assert text_at(e, slab) == "stone_slab[type=bottom,waterlogged=true]"
+        e.hold("minecraft:bucket")?
+        e.use_at(0.0, 60.0)?
+        assert text_at(e, slab) == "stone_slab[type=bottom,waterlogged=false]"
+    }
+}
+
+@tag("minecraft")
+test "a bucket goes past a bamboo that stands beside the middle" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        // Here the bamboo stands to the west, where a look straight ahead misses it.
+        e.place([(at(0, 64, 1), e.blocks.parse("dirt")?), (at(0, 65, 1), e.blocks.parse("bamboo")?)])?
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 45.0)?
+        assert (text_at(e, at(0, 65, 2)), text_at(e, at(0, 65, 0))) == ("water[level=0]", "air")
+        e.place([(at(0, 65, 2), BlockState.AIR)])?
+        e.use_at(10.0, 45.0)?
+        assert (text_at(e, at(0, 65, 2)), text_at(e, at(0, 65, 0))) == ("air", "water[level=0]")
+    }
+}
+
+@tag("minecraft")
+test "a bucket does nothing in adventure mode" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let here = at(0, 65, 0)
+        e.tick([.Command { player: DRINKER, text: "gamemode adventure" }])?
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "air"
+        e.place([(here, e.blocks.water)])?
+        e.hold("minecraft:bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "water[level=0]"
+        assert e.in_slot(0) == ("minecraft:bucket", 1)
+    }
+}
+
+@tag("minecraft")
+test "a bucket reaches 5 blocks far in creative mode, and else 4.5" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: [(str, f64, bool); 4] = [("creative", 4.9, true), ("creative", 5.1, false), ("survival", 4.4, true), ("survival", 4.6, false)]
+        for (mode, far, reaches) in cases {
+            let e = drinker()?
+            e.tick([.Command { player: DRINKER, text: "gamemode $mode" }])?
+            e.world.players[0].y = 65.0 + far - PERSON_EYES
+            e.hold("minecraft:water_bucket")?
+            e.use_at(0.0, 90.0)?
+            assert text_at(e, at(0, 65, 0)) == (if reaches { "water[level=0]" } else { "air" })
+        }
+    }
+}
+
+@tag("minecraft")
+test "who sneaks on foot looks from lower eyes, and pours beside what could take the water" {
+    provide { std.sys.Host, Journal.Off } {
+        for (sneaks, flies, height) in [(false, false, 67i32), (true, false, 66), (true, true, 67)] {
+            let e = drinker()?
+            e.place([(at(0, y, 1), e.blocks.parse("stone")?) for y in 65..=67i32])?
+            e.world.players[0].y = 65.5
+            e.world.players[0].sneaking = sneaks
+            e.world.players[0].flying = flies
+            e.hold("minecraft:water_bucket")?
+            e.use_at(0.0, 0.0)?
+            assert text_at(e, at(0, height, 0)) == "water[level=0]"
+        }
+        let e = drinker()?
+        e.world.players[0].sneaking = true
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 60.0)?
+        assert text_at(e, at(0, 65, 1)) == "stone_slab[type=bottom,waterlogged=false]"
+        assert text_at(e, at(0, 66, 1)) == "water[level=0]" || text_at(e, at(0, 65, 0)) == "water[level=0]"
+        // What stands in front of the clicked block takes the water also then.
+        e.place([(at(0, 65, 0), e.blocks.parse("rail")?), (at(0, 65, 1), e.blocks.parse("stone")?), (at(0, 66, 1), BlockState.AIR)])?
+        e.use_at(0.0, 57.0)?
+        assert text_at(e, at(0, 65, 0)) == "rail[shape=north_south,waterlogged=true]"
+    }
+}
+
+@tag("minecraft")
+test "eyes inside of water or grass see only that" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let (eyes, ahead, behind) = (at(0, 66, 0), at(0, 66, 1), at(0, 66, -1))
+        e.place([(eyes, e.blocks.water), (ahead, e.blocks.water)])?
+        e.hold("minecraft:bucket")?
+        e.use_at(0.0, 0.0)?
+        assert e.blocks.facts(e.block(ahead)).flow().is_spring()
+        assert !e.blocks.facts(e.block(eyes)).flow().is_spring()
+        let f = drinker()?
+        f.place([(eyes, f.blocks.parse("tall_grass[half=upper]")?)])?
+        f.hold("minecraft:water_bucket")?
+        f.use_at(0.0, 0.0)?
+        assert (text_at(f, ahead), text_at(f, behind)) == ("air", "water[level=0]")
+    }
+}
+
+@tag("minecraft")
+test "what gives way to a bucket, and what takes its water in" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let here = at(0, 70, 0)
+        for (block, liquid, mode, becomes) in [
+            ("rail", Liquid.Lava, Mode.Survival, "lava[level=0]"),
+            ("rail", .Water, .Survival, "rail[shape=north_south,waterlogged=true]"),
+            ("sugar_cane", .Water, .Survival, "water[level=0]"),
+            ("nether_portal", .Lava, .Survival, "lava[level=0]"),
+            ("kelp", .Lava, .Survival, "lava[level=0]"),
+            ("seagrass", .Water, .Survival, "seagrass"),
+            ("stone_slab[waterlogged=true]", .Water, .Survival, "stone_slab[type=bottom,waterlogged=true]"),
+            ("candle[lit=true]", .Water, .Survival, "candle[candles=1,lit=false,waterlogged=true]"),
+            ("barrier", .Water, .Creative, "barrier[waterlogged=true]"),
+            ("barrier", .Water, .Survival, ""),
+            ("stone_slab[type=double]", .Water, .Creative, ""),
+            ("cobweb", .Water, .Creative, ""),
+            ("bamboo_sapling", .Lava, .Creative, ""),
+            ("end_portal", .Water, .Creative, ""),
+            ("end_gateway", .Lava, .Creative, ""),
+        ] {
+            let state = e.blocks.parse(block)?
+            e.world.replace(e.blocks, here, state, true)
+            assert e.world.pour(e.blocks, here, liquid, mode) == !becomes.is_empty()
+            assert e.block(here) == (if becomes.is_empty() { state } else { e.blocks.parse(becomes)? })
+        }
+        let _ = e.take_outputs()
+        let cane = e.blocks.parse("sugar_cane")?
+        e.world.put_block(e.blocks, here, cane)
+        let _ = e.world.pour(e.blocks, here, .Water, .Survival)
+        assert e.take_outputs().contains(.BlockBroken { player: .None, pos: here, state: cane })
+    }
+}
+
+@tag("minecraft")
+test "only creative players get the water out of a barrier" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let here = at(0, 70, 0)
+        e.world.put_block(e.blocks, here, e.blocks.parse("barrier[waterlogged=true]")?)
+        assert e.world.scoop(e.blocks, here, .Survival) == .None
+        assert e.world.scoop(e.blocks, here, .Creative) == .Some("minecraft:water_bucket")
+        assert text_at(e, here) == "barrier[waterlogged=false]"
+    }
+}
+
+@tag("minecraft")
+test "water in a block begins to flow, and what cannot stand without it falls" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 60.0)?
+        assert e.flowing().len() == 1
+        for _ in 0..WATER_DELAY { e.tick([])? }
+        assert text_at(e, at(0, 65, 0)) == "water[level=1]"
+        let here = at(0, 70, 0)
+        e.place([(here.step(.Down), e.blocks.parse("dirt")?)])?
+        e.world.put_block(e.blocks, here, e.blocks.parse("small_dripleaf[half=lower,waterlogged=true]")?)
+        e.world.put_block(e.blocks, here.step(.Up), e.blocks.parse("small_dripleaf[half=upper]")?)
+        assert e.world.scoop(e.blocks, here, .Survival) == .Some("minecraft:water_bucket")
+        assert (text_at(e, here), text_at(e, here.step(.Up))) == ("air", "air")
+    }
+}
+
+@tag("minecraft")
+test "a creative player gets only one full bucket" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        e.hold("minecraft:bucket")?
+        for _ in 0..3 {
+            e.place([(at(0, 65, 0), e.blocks.water)])?
+            e.use_at(0.0, 90.0)?
+        }
+        assert (e.in_slot(0), e.in_slot(1), e.in_slot(2)) == (("minecraft:bucket", 1), ("minecraft:water_bucket", 1), ("nothing", 0))
+    }
+}
+
+@tag("minecraft")
+test "water dries up at once where it is too hot" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        e.world.climate = Climate { dries_water: true }
+        e.hold("minecraft:water_bucket")?
+        let _ = e.take_outputs()
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, at(0, 65, 0)) == "air"
+        assert e.take_outputs().contains(.Happened { pos: at(0, 65, 0), event: LAVA_HISSES, detail: 0 })
+    }
+}
+
+@tag("minecraft")
+test "a bucket in survival changes in the hand, and one of many goes into the bag" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = drinker()?
+        let here = at(0, 65, 0)
+        e.tick([.Command { player: DRINKER, text: "gamemode survival" }])?
+        e.hold("minecraft:water_bucket")?
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "water[level=0]"
+        assert e.in_slot(0) == ("minecraft:bucket", 1)
+        e.use_at(0.0, 90.0)?
+        assert text_at(e, here) == "air"
+        assert e.in_slot(0) == ("minecraft:water_bucket", 1)
+        e.use_at(0.0, 90.0)?
+        e.hold("minecraft:bucket", 3)?
+        e.use_at(0.0, 90.0)?
+        assert e.in_slot(0) == ("minecraft:bucket", 2)
+        assert e.in_slot(1) == ("minecraft:water_bucket", 1)
+        e.use_at(0.0, 90.0)?
+        assert e.in_slot(0) == ("minecraft:bucket", 2)
+    }
+}
