@@ -1,0 +1,381 @@
+namespace pack
+
+const PLAIN: str = "{\"pack\":{\"description\":\"\",\"min_format\":129,\"max_format\":129}}"
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+/// Writes the files of a pack below `/packs` and opens it.
+fn pack_of(name: str, manifest: str, files: [(str, str)], mut notes: Vec<str>) -> Pack
+    needs { std.sys.Fs } fails { std.sys.IoError, NotFound, BadPack }
+{
+    write_file("/packs/$name/pack.mcmeta", manifest)?
+    for (path, text) in files { write_file("/packs/$name/$path", text)? }
+    Pack.open(name, "/packs/$name", false, mut notes)?
+}
+
+fn text_of(packs: Packs, registry: str, id: str) -> str needs { std.sys.Fs } fails { std.Malformed } {
+    try { packs.read(registry, id)?.text.to_str()? } catch {
+        BadPack { place, why } => BadPack { place, why }.text(),
+        _ => ?,
+    }
+}
+
+test "the highest pack wins" {
+    provide { std.sys.MemFs } {
+        let notes: Vec<str> = []
+        let low = pack_of("low", PLAIN, [("data/minecraft/recipe/a.json", "1"), ("data/minecraft/recipe/b.json", "2")], mut notes)?
+        let high = pack_of("high", PLAIN, [("data/minecraft/recipe/b.json", "3"), ("data/more/recipe/a.json", "4")], mut notes)?
+        let packs = Packs.new([low, high], mut notes)
+        assert packs.list("recipe") == ["minecraft:a", "more:a", "minecraft:b"]
+        assert text_of(packs, "recipe", "minecraft:a")? == "1"
+        assert text_of(packs, "recipe", "minecraft:b")? == "3"
+        assert text_of(packs, "recipe", "more:b")? == "no pack has the recipe more:b"
+        assert packs.read("recipe", "more:a")?.place == "high: data/more/recipe/a.json"
+        assert notes.is_empty()
+    }
+}
+
+test "a registry in a folder does not take in its neighbours" {
+    provide { std.sys.MemFs } {
+        let notes: Vec<str> = []
+        let files = [("data/a/worldgen/noise/x/y.json", ""), ("data/a/worldgen/noise_settings/z.json", ""), ("data/a/worldgen/noise.json", ""), ("data/a/structure/s.nbt", "")]
+        let packs = Packs.new([pack_of("p", PLAIN, files, mut notes)?], mut notes)
+        assert packs.list("worldgen/noise") == ["a:x/y"]
+        assert packs.list("structure").is_empty()
+        assert packs.list_files("structure", ".nbt") == ["a:s"]
+    }
+}
+
+test "names that vanilla does not allow are ignored" {
+    provide { std.sys.MemFs } {
+        let notes: Vec<str> = []
+        let pack = pack_of("p", PLAIN, [("data/minecraft/recipe/Stick.json", ""), ("data/BIG/recipe/a.json", ""), ("data/loose.json", "")], mut notes)?
+        assert Packs.new([pack], mut notes).list("recipe").is_empty()
+        assert notes.len() == 3
+    }
+}
+
+test "overlays replace files of their own pack" {
+    provide { std.sys.MemFs } {
+        let manifest = r#"{"pack":{"description":"","min_format":120,"max_format":[129,0]},"overlays":{"entries":[
+            {"directory":"new","min_format":129,"max_format":129},{"directory":"old","min_format":120,"max_format":128},
+            {"directory":"newer","min_format":[129,0],"max_format":200},{"directory":"none"}]}}"#
+        let notes: Vec<str> = []
+        let files = [
+            ("data/a/tags/block/t.json", "base"), ("new/data/a/tags/block/t.json", "new"), ("newer/data/a/tags/block/t.json", "newer"),
+            ("old/data/a/tags/block/t.json", "old"), ("old/data/a/tags/block/o.json", "old"), ("new/data/a/recipe/n.json", "new"),
+        ]
+        let packs = Packs.new([pack_of("p", manifest, files, mut notes)?], mut notes)
+        assert packs.read_all("tags/block", "a:t")?.len() == 1
+        assert text_of(packs, "tags/block", "a:t")? == "newer"
+        assert packs.list("tags/block") == ["a:t"]
+        assert text_of(packs, "recipe", "a:n")? == "new"
+        assert notes == ["p: pack.mcmeta: the overlay none has no formats and is not used"]
+    }
+}
+
+test "a filter hides files of lower packs only" {
+    provide { std.sys.MemFs } {
+        let manifest = r#"{"pack":{"description":"","min_format":129,"max_format":129},
+            "filter":{"block":[{"namespace":"^a$","path":"^recipe/x"},{"namespace":"^b$","path":"^recipe/y"}]}}"#
+        let notes: Vec<str> = []
+        let files = [("data/a/recipe/x.json", ""), ("data/a/recipe/y.json", ""), ("data/a/recipe/z.json", ""), ("data/c/recipe/x.json", "")]
+        let low = pack_of("low", PLAIN, files, mut notes)?
+        let middle = pack_of("middle", manifest, [("data/a/recipe/x.json", "own")], mut notes)?
+        let packs = Packs.new([low, middle], mut notes)
+        assert packs.list("recipe") == ["a:x", "c:x", "a:z"]
+        assert text_of(packs, "recipe", "a:x")? == "own"
+        assert packs.read_all("recipe", "a:x")?.len() == 1
+        assert text_of(packs, "recipe", "a:y")? == "no pack has the recipe a:y"
+    }
+}
+
+fn manifest_fits(section: str) -> Option<bool> {
+    let notes: Vec<str> = []
+    let manifest = Manifest.parse("{\"pack\":{\"description\":\"\"$section}}", mut notes) ?? { return .None }
+    let .Some(formats) = manifest.formats else { return .None }
+    .Some(formats.has(FORMAT))
+}
+
+test "versions of a pack" {
+    assert manifest_fits(r#","min_format":129,"max_format":129"#) == .Some(true)
+    assert manifest_fits(r#","min_format":[129,1],"max_format":130"#) == .Some(false)
+    assert manifest_fits(r#","min_format":100,"max_format":[128,9]"#) == .Some(false)
+    assert manifest_fits(r#","min_format":100,"max_format":129,"pack_format":101"#) == .Some(true)
+    assert manifest_fits(r#","min_format":100,"max_format":129,"pack_format":99"#) == .None
+    assert manifest_fits(r#","min_format":100,"max_format":129,"supported_formats":100"#) == .None
+    assert manifest_fits(r#","min_format":48,"max_format":129"#) == .None
+    assert manifest_fits(r#","min_format":48,"max_format":129,"pack_format":48,"supported_formats":[48,81]"#) == .Some(true)
+    assert manifest_fits(r#","min_format":48,"max_format":129,"pack_format":48,"supported_formats":[48,129]"#) == .None
+    assert manifest_fits(r#","supported_formats":{"min_inclusive":48,"max_inclusive":57},"pack_format":48"#) == .Some(false)
+    assert manifest_fits(r#","supported_formats":[48,57]"#) == .None
+    assert manifest_fits(r#","pack_format":81"#) == .Some(false)
+    assert manifest_fits(r#","pack_format":129"#) == .None
+    assert manifest_fits(r#","min_format":129"#) == .None
+    assert manifest_fits(r#","min_format":130,"max_format":129"#) == .None
+    assert manifest_fits("") == .None
+}
+
+fn is_listed(manifest: str) -> bool {
+    let notes: Vec<str> = []
+    try {
+        let _ = Manifest.parse(manifest, mut notes)?
+        true
+    } catch { BadSection { .. } => false }
+}
+
+test "a broken manifest" {
+    assert is_listed(PLAIN)
+    assert is_listed(r#"{"pack":{"description":{"text":"hi"}}}"#)
+    assert is_listed(r#"{"pack":{"description":"","min_format":129,"max_format":129},"filter":{"block":[{"path":"("}]}}"#)
+    for text in [
+        "", "[]", "{}", "{\"pack\":{}}", "{\"pack\":{\"description\":1}}", "$PLAIN x",
+        r#"{"pack":{"description":""},"features":{"enabled":["minecraft:nope"]}}"#,
+        r#"{"pack":{"description":""},"overlays":{"entries":[{"directory":"../x","formats":1}]}}"#,
+        r#"{"pack":{"description":""},"overlays":{"entries":[{"directory":"..","min_format":100,"max_format":129}]}}"#,
+        r#"{"pack":{"description":""},"overlays":{"entries":3}}"#,
+    ] {
+        if is_listed(text) { dbg(text.clone()) }
+        assert !is_listed(text)
+    }
+}
+
+test "the folder of a world" {
+    provide { std.sys.MemFs } {
+        write_file("/world/b/pack.mcmeta", PLAIN)?
+        write_file("/world/a/pack.mcmeta", "{}")?
+        write_file("/world/c.txt", "")?
+        write_file("/world/d.zip", "no zip")?
+        write_file("/world/e/data/x/recipe/y.json", "")?
+        std.sys.Fs.write("/world/f.zip", zip_of([Zipping { name: "pack.mcmeta", text: PLAIN }]))?
+        let notes: Vec<str> = []
+        let packs = open_folder("/world", mut notes)?
+        assert [p.id.clone() for p in packs] == ["file/b", "file/f.zip"]
+        assert notes == [
+            "file/a: pack.mcmeta: there is no section pack", "file/c.txt is no data pack",
+            "file/d.zip: the zip is broken: it has no list of files", "file/e is no data pack",
+        ]
+    }
+}
+
+struct Zipping { name: str, text: str, packs: bool = false, claims: Option<u64> = .None }
+
+fn zip_of(files: [Zipping]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let list: Vec<u8> = []
+    for file in files {
+        let packed = if file.packs { std.compress.deflate.deflate(file.text) } else { std.bytes.of_str(file.text) }
+        let sizes: Vec<u8> = []
+        sizes.push_u32_le(std.hash.crc32(file.text))
+        sizes.push_u32_le(packed.len().to_u32())
+        sizes.push_u32_le((file.claims ?? file.text.len()).to_u32())
+        sizes.push_u16_le(file.name.len().to_u16())
+        let method: u16 = if file.packs { 8 } else { 0 }
+        list.push_u32_le(LISTED_MARK)
+        for part in [20u16, 20, 0, method, 0, 0] { list.push_u16_le(part) }
+        list.append_copy(sizes)
+        for _ in 0..6 { list.push_u16_le(0) }
+        list.push_u32_le(out.len().to_u32())
+        list.push_str(file.name)
+        out.push_u32_le(FILE_MARK)
+        for part in [20u16, 0, method, 0, 0] { out.push_u16_le(part) }
+        out.append_copy(sizes)
+        out.push_u16_le(0)
+        out.push_str(file.name)
+        out.append_copy(packed)
+    }
+    let at = out.len().to_u32()
+    out.append_copy(list)
+    out.push_u32_le(END_MARK)
+    for part in [0u16, 0, files.len().to_u16(), files.len().to_u16()] { out.push_u16_le(part) }
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(at)
+    out.push_u16_le(0)
+    out
+}
+
+fn zip_fault(files: [Zipping], name: str) -> str {
+    try {
+        let _ = Zip.new(zip_of(files))?.read(name)?
+        ""
+    } catch { BadPack { why, .. } => why }
+}
+
+test "a zip works like a folder" {
+    provide { std.sys.MemFs } {
+        let text = "a long text, a long text, a long text"
+        let files = [
+            Zipping { name: "pack.mcmeta", text: PLAIN, packs: true }, Zipping { name: "data/a/recipe/x.json", text: text.clone(), packs: true },
+            Zipping { name: "data/a/recipe/", text: "" }, Zipping { name: "../data/a/recipe/z.json", text: text.clone() }, Zipping { name: "data/../../z.json", text: text.clone() },
+        ]
+        std.sys.Fs.write("/p.zip", zip_of(files))?
+        let notes: Vec<str> = []
+        let packs = Packs.new([Pack.open("p", "/p.zip", false, mut notes)?], mut notes)
+        assert packs.list("recipe") == ["a:x"]
+        assert text_of(packs, "recipe", "a:x")? == text
+    }
+}
+
+test "hostile zips are refused" {
+    let long: str = std.text.repeat("a", 100000)
+    assert zip_fault([Zipping { name: "a", text: long.clone(), packs: true }], "a") == ""
+    assert zip_fault([Zipping { name: "a", text: long.clone(), packs: true, claims: .Some(10) }], "a") == "the zip is broken: a is damaged"
+    assert zip_fault([Zipping { name: "a", text: long.clone(), packs: true, claims: .Some(4000000000) }], "a") == "the zip is broken: a is larger than 64 MiB"
+    assert zip_fault([Zipping { name: "a", text: "" }, Zipping { name: "a", text: "" }], "a") == "the zip is broken: a is in it twice"
+    let many = [Zipping { name: "$i", text: "", claims: .Some(MAX_FILE) } for i in 0..40u64]
+    assert zip_fault(many, "1") == "the zip is broken: its files are too large together"
+}
+
+test "a damaged zip is refused or gives the same files" {
+    let good = zip_of([Zipping { name: "a", text: "some text some text", packs: true }, Zipping { name: "b", text: "x" }])
+    for at in 0..good.len() {
+        for value in [0u8, 1, 127, 255] {
+            let bad = good.clone()
+            bad[at] = value
+            let zip = Zip.new(move bad) ?? { continue }
+            let text = zip.read("a") ?? { continue }
+            assert text == std.bytes.of_str("some text some text")
+        }
+        assert find_end(good[..at]) is .None
+    }
+}
+
+test "a change leads from one state of the packs to the next" {
+    provide { std.sys.MemFs } {
+        let notes: Vec<str> = []
+        let low = pack_of("low", PLAIN, [("data/a/block/one.json", "1"), ("data/a/block/two.json", "2"), ("data/a/recipe/r.json", "")], mut notes)?
+        let old = pack_of("old", PLAIN, [("data/a/block/one.json", "3")], mut notes)?
+        let before = Packs.new([low, old], mut notes).keep(["block"])?
+        assert before.list("recipe").is_empty()
+        assert text_of(before, "block", "a:one")? == "3"
+
+        write_file("/packs/low/data/a/block/two.json", "changed")?
+        let now = Pack.open("low", "/packs/low", false, mut notes)?
+        let new = pack_of("new", PLAIN, [("data/a/block/three.json", "4")], mut notes)?
+        let after = Packs.new([new, now], mut notes).keep(["block"])?
+        let change = after.change_since(before.marks())
+        assert change.packs == ["new", "low"]
+        assert change.gone.len() == 1
+        assert [file.name.clone() for file in change.files] == ["a/block/three.json", "a/block/two.json"]
+
+        let repeated = before.with_change(change)
+        assert text_of(repeated, "block", "a:one")? == "1"
+        assert text_of(repeated, "block", "a:two")? == "changed"
+        assert text_of(repeated, "block", "a:three")? == "4"
+        assert after.change_since(repeated.marks()) == Change { packs: change.packs.clone(), gone: [], files: [] }
+    }
+}
+
+test "the ready file gives the same pack until the stamp or the format changes" {
+    provide { std.sys.MemFs } {
+        let notes: Vec<str> = []
+        let pack = pack_of("v", PLAIN, [("data/a/tags/block/t.json", "1"), ("data/a/recipe/r.json", "2")], mut notes)?
+        pack.texts = pack.read_all(["tags"])?
+        write_ready("/ready", pack, 5)?
+        let .Some(ready) = read_ready("/ready", 5) else { assert false }
+        assert ready.names == ["a/tags/block/t.json", "a/recipe/r.json"]
+        let packs = Packs.new([vanilla_from("", ready)], mut notes)
+        assert text_of(packs, "tags/block", "a:t")? == "1"
+        assert packs.list("recipe") == ["a:r"]
+        assert read_ready("/ready", 6).is_none()
+        let bytes = std.sys.Fs.read("/ready")?
+        bytes.truncate(bytes.len() - 1)
+        std.sys.Fs.write("/ready", bytes)?
+        assert read_ready("/ready", 5).is_none()
+        assert read_ready("/nothing", 5).is_none()
+    }
+}
+
+/// What `Pack.open` says about a pack below `/w` after the link was made.
+fn fault_with_link(target: str, link: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(target, link)?
+    let notes: Vec<str> = []
+    let fault = try {
+        let _ = Pack.open("p", "/w/p", false, mut notes)?
+        ""
+    } catch { bad => bad.text() }
+    std.sys.Fs.remove(link)?
+    fault
+}
+
+test "no symbolic link leads out of a pack" {
+    let with_overlay = r#"{"pack":{"description":"","min_format":129,"max_format":129},"overlays":{"entries":[{"directory":"o","min_format":129,"max_format":129}]}}"#
+    let link = "there is a symbolic link, which is not allowed"
+    provide { std.sys.MemFs } {
+        write_file("/elsewhere/pack.mcmeta", PLAIN)?
+        write_file("/elsewhere/data/a/recipe/x.json", "secret")?
+        std.sys.Fs.make_dir_all("/w/p")?
+        assert fault_with_link("/elsewhere/pack.mcmeta", "/w/p/pack.mcmeta")? == "p: pack.mcmeta: $link"
+        write_file("/w/p/pack.mcmeta", with_overlay)?
+        assert fault_with_link("/elsewhere/data", "/w/p/data")? == "p: data: $link"
+        assert fault_with_link("/elsewhere", "/w/p/o")? == "p: o/data: $link"
+        std.sys.Fs.make_dir_all("/w/p/o")?
+        assert fault_with_link("/elsewhere/data", "/w/p/o/data")? == "p: o/data: $link"
+        std.sys.Fs.make_dir_all("/w/p/data/a")?
+        assert fault_with_link("/elsewhere/data/a/recipe", "/w/p/data/a/recipe")? == "p: a/recipe is a symbolic link, which is not allowed"
+    }
+}
+
+test "a file that becomes a link after the pack was opened is not read" {
+    provide { std.sys.MemFs } {
+        write_file("/elsewhere/x.json", "secret")?
+        let notes: Vec<str> = []
+        let packs = Packs.new([pack_of("p", PLAIN, [("data/a/recipe/x.json", "")], mut notes)?], mut notes)
+        std.sys.Fs.remove("/packs/p/data/a/recipe/x.json")?
+        std.sys.Fs.symlink("/elsewhere/x.json", "/packs/p/data/a/recipe/x.json")?
+        assert text_of(packs, "recipe", "a:x")? == "p: data/a/recipe/x.json: there is a symbolic link, which is not allowed"
+    }
+}
+
+test "a manifest that is no file is refused" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let command = std.sys.command("mkfifo")
+        command.args = ["${folder.path()}/pack.mcmeta"]
+        let _ = std.sys.Process.run(command)?
+        let notes: Vec<str> = []
+        let fault = try {
+            let _ = Pack.open("p", folder.path(), false, mut notes)?
+            ""
+        } catch { bad => bad.text() }
+        assert fault == "p: pack.mcmeta: it is no file"
+    }
+}
+
+test "a filter that takes too long is not used" {
+    let deep = "q"
+    for _ in 0..60 { deep = "(?=.*$deep)" }
+    let block = r#"{"namespace":".*","path":"(.*a.*b.*c){1,20}zz"}"#
+    let filters = [
+        "{\"namespace\":\".*\",\"path\":\"${std.text.repeat("(?!z)", 500)}zz\"}", "{\"namespace\":\".*\",\"path\":\"$deep\"}",
+        std.text.join([block.clone() for _ in 0..5000u64], ","),
+    ]
+    provide { std.sys.MemFs } {
+        let files: Vec<(str, str)> = []
+        for i in 0..2000u64 { files.push(("data/minecraft/worldgen/structure_set/a_rather_long_name_$i.json", "")) }
+        let notes: Vec<str> = []
+        let _ = pack_of("low", PLAIN, files, mut notes)?
+        for filter in filters {
+            let manifest = "{\"pack\":{\"description\":\"\",\"min_format\":129,\"max_format\":129},\"filter\":{\"block\":[$filter]}}"
+            let packs = Packs.new([Pack.open("low", "/packs/low", false, mut notes)?, pack_of("high", manifest, [], mut notes)?], mut notes)
+            assert notes == ["high: pack.mcmeta: the filter is not used: it takes too long"]
+            assert packs.list("worldgen/structure_set").len() == 2000
+            notes.clear()
+        }
+    }
+}
+
+test "a name in a zip cannot climb out of its folder" {
+    provide { std.sys.MemFs } {
+        let names = ["pack.mcmeta", "data/a/tags/block/../../../x.json", "data/../../evil.json", "data/a/tags/block/..b.json"]
+        std.sys.Fs.write("/p.zip", zip_of([Zipping { name: name.clone(), text: PLAIN } for name in names]))?
+        let notes: Vec<str> = []
+        let packs = Packs.new([Pack.open("p", "/p.zip", false, mut notes)?], mut notes)
+        assert packs.list("tags/block") == ["a:..b"]
+        assert notes == ["p: a/tags/block/../../../x.json is no valid name and is ignored", "p: ../../evil.json is no valid name and is ignored"]
+    }
+}

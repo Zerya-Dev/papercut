@@ -1,0 +1,182 @@
+namespace pack
+
+/// Something in a pack is wrong. `place` names the pack, the file and the line, as far as they are known.
+@derive(Eq, Show)
+pub struct BadPack { pub place: str, pub why: str }
+
+pub fn BadPack.text(b: BadPack) -> str { if b.place.is_empty() { b.why.clone() } else { "${b.place}: ${b.why}" } }
+
+/// `root` is where the folder really is, for a pack that may not lead out of it.
+enum Source { Folder { path: str, root: Option<str> }, Zip { zip: Zip }, Nowhere }
+
+/// A folder or zip with `pack.mcmeta` and `data/`.
+pub struct Pack {
+    pub id: str,
+    pub description: str,
+    /// A pack for another version is used all the same.
+    pub fits: bool,
+    pub features: Vec<str>,
+    priv source: Source,
+    priv filter: Filter,
+    /// The base and then its overlays. In one pack the last one that has a file wins.
+    priv layers: Vec<str>,
+    /// Each file below `data/`, with the number of its layer.
+    priv files: Map<str, u16>,
+    /// What is in memory already, by the same names.
+    priv texts: Map<str, Vec<u8>> = Map.new(),
+}
+
+const MANIFEST: str = "pack.mcmeta"
+const DEEPEST_FOLDER: u64 = 64
+
+/// `links` allows symbolic links, which could lead a pack from a stranger to every file of this machine.
+pub fn Pack.open(id: str, path: str, links: bool, mut notes: Vec<str>) -> Pack needs { std.sys.Fs } fails { BadPack } {
+    let source: Source = if path.ends_with(".zip") { .Zip { zip: open_zip(id, path)? } } else { open_dir(id, path, links)? }
+    let text = try { source.read(MANIFEST)? } catch { bad => fail BadPack { place: id.clone(), why: bad.text() } }
+    let heard: Vec<str> = []
+    let manifest = try { Manifest.parse(text, mut heard)? } catch {
+        BadSection { why } => fail BadPack { place: "$id: $MANIFEST", why },
+    }
+    for note in heard { notes.push("$id: $note") }
+    let Manifest { description, formats, features, overlays, filter } = move manifest
+    let layers: Vec<str> = [""]
+    for overlay in overlays { layers.push("$overlay/") }
+    let pack = Pack {
+        id: id.clone(), description, features, filter, source, layers, files: Map.new(),
+        fits: formats is .Some(range) && range.has(FORMAT),
+    }
+    try { pack.find_files(links, mut notes)? } catch { bad => fail BadPack { place: id.clone(), why: bad.text() } }
+    pack
+}
+
+fn open_dir(id: str, path: str, links: bool) -> Source needs { std.sys.Fs } fails { BadPack } {
+    let root: Option<str> = if links { .None } else {
+        try { .Some(std.sys.Fs.resolve(path)?) } catch { bad => fail BadPack { place: id.clone(), why: "it cannot be read: ${bad.kind}" } }
+    }
+    .Folder { path: path.clone(), root }
+}
+
+fn open_zip(id: str, path: str) -> Zip needs { std.sys.Fs } fails { BadPack } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MAX_ZIP { fail broken_zip("it is larger than ${MAX_ZIP >> 20} MiB") }
+        Zip.new(std.sys.Fs.read(path)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail BadPack { place: id.clone(), why: "it cannot be read: $kind" },
+        BadPack { why, .. } => fail BadPack { place: id.clone(), why },
+    }
+}
+
+fn Source.read(source: Source, name: str) -> Vec<u8> needs { std.sys.Fs } fails { BadPack } {
+    match source {
+        .Zip { zip } => zip.read(name)?,
+        .Nowhere => fail BadPack { place: name.clone(), why: "it is missing" },
+        .Folder { path, root } => try {
+            if root is .Some(root) { check_file(root, path, name)? }
+            std.sys.Fs.read("$path/$name")?
+        } catch {
+            std.sys.IoError { kind, .. } => fail BadPack { place: name.clone(), why: "it cannot be read: $kind" },
+            _ => ?,
+        },
+    }
+}
+
+/// Fails if a symbolic link stands anywhere on the way from the pack to the file or folder.
+fn check_inside(root: str, path: str, name: str) needs { std.sys.Fs } fails { BadPack, std.sys.IoError } {
+    if std.sys.Fs.resolve("$path/$name")? != "$root/$name" {
+        fail BadPack { place: name.clone(), why: "there is a symbolic link, which is not allowed" }
+    }
+}
+
+/// Reading anything else than a file, like a pipe, could wait for ever.
+fn check_file(root: str, path: str, name: str) needs { std.sys.Fs } fails { BadPack, std.sys.IoError } {
+    check_inside(root, path, name)?
+    if std.sys.Fs.stat("$path/$name")?.kind != .File { fail BadPack { place: name.clone(), why: "it is no file" } }
+}
+
+/// Whether a layer has files at all.
+fn has_data(root: str, path: str, name: str) -> bool needs { std.sys.Fs } fails { BadPack } {
+    try {
+        check_inside(root, path, name)?
+        std.sys.Fs.exists("$path/$name")?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { kind, .. } => fail BadPack { place: name.clone(), why: "it cannot be read: $kind" },
+        _ => ?,
+    }
+}
+
+fn Pack.find_files(mut pack: Pack, links: bool, mut notes: Vec<str>) needs { std.sys.Fs } fails { BadPack } {
+    let found: Vec<(str, u16)> = []
+    for layer in 0..pack.layers.len() {
+        let start = "${pack.layers[layer]}data/"
+        match pack.source {
+            .Folder { path, root } => {
+                if root is .Some(root) && !has_data(root, path, start[..start.len() - 1].clone())? { continue }
+                list_files("$path/$start", "", links, 0, layer.to_u16(), mut found)?
+            },
+            .Zip { zip } => for name in zip.files.keys_view() {
+                if name.starts_with(start) { found.push((name[start.len()..].clone(), layer.to_u16())) }
+            },
+            .Nowhere => {},
+        }
+    }
+    for (name, layer) in move found {
+        if is_file_name(name) { pack.files.insert(name, layer) } else { notes.push("${pack.id}: $name is no valid name and is ignored") }
+    }
+}
+
+fn list_files(folder: str, prefix: str, links: bool, depth: u64, layer: u16, mut found: Vec<(str, u16)>)
+    needs { std.sys.Fs } fails { BadPack }
+{
+    if depth > DEEPEST_FOLDER { fail BadPack { place: "", why: "its folders are nested too deep" } }
+    let entries = try { std.sys.Fs.list(folder)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => { return },
+        std.sys.IoError { kind: .NotDir, .. } if links => {
+            found.push((prefix[..prefix.len() - 1].clone(), layer))
+            return
+        },
+        std.sys.IoError { path, kind } => fail BadPack { place: "", why: "$path cannot be listed: $kind" },
+    }
+    for entry in entries {
+        match entry.kind {
+            .File => found.push(("$prefix${entry.name}", layer)),
+            .Dir => list_files("$folder${entry.name}/", "$prefix${entry.name}/", links, depth + 1, layer, mut found)?,
+            .Symlink => {
+                if !links { fail BadPack { place: "", why: "$prefix${entry.name} is a symbolic link, which is not allowed" } }
+                list_files("$folder${entry.name}/", "$prefix${entry.name}/", links, depth + 1, layer, mut found)?
+            },
+            .Other => {},
+        }
+    }
+}
+
+/// A namespace and then at least one more part.
+fn is_file_name(name: str) -> bool {
+    let slash = name.find("/") ?? { return false }
+    let path = name[slash + 1..].clone()
+    is_space(name[..slash].clone()) && is_path(path) && !std.slice.any(std.text.split(path, "/"), { part => part == "." || part == ".." })
+}
+
+fn is_space_byte(b: u8) -> bool { std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '.' || b == '-' }
+
+fn is_space(text: str) -> bool { !text.is_empty() && text.skip_bytes(0) { b => is_space_byte(b) } == text.len() }
+
+fn is_path(text: str) -> bool { !text.is_empty() && text.skip_bytes(0) { b => is_space_byte(b) || b == '/' } == text.len() }
+
+fn Pack.read(pack: Pack, name: str, layer: u16) -> File needs { std.sys.Fs } fails { BadPack } {
+    let path = "${pack.layers[layer.to_u64()]}data/$name"
+    if pack.texts.get_view_str(name) is .Some(text) { return File { place: "${pack.id}: $path", text: text.view_of().to_vec() } }
+    let text = try { pack.source.read(path)? } catch { bad => fail BadPack { place: "${pack.id}: $path", why: bad.why } }
+    File { place: "${pack.id}: $path", text }
+}
+
+/// A file of a pack, with its place for messages.
+pub struct File { pub place: str, pub text: Vec<u8> }
+
+pub fn File.bad(file: File, why: str) -> BadPack { BadPack { place: file.place.clone(), why: why.clone() } }
+
+pub fn File.bad_json(file: File, bad: std.json.Bad) -> BadPack { file.bad(bad.format_in(file.text)) }
+
+pub fn File.json(file: File) -> std.json.Doc fails { BadPack } {
+    try { std.json.Doc.parse_bytes(file.text)? } catch { bad => fail file.bad_json(bad) }
+}

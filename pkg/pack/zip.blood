@@ -1,0 +1,83 @@
+namespace pack
+
+/// A zip in memory. Its files are unpacked one at a time and never written to disk, so their names can do no harm.
+struct Zip { bytes: Vec<u8>, files: Map<str, Zipped> }
+
+@derive(Copy)
+struct Zipped { header: u64, packed_size: u64, size: u64, checksum: u32, is_packed: bool }
+
+const MAX_ZIP: u64 = 536870912
+const MAX_FILE: u64 = 67108864
+/// All files together. Entries of a hostile zip may share their bytes, so that it holds more than it could.
+const MAX_CONTENT: u64 = 2147483648
+
+const END_MARK: u32 = 0x06054b50
+const LISTED_MARK: u32 = 0x02014b50
+const FILE_MARK: u32 = 0x04034b50
+const END_SIZE: u64 = 22
+const LISTED_SIZE: u64 = 46
+const FILE_SIZE: u64 = 30
+const MAX_COMMENT: u64 = 65535
+
+fn broken_zip(why: str) -> BadPack { BadPack { place: "", why: "the zip is broken: $why" } }
+
+fn u16_at(bytes: [u8], at: u64) -> u64 { bytes[at].to_u64() | (bytes[at + 1].to_u64() << 8) }
+
+fn u32_at(bytes: [u8], at: u64) -> u32 { (u16_at(bytes, at) | (u16_at(bytes, at + 2) << 16)).to_u32() }
+
+fn Zip.new(move bytes: Vec<u8>) -> Zip fails { BadPack } {
+    let end = find_end(bytes) ?? fail broken_zip("it has no list of files")
+    let count = u16_at(bytes, end + 10)
+    let at = u32_at(bytes, end + 16).to_u64()
+    let files: Map<str, Zipped> = Map.with_capacity(count)
+    let content: u64 = 0
+    for _ in 0..count {
+        if at + LISTED_SIZE > end || u32_at(bytes, at) != LISTED_MARK { fail broken_zip("its list of files ends too early") }
+        let next = at + LISTED_SIZE + u16_at(bytes, at + 28) + u16_at(bytes, at + 30) + u16_at(bytes, at + 32)
+        if next > end { fail broken_zip("its list of files ends too early") }
+        let name = std.text.from_utf8_slice(bytes[at + LISTED_SIZE..at + LISTED_SIZE + u16_at(bytes, at + 28)]) ?? {
+            fail broken_zip("a file name is not UTF-8")
+        }
+        let zipped = read_listed(bytes, at, name)?
+        at = next
+        if name.ends_with("/") { continue }
+        content += zipped.size
+        if content > MAX_CONTENT { fail broken_zip("its files are too large together") }
+        if files.contains_str(name) { fail broken_zip("$name is in it twice") }
+        files.insert(name, zipped)
+    }
+    Zip { bytes, files }
+}
+
+/// The end of the archive has a mark and then a comment of any length.
+fn find_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < END_SIZE { return .None }
+    let last = bytes.len() - END_SIZE
+    for back in 0..=std.num.min(last, MAX_COMMENT) {
+        let at = last - back
+        if u32_at(bytes, at) == END_MARK && at + END_SIZE + u16_at(bytes, at + 20) == bytes.len() { return .Some(at) }
+    }
+    .None
+}
+
+fn read_listed(bytes: [u8], at: u64, name: str) -> Zipped fails { BadPack } {
+    let is_encrypted = u16_at(bytes, at + 8) & 1 == 1
+    let method = u16_at(bytes, at + 10)
+    if is_encrypted || method != 0 && method != 8 { fail broken_zip("$name is packed in a way that is not supported") }
+    let packed_size = u32_at(bytes, at + 20).to_u64()
+    let size = u32_at(bytes, at + 24).to_u64()
+    if size > MAX_FILE { fail broken_zip("$name is larger than ${MAX_FILE >> 20} MiB") }
+    Zipped { header: u32_at(bytes, at + 42).to_u64(), packed_size, size, checksum: u32_at(bytes, at + 16), is_packed: method == 8 }
+}
+
+fn Zip.read(zip: Zip, name: str) -> Vec<u8> fails { BadPack } {
+    let .Some(file) = zip.files.get_cloned_str(name) else { fail broken_zip("it has no $name") }
+    let bytes: [u8] = zip.bytes
+    if file.header + FILE_SIZE > bytes.len() || u32_at(bytes, file.header) != FILE_MARK { fail broken_zip("$name is not where it should be") }
+    let from = file.header + FILE_SIZE + u16_at(bytes, file.header + 26) + u16_at(bytes, file.header + 28)
+    if from + file.packed_size > bytes.len() { fail broken_zip("$name ends too early") }
+    let packed = bytes[from..from + file.packed_size]
+    let content = if file.is_packed { std.compress.deflate.inflate_raw(packed, file.size) ?? [] } else { packed.to_vec() }
+    if content.len() != file.size || std.hash.crc32(content) != file.checksum { fail broken_zip("$name is damaged") }
+    content
+}

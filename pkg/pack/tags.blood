@@ -1,0 +1,123 @@
+namespace pack
+
+/// The tags of one registry. Their entries are numbers, in the order of their first appearance.
+pub struct Tags { priv members: Map<str, Vec<u32>> }
+
+pub fn Tags.none() -> Tags { Tags { members: Map.new() } }
+
+pub fn Tags.names(tags: Tags) -> [str] { tags.members.keys_view() }
+
+/// Nothing if there is no such tag.
+pub fn Tags.get(tags: Tags, id: str) -> Option<[u32]> {
+    match tags.members.get_view_str(id) { .Some(members) => .Some(members.view_of()), .None => .None }
+}
+
+/// What happens to a tag that names an entry that does not exist.
+@derive(Copy, Eq)
+pub enum Strictness {
+    /// The tag is left out with a note, as for registries that are part of the game.
+    Drop
+    /// Nothing is loaded, as for registries that come from packs.
+    Refuse
+}
+
+struct TagEntry { id: str, is_tag: bool, is_required: bool }
+
+enum TagState { Raw { entries: Vec<TagEntry> }, Open, Done { members: Option<Vec<u32>> } }
+
+const DEEPEST_TAG: u64 = 256
+
+/// Reads all tags of a registry whose entries have these numbers.
+pub fn Packs.tags(packs: Packs, registry: str, ids: Map<str, u32>, strictness: Strictness, mut notes: Vec<str>) -> Tags
+    needs { std.sys.Fs } fails { BadPack }
+{
+    let builder = TagBuilder { registry: registry.clone(), ids }
+    for name in packs.list("tags/$registry") {
+        let entries: Vec<TagEntry> = []
+        let is_there = false
+        for file in packs.read_all("tags/$registry", name)? {
+            // As in vanilla, a file with other JSON still makes an empty tag.
+            try {
+                let doc = file.json()?
+                is_there = true
+                read_tag(file, doc, mut entries)?
+            } catch { bad => notes.push(bad.text()) }
+        }
+        if !is_there { continue }
+        builder.places.insert(name.clone(), builder.states.len())
+        builder.states.push(.Raw { entries: move entries })
+    }
+    let members: Map<str, Vec<u32>> = Map.with_capacity(builder.states.len())
+    for name in builder.places.keys() {
+        if builder.build(name, 0) is .Some(found) { members.insert(name.clone(), move found) }
+    }
+    if strictness == .Refuse && !builder.faults.is_empty() { fail BadPack { place: "", why: std.text.join(builder.faults, "\n") } }
+    notes.append_move(move builder.faults)
+    Tags { members }
+}
+
+fn read_tag(file: File, doc: std.json.Doc, mut entries: Vec<TagEntry>) fails { BadPack } {
+    let root = doc.root()
+    let .Some(values) = root.get("values") else { fail file.bad("it has no list values") }
+    if !values.is_array() { fail file.bad("values is no list") }
+    let own: Vec<TagEntry> = []
+    let elements = values.elems()
+    while elements.next(values) is .Some(value) { own.push(read_tag_entry(file, value)?) }
+    if root.get("replace") is .Some(replace) {
+        let .Some(replaces) = replace.as_bool() else { fail file.bad("replace is neither true nor false") }
+        if replaces { entries.clear() }
+    }
+    entries.append_move(move own)
+}
+
+fn read_tag_entry(file: File, value: std.json.DocNode) -> TagEntry fails { BadPack } {
+    let given: Option<std.json.DocNode> = if value.is_object() { value.get("id") } else { .Some(value) }
+    let .Some(node) = given else { fail file.bad("an entry has no id") }
+    let text = node.as_str() ?? fail file.bad("the id of an entry is no text")
+    let is_required = if value.get("required") is .Some(node) {
+        node.as_bool() ?? fail file.bad("required is neither true nor false")
+    } else { true }
+    let is_tag = text.starts_with("#")
+    let id = full_id(if is_tag { text[1..].clone() } else { text.clone() })
+    if !is_id(id) { fail file.bad("'$text' is no valid name") }
+    TagEntry { id, is_tag, is_required }
+}
+
+struct TagBuilder {
+    registry: str,
+    ids: view Map<str, u32>,
+    places: Map<str, u64> = Map.new(),
+    states: Vec<TagState> = [],
+    faults: Vec<str> = [],
+}
+
+/// The members of a tag, or nothing if it cannot be complete.
+fn TagBuilder.build(mut b: TagBuilder, name: str, depth: u64) -> Option<Vec<u32>> {
+    let .Some(at) = b.places.get_cloned_str(name) else { return .None }
+    if b.states[at] is .Done { members } { return members.clone() }
+    if depth > DEEPEST_TAG { return .None }
+    // Whoever finds it open while it is built is part of a circle.
+    let .Raw { entries } = std.mem.replace(mut b.states[at], .Open) else { return .None }
+    let members = b.collect(name, entries, depth)
+    b.states[at] = .Done { members: members.clone() }
+    members
+}
+
+fn TagBuilder.collect(mut b: TagBuilder, name: str, entries: [TagEntry], depth: u64) -> Option<Vec<u32>> {
+    let members: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    let missing: Vec<str> = []
+    for entry in entries {
+        let found: Option<Vec<u32>> = if entry.is_tag { b.build(entry.id, depth + 1) } else {
+            match b.ids.get_cloned_str(entry.id) { .Some(id) => .Some([id]), .None => .None }
+        }
+        if found is .Some(ids) {
+            for id in ids { if seen.insert(id) { members.push(id) } }
+        } else if entry.is_required {
+            missing.push("${if entry.is_tag { "#" } else { "" }}${entry.id}")
+        }
+    }
+    if missing.is_empty() { return .Some(members) }
+    b.faults.push("the ${b.registry} tag $name is left out, it needs ${std.text.join(missing, ", ")}")
+    .None
+}

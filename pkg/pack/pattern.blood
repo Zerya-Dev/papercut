@@ -1,0 +1,284 @@
+namespace pack
+
+/// A regular expression from the filter of a pack. It takes time in proportion to the text, whatever its author wrote,
+/// so it knows no back references.
+pub struct Pattern { priv steps: Vec<Step> }
+
+@derive(Eq, Show)
+pub struct BadPattern { pub why: str }
+
+/// Jumps count from the step they are in.
+@derive(Copy)
+enum Step {
+    Byte { byte: u8 }
+    /// One bit for each byte below 128.
+    OneOf { low: u64, high: u64 }
+    Fork { first: i32, second: i32 }
+    Jump { by: i32 }
+    Start
+    End
+    WordEdge { wanted: bool }
+    /// The steps up to `skip` have to match here, or must not, and use up nothing.
+    Ahead { skip: i32, wanted: bool }
+    Matched
+}
+
+const MAX_STEPS: u64 = 4096
+const MAX_NESTING: u64 = 64
+const MAX_REPEATS: u64 = 1000
+/// Clearing memory is this much faster than a step.
+const BYTES_A_STEP: u64 = 16
+
+struct PatternReader { text: str, at: u64 = 0, nesting: u64 = 0 }
+
+pub fn Pattern.parse(text: str) -> Pattern fails { BadPattern } {
+    let r = PatternReader { text: text.clone() }
+    let steps = r.alternatives()?
+    if r.peek() is .Some(_) { fail BadPattern { why: "unexpected ) at ${r.at}" } }
+    steps.push(.Matched)
+    Pattern { steps }
+}
+
+fn PatternReader.peek(r: PatternReader) -> Option<u8> { if r.at < r.text.len() { .Some(r.text.byte(r.at)) } else { .None } }
+
+fn PatternReader.accepts(mut r: PatternReader, signs: str) -> bool {
+    if !r.text.matches_at(r.at, signs) { return false }
+    r.at += signs.len()
+    true
+}
+
+fn PatternReader.next(mut r: PatternReader) -> u8 fails { BadPattern } {
+    let .Some(byte) = r.peek() else { fail BadPattern { why: "it ends too early" } }
+    if byte >= 128 { fail BadPattern { why: "only ASCII is supported" } }
+    r.at += 1
+    byte
+}
+
+fn PatternReader.alternatives(mut r: PatternReader) -> Vec<Step> fails { BadPattern } {
+    let steps = r.sequence()?
+    while r.accepts("|") {
+        let other = r.sequence()?
+        let both: Vec<Step> = [.Fork { first: 1, second: steps.len().to_i32() + 2 }]
+        both.append_move(move steps)
+        both.push(.Jump { by: other.len().to_i32() + 1 })
+        both.append_move(move other)
+        steps = move both
+        if steps.len() > MAX_STEPS { fail BadPattern { why: "it is too long" } }
+    }
+    steps
+}
+
+fn PatternReader.sequence(mut r: PatternReader) -> Vec<Step> fails { BadPattern } {
+    let steps: Vec<Step> = []
+    while r.peek() is .Some(byte) {
+        if byte == '|' || byte == ')' { break }
+        let one = r.single()?
+        steps.append_move(r.repeated(move one)?)
+        if steps.len() > MAX_STEPS { fail BadPattern { why: "it is too long" } }
+    }
+    steps
+}
+
+fn PatternReader.repeated(mut r: PatternReader, move one: Vec<Step>) -> Vec<Step> fails { BadPattern } {
+    let (low, high): (u64, Option<u64>) = if r.accepts("*") { (0, .None) } else if r.accepts("+") { (1, .None) } else if r.accepts("?") {
+        (0, .Some(1))
+    } else if r.accepts("{") { r.counts()? } else { return one }
+    // Lazy or not makes no difference to whether there is a match.
+    if !r.accepts("?") && r.accepts("+") { fail BadPattern { why: "possessive repeats are not supported" } }
+    let most = high ?? low
+    if low > most || most > MAX_REPEATS || most * one.len() > MAX_STEPS { fail BadPattern { why: "a repeat count is wrong or too large" } }
+    let steps: Vec<Step> = []
+    for _ in 0..low { steps.append_copy(one) }
+    let size = one.len().to_i32()
+    if high is .None {
+        steps.push(.Fork { first: 1, second: size + 2 })
+        steps.append_copy(one)
+        steps.push(.Jump { by: -size - 1 })
+    } else {
+        for left in 0..most - low {
+            steps.push(.Fork { first: 1, second: (most - low - left).to_i32() * (size + 1) })
+            steps.append_copy(one)
+        }
+    }
+    steps
+}
+
+fn PatternReader.counts(mut r: PatternReader) -> (u64, Option<u64>) fails { BadPattern } {
+    let low = r.number() ?? fail BadPattern { why: "a repeat count is missing" }
+    if r.accepts("}") { return (low, .Some(low)) }
+    if !r.accepts(",") { fail BadPattern { why: "a repeat count is broken" } }
+    let high = r.number()
+    if !r.accepts("}") { fail BadPattern { why: "a repeat count is broken" } }
+    (low, high)
+}
+
+fn PatternReader.number(mut r: PatternReader) -> Option<u64> {
+    let end = r.text.skip_bytes(r.at) { b => std.text.is_ascii_digit(b) }
+    if end == r.at { return .None }
+    let value = std.num.parse_u64(r.text[r.at..end].clone()) ?? { return .None }
+    r.at = end
+    .Some(value)
+}
+
+fn PatternReader.single(mut r: PatternReader) -> Vec<Step> fails { BadPattern } {
+    let byte = r.next()?
+    match byte {
+        '(' => r.group()?,
+        '[' => [r.set()?],
+        '.' => {
+            let (low, high) = inverted(joined(byte_range(10, 10), byte_range(13, 13)))
+            [Step.OneOf { low, high }]
+        },
+        '^' => [Step.Start],
+        '$' => [Step.End],
+        '\\' => [r.escaped()?],
+        '*' | '+' | '?' | '{' => fail BadPattern { why: "nothing to repeat at ${r.at - 1}" },
+        _ => [Step.Byte { byte }],
+    }
+}
+
+fn PatternReader.group(mut r: PatternReader) -> Vec<Step> fails { BadPattern } {
+    r.nesting += 1
+    if r.nesting > MAX_NESTING { fail BadPattern { why: "it is nested too deep" } }
+    let ahead: Option<bool> = if r.accepts("?=") { .Some(true) } else if r.accepts("?!") { .Some(false) } else { .None }
+    if ahead is .None && !r.accepts("?:") && r.accepts("?") { fail BadPattern { why: "this kind of group is not supported" } }
+    let inner = r.alternatives()?
+    if !r.accepts(")") { fail BadPattern { why: "a ) is missing" } }
+    r.nesting -= 1
+    let .Some(wanted) = ahead else { return inner }
+    let steps: Vec<Step> = [.Ahead { skip: inner.len().to_i32() + 2, wanted }]
+    steps.append_move(move inner)
+    steps.push(.Matched)
+    steps
+}
+
+fn PatternReader.escaped(mut r: PatternReader) -> Step fails { BadPattern } {
+    let byte = r.next()?
+    if byte == 'b' { return .WordEdge { wanted: true } }
+    if byte == 'B' { return .WordEdge { wanted: false } }
+    let (low, high) = escaped_set(byte)?
+    .OneOf { low, high }
+}
+
+/// The bytes that an escape stands for.
+fn escaped_set(byte: u8) -> (u64, u64) fails { BadPattern } {
+    let digits = byte_range('0', '9')
+    let word = joined(joined(digits, byte_range('a', 'z')), joined(byte_range('A', 'Z'), byte_range('_', '_')))
+    let space = joined(byte_range(9, 13), byte_range(' ', ' '))
+    match byte {
+        'd' => digits,
+        'D' => inverted(digits),
+        'w' => word,
+        'W' => inverted(word),
+        's' => space,
+        'S' => inverted(space),
+        't' => byte_range(9, 9),
+        'n' => byte_range(10, 10),
+        'r' => byte_range(13, 13),
+        _ => {
+            if std.text.is_ascii_alnum(byte) { fail BadPattern { why: "an unknown escape" } }
+            byte_range(byte, byte)
+        },
+    }
+}
+
+fn byte_range(from: u8, to: u8) -> (u64, u64) {
+    let set: (u64, u64) = (0, 0)
+    for byte in from..=to { set = joined(set, if byte < 64 { (1u64 << byte, 0u64) } else { (0u64, 1u64 << (byte - 64)) }) }
+    set
+}
+
+fn joined(a: (u64, u64), b: (u64, u64)) -> (u64, u64) { (a.0 | b.0, a.1 | b.1) }
+
+fn inverted(a: (u64, u64)) -> (u64, u64) { (~a.0, ~a.1) }
+
+fn PatternReader.set(mut r: PatternReader) -> Step fails { BadPattern } {
+    let negative = r.accepts("^")
+    let set: (u64, u64) = (0, 0)
+    let is_first = true
+    while is_first || !r.accepts("]") {
+        is_first = false
+        let from = r.next()?
+        if from == '[' || from == '&' && r.accepts("&") { fail BadPattern { why: "a set in a set is not supported" } }
+        if from == '\\' {
+            set = joined(set, escaped_set(r.next()?)?)
+            continue
+        }
+        let to = from
+        if r.text.matches_at(r.at, "-") && !r.text.matches_at(r.at, "-]") {
+            r.at += 1
+            to = r.next()?
+            if to < from || to == '\\' { fail BadPattern { why: "a range in a set is broken" } }
+        }
+        set = joined(set, byte_range(from, to))
+    }
+    let (low, high) = if negative { inverted(set) } else { set }
+    .OneOf { low, high }
+}
+
+/// How much work is left for a search. With 0 nothing matches any more.
+@derive(Copy)
+struct Effort { left: u64 }
+
+fn Effort.spend(mut e: Effort, steps: u64) { e.left -= std.num.min(e.left, steps) }
+
+/// Whether it matches anywhere in the text.
+fn Pattern.is_in(p: Pattern, text: str, mut effort: Effort) -> bool {
+    effort.spend(1 + p.steps.len() * (text.len() + 1) / BYTES_A_STEP)
+    let search = Search { width: text.len() + 1, ahead: Vec.filled(p.steps.len() * (text.len() + 1), .None) }
+    let tried: Vec<bool> = Vec.filled(search.ahead.len(), false)
+    for from in 0..=text.len() { if p.matches_from(text, 0, from, mut tried, mut search, mut effort) { return true } }
+    false
+}
+
+/// What looking ahead said at each pair of a step and a place, so that nested ones do not multiply.
+struct Search { width: u64, ahead: Vec<Option<bool>> }
+
+/// `tried` holds every pair of a step and a place that did not lead to a match, so no pair is looked at twice.
+fn Pattern.matches_from(p: Pattern, text: str, step: u64, from: u64, mut tried: Vec<bool>, mut search: Search, mut effort: Effort) -> bool {
+    let open: Vec<(u64, u64)> = [(step, from)]
+    while open.try_pop() is .Some((now, at)) {
+        if effort.left == 0 { return false }
+        effort.spend(1)
+        let pair = now * search.width + at
+        if tried[pair] { continue }
+        tried[pair] = true
+        match p.steps[now] {
+            .Matched => { return true },
+            .Byte { byte } => if at < text.len() && text.byte(at) == byte { open.push((now + 1, at + 1)) },
+            .OneOf { low, high } => if at < text.len() && has_byte(low, high, text.byte(at)) { open.push((now + 1, at + 1)) },
+            .Start => if at == 0 { open.push((now + 1, at)) },
+            .End => if at == text.len() { open.push((now + 1, at)) },
+            .WordEdge { wanted } => if is_word_edge(text, at) == wanted { open.push((now + 1, at)) },
+            .Jump { by } => open.push((jumped(now, by), at)),
+            .Fork { first, second } => {
+                open.push((jumped(now, second), at))
+                open.push((jumped(now, first), at))
+            },
+            .Ahead { skip, wanted } => if p.looks_ahead(text, now, at, mut search, mut effort) == wanted { open.push((jumped(now, skip), at)) },
+        }
+    }
+    false
+}
+
+fn Pattern.looks_ahead(p: Pattern, text: str, step: u64, at: u64, mut search: Search, mut effort: Effort) -> bool {
+    let pair = step * search.width + at
+    if search.ahead[pair] is .Some(known) { return known }
+    effort.spend(search.ahead.len() / BYTES_A_STEP)
+    let tried: Vec<bool> = Vec.filled(search.ahead.len(), false)
+    let found = p.matches_from(text, step + 1, at, mut tried, mut search, mut effort)
+    search.ahead[pair] = .Some(found)
+    found
+}
+
+fn jumped(step: u64, by: i32) -> u64 { (step.to_i64() + by.to_i64()).to_u64() }
+
+fn has_byte(low: u64, high: u64, byte: u8) -> bool {
+    if byte < 64 { (low >> byte) & 1 == 1 } else if byte < 128 { (high >> (byte - 64)) & 1 == 1 } else { false }
+}
+
+fn is_word_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+fn is_word_edge(text: str, at: u64) -> bool {
+    (at > 0 && is_word_byte(text.byte(at - 1))) != (at < text.len() && is_word_byte(text.byte(at)))
+}
