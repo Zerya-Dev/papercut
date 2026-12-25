@@ -256,4 +256,4 @@ refusals-check:
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]
-behaviour-check: mpt-test driver-check control-check
+behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4")
