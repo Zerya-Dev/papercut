@@ -18,8 +18,12 @@ final class Items {
         }
     }
 
+    static String nameOf(ItemStack stack) {
+        return BuiltInRegistries.ITEM.getKey(stack.getItem()).toShortString();
+    }
+
     private static String describe(ItemStack stack, HolderLookup.Provider registries) {
-        String name = BuiltInRegistries.ITEM.getKey(stack.getItem()).toShortString();
+        String name = nameOf(stack);
         var ops = registries.createSerializationContext(NbtOps.INSTANCE);
         var patch = (CompoundTag) DataComponentPatch.CODEC.encodeStart(ops, stack.getComponentsPatch()).getOrThrow();
         String components = patch.keySet().stream()

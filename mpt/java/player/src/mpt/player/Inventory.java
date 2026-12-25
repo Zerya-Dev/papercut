@@ -24,9 +24,11 @@ import net.minecraft.network.protocol.game.ClientboundSetPlayerInventoryPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
+import net.minecraft.network.protocol.game.ServerboundContainerSlotStateChangedPacket;
 import net.minecraft.network.protocol.game.ServerboundSelectBundleItemPacket;
 import net.minecraft.util.HashOps;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.ItemStack;
 
 /** What one player carries and the window it has open. */
@@ -42,17 +44,24 @@ final class Inventory {
     private static final class Window {
         final int id;
         final String name;
+        /** Slots of the window itself that come after those of the player. */
+        final int after;
         List<ItemStack> slots = new ArrayList<>();
         int state;
 
-        Window(int id, String name) {
+        Window(int id, String name, int after) {
             this.id = id;
             this.name = name;
+            this.after = after;
         }
 
-        /** Every menu ends with what the player carries, except for those without any slots of the player. */
+        /** Where the slots of the player begin. A lectern has none. */
         int ownSlots() {
-            return id == 0 ? 0 : slots.size() > CARRIED_SLOTS ? slots.size() - CARRIED_SLOTS : slots.size();
+            return id == 0 ? 0 : slots.size() > CARRIED_SLOTS ? slots.size() - CARRIED_SLOTS - after : slots.size();
+        }
+
+        boolean belongsToPlayer(int slot) {
+            return id == 0 || slot >= ownSlots() && slot < slots.size() - after;
         }
 
         String nameOf(int slot) {
@@ -63,7 +72,7 @@ final class Inventory {
     private final Consumer<JsonObject> probes;
     private final HolderLookup.Provider registries;
     private final Map<String, ItemStack> items = new HashMap<>();
-    private final Window own = new Window(0, "inventory");
+    private final Window own = new Window(0, "inventory", 0);
     private Window open;
     private int count;
     private int selected;
@@ -99,7 +108,7 @@ final class Inventory {
             case ClientboundOpenScreenPacket p -> {
                 closed();
                 count++;
-                open = new Window(p.getContainerId(), count == 1 ? "window" : "window#" + count);
+                open = new Window(p.getContainerId(), count == 1 ? "window" : "window#" + count, p.getType() == MenuType.CRAFTER_3x3 ? 1 : 0);
                 JsonObject probe = window(open, "open");
                 probe.addProperty("type", BuiltInRegistries.MENU.getKey(p.getType()).toShortString());
                 probe.addProperty("title", p.getTitle().getString());
@@ -210,6 +219,14 @@ final class Inventory {
         return new ServerboundContainerButtonClickPacket(byName(windowName).id, button);
     }
 
+    ServerboundContainerSlotStateChangedPacket shut(String windowName, int slot, boolean shut) throws RequestError {
+        return new ServerboundContainerSlotStateChangedPacket(slot, byName(windowName).id, !shut);
+    }
+
+    int idOf(String windowName) throws RequestError {
+        return byName(windowName).id;
+    }
+
     ServerboundSelectBundleItemPacket choose(String windowName, String slot, int index) throws RequestError {
         return new ServerboundSelectBundleItemPacket(numberOf(byName(windowName), slot), index);
     }
@@ -233,7 +250,7 @@ final class Inventory {
             window.slots.add(ItemStack.EMPTY);
         }
         ItemStack before = window.slots.set(slot, stack.copy());
-        if (window.id == 0 || slot >= window.ownSlots()) {
+        if (window.belongsToPlayer(slot)) {
             carry(window.nameOf(slot), stack);
         } else if (!ItemStack.matches(before, stack)) {
             JsonObject probe = window(window, "slot");
@@ -252,7 +269,7 @@ final class Inventory {
         }
         int slots = window.id == 0 ? OWN_WINDOW.size() : window.slots.size();
         for (int i = window.ownSlots(); i < slots; i++) {
-            if (window.nameOf(i).equals(slot)) {
+            if (window.belongsToPlayer(i) && window.nameOf(i).equals(slot)) {
                 return i;
             }
         }

@@ -57,6 +57,12 @@ export interface Window {
   press(button: number): Promise<void>
   /** Chooses what the next right click takes out of the bundle in this slot. */
   choose(slot: number | string, index: number): Promise<void>
+  /** Closes a slot of a crafter, or opens it again. */
+  shut(slot: number, shut?: boolean): Promise<void>
+  /** Lays out the known recipe that makes this item, as a click in the recipe book does. */
+  recipe(item: string, options?: { all?: true }): Promise<void>
+  /** Types a name into an anvil. */
+  rename(name: string): Promise<void>
   /** Numbers that the window shows, in their order, such as the page of a lectern or how far a furnace is. */
   values(): number[]
   close(): Promise<void>
@@ -793,6 +799,9 @@ export class Run {
       click: (slot, { button, input } = {}) => this.#do(`a click in ${name}`, () => click(String(slot), button, input)),
       press: (button) => this.act(player, { kind: "press", window: name, button }),
       choose: (slot, index) => this.act(player, { kind: "choose", window: name, slot: String(slot), index }),
+      shut: (slot, shut = true) => this.act(player, { kind: "shut", window: name, slot, shut }),
+      recipe: (item, { all = false } = {}) => this.act(player, { kind: "recipe", window: name, item, all }),
+      rename: (text) => this.act(player, { kind: "rename", name: text }),
       values: () => [...(view().window?.values ?? new Map<number, number>())].sort(([a], [b]) => a - b).map(([, value]) => value),
       close: () => this.act(player, { kind: "close", window: name }),
     }

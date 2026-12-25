@@ -143,6 +143,8 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   alone, so write the test for one server, and give each server of a chain of three its own restart.
 - `chest.press(button)` presses a button of the window: 1 and 2 turn the pages of a lectern. `values()` are the numbers that
   the window shows, such as this page. `chest.choose(slot, index)` picks an item in a bundle.
+- `anvil.rename("A")` types a name.
+- `table.recipe("stick", { all: true })` clicks a recipe in the recipe book. The player must know it: `/recipe give`.
 - `player.write("2 1 0", ["one", "two"])` closes the editor of a sign that the player placed or clicked before.
 - `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
 - A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`. So does the
