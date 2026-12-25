@@ -1,0 +1,140 @@
+namespace world
+
+const LOOT: str = "loot_table"
+/// Vanilla's words for places on the body, in the order of `item.FEET` to `item.HEAD`.
+const WORN: [str; 5] = ["feet", "legs", "chest", "head", "offhand"]
+
+/// What blocks and mobs leave behind. Number 0 is nothing.
+struct Loot { tables: Vec<item.Table>, of_block: Vec<u32>, of_mob: Vec<u32> }
+
+/// Items know their block and the form that it has on a wall, and the rest of what they are.
+fn Blocks.read_items(mut blocks: Blocks, packs: pack.Packs, numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
+    for id in packs.list(ITEMS) {
+        let sheet = Sheet.read(packs, ITEMS, id)?
+        blocks.sign(sheet)
+        let number = sheet.count("id")? ?? fail sheet.bad("id", "it is missing")
+        if number >= MAX_ITEMS { fail sheet.bad("id", "it is above ${MAX_ITEMS - 1}") }
+        let places = sheet.text("places", "")?
+        let placed: u16 = 0
+        if !places.is_empty() {
+            let block = find_block(numbers, sheet, "places", places)?.to_u64()
+            placed = blocks.blocks[block].default
+            let wall = sheet.text("wall", "")?
+            if !wall.is_empty() { blocks.kinds[block].wall_kind = find_block(numbers, sheet, "wall", wall)? }
+        }
+        let worn_on = position(WORN, sheet.text("worn_on", "")?)
+        blocks.items.put(number.to_u16(), item.Item {
+            name: pack.full_id(id),
+            title: sheet.text("title", "item.${pack.full_id(id).replace(":", ".")}")?,
+            color: match sheet.text("rarity", "common")? { "uncommon" => "yellow", "rare" => "aqua", "epic" => "light_purple", _ => "white" },
+            most: std.num.clamp(sheet.count("stack")? ?? 64, 1, 99).to_u8(),
+            durability: std.num.min(sheet.count("durability")? ?? 0, 65535).to_u16(),
+            tool: blocks.read_tool(sheet)?,
+            hit_wear: std.num.min(sheet.count("wear_by_hit")? ?? 0, 255).to_u8(),
+            hit_damage: sheet.number("attack_damage", 0.0)?.to_f32(),
+            hit_speed: sheet.number("attack_speed", 0.0)?.to_f32(),
+            worn_on: if worn_on is .Some(at) { .Some(item.FEET + at.to_u8()) } else { .None },
+            places: placed,
+        })
+    }
+}
+
+fn Blocks.read_tool(blocks: Blocks, sheet: Sheet) -> Option<item.Tool> fails { pack.BadPack } {
+    let .Some(value) = sheet.get("tool") else { return .None }
+    let tool = item.Tool {}
+    if value.get_view("default_mining_speed") is .Some(speed) { tool.speed = (speed.as_f64() ?? 1.0).to_f32() }
+    if value.get_view("damage_per_block") is .Some(wear) { tool.wear = std.num.min(wear.as_u64() ?? 1, 255).to_u8() }
+    if value.get_view("can_destroy_blocks_in_creative") is .Some(can) { tool.breaks_in_creative = can.as_bool() ?? true }
+    let .Some(.List { items: rules }) = value.get_view("rules") else { return .Some(tool) }
+    for i in 0..rules.len() {
+        let rule = rules[i].clone()
+        let .Some(names) = rule.get_view("blocks") else { fail sheet.bad("tool", "a rule has no blocks") }
+        let wanted = text_list(names) ?? [names.as_str() ?? fail sheet.bad("tool", "the blocks of a rule are no names")]
+        let speed: Option<f32> = if rule.get_view("speed") is .Some(speed) { .Some((speed.as_f64() ?? 1.0).to_f32()) } else { .None }
+        let is_right: Option<bool> = if rule.get_view("correct_for_drops") is .Some(is_right) { is_right.as_bool() } else { .None }
+        tool.rules.push(item.ToolRule { blocks: blocks.named(wanted), speed, is_right })
+    }
+    .Some(tool)
+}
+
+/// For each block whether one of the names is its own or that of a tag that it is in.
+fn Blocks.named(blocks: Blocks, names: [str]) -> Vec<bool> {
+    let found: Vec<bool> = Vec.filled(blocks.blocks.len(), false)
+    for name in names {
+        if name.starts_with("#") { blocks.mark_tagged(name[1..], mut found) }
+        else if blocks.by_name.lookup_str(short_name(name)) is .Some(b) { found[b.to_u64()] = true }
+    }
+    found
+}
+
+fn Blocks.mark_tagged(blocks: Blocks, tag: str, mut found: Vec<bool>) {
+    let members = blocks.in_tag(tag)
+    for b in 0..found.len() { found[b] = found[b] || members[b] }
+}
+
+/// A table that Papercut does not understand leaves nothing behind, and a note says so.
+fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
+    let numbers: Map<str, u32> = Map.new()
+    for i in 1..blocks.items.len() { if blocks.items.has(i.to_u16()) { numbers.insert(blocks.items.get(i.to_u16()).name.clone(), i.to_u32()) } }
+    let tags = packs.tags("item", numbers, .Drop, mut notes)?
+    let loot = Loot { tables: [item.Table.nothing()], of_block: [], of_mob: [] }
+    let known: Map<str, u32> = Map.new()
+    let there: Set<str> = Set.new()
+    for id in packs.list(LOOT) { let _ = there.insert(id.clone()) }
+    let wanted: Vec<str> = []
+    for sheet in sheets {
+        let at = sheet.id.find(":") ?? 0
+        wanted.push(sheet.text("loot_table", "${sheet.id[..at]}:blocks/${sheet.id[at + 1..]}")?)
+    }
+    for kind in blocks.entities.kinds { wanted.push("minecraft:entities/${kind.name}") }
+    for i in 0..wanted.len() {
+        let number = known.get_cloned_str(wanted[i]) ?? {
+            let read: u32 = 0
+            if there.contains(wanted[i]) {
+                let file = packs.read(LOOT, wanted[i])?
+                blocks.fingerprint = mix2(blocks.fingerprint, std.hash.xxh64(file.text, 0))
+                try {
+                    loot.tables.push(item.Table.read(file.json()?.root().to_value(), item.Names { items: blocks.items, tags })?)
+                    read = (loot.tables.len() - 1).to_u32()
+                } catch {
+                    item.BadTable { message } => notes.push("${file.place}: $message"),
+                    _ => ?,
+                }
+            }
+            known.insert(wanted[i].clone(), read)
+            read
+        }
+        if i < sheets.len() { loot.of_block.push(number) } else { loot.of_mob.push(number) }
+    }
+    blocks.loot = loot
+}
+
+/// The place that was broken, for the conditions of a table.
+@derive(Copy)
+struct Remains { chunks: view Chunks, blocks: view Blocks, pos: BlockPos, state: BlockState, tool: u16, by_somebody: bool }
+
+impl item.Around for Remains {
+    fn has_block(s: Remains, up: i32, names: [str], wanted: [item.Wanted]) -> bool {
+        let state = if up == 0 { s.state } else { s.chunks.get(BlockPos { y: s.pos.y + up, ..s.pos }) }
+        let own = "minecraft:${s.blocks.name_of(s.blocks.block_of(state))}"
+        let is_named = false
+        for name in names {
+            is_named = is_named || (if name.starts_with("#") { s.blocks.in_tag(name[1..])[s.blocks.block_of(state).to_u64()] } else { pack.full_id(short_name(name)) == own })
+        }
+        if !is_named && !names.is_empty() { return false }
+        for w in wanted {
+            let value = s.blocks.property(state, w.property) ?? { return false }
+            if w.least == w.most {
+                if value != w.least { return false }
+                continue
+            }
+            let number = std.num.parse_f64(value) ?? 0.0
+            let least = std.num.parse_f64(w.least) ?? number
+            let most = std.num.parse_f64(w.most) ?? number
+            if number < least || number > most { return false }
+        }
+        true
+    }
+    fn tool(s: Remains) -> u16 { s.tool }
+    fn is_somebody(s: Remains) -> bool { s.by_somebody }
+}

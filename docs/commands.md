@@ -66,6 +66,7 @@ vanilla has and Papercut does not: whole usages for a struct, what follows its o
 | `Rotation` | `90 ~` | `.seen_from(source)`, `.aim(source)` |
 | `GivenBlock`, `BlockFilter` | `lever[face=wall]`, also `#planks` | `put_given`, `.fits` |
 | `Entities`, `OneEntity`, `Players`, `OnePlayer` | a name, a UUID, `@e[...]` | `.found(mut w, source)` fails if there is nobody |
+| `GivenItem`, `AtLeastOne` | `stone`, `64` | |
 | `Ticks`, `Mode`, `Anchor`, `GivenFunction`, `EntityKind` | `5s`, `creative`, `eyes`, `#tick`, `cow` | |
 
 An own type implements `Syntax`: `grow` names the argument for the client (`Argument` in `tree.blood`, and its options in

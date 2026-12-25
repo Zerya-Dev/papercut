@@ -1,0 +1,334 @@
+namespace world
+
+const NO_CRACKS: i8 = -1
+/// A client is through when it says so and this much would be done by now.
+const ENOUGH: f32 = 0.7
+/// Reach from the eyes in survival. Like `REACH` it has one block of patience for the network.
+const SHORT_REACH: f64 = 5.5
+/// How far a player who stands still falls in one tick.
+const STEP_DOWN: f64 = 0.0784000015258789
+/// A tool is heard in every fourth tick.
+const STRIKE_TICKS: u64 = 4
+const DROP_WAIT: i32 = 10
+const THROWN_WAIT: i32 = 40
+/// What a stack costs that comes out of the creative inventory, and the debt with which nobody throws any more.
+const THROW_PRICE: u64 = 20
+const THROWS_IN_DEBT: u64 = 1480
+const DROP_SALT: u64 = 0x64726f70
+const DROP_SPREAD: f64 = 0.25
+const THROWN_BELOW_EYES: f64 = 0.30000001192092896
+
+/// What a player breaks. Nothing is added up: how far it is follows from when it began.
+@derive(Copy, Eq)
+struct Dig {
+    pos: Option<BlockPos> = .None,
+    face: Face = .Up,
+    since: u64 = 0,
+    stage: i8 = NO_CRACKS,
+    /// Broken too early by the client. The server goes on with it alone.
+    late: Option<BlockPos> = .None,
+    late_since: u64 = 0,
+}
+
+/// Whether everything takes its time, and hurts.
+pub fn Mode.is_mortal(mode: Mode) -> bool { mode == .Survival || mode == .Adventure }
+
+fn Dig.is_going(d: Dig) -> bool { d.pos.is_some() || d.late.is_some() }
+
+fn Dig.code(d: Dig) -> u64 {
+    if !d.is_going() { return 0 }
+    let first = if d.pos is .Some(pos) { mix2(pos.pack(), d.since) } else { 1 }
+    let second = if d.late is .Some(late) { mix2(late.pack(), d.late_since) } else { 2 }
+    mix2(mix2(first, second), (d.stage.to_i32() + 1).to_u64())
+}
+
+fn Blocks.held_item(blocks: Blocks, p: Player) -> view item.Item {
+    let held = p.bag.held().item
+    blocks.items.get(if blocks.items.has(held) { held } else { 0 })
+}
+
+/// How much of the block one tick breaks.
+fn World.progress(w: World, blocks: Blocks, i: u64, state: BlockState) -> f32 {
+    let block = blocks.block_of(state)
+    let matter = blocks.matter(block)
+    if matter.hardness < 0.0 { return 0.0 }
+    let p = w.players[i]
+    let tool = p.bag.held().item
+    let speed = blocks.items.speed_on(tool, block)
+    if w.has_wet_eyes(blocks, p) { speed *= 0.2 }
+    if !w.is_standing(blocks, p) { speed /= 5.0 }
+    if matter.hardness == 0.0 { return std.f32.INFINITY }
+    speed / matter.hardness / (if blocks.gives_to(tool, block) { 30.0f32 } else { 100.0 })
+}
+
+/// Whether there is something under the feet. What the client says about it does not count for long.
+fn World.is_standing(w: World, blocks: Blocks, p: Player) -> bool {
+    let at = p.spot()
+    let height = BODY_HEIGHTS[p.height.to_u64()]
+    w.has_new_obstacle(blocks, body_box(Spot { y: at.y - STEP_DOWN, ..at }, height), .Some(body_box(at, height)))
+}
+
+fn World.has_wet_eyes(w: World, blocks: Blocks, p: Player) -> bool {
+    let y = p.y + p.person().eye_height
+    let pos = BlockPos { x: p.x.floor().to_i32(), y: y.floor().to_i32(), z: p.z.floor().to_i32() }
+    let facts = blocks.facts(w.chunks.get(pos))
+    if !(facts.fluid is .Water | .FlowingWater) { return false }
+    let above = blocks.facts(w.chunks.get(pos.step(.Up)))
+    above.fluid is .Water | .FlowingWater || y < pos.y.to_f64() + facts.fluid_level.to_f64() / 9.0
+}
+
+fn Blocks.gives_to(blocks: Blocks, tool: u16, block: u16) -> bool {
+    !blocks.matter(block).needs_tool || blocks.items.is_right_for(tool, block)
+}
+
+fn World.show_block(mut w: World, i: u64, pos: BlockPos) {
+    w.outputs.push(.BlockShown { player: w.players[i].id, pos, state: w.chunks.get(pos) })
+}
+
+fn World.crack(mut w: World, i: u64, pos: BlockPos, stage: i8) {
+    w.outputs.push(.Cracked { player: w.players[i].id, pos, stage })
+}
+
+fn stage_of(progress: f32) -> i8 { std.num.min(progress * 10.0, 100.0).to_i8() }
+
+/// A player starts to break a block. In creative that is all it takes.
+fn World.start_dig(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) {
+    if !pos.in_world() || !w.players[i].can_reach(pos) { return }
+    let mode = w.players[i].mode
+    let can_break = !(blocks.items.tool(w.players[i].bag.held().item) is .Some(tool)) || tool.breaks_in_creative
+    if mode == .Creative && can_break {
+        w.break_block(blocks, i, pos)
+        return
+    }
+    if mode != .Survival {
+        w.show_block(i, pos)
+        return
+    }
+    let state = w.chunks.get(pos)
+    let progress: f32 = 0.0
+    if state != BlockState.AIR {
+        progress = w.progress(blocks, i, state)
+        if progress >= 1.0 {
+            w.dig_out(blocks, i, pos)
+            return
+        }
+    }
+    if w.players[i].dig.pos is .Some(old) { w.show_block(i, old) }
+    let stage = stage_of(progress)
+    w.players[i].dig = Dig { pos: .Some(pos), face, since: w.tick, stage, ..w.players[i].dig }
+    w.players[i].changed = true
+    w.crack(i, pos, stage)
+}
+
+/// The client is through with a block.
+fn World.finish_dig(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
+    let dig = w.players[i].dig
+    if dig.pos != .Some(pos) || !w.players[i].mode.is_mortal() || !w.players[i].can_reach(pos) { return }
+    let state = w.chunks.get(pos)
+    if state == BlockState.AIR { return }
+    w.players[i].changed = true
+    if w.progress(blocks, i, state) * (w.tick - dig.since + 1).to_f32() >= ENOUGH {
+        w.crack(i, pos, NO_CRACKS)
+        w.players[i].dig.pos = .None
+        w.dig_out(blocks, i, pos)
+    } else if dig.late.is_none() {
+        w.players[i].dig = Dig { late: .Some(pos), late_since: dig.since, stage: dig.stage }
+    }
+}
+
+fn World.give_up_dig(mut w: World, i: u64) {
+    if w.players[i].dig.pos is .Some(pos) {
+        w.crack(i, pos, NO_CRACKS)
+        w.players[i].dig.pos = .None
+        w.players[i].changed = true
+    }
+}
+
+/// Goes on with what the player breaks, once in every tick.
+fn World.run_dig(mut w: World, blocks: Blocks, i: u64) {
+    let dig = w.players[i].dig
+    let (at, since) = if dig.late.is_some() { (dig.late, dig.late_since) } else { (dig.pos, dig.since) }
+    let .Some(pos) = at else { return }
+    let state = w.chunks.get(pos)
+    w.players[i].changed = true
+    if state == BlockState.AIR || !w.players[i].mode.is_mortal() {
+        // In vanilla too the cracks stay if the client had stopped too early.
+        if dig.late.is_none() { w.crack(i, pos, NO_CRACKS) }
+        w.players[i].dig = if dig.late.is_some() { Dig { late: .None, ..dig } } else { Dig {} }
+        return
+    }
+    let progress = w.progress(blocks, i, state) * (w.tick - since + 1).to_f32()
+    let stage = stage_of(progress)
+    if stage != dig.stage {
+        w.players[i].dig.stage = stage
+        w.crack(i, pos, stage)
+    }
+    if dig.late.is_none() && progress <= 1.0 { w.outputs.push(.BlockStruck { pos, face: dig.face, is_loud: (w.tick - since) % STRIKE_TICKS == 0 }) }
+    if dig.late.is_some() && progress >= 1.0 {
+        w.players[i].dig = Dig { late: .None, stage, ..dig }
+        w.dig_out(blocks, i, pos)
+    }
+}
+
+/// The block breaks under a tool, and leaves something behind if the tool is right.
+fn World.dig_out(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    if state == BlockState.AIR || kind.behavior == .Fluid { return }
+    // Whoever began in survival mode may be in adventure mode now.
+    if w.players[i].mode != .Survival {
+        w.show_block(i, pos)
+        return
+    }
+    let block = blocks.block_of(state)
+    let tool = w.players[i].bag.held()
+    let is_right = blocks.gives_to(tool.item, block)
+    // Before it goes, because the table may ask about the other half.
+    let left = if is_right { w.loot_of(blocks, pos, state, tool.item, true) } else { [] }
+    if kind.behavior == .Door && !is_right { w.break_main_part(blocks, i, pos, state) }
+    w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos, state })
+    if w.chunks.get(pos) == state { w.remove(blocks, pos) }
+    if blocks.items.tool(tool.item) is .Some(used) && blocks.matter(block).hardness != 0.0 { w.wear_held(blocks, i, used.wear) }
+    for stack in left { w.drop_at_block(blocks, pos, stack) }
+}
+
+fn World.wear_held(mut w: World, blocks: Blocks, i: u64, by: u8) {
+    if w.players[i].mode == .Creative { return }
+    let held = w.players[i].bag.held()
+    let left = blocks.items.wear(held, by)
+    if left == held { return }
+    w.players[i].bag.slots[w.players[i].bag.chosen.to_u64()] = left
+    w.bag_changed(blocks, i)
+    if left.is_empty() { w.outputs.push(.ToolBroke { player: w.players[i].id }) }
+}
+
+fn World.loot_of(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, tool: u16, by_somebody: bool) -> Vec<item.Stack> {
+    if !w.drops_items { return [] }
+    let number = blocks.loot.of_block[blocks.block_of(state).to_u64()].to_u64()
+    if number == 0 { return [] }
+    let remains = Remains { chunks: w.chunks, blocks, pos, state, tool, by_somebody }
+    blocks.loot.tables[number].roll(blocks.items, remains, w.seed, mut w.loot)
+}
+
+/// What a block leaves that breaks without a player.
+fn World.drop_loot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    for stack in w.loot_of(blocks, pos, state, 0, false) { w.drop_at_block(blocks, pos, stack) }
+}
+
+/// Somewhere around the middle of a block.
+fn spread_out(share: f64) -> f64 { 0.5 - DROP_SPREAD + share * 2.0 * DROP_SPREAD }
+
+fn World.drop_at_block(mut w: World, blocks: Blocks, pos: BlockPos, stack: item.Stack) {
+    let x = pos.x.to_f64() + spread_out(w.random.double())
+    let y = pos.y.to_f64() + spread_out(w.random.double()) - 0.125
+    let at = entity.Spot { x, y, z: pos.z.to_f64() + spread_out(w.random.double()) }
+    w.drop(blocks, at, stack, DROP_WAIT, .None)
+}
+
+fn World.drop(mut w: World, blocks: Blocks, at: entity.Spot, stack: item.Stack, wait: i32, velocity: Option<entity.Spot>) {
+    if stack.is_empty() { return }
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    let seed = mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64()
+    w.drops.add(id, entity.Fall { at, stack, most: blocks.items.most(stack.item), wait, velocity, seed })
+}
+
+/// What the mobs leave that died since events were collected.
+fn World.drop_mobs(mut w: World, blocks: Blocks) {
+    if !w.drops_loot || w.herd.events.is_empty() { return }
+    let dead: Vec<i32> = []
+    for event in w.herd.events { if event.dead() is .Some(id) { dead.push(id) } }
+    for id in dead { w.drop_mob_loot(blocks, id) }
+}
+
+fn World.drop_mob_loot(mut w: World, blocks: Blocks, id: i32) {
+    let .Some(i) = w.herd.find(id) else { return }
+    let number = blocks.loot.of_mob[w.herd.lives[i].kind.to_u64()].to_u64()
+    if number == 0 { return }
+    let at = w.herd.bodies[i].at
+    let remains = Remains { chunks: w.chunks, blocks, pos: BlockPos { x: 0, y: 0, z: 0 }, state: BlockState.AIR, tool: 0, by_somebody: true }
+    for stack in blocks.loot.tables[number].roll(blocks.items, remains, w.seed, mut w.loot) { w.drop(blocks, at, stack, DROP_WAIT, .None) }
+}
+
+/// In creative mode things cost nothing, so each throw has a price instead, and each tick pays 1 back. Whether the player
+/// may throw now. Holding down the key for it is free.
+fn World.may_throw(mut w: World, i: u64, price: u64) -> bool {
+    if w.players[i].mode != .Creative { return true }
+    let until = std.num.max(w.players[i].throws_until, w.tick)
+    if until - w.tick >= THROWS_IN_DEBT { return false }
+    w.players[i].throws_until = until + price
+    w.players[i].changed = true
+    true
+}
+
+fn World.throw(mut w: World, blocks: Blocks, i: u64, stack: item.Stack) {
+    if stack.is_empty() { return }
+    w.players[i].swung_at = w.tick
+    w.outputs.push(.ItemThrown { player: w.players[i].id })
+    let velocity = w.way_out(blocks, i)
+    w.drop(blocks, hand_of(w.players[i].person()), stack, THROWN_WAIT, .Some(velocity))
+}
+
+/// What `/give` could not put into the bag falls down at once. Of what it could, everybody sees one for a moment.
+fn World.show_gift(mut w: World, blocks: Blocks, i: u64, gift: item.Stack, rest: item.Stack) {
+    let velocity = w.way_out(blocks, i)
+    // A creative player loses what does not fit, as in vanilla.
+    if !rest.is_empty() && w.players[i].mode != .Creative {
+        w.drop(blocks, hand_of(w.players[i].person()), rest, 0, .Some(velocity))
+        let last = w.drops.len() - 1
+        w.drops.list[last].owner = (w.players[i].uuid_high, w.players[i].uuid_low)
+        return
+    }
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    let uuid = (w.random.long().to_u64(), w.random.long().to_u64())
+    let yaw = w.random.float() * 360.0
+    let pitch = ((w.random.float() - w.random.float()) * 0.7 + 1.0) * 2.0
+    w.outputs.push(.ItemGiven { player: w.players[i].id, id, uuid, stack: gift.of(1), velocity, yaw, pitch })
+}
+
+fn hand_of(p: entity.Person) -> entity.Spot { entity.Spot { y: p.at.y + p.eye_height - THROWN_BELOW_EYES, ..p.at } }
+
+/// How something flies that leaves a player, the way he looks.
+fn World.way_out(mut w: World, blocks: Blocks, i: u64) -> entity.Spot {
+    let circle = blocks.entities.circle
+    let (yaw, pitch) = (w.players[i].yaw * RADIANS, w.players[i].pitch * RADIANS)
+    let level = circle.cos(pitch) * 0.3
+    let turn = w.random.float() * FULL_TURN
+    let length = (w.random.float() * 0.02).to_f64()
+    let rise = (w.random.float() - w.random.float()) * 0.1
+    entity.Spot {
+        x: (-circle.sin(yaw) * level).to_f64() + turn.to_f64().cos() * length,
+        y: (-circle.sin(pitch) * 0.3 + 0.1 + rise).to_f64(),
+        z: (circle.cos(yaw) * level).to_f64() + turn.to_f64().sin() * length,
+    }
+}
+
+/// Whoever stands near something that lies around gets it.
+fn World.pick_up(mut w: World, blocks: Blocks, i: u64) {
+    if w.drops.is_empty() || w.players[i].mode == .Spectator || w.players[i].health <= 0.0 { return }
+    let p = w.players[i].person()
+    let area = entity.Box {
+        low: entity.Spot { x: p.at.x - 1.3, y: p.at.y - 0.5, z: p.at.z - 1.3 },
+        high: entity.Spot { x: p.at.x + 1.3, y: p.at.y + p.height + 0.5, z: p.at.z + 1.3 },
+    }
+    let has_new = false
+    for k in w.drops.touching(area) {
+        let drop = w.drops.list[k.to_u64()]
+        let is_mine = drop.owner == (0, 0) || drop.owner == (w.players[i].uuid_high, w.players[i].uuid_low)
+        if drop.wait > 0 || !is_mine { continue }
+        let (id, stack) = (drop.id, drop.stack)
+        let left = w.players[i].bag.add(blocks.items, stack)
+        if w.players[i].mode == .Creative { left = item.Stack {} }
+        if left == stack { continue }
+        has_new = true
+        // As in vanilla, nobody hears of it if a part stays.
+        if left.is_empty() { w.outputs.push(.ItemTaken { player: w.players[i].id, drop: id, count: stack.count }) }
+        w.drops.list[k.to_u64()].stack = left
+        if left.is_empty() { w.drops.end(k.to_u64()) }
+    }
+    if has_new {
+        w.drops.sweep()
+        w.bag_changed(blocks, i)
+    }
+}

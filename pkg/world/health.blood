@@ -1,0 +1,125 @@
+namespace world
+
+pub const FULL_HEALTH: f32 = 20.0
+/// Ticks in which only a harder blow counts.
+const HURT_PAUSE: u8 = 20
+const PAUSE_THAT_COUNTS: u8 = 10
+const VOID_DEPTH: f64 = 64.0
+/// A client that has not loaded the world yet cannot be hurt for so long.
+const LOADING_TICKS: u8 = 60
+const DEAD_TICKS: u8 = 20
+const SAFE_FALL: f64 = 3.0
+const LONG_FALL: f64 = 5.0
+const FULL_TURN: f32 = 6.2831855
+const RADIANS: f32 = 0.017453292
+
+/// Hurts a player and says whether it did. A blow in the pause after another one only counts as far as it is harder.
+fn World.hurt_player(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32, by_void: bool) -> bool {
+    let p = w.players[i]
+    if p.health <= 0.0 || !by_void && (!p.mode.is_mortal() || p.loading > 0) || amount <= 0.0 { return false }
+    let is_harder = p.pause > PAUSE_THAT_COUNTS
+    if is_harder && amount <= p.last_blow { return false }
+    let lost = if is_harder { amount - p.last_blow } else { amount }
+    if !is_harder { w.players[i].pause = HURT_PAUSE }
+    w.players[i].last_blow = amount
+    w.players[i].health = std.num.max(w.players[i].health - lost, 0.0)
+    w.players[i].changed = true
+    let player = w.players[i].id
+    if !is_harder { w.outputs.push(.PlayerHurt { player, harm, is_deadly: w.players[i].health <= 0.0 }) }
+    if w.players[i].health <= 0.0 { w.die(blocks, i, harm) }
+    true
+}
+
+/// Everything that a dead player carried lies around him.
+fn World.die(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm) {
+    let name = w.players[i].name.clone()
+    let key = match harm {
+        .Fall => if w.players[i].fall > LONG_FALL { "death.fell.accident.generic" } else { "death.attack.fall" },
+        .OutOfWorld => "death.attack.outOfWorld",
+        .Kill => "death.attack.genericKill",
+        _ => "death.attack.generic",
+    }
+    w.players[i].fall = 0.0
+    w.give_up_dig(i)
+    w.players[i].dig = Dig {}
+    w.outputs.push(.PlayerDied { player: w.players[i].id, name, key })
+    let p = w.players[i].person()
+    let at = entity.Spot { y: p.at.y + p.eye_height - THROWN_BELOW_EYES, ..p.at }
+    let at_pointer = w.players[i].bag.close(blocks.items)
+    let lost = w.players[i].bag.slots.to_vec()
+    lost.push(at_pointer)
+    w.players[i].bag.clear()
+    w.bag_changed(blocks, i)
+    for stack in lost {
+        if stack.is_empty() { continue }
+        let length = (w.random.float() * 0.5).to_f64()
+        let angle = (w.random.float() * FULL_TURN).to_f64()
+        w.drop(blocks, at, stack, THROWN_WAIT, .Some(entity.Spot { x: -angle.sin() * length, y: 0.20000000298023224, z: angle.cos() * length }))
+    }
+}
+
+fn World.lie_dead(mut w: World, i: u64) {
+    if w.players[i].dead_for >= DEAD_TICKS { return }
+    w.players[i].dead_for += 1
+    w.players[i].changed = true
+    if w.players[i].dead_for == DEAD_TICKS { w.outputs.push(.PlayerVanished { player: w.players[i].id }) }
+}
+
+/// A dead player comes back with nothing, where everybody joins.
+fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
+    if w.players[i].health > 0.0 { return }
+    let p = w.players[i].clone()
+    p.health = FULL_HEALTH
+    p.told_health = 0.0
+    p.dead_for = 0
+    p.pause = 0
+    p.last_blow = 0.0
+    p.fall = 0.0
+    p.loading = LOADING_TICKS
+    p.bag = item.Bag.new()
+    w.players[i] = p
+    w.outputs.push(.PlayerRespawned { player: w.players[i].id })
+    w.put_player(i, Spot { x: SPAWN_X, y: SPAWN_Y, z: SPAWN_Z })
+    w.bag_changed(blocks, i)
+}
+
+/// The client says that it stands again after `fall` blocks.
+fn World.land_player(mut w: World, blocks: Blocks, i: u64, fall: f64) {
+    if !w.players[i].mode.is_mortal() || fall <= 0.0 { return }
+    let p = w.players[i]
+    let under = BlockPos { x: p.x.floor().to_i32(), y: (p.y - 0.2).floor().to_i32(), z: p.z.floor().to_i32() }
+    let matter = blocks.entities.ground.facts(w.chunks.get(under).id).matter
+    let deep = fall * matter.fall_height.to_f64() + 0.000001 - SAFE_FALL
+    let damage = (deep * matter.fall_damage.to_f64()).floor()
+    if damage <= 0.0 { return }
+    w.outputs.push(.PlayerLanded { player: p.id, state: w.chunks.get(under), damage: damage.to_f32() })
+    let _ = w.hurt_player(blocks, i, .Fall, damage.to_f32(), false)
+}
+
+/// Whether the feet are in something that ends a fall.
+fn World.is_caught(w: World, blocks: Blocks, i: u64) -> bool {
+    let p = w.players[i]
+    let state = w.chunks.get(BlockPos { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() })
+    let facts = blocks.entities.ground.facts(state.id)
+    facts.water > 0 || facts.matter.catches
+}
+
+/// The part of the tick that players have as entities, after everybody else.
+fn World.run_players(mut w: World, blocks: Blocks) {
+    let lowest = MIN_Y.to_f64() - VOID_DEPTH
+    for i in 0..w.players.len() {
+        if w.players[i].pause > 0 || w.players[i].loading > 0 {
+            w.players[i].pause = std.num.max(w.players[i].pause, 1) - 1
+            w.players[i].loading = std.num.max(w.players[i].loading, 1) - 1
+            w.players[i].changed = true
+        }
+        if w.players[i].dig.is_going() { w.run_dig(blocks, i) }
+        if w.players[i].y < lowest && w.players[i].mode != .Spectator { let _ = w.hurt_player(blocks, i, .OutOfWorld, 4.0, true) }
+        w.pick_up(blocks, i)
+        if w.players[i].health <= 0.0 { w.lie_dead(i) }
+        if w.players[i].health != w.players[i].told_health {
+            w.players[i].told_health = w.players[i].health
+            w.outputs.push(.HealthChanged { player: w.players[i].id, health: w.players[i].health })
+        }
+    }
+}

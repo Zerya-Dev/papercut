@@ -62,6 +62,12 @@ priv struct Letter { number: u64, request: Request, bytes: u64 }
 
 /// What goes to the network thread, in this order.
 priv enum Parcel { Tick { frame: Frame }, Data { data: GameData } }
+/// A player who came back from death, and the entities that it saw until then.
+priv struct Reborn { player: world.PlayerId, mode: world.Mode, seen: Vec<i32> }
+
+/// What a client that has forgotten the world has to learn about its player.
+@derive(Copy)
+struct Returned { player: world.PlayerId, selected: i32, health: f32 }
 
 /// One finished tick on its way to the network thread.
 priv struct Frame {
@@ -76,7 +82,13 @@ priv struct Frame {
     around: Vec<ChunkBlocks>,
     people: People,
     herd: HerdNews,
-    returned: Vec<(world.PlayerId, Hotbar)>,
+    bags: Vec<(world.PlayerId, BagNews)>,
+    /// Who sees a player to whom something happened, as places in `HerdNews.audiences`.
+    watched: Vec<(world.PlayerId, u32)>,
+    /// The same for the items that were taken, in the order of the outputs.
+    taken: Vec<u32>,
+    reborn: Vec<Reborn>,
+    returned: Vec<Returned>,
     /// Where everybody stands after the tick.
     places: Vec<(world.PlayerId, Place)>,
 }
@@ -170,7 +182,7 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
             let (player, settings, requests) = move turn
             let at = seats.find_index { s => s.player == player } ?? seats.len()
             if at == seats.len() { seats.push(Seat.new(player, settings)) }
-            if returned.contains(player) { seats[at].start_anew() }
+            if returned.contains(player) { seats[at].return_anew() }
             for request in move requests { seats[at].handle(move request, mut inputs, mut rest) }
         }
         seats.retain { s => !left.contains(s.player) }
@@ -198,10 +210,16 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
     let copied: Set<ChunkPos> = Set.new()
     let frame = Frame {
         tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, outputs: outputs.to_vec(), teleports: [], acks: [],
-        views: [], chunks: [], around: [], people: People { present: [], gone: [] }, herd: HerdNews {}, returned: [], places: [],
+        views: [], chunks: [], around: [], people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
         let gone: Vec<(world.PlayerId, world.PlayerId)> = []
+        for s in mut seats {
+            if s.is_back {
+                s.is_back = false
+                s.looks_anew = true
+            }
+        }
         for output in outputs {
             match output {
                 .PlayerJoined { player } => {
@@ -227,16 +245,57 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                 .PlayerLeft { player } => {
                     for s in mut seats { if s.seen.remove(player.raw) { gone.push((s.player, player)) } }
                 },
+                .PlayerVanished { player } => for s in mut seats {
+                    if s.player == player {
+                        s.vanished = true
+                        s.looks_anew = true
+                        s.touched = true
+                    }
+                },
+                .ItemThrown { player } => for s in mut seats { if s.player == player { s.swing() } },
+                .PlayerRespawned { player } => {
+                    let everybody = [s.player.raw for s in seats]
+                    for s in mut seats {
+                        if s.player == player {
+                            let seen = [other.to_i32() for other in everybody if s.seen.contains(other)]
+                            s.start_anew()
+                            frame.reborn.push(Reborn { player, mode: s.mode, seen })
+                        } else if s.seen.remove(player.raw) { gone.push((s.player, player)) }
+                    }
+                },
                 _ => (),
             }
         }
-        // Whoever comes back from the configuration has forgotten all mobs.
-        for s in seats { if s.returns { n.tracker.with { mut t => t.lose_viewer(s.player) } } }
-        n.tracker.with { mut t => t.hear_all(engine, outputs, seats, mut frame.herd) }
+        n.tracker.with { mut t =>
+            // Whoever comes back from the configuration has forgotten everything too.
+            for s in seats { if s.returns { let _ = t.lose_viewer(s.player) } }
+            for r in mut frame.reborn { r.seen.append_move(t.lose_viewer(r.player)) }
+            t.hear_all(engine, outputs, seats, mut frame.herd)
+            for output in outputs {
+                match output {
+                    .PlayerHurt { player, .. } | .PlayerDied { player, .. } | .PlayerVanished { player } => {
+                        let viewers = [s.player.raw for s in seats if s.player == player || s.seen.contains(player.raw)]
+                        frame.watched.push((player, frame.herd.audience(viewers)))
+                    },
+                    .ItemTaken { player, drop, .. } => {
+                        let viewers = t.viewers_of_drop(drop)
+                        if !viewers.contains(player.raw) { viewers.push(player.raw) }
+                        frame.taken.push(frame.herd.audience(viewers))
+                    },
+                    .BagChanged { player } | .PlayerJoined { player } => {
+                        for s in mut seats {
+                            if s.player == player && s.look_into_bag(engine) is .Some(news) { frame.bags.push((player, move news)) }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
         for s in mut seats {
             if !s.in_world { continue }
             if std.mem.replace(mut s.returns, false) {
-                frame.returned.push((s.player, s.hotbar()))
+                if s.look_into_bag(engine) is .Some(news) { frame.bags.push((s.player, move news)) }
+                frame.returned.push(s.returned(engine))
                 frame.teleports.push((s.player, s.follow(engine)))
             }
             frame.places.push((s.player, s.place))
@@ -246,7 +305,10 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
             for pos in change.add { if copied.insert(pos) { frame.chunks.push(copy_chunk(engine, pos)) } }
             frame.views.push((s.player, change))
         }
-        n.tracker.with { mut t => t.tick(engine, seats, mut frame.herd) }
+        n.tracker.with { mut t =>
+            t.tick(engine, seats, mut frame.herd)
+            t.tick_drops(engine, seats, mut frame.herd)
+        }
         frame.people = look_around(mut seats)
         frame.people.gone.append_move(move gone)
     }

@@ -13,10 +13,16 @@ pub fn Engine.new(move blocks: Blocks, seed: i64) -> Engine needs { Journal } fa
 }
 
 /// Empties the world. Players stay, back at the joining position, and every block that goes away is an output.
-pub fn Engine.reset(mut e: Engine, seed: i64) needs { Journal } fails { std.sys.IoError } {
-    e.record(.Reset { seed })
+pub fn Engine.reset(mut e: Engine, seed: i64) needs { Journal } fails { std.sys.IoError } { e.start(seed, false)? }
+
+/// An empty world too, but with the rules of a game: blocks and mobs leave something behind. Tests want to see only what
+/// they made.
+pub fn Engine.start_game(mut e: Engine, seed: i64) needs { Journal } fails { std.sys.IoError } { e.start(seed, true)? }
+
+fn Engine.start(mut e: Engine, seed: i64, is_game: bool) needs { Journal } fails { std.sys.IoError } {
+    e.record(.Reset { seed, is_game })
     e.write_log()?
-    e.world.reset(seed)
+    e.world.reset(seed, is_game)
 }
 
 /// Places blocks between two ticks without causing updates.
@@ -56,6 +62,13 @@ pub fn Engine.spawn(mut e: Engine, spawn: Spawn) -> Option<i32> needs { Journal 
 pub fn Engine.answer(mut e: Engine, to: Answers, key: str, failed: bool) { e.world.reply(to, key, [], failed) }
 
 pub fn Engine.say(mut e: Engine, to: Answers, text: str) { if to is .Player { id } { e.tell(.Message { player: id, text: text.clone() }) } }
+
+/// Puts this into a slot of a player's bag, between two ticks.
+pub fn Engine.give(mut e: Engine, player: PlayerId, slot: u8, stack: item.Stack) needs { Journal } fails { std.sys.IoError } {
+    e.record(.Given { player, slot, stack })
+    e.write_log()?
+    e.world.put_in_bag(e.blocks, player, slot, stack)
+}
 
 /// Runs one tick that starts with these inputs.
 pub fn Engine.tick(mut e: Engine, inputs: [Input]) needs { Journal } fails { std.sys.IoError } {
@@ -102,12 +115,12 @@ pub fn World.hashes(w: World) -> Hashes {
         blocks: w.chunks.hash,
         ticks: mix2(w.schedule.hash, w.redstone_hash()),
         players: w.players_hash,
-        entities: if w.herd.is_empty() { 0 } else { w.herd.hash() },
+        entities: if w.herd.is_empty() && w.drops.is_empty() { w.loot.hash } else { mix2(mix2(w.herd.hash(), w.drops.hash()), mix2(w.random.state(), w.loot.hash)) },
         time: mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64()),
     }
 }
 
-fn World.reset(mut w: World, seed: i64) {
+fn World.reset(mut w: World, seed: i64, is_game: bool) {
     let players = std.mem.take(mut w.players)
     let gone = std.mem.take(mut w.changed)
     gone.append_move(w.chunks.placed())
@@ -117,14 +130,18 @@ fn World.reset(mut w: World, seed: i64) {
     let pending = std.mem.take(mut w.outputs)
     let meter = std.mem.replace(mut w.meter, Meter {})
     if w.day_time != NOON { pending.push(.TimeChanged) }
-    w = World { seed, outputs: pending, meter, is_loaded: w.is_loaded }
+    let random = entity.Random.new(mix2(seed.to_u64(), DROP_SALT).to_i64())
+    w = World { seed, outputs: pending, meter, is_loaded: w.is_loaded, random, drops_items: is_game, drops_loot: is_game }
     for pos in gone { w.mark_changed(pos) }
     for player in move players {
-        let Player { id, uuid_high, uuid_low, name, level, mode, .. } = move player
+        let Player { id, uuid_high, uuid_low, name, level, mode, bag_sum, health, .. } = move player
+        if health <= 0.0 { w.outputs.push(.PlayerRespawned { player: id }) }
         if mode != .Creative { w.outputs.push(.ModeChanged { player: id, mode: .Creative }) }
         w.players.push(Player.new(id, uuid_high, uuid_low, name, level))
         w.rehash_player(w.players.len() - 1)
         w.outputs.push(.PlayerTeleported { player: id })
+        if health != FULL_HEALTH { w.outputs.push(.HealthChanged { player: id, health: FULL_HEALTH }) }
+        if bag_sum != 0 { w.outputs.push(.BagChanged { player: id }) }
     }
     w.herd.next_id = FIRST_MOB + w.players.len().to_i32()
     w.show_changes()
@@ -146,6 +163,7 @@ fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [I
     }
     w.run_server_functions(blocks, functions)
     w.end_moves()
+    w.drop_mobs(blocks)
     w.collect_events()
     w.meter.end()
     w.tick += 1
@@ -158,7 +176,8 @@ fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [I
     w.run_piston_events(blocks)
     w.advance_moving_blocks(blocks)
     w.meter.end()
-    if !w.herd.is_empty() { w.run_entities(blocks) }
+    if !w.herd.is_empty() || !w.drops.is_empty() { w.run_entities(blocks) }
+    w.run_players(blocks)
     w.fit_bodies(blocks)
     w.end_player_ticks()
 }
@@ -176,13 +195,26 @@ fn input_pass(input: Input) -> u8 {
     match input { .Join { .. } => 0, .Command { .. } => 1, _ => 2 }
 }
 
+/// The dead only talk and come back.
+fn World.can_act(w: World, input: Input) -> bool {
+    let player = match input {
+        .Move { player, .. } | .UseBlock { player, .. } | .BreakBlock { player, .. } | .FinishBreak { player, .. } | .GiveUpBreak { player, .. }
+            | .Stand { player, .. } | .Attack { player, .. } | .ThrowHeld { player, .. } | .SwapHands { player } | .PickBlock { player, .. } => player,
+        _ => { return true },
+    }
+    let i = w.find_player(player) ?? { return false }
+    w.players[i].health > 0.0
+}
+
 fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input) {
+    if !w.can_act(input) { return }
     match input {
         .Join { player, uuid_high, uuid_low, name, level } => {
             w.join(Player.new(player, uuid_high, uuid_low, name.clone(), level))
         }
         .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(i) },
         .Move { player, x, y, z, yaw, pitch, on_ground, flying } => if w.find_player(player) is .Some(i) {
+            let flying = flying && !w.players[i].mode.is_mortal()
             let is_real = x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
             if is_real { w.move_player(blocks, i, Arrival { spot: Spot { x, y, z }, yaw, pitch, on_ground, flying }) }
         },
@@ -190,9 +222,17 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
             w.acknowledge(i, sequence)
             w.use_block(blocks, i, pos, face, point)
         },
-        .BreakBlock { player, pos, sequence } => if w.find_player(player) is .Some(i) {
+        .BreakBlock { player, pos, face, sequence } => if w.find_player(player) is .Some(i) {
             w.acknowledge(i, sequence)
-            if w.players[i].mode == .Creative { w.break_block(blocks, i, pos) }
+            w.start_dig(blocks, i, pos, face)
+        },
+        .FinishBreak { player, pos, sequence } => if w.find_player(player) is .Some(i) {
+            w.acknowledge(i, sequence)
+            w.finish_dig(blocks, i, pos)
+        },
+        .GiveUpBreak { player, sequence } => if w.find_player(player) is .Some(i) {
+            w.acknowledge(i, sequence)
+            w.give_up_dig(i)
         },
         .HoldBlock { player, state } => if w.find_player(player) is .Some(i) {
             w.players[i].held = state
@@ -212,6 +252,19 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
         },
         .Attack { player, entity } => if w.find_player(player) is .Some(i) { w.attack(blocks, i, entity) },
         .Swing { player } => if w.find_player(player) is .Some(i) { w.players[i].swung_at = w.tick },
+        .FillSlot { player, slot, stack } => if w.find_player(player) is .Some(i) { w.fill_slot(blocks, i, slot, stack) },
+        .ChooseSlot { player, slot } => if w.find_player(player) is .Some(i) { w.choose_slot(blocks, i, slot) },
+        .ClickBag { player, click } => if w.find_player(player) is .Some(i) { w.click_bag(blocks, i, click) },
+        .CloseBag { player } => if w.find_player(player) is .Some(i) { w.close_bag(blocks, i) },
+        .ThrowHeld { player, all } => if w.find_player(player) is .Some(i) { w.throw_held(blocks, i, all) },
+        .SwapHands { player } => if w.find_player(player) is .Some(i) { w.swap_hands(blocks, i) },
+        .PickBlock { player, pos } => if w.find_player(player) is .Some(i) { w.pick_block(blocks, i, pos) },
+        .Respawn { player } => if w.find_player(player) is .Some(i) { w.respawn(blocks, i) },
+        .Loaded { player } => if w.find_player(player) is .Some(i) {
+            w.players[i].changed = w.players[i].changed || w.players[i].loading > 0
+            w.players[i].loading = 0
+        },
+        .Chat { player, text } => w.outputs.push(.Said { player, text: text.clone() }),
         .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, functions, i, text) },
         .Complete { player, question, text } => if w.find_player(player) is .Some(i) { w.complete(blocks, i, question, text) },
         .ToolSetBlock { pos, state } => w.put_block(blocks, pos, state),
