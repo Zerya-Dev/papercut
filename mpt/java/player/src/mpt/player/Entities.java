@@ -1,0 +1,284 @@
+package mpt.player;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import java.lang.reflect.Field;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Consumer;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
+import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
+import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
+import net.minecraft.network.protocol.game.VecDeltaCodec;
+import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.Pose;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.Vec3;
+
+/** The entities around one player, by names that do not depend on the server. */
+final class Entities {
+    private static final String[] FLAGS =
+        {"on_fire", "crouching", null, "sprinting", "swimming", "invisible", "glowing", "fall_flying"};
+
+    private static final ClassValue<Field> HIDDEN_IDS = new ClassValue<>() {
+        @Override
+        protected Field computeValue(Class<?> type) {
+            return idField(type);
+        }
+    };
+
+    private static final class Known {
+        final String name;
+        final VecDeltaCodec position = new VecDeltaCodec();
+        float yaw;
+        float pitch;
+        float head;
+        int flags;
+        Pose pose = Pose.STANDING;
+        final Map<String, ItemStack> items = new HashMap<>();
+
+        Known(String name) {
+            this.name = name;
+        }
+    }
+
+    private final Consumer<JsonObject> probes;
+    private final Faults faults;
+    private final HolderLookup.Provider registries;
+    private final Map<Integer, Known> known = new HashMap<>();
+    private final Map<UUID, String> players = new HashMap<>();
+    private final Map<String, Integer> counts = new HashMap<>();
+
+    Entities(Consumer<JsonObject> probes, Faults faults, HolderLookup.Provider registries) {
+        this.faults = faults;
+        this.probes = probes;
+        this.registries = registries;
+    }
+
+    void self(int id, String name) {
+        known.put(id, new Known(name));
+    }
+
+    /** After a reset only players are left, and counting starts again. */
+    void startCountingAgain() {
+        counts.clear();
+    }
+
+    Integer idOf(String name) {
+        return known.entrySet().stream().filter(e -> e.getValue().name.equals(name)).map(Map.Entry::getKey).findFirst().orElse(null);
+    }
+
+    Vec3 positionOf(int id) {
+        return known.get(id).position.getBase();
+    }
+
+    String nameOf(int id) {
+        Known entity = known.get(id);
+        return entity == null ? "unknown" : entity.name;
+    }
+
+    boolean handle(Packet<?> packet) {
+        switch (packet) {
+            case ClientboundPlayerInfoUpdatePacket p ->
+                p.newEntries().forEach(entry -> players.put(entry.profileId(), entry.profile().name()));
+            case ClientboundAddEntityPacket p -> appear(p);
+            case ClientboundMoveEntityPacket p -> {
+                Known entity = known.get(hiddenId(p));
+                if (entity != null) {
+                    Vec3 to = p.hasPosition() ? p.getPositionDelta().decode(entity.position).endPosition() : null;
+                    moved(entity, to, p.hasRotation() ? p.getYRot() : entity.yaw, p.hasRotation() ? p.getXRot() : entity.pitch);
+                }
+            }
+            case ClientboundRotateHeadPacket p -> {
+                Known entity = known.get(hiddenId(p));
+                if (entity != null && entity.head != p.getYHeadRot()) {
+                    change(entity.name, "move").addProperty("head", rounded(entity.head = p.getYHeadRot()));
+                }
+            }
+            case ClientboundEntityPositionSyncPacket p -> {
+                Known entity = known.get(p.id());
+                if (entity != null) {
+                    moved(entity, p.position().endPosition(), p.yRot(), p.xRot());
+                }
+            }
+            case ClientboundTeleportEntityPacket p -> {
+                Known entity = known.get(p.id());
+                if (entity != null) {
+                    var before = new PositionMoveRotation(entity.position.getBase(), Vec3.ZERO, entity.yaw, entity.pitch);
+                    var after = PositionMoveRotation.calculateAbsolute(before, p.change(), p.relatives());
+                    moved(entity, after.position(), after.yRot(), after.xRot());
+                }
+            }
+            case ClientboundSetEquipmentPacket p -> p.getSlots().forEach(slot ->
+                equip(p.getEntity(), slot.getFirst().getSerializedName(), slot.getSecond()));
+            case ClientboundSetEntityDataPacket p -> p.packedItems().forEach(value -> {
+                Known entity = known.get(p.id());
+                switch (value.value()) {
+                    case ItemStack stack -> equip(p.id(), "item", stack);
+                    case Pose pose when entity != null && entity.pose != pose -> {
+                        entity.pose = pose;
+                        change(p.id(), "pose").addProperty("pose", pose.getSerializedName());
+                    }
+                    case Byte flags when entity != null && value.id() == 0 && entity.flags != flags -> {
+                        entity.flags = flags;
+                        change(p.id(), "flags").add("flags", flags(flags));
+                    }
+                    default -> {}
+                }
+            });
+            case ClientboundDamageEventPacket p -> {
+                JsonObject hurt = change(p.entityId(), "hurt");
+                if (p.sourceCauseId() >= 0) {
+                    hurt.addProperty("by", nameOf(p.sourceCauseId()));
+                }
+                hurt.addProperty("damage", p.sourceType().unwrapKey().orElseThrow().identifier().toShortString());
+            }
+            case ClientboundEntityEventPacket p ->
+                change(hiddenId(p), "event").addProperty("event", Names.entityEvent(p.getEventId()));
+            case ClientboundSwingAnimationPacket p -> change(p.entityId(), "swing");
+            case ClientboundTakeItemEntityPacket p -> {
+                JsonObject taken = change(p.itemId(), "taken");
+                taken.addProperty("by", nameOf(p.playerId()));
+                taken.addProperty("count", p.amount());
+            }
+            case ClientboundRemoveEntitiesPacket p -> p.entityIds().forEach(id -> {
+                if (known.containsKey(id)) {
+                    change(id, "disappear");
+                    known.remove(id);
+                } else {
+                    faults.add("entity " + id + " was taken away and never sent");
+                }
+            });
+            default -> {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void appear(ClientboundAddEntityPacket p) {
+        String type = BuiltInRegistries.ENTITY_TYPE.getKey(p.getType()).toShortString();
+        String name = players.get(p.getUUID());
+        if (name == null) {
+            int number = counts.merge(type, 1, Integer::sum);
+            name = number == 1 ? type : type + "#" + number;
+        }
+        var entity = new Known(name);
+        entity.position.setBase(new Vec3(p.getX(), p.getY(), p.getZ()));
+        entity.yaw = p.getYRot();
+        entity.pitch = p.getXRot();
+        entity.head = p.getYHeadRot();
+        if (known.put(p.getId(), entity) != null) {
+            faults.add(name + " appeared twice");
+        }
+        JsonObject appeared = change(p.getId(), "appear");
+        appeared.addProperty("type", type);
+        appeared.add("pos", place(entity.position.getBase()));
+        appeared.addProperty("yaw", rounded(entity.yaw));
+        appeared.addProperty("pitch", rounded(entity.pitch));
+    }
+
+    /** Only what is different now. Vanilla repeats positions from time to time. */
+    private void moved(Known entity, Vec3 to, float yaw, float pitch) {
+        var move = new JsonObject();
+        if (to != null && !place(to).equals(place(entity.position.getBase()))) {
+            move.add("pos", place(to));
+        }
+        if (to != null) {
+            entity.position.setBase(to);
+        }
+        if (yaw != entity.yaw) {
+            move.addProperty("yaw", rounded(entity.yaw = yaw));
+        }
+        if (pitch != entity.pitch) {
+            move.addProperty("pitch", rounded(entity.pitch = pitch));
+        }
+        if (move.isEmpty()) {
+            return;
+        }
+        JsonObject probe = change(entity.name, "move");
+        move.entrySet().forEach(e -> probe.add(e.getKey(), e.getValue()));
+    }
+
+    private void equip(int id, String slot, ItemStack stack) {
+        Known entity = known.get(id);
+        if (entity == null || ItemStack.matches(stack, entity.items.getOrDefault(slot, ItemStack.EMPTY))) {
+            return;
+        }
+        entity.items.put(slot, stack.copy());
+        JsonObject equipped = change(id, "equip");
+        equipped.addProperty("slot", slot);
+        Items.describe(equipped, stack, registries);
+    }
+
+    private static JsonArray flags(int bits) {
+        var names = new JsonArray();
+        for (int i = 0; i < FLAGS.length; i++) {
+            if ((bits >> i & 1) == 1 && FLAGS[i] != null) {
+                names.add(FLAGS[i]);
+            }
+        }
+        return names;
+    }
+
+    /** Some packets tell their entity only to a client's level, which this player does not have. */
+    private static int hiddenId(Packet<?> packet) {
+        try {
+            return HIDDEN_IDS.get(packet.getClass()).getInt(packet);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static Field idField(Class<?> type) {
+        for (Class<?> declaring = type; declaring != null; declaring = declaring.getSuperclass()) {
+            for (Field field : declaring.getDeclaredFields()) {
+                if (field.getName().equals("entityId")) {
+                    field.setAccessible(true);
+                    return field;
+                }
+            }
+        }
+        throw new IllegalStateException(type + " has no entity id");
+    }
+
+    private JsonObject change(int id, String change) {
+        return change(nameOf(id), change);
+    }
+
+    private JsonObject change(String name, String change) {
+        var probe = new JsonObject();
+        probe.addProperty("kind", "entity");
+        probe.addProperty("entity", name);
+        probe.addProperty("change", change);
+        probes.accept(probe);
+        return probe;
+    }
+
+    static JsonArray place(Vec3 at) {
+        var place = new JsonArray();
+        place.add(rounded(at.x));
+        place.add(rounded(at.y));
+        place.add(rounded(at.z));
+        return place;
+    }
+
+    static double rounded(double value) {
+        // Adding zero turns -0.0 into 0.0.
+        return Math.round(value * 10_000) / 10_000.0 + 0.0;
+    }
+}

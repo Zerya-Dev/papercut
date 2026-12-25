@@ -48,7 +48,7 @@ lint:
 test:
     blood test
 
-# Everything to run before you finish. The workflow on GitHub does the same without Minecraft's data
+# Everything to run before you finish. GitHub has no Minecraft data and stops before `driver-check`
 [group("start here")]
 ci: ci-parts
 
@@ -61,6 +61,11 @@ mpt *args: mpt-install
 [group("check one part")]
 mpt-check *arguments: mpt-install
     @just mpt-check-parts {{ arguments }}
+
+# Does a server keep the promises of MPT's protocol? `just driver-check -e vanilla`
+[group("check one part")]
+driver-check *arguments: mpt-install
+    @node mpt/src/cli.ts driver {{ arguments }}
 
 # How long loading, ticks, recording and replay take
 [group("look into it")]
@@ -129,7 +134,7 @@ mpt-check-parts *arguments:
     if [ -z "$(counted \( -type f -o -type d \) -cnewer "$started" | tr -d '\0')" ]; then echo "$inputs" >"$passed"; fi
 
 [private]
-ci-parts: check-all
+ci-parts: check-all driver-check
 
 [parallel, private]
 check-all: papercut-check (mpt-check "--unless-passed")
