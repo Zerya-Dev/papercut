@@ -69,10 +69,13 @@ priv fn fake_data() -> GameData fails { DataError } {
         mobs: MobData { types: [30], harms: [i.to_i32() for i in 0..entity.HARMS.len()], sounds: [i.to_i32() for i in 0..16u64], attributes: [i.to_i32() for i in 0..entity.ATTRIBUTES.len()] },
         player_type: 1, effects: [2], aura: 20, commands: [std.bytes.Bytes.new() for _ in 0..5u64], tags: std.bytes.Bytes.new(), entries: 0,
         sounds: Sounds { placing: [.Some(PlaceSound { event: 3 })], falling: [.None], voices: Map.new() },
-        packets, version: "test", protocol: 1, overworld_type: 0, overworld_clock: 0, plains: 5, biome_bits: 7,
+        packets, version: "test", protocol: 1, dimension_types: Map.new(), overworld_clock: 0, plains: 5, biome_bits: 7,
         blocks: BlockTable { kinds, sorts, light, closed, sounds: Vec.filled(3000u64, 0u8), shown: [i.to_u16() for i in 0..3000u64], direct_bits: 12 }, registries: std.bytes.Bytes.new(),
     }
 }
+
+/// Everything is ready.
+priv fn endless_chunks() -> world.Chunks { world.Chunks.new(world.OVERWORLD) }
 
 priv const FAR: Settings = Settings { view: 8 }
 priv const ALICE: world.PlayerId = world.PlayerId { raw: 1 }
@@ -215,41 +218,60 @@ test "after a restart everything old is dropped" {
 }
 
 test "the view follows the player" {
+    let endless = endless_chunks()
     let seat = Seat.new(ALICE, FAR)
-    let first = seat.update_view(2, 10)
+    let first = seat.update_view(endless, 2, 10)
     assert first.center == .Some(world.ChunkPos { x: 0, z: 0 })
     assert first.add.len() == 10
     assert first.add[0] == world.ChunkPos { x: 0, z: 0 }
     // Vanilla sends 49 chunks to a client with view distance 2.
-    assert seat.update_view(2, 100).add.len() == 39
-    assert seat.update_view(2, 100).add.is_empty()
+    assert seat.update_view(endless, 2, 100).add.len() == 39
+    assert seat.update_view(endless, 2, 100).add.is_empty()
     seat.place = Place { x: -0.5, y: 0.0, z: 0.0 }
-    let moved = seat.update_view(2, 100)
+    let moved = seat.update_view(endless, 2, 100)
     assert moved.center == .Some(world.ChunkPos { x: -1, z: 0 })
     assert moved.forget.len() == 7 && moved.add.len() == 7
 }
 
 test "a client sees as far as it asks for, within the server's limit" {
+    let endless = endless_chunks()
     let seat = Seat.new(ALICE, Settings { view: 2 })
     let commands: Vec<world.Input> = []
     let rest: Vec<world.Input> = []
-    assert seat.update_view(8, 1000).add.len() == 49
+    assert seat.update_view(endless, 8, 1000).add.len() == 49
     seat.handle(.Settings { settings: Settings { view: 32 } }, mut commands, mut rest)
-    assert seat.update_view(8, 1000).add.len() == 329 - 49
+    assert seat.update_view(endless, 8, 1000).add.len() == 329 - 49
     seat.handle(.Settings { settings: Settings { view: 2 } }, mut commands, mut rest)
-    assert seat.update_view(8, 1000).forget.len() == 329 - 49
+    assert seat.update_view(endless, 8, 1000).forget.len() == 329 - 49
 }
 
 test "a slow client gets no chunks until it answers" {
+    let endless = endless_chunks()
     let seat = Seat.new(ALICE, FAR)
     let commands: Vec<world.Input> = []
     let rest: Vec<world.Input> = []
-    assert seat.update_view(8, seat.pace(64)).add.len() == 9
-    assert seat.pace(64) == 0
+    assert seat.update_view(endless, 8, seat.take_turn()).add.len() == 9
+    assert seat.take_turn() == 0
     seat.handle(.ChunksReceived { wanted: 25.5 }, mut commands, mut rest)
-    assert seat.pace(64) == 25
-    for _ in 0..10 { assert !seat.update_view(8, seat.pace(8)).add.is_empty() }
-    assert seat.pace(64) == 0
+    assert seat.take_turn() == 25
+    for _ in 0..10 { assert !seat.update_view(endless, 8, seat.take_turn()).add.is_empty() }
+    assert seat.take_turn() == 0
+}
+
+test "a client that wants less than one chunk in a tick gets one from time to time" {
+    let endless = endless_chunks()
+    let commands: Vec<world.Input> = []
+    let rest: Vec<world.Input> = []
+    // The least that counts is one in a hundred ticks, also for what is no number.
+    for (wanted, ticks) in [(0.25f32, 4u64), (0.0, 100), (-5.0, 100), (std.f32.NAN, 100)] {
+        let seat = Seat.new(ALICE, FAR)
+        let _ = seat.update_view(endless, 8, seat.take_turn())
+        seat.handle(.ChunksReceived { wanted }, mut commands, mut rest)
+        assert seat.update_view(endless, 8, seat.take_turn()).add.len() == 1
+        let waited: u64 = 1
+        while seat.update_view(endless, 8, seat.take_turn()).add.is_empty() && waited < 1000 { waited += 1 }
+        assert waited >= ticks && waited <= ticks + 1
+    }
 }
 
 priv const MIDDLE: world.Point = world.Point { x: 0.5, y: 0.5, z: 0.5 }
@@ -369,7 +391,7 @@ test "the largest numbers are kept inside the world" {
     for x in [1.7e308f64, -1.7e308] {
         let out = body_of(data, .MovePlayerPos { place: Place { x, y: x, z: x }, flags: 1 })
         seat.handle(read_request(data, out.view_range(0, out.len()))?, mut commands, mut rest)
-        assert seat.update_view(8, 1000).add.len() == 329
+        assert seat.update_view(endless_chunks(), 8, 1000).add.len() == 329
     }
 }
 
@@ -404,7 +426,7 @@ test "random packets never trap" (seed: u64) {
         if move request is .Some(known) {
             read = read + 1
             seat.handle(move known, mut commands, mut rest)
-            let _ = seat.update_view(2, 4)
+            let _ = seat.update_view(endless_chunks(), 2, 4)
         }
         let _: bool = try { next_frame(bytes, 0)? is .Incomplete } catch { BadPacket { .. } => false }
     }
