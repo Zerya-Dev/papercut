@@ -116,7 +116,7 @@ export type Action =
 
 export type BreakPhase = "start" | "stop" | "give-up"
 
-/** `slot` in a click is a number of the window's own slots, or a name such as `hotbar.0`. */
+/** `slot` in a click is a number of the window's own slots, or a name such as `hotbar.0`, or `outside` for beside the window. */
 export type ClickInput = "pickup" | "quick_move" | "swap" | "clone" | "throw" | "quick_craft" | "pickup_all"
 
 /** Answer to `join` and `act`: how many play packets this player has sent so far. It goes into `step.received`. */
