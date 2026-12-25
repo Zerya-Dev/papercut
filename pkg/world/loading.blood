@@ -58,7 +58,12 @@ const VIEWS_AFTER_REST: u64 = 4
 
 /// A chunk was loaded or let go.
 @derive(Copy, Eq, Show)
-pub struct Passage { pub pos: ChunkPos, pub came: bool }
+pub struct Passage {
+    pub pos: ChunkPos,
+    pub came: bool,
+    /// `Business.hashes` of what came with it.
+    pub business: (u64, u64) = NO_BUSINESS,
+}
 
 /// Every chunk that came or went from the end of the tick before to the end of the last one, in order.
 pub fn World.last_passages(w: World) -> [Passage] { w.loading.last_passages }
@@ -122,10 +127,12 @@ fn Distances.chunks_in_both(d: Distances, a: ChunkPos, b: ChunkPos) -> u64 {
     x.to_u64() * z.to_u64()
 }
 
-fn Player.chunk(p: Player) -> ChunkPos { ChunkPos { x: p.x.floor().to_i32() >> 4, z: p.z.floor().to_i32() >> 4 } }
+fn Player.chunk(p: Player) -> ChunkPos { p.spot().chunk() }
+
+fn Spot.chunk(s: Spot) -> ChunkPos { ChunkPos { x: s.x.floor().to_i32() >> 4, z: s.z.floor().to_i32() >> 4 } }
 
 /// Loads what players came near to and lets go of what nobody is near to any more.
-fn World.follow_players(mut w: World) {
+fn World.follow_players(mut w: World, blocks: Blocks) {
     if w.chunks.is_endless { return }
     let left = std.mem.take(mut w.loading.leaving)
     for i in 0..w.players.len() {
@@ -141,9 +148,34 @@ fn World.follow_players(mut w: World) {
         w.players[i].anchor = .Some(here)
         w.loading.centers.push((w.players[i].id, .Some(here)))
         w.move_anchor(before, .Some(here), mut left)
+        w.warn_of_closed(i)
     }
     for anchor in std.mem.take(mut w.lost_anchors) { w.move_anchor(.Some(anchor), .None, mut left) }
-    if !left.is_empty() { w.let_go(left) }
+    if !left.is_empty() { w.let_go(blocks, left) }
+}
+
+/// For who is where the world cannot be shown, or wants to go there.
+const CLOSED: str = "The world cannot be read here, so nobody can enter. The log of the server says why. If you cannot move, somebody has to teleport you."
+
+const WARNING_REST: u64 = 100
+
+fn World.warn_of_closed(mut w: World, i: u64) {
+    if w.tick < w.players[i].warned_until || !w.chunks.is_beside_closed(w.players[i].chunk()) { return }
+    w.tell_closed(i)
+}
+
+fn World.tell_closed(mut w: World, i: u64) {
+    if w.tick < w.players[i].warned_until { return }
+    w.players[i].warned_until = w.tick + WARNING_REST
+    w.outputs.push(.Message { player: w.players[i].id, text: CLOSED.clone() })
+}
+
+/// The game of a player does not move any more in a chunk that it does not have. So the way ends before it.
+fn World.leads_into_closed(mut w: World, i: u64, to: Spot) -> bool {
+    let (from, there) = (w.players[i].chunk(), to.chunk())
+    if from == there || !w.chunks.is_beside_closed(there) || w.chunks.is_beside_closed(from) { return false }
+    w.tell_closed(i)
+    true
 }
 
 /// Arrives everywhere before it leaves, so nothing is dropped that stays near. Appends to `left` what may be too far now.
@@ -182,7 +214,7 @@ fn World.come_near(mut w: World, pos: ChunkPos) {
 }
 
 /// Unloads those of the chunks that still have no player near, but not too many in one tick.
-fn World.let_go(mut w: World, chunks: Vec<ChunkPos>) {
+fn World.let_go(mut w: World, blocks: Blocks, chunks: Vec<ChunkPos>) {
     let gone: Set<ChunkPos> = Set.new()
     for pos in chunks {
         let .Some(column) = w.chunks.columns.get_view(pos) else { continue }
@@ -214,27 +246,51 @@ fn World.let_go(mut w: World, chunks: Vec<ChunkPos>) {
         let pos = ChunkPos.of(m.pos)
         if gone.contains(pos) { let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = true }) }
     }
+    w.mark_guests_of(gone)
     for pos in gone.items_view() {
         let .Some(column) = w.chunks.columns.remove(pos) else { continue }
         w.loading.passages.push(Passage { pos, came: false })
         w.count_neighbour(pos, false)
         if w.chunks.unload(pos, move column) is .Some(chunk) { kept.insert(pos, move chunk) }
     }
+    // In a saved world a chunk comes back as the disk would give it, whether the disk already has it or not.
+    let is_saved = w.chunks.is_saved
     for s in w.pistons.strokes {
+        if is_saved { break }
         let _ = kept.modify(ChunkPos.of(s.pos), { mut k => k.business.strokes.push(s) })
     }
     w.pistons.strokes.retain { s => !gone.contains(ChunkPos.of(s.pos)) }
     for m in w.pistons.moving {
-        let _ = kept.modify(ChunkPos.of(m.pos), { mut k => k.business.moving.push(m) })
+        let resting = if is_saved { Moving { covered: m.covered_before, ..m } } else { m }
+        let _ = kept.modify(ChunkPos.of(m.pos), { mut k => k.business.moving.push(resting) })
     }
     w.pistons.moving.retain { m => !gone.contains(ChunkPos.of(m.pos)) }
     w.chunks.take_outputs_of(gone, mut kept)
+    w.take_guests_of(blocks, gone, mut kept)
     for (pos, chunk) in move kept.into_entries() {
         chunk.hash = chunk.count()
         w.chunks.hash = replaced(w.chunks.hash, 0, chunk.hash)
         w.loading.kept.insert(pos, chunk)
     }
     w.forget_surroundings()
+}
+
+/// Entities rest with their chunk. If the source has it as it is, they are the reason to keep it.
+fn World.take_guests_of(mut w: World, blocks: Blocks, gone: Set<ChunkPos>, mut kept: Map<ChunkPos, KeptChunk>) {
+    if w.herd.is_empty() && w.drops.is_empty() { return }
+    for mob in w.herd.keep(blocks.entities) { let _ = kept.modify(chunk_at(mob.at), { mut k => k.business.mobs.push(mob.clone()) }) }
+    for drop in w.drops.keep(blocks.shelf(w.variants)) { let _ = kept.modify(chunk_at(drop.at), { mut k => k.business.drops.push(drop.clone()) }) }
+    w.herd.take_out({ at => gone.contains(chunk_at(at)) })
+    w.drops.take_out({ at => gone.contains(chunk_at(at)) })
+    w.collect_events()
+}
+
+fn chunk_at(at: entity.Spot) -> ChunkPos { ChunkPos { x: at.x.floor().to_i32() >> 4, z: at.z.floor().to_i32() >> 4 } }
+
+/// Chunks with entities have changed for the one who keeps them.
+fn World.mark_guests_of(mut w: World, gone: Set<ChunkPos>) {
+    for body in w.herd.bodies { if gone.contains(chunk_at(body.at)) { let _ = w.chunks.columns.modify(chunk_at(body.at), { mut c => c.is_changed = true }) } }
+    for drop in w.drops.list { if gone.contains(chunk_at(drop.body.at)) { let _ = w.chunks.columns.modify(chunk_at(drop.body.at), { mut c => c.is_changed = true }) } }
 }
 
 fn Chunks.take_outputs_of(mut chunks: Chunks, gone: Set<ChunkPos>, mut kept: Map<ChunkPos, KeptChunk>) {
@@ -253,7 +309,7 @@ fn KeptChunk.count(k: KeptChunk) -> u64 {
 }
 
 /// `chunk` is what the source gives for it.
-fn World.bring_back(mut w: World, move kept: KeptChunk, move chunk: Chunk) {
+fn World.bring_back(mut w: World, blocks: Blocks, move kept: KeptChunk, move chunk: Chunk) {
     let KeptChunk { sections, whole, is_settled, business, hash, .. } = move kept
     let pos = chunk.pos
     let changed: Vec<u16> = []
@@ -268,30 +324,60 @@ fn World.bring_back(mut w: World, move kept: KeptChunk, move chunk: Chunk) {
         c.is_changed = true
         c.changed = std.mem.take(mut changed)
     })
-    w.take_over(pos, move business)
+    w.take_over(blocks, pos, move business)
     w.count_neighbour(pos, true)
 }
 
-fn World.take_over(mut w: World, pos: ChunkPos, move business: Business) {
-    let Business { outputs, resting, moving, strokes } = move business
+fn World.take_over(mut w: World, blocks: Blocks, pos: ChunkPos, move business: Business) {
+    let Business { outputs, resting, moving, strokes, mobs, drops } = move business
     let _ = w.chunks.columns.modify(pos, { mut c => c.resting = std.mem.take(mut resting) })
     for (key, strength) in outputs { w.chunks.set_output(BlockPos.unpack(key), strength) }
     w.pistons.moving.append_move(moving)
     w.pistons.strokes.append_move(strokes)
+    w.bring_guests(blocks, mobs, drops)
+}
+
+fn World.bring_guests(mut w: World, blocks: Blocks, mobs: [entity.KeptMob], drops: [entity.KeptDrop]) {
+    if mobs.is_empty() && drops.is_empty() { return }
+    for mob in mobs {
+        let uuid = w.free_uuid(mob.uuid)
+        w.herd.bring(blocks.entities, entity.KeptMob { uuid, ..mob.clone() })
+    }
+    for drop in drops {
+        if drop.stack.is_empty() || !blocks.items.has(drop.stack.item) { continue }
+        let uuid = w.free_uuid(drop.uuid)
+        let id = w.herd.next_id
+        w.herd.next_id += 1
+        let stack = w.variants.take(blocks.items, drop.stack)
+        w.drops.bring(id, entity.KeptDrop { uuid, ..drop.clone() }, stack, blocks.shelf(w.variants).most(stack), mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64())
+    }
+    w.collect_events()
+}
+
+/// For somebody who comes back and gets the next number. In a copied or edited world somebody else may have his UUID already.
+/// Then he gets a new one, so that both stay.
+fn World.free_uuid(w: World, wanted: (u64, u64)) -> (u64, u64) {
+    let is_taken = std.slice.any(w.players, { p => p.uuid() == wanted }) || std.slice.any(w.herd.lives, { l => l.uuid == wanted })
+        || std.slice.any(w.drops.list, { d => d.uuid == wanted })
+    if is_taken { w.herd.uuid_of(w.herd.next_id) } else { wanted }
 }
 
 /// Takes in a chunk that was ordered, unless nobody wants it any more. Between two ticks.
 fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
     let pos = delivery.chunk.pos
-    if delivery.seed != w.seed || delivery.chunk.sections.len() != w.chunks.heights.count.to_u64() { return }
+    if delivery.seed != w.seed { return }
+    if delivery.chunk.sections.is_empty() { return w.close(pos) }
+    if delivery.chunk.sections.len() != w.chunks.heights.count.to_u64() { return }
+    if w.chunks.is_endless { return w.accept_anywhere(blocks, move delivery) }
     let is_awaited = w.chunks.column(pos) is .Some(column) && !column.is_loaded
     if !is_awaited { return }
     let Delivery { chunk, hash, .. } = move delivery
-    w.loading.passages.push(Passage { pos, came: true })
     if w.loading.kept.remove(pos) is .Some(kept) {
-        w.bring_back(move kept, move chunk)
+        w.loading.passages.push(Passage { pos, came: true, business: kept.business.hashes() })
+        w.bring_back(blocks, move kept, move chunk)
         return
     }
+    w.loading.passages.push(Passage { pos, came: true, business: chunk.business.hashes() })
     let resting: Vec<RestingTick> = []
     for wakeup in chunk.wakeups {
         let state = BlockState { id: wakeup.state }
@@ -299,13 +385,31 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
         resting.push(RestingTick { pos: wakeup.pos, block, rest: wakeup.delay.to_i64(), priority: PRIORITY_NORMAL, is_flow: wakeup.is_flow })
     }
     let business = std.mem.take(mut chunk.business)
+    let has_guests = business.has_guests()
     resting.append_move(std.mem.take(mut business.resting))
     business.resting = resting
     w.chunks.load(move chunk, hash)
-    w.take_over(pos, move business)
-    // It is still what the source gave.
-    let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = false })
+    w.take_over(blocks, pos, move business)
+    // It is still what the source gave, but its entities will soon be somewhere else.
+    let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = has_guests })
     w.count_neighbour(pos, true)
+}
+
+fn World.close(mut w: World, pos: ChunkPos) {
+    if !w.chunks.columns.modify(pos, { mut c => c.is_closed = !c.is_loaded }) { return }
+    for i in 0..w.players.len() { w.warn_of_closed(i) }
+}
+
+/// A world without borders has no columns. What the chunk waits for begins with the next tick, when all others are here too.
+fn World.accept_anywhere(mut w: World, blocks: Blocks, move delivery: Delivery) {
+    let Delivery { chunk, hash, .. } = move delivery
+    let (pos, marks) = (chunk.pos, std.mem.take(mut chunk.marks))
+    let Business { outputs, resting, moving, mobs, drops, .. } = std.mem.take(mut chunk.business)
+    w.chunks.load(move chunk, hash)
+    for (key, strength) in outputs { w.chunks.set_output(BlockPos.unpack(key), strength) }
+    w.pistons.moving.append_move(moving)
+    if marks.count() > 0 || !resting.is_empty() { w.unsettled.push(Unsettled { pos, marks, resting }) }
+    w.bring_guests(blocks, mobs, drops)
 }
 
 /// Tells the 3 x 3 chunks that `pos` came or went.
@@ -349,6 +453,7 @@ fn World.start_chunk(mut w: World, pos: ChunkPos) {
 
 /// The first thing that chunks do when they run: what was marked adapts, and then their ticks wait like all others.
 fn World.start_young(mut w: World, blocks: Blocks) {
+    for one in std.mem.take(mut w.unsettled) { w.settle(blocks, one.pos, one.marks, one.resting) }
     let (work, begun) = (0u64, 0u64)
     let young = std.mem.take(mut w.young)
     for pos in young {
@@ -362,22 +467,29 @@ fn World.start_young(mut w: World, blocks: Blocks) {
             marks = std.mem.take(mut c.marks)
         })
         work += resting.len() + marks.codes.len()
-        let corner = w.chunks.heights.section_corner(pos, 0)
-        for code in marks.codes {
-            if code.to_u64() >= SECTION_CELLS {
-                corner = w.chunks.heights.section_corner(pos, code.to_u64() - SECTION_CELLS)
-            } else {
-                let cell = code.to_i32()
-                w.settle_mark(blocks, BlockPos { x: corner.x + (cell & 15), y: corner.y + (cell >> 8), z: corner.z + (cell >> 4 & 15) })
-            }
-        }
-        for i in 0..resting.len() {
-            let t = resting[i]
-            let time = std.num.max(w.tick.to_i64() + t.rest, 0).to_u64()
-            if t.is_flow { w.flows.add(t.pos, t.block, time, t.priority, i) } else { w.schedule.add(t.pos, t.block, time, t.priority, i) }
-        }
+        w.settle(blocks, pos, marks, resting)
     }
     w.young.append_move(young[begun..].to_vec())
+}
+
+/// A chunk of a world without borders whose marked blocks and ticks wait for the first tick.
+struct Unsettled { pos: ChunkPos, marks: Marks, resting: Vec<RestingTick> }
+
+fn World.settle(mut w: World, blocks: Blocks, pos: ChunkPos, marks: Marks, resting: [RestingTick]) {
+    let corner = w.chunks.heights.section_corner(pos, 0)
+    for code in marks.codes {
+        if code.to_u64() >= SECTION_CELLS {
+            corner = w.chunks.heights.section_corner(pos, code.to_u64() - SECTION_CELLS)
+        } else {
+            let cell = code.to_i32()
+            w.settle_mark(blocks, BlockPos { x: corner.x + (cell & 15), y: corner.y + (cell >> 8), z: corner.z + (cell >> 4 & 15) })
+        }
+    }
+    for i in 0..resting.len() {
+        let t = resting[i]
+        let time = std.num.max(w.tick.to_i64() + t.rest, 0).to_u64()
+        if t.is_flow { w.flows.add(t.pos, t.block, time, t.priority, i) } else { w.schedule.add(t.pos, t.block, time, t.priority, i) }
+    }
 }
 
 fn World.settle_mark(mut w: World, blocks: Blocks, pos: BlockPos) {
