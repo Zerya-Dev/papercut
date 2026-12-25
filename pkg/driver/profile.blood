@@ -1,0 +1,188 @@
+namespace driver
+
+/// A profile covers at most this many ticks, an hour.
+pub const PROFILE_LIMIT: u64 = 72000
+/// The most pieces of work in a timeline. The answer of a server with all of them stays under `MAX_BUFFER`.
+pub const TIMELINE_LIMIT: u64 = 200000
+
+/// Where the time of some ticks went. Times are wall clock time, so a busy machine makes them longer.
+@derive(std.Json)
+pub struct ProfileReport {
+    pub ticks: u64,
+    @std.Json(rename: "firstTick") pub first_tick: u64,
+    @std.Json(rename: "lastTick") pub last_tick: u64,
+    @std.Json(rename: "totalNs") pub total_ns: u64,
+    /// How often the ticks asked the heap for memory, and for how many bytes. Growing a list asks for all of it again.
+    @std.Json(rename: "totalAllocs") pub total_allocs: u64,
+    @std.Json(rename: "totalBytes") pub total_bytes: u64,
+    @std.Json(rename: "medianNs") pub median_ns: u64,
+    @std.Json(rename: "p95Ns") pub p95_ns: u64,
+    @std.Json(rename: "slowestNs") pub slowest_ns: u64,
+    @std.Json(rename: "slowestTick") pub slowest_tick: u64,
+    /// How much of `total_ns` was the measuring itself, roughly.
+    @std.Json(rename: "measuringNs") pub measuring_ns: u64,
+    /// The parts of a tick. What is missing up to `total_ns` belongs to none of them.
+    pub parts: Vec<PartTime>,
+    /// Work on single blocks, the most expensive first.
+    pub work: Vec<BlockTime>,
+    /// Missing for a recording, which has no network.
+    pub network: Option<NetworkTime>,
+    pub timeline: Option<Timeline>,
+}
+
+@derive(std.Json)
+pub struct PartTime { pub part: str, pub ns: u64, pub allocs: u64, pub bytes: u64 }
+
+@derive(std.Json)
+pub struct BlockTime {
+    pub work: str,
+    pub block: str,
+    pub behavior: str,
+    pub count: u64,
+    /// Without other measured work that ran inside.
+    @std.Json(rename: "ownNs") pub own_ns: u64,
+    /// With everything that ran inside. For an input or a scheduled tick these are all the updates it caused.
+    @std.Json(rename: "totalNs") pub total_ns: u64,
+    @std.Json(rename: "ownAllocs") pub own_allocs: u64,
+    @std.Json(rename: "ownBytes") pub own_bytes: u64,
+    @std.Json(rename: "totalAllocs") pub total_allocs: u64,
+    @std.Json(rename: "totalBytes") pub total_bytes: u64,
+}
+
+@derive(std.Json)
+pub struct Timeline {
+    pub names: Vec<str>,
+    /// Each one is the start in ns, how many ns it took, the index of its name, and x, y and z for work on a block.
+    pub slices: Vec<Vec<i64>>,
+    /// Start and length of each wake-up of the network thread.
+    pub network: Vec<Vec<i64>>,
+    /// How many pieces of work came after the timeline was full.
+    @std.Json(rename: "leftOut") pub left_out: u64,
+}
+
+/// Ends the measuring and says what it found.
+pub fn finish_profile(mut engine: world.Engine, move network: Option<NetworkLoad>) -> ProfileReport {
+    let profile = engine.end_profile()
+    let took = [t.cost.ns for t in profile.ticks]
+    took.sort()
+    let count = took.len()
+    let report = ProfileReport {
+        ticks: count, first_tick: 0, last_tick: 0, total_ns: 0, total_allocs: 0, total_bytes: 0, median_ns: 0, p95_ns: 0, slowest_ns: 0, slowest_tick: 0,
+        measuring_ns: 0, parts: [], work: [], network: .None, timeline: .None,
+    }
+    if count > 0 {
+        report.first_tick = profile.ticks[0].tick
+        report.last_tick = profile.ticks[count - 1].tick
+        report.median_ns = took[count / 2]
+        report.p95_ns = took[count * 95 / 100]
+        report.slowest_ns = took[count - 1]
+    }
+    for t in profile.ticks {
+        report.total_ns += t.cost.ns
+        report.total_allocs += t.cost.allocs
+        report.total_bytes += t.cost.bytes
+        if t.cost.ns == report.slowest_ns { report.slowest_tick = t.tick }
+    }
+    for line in profile.lines {
+        let world.WorkCost { count: pieces, own, total } = line.cost
+        report.measuring_ns += pieces * profile.cost_ns
+        if line.work == .Tick { continue }
+        if line.work.is_part() {
+            report.parts.push(PartTime { part: work_name(line.work), ns: total.ns, allocs: total.allocs, bytes: total.bytes })
+        } else {
+            let block: Option<u16> = if line.work == .OtherInput { .None } else { .Some(line.block) }
+            report.work.push(BlockTime {
+                work: work_name(line.work),
+                block: if block is .Some(b) { "${engine.blocks.name_of(b)}" } else { "" },
+                behavior: if block is .Some(b) { behavior_name(engine.blocks.behavior_of(b)) } else { "" },
+                count: pieces,
+                own_ns: own.ns,
+                total_ns: total.ns,
+                own_allocs: own.allocs,
+                own_bytes: own.bytes,
+                total_allocs: total.allocs,
+                total_bytes: total.bytes,
+            })
+        }
+    }
+    report.work.sort_by { a, b => b.own_ns.cmp(a.own_ns) }
+    let wakes: Vec<(u64, u64)> = if network is .Some(load) { load.listed.clone() } else { [] }
+    if !profile.slices.is_empty() { report.timeline = .Some(timeline(engine.blocks, profile, wakes)) }
+    if network is .Some(load) { report.network = .Some(load.time) }
+    report
+}
+
+fn timeline(blocks: world.Blocks, profile: world.Profile, wakes: Vec<(u64, u64)>) -> Timeline {
+    let names: Vec<str> = []
+    let index: Map<str, u64> = Map.new()
+    let slices: Vec<Vec<i64>> = Vec.with_capacity(profile.slices.len())
+    let start = profile.slices[0].began
+    for s in profile.slices {
+        let is_on_block = !s.work.is_part() && s.work != .OtherInput
+        let name = work_name(s.work)
+        if is_on_block { name = "${blocks.name_of(s.block)} $name" }
+        let at = index.get_cloned_str(name) ?? {
+            let next = names.len()
+            names.push(name.clone())
+            index.insert(name.clone(), next)
+            next
+        }
+        let slice: Vec<i64> = [(s.began - start).to_i64(), s.took.to_i64(), at.to_i64()]
+        if is_on_block { for v in [s.pos.x, s.pos.y, s.pos.z] { slice.push(v.to_i64()) } }
+        slices.push(move slice)
+    }
+    let network: Vec<Vec<i64>> = []
+    for (began, took) in wakes {
+        if began < start { continue }
+        let wake: Vec<i64> = [(began - start).to_i64(), took.to_i64()]
+        network.push(move wake)
+    }
+    Timeline { names, slices, network, left_out: profile.left_out }
+}
+
+pub fn work_name(work: world.Work) -> str {
+    match work {
+        .Tick => "tick",
+        .Receive => "taking packets",
+        .Record => "recording",
+        .Inputs => "inputs",
+        .BlockTicks => "scheduled ticks",
+        .Pistons => "pistons",
+        .Hash => "hashing",
+        .Collect => "collecting outputs",
+        .Send => "handing over outputs",
+        .Click => "click",
+        .Dig => "dig",
+        .OtherInput => "other input",
+        .Neighbour => "neighbour update",
+        .Shape => "shape update",
+        .ScheduledTick => "scheduled tick",
+        .Stroke => "stroke",
+        .Arrival => "arrival",
+    }
+}
+
+fn behavior_name(behavior: world.Behavior) -> str {
+    match behavior {
+        .Unsupported => "none",
+        .Air => "air",
+        .Cube => "cube",
+        .PowerSource => "power_source",
+        .Lever => "lever",
+        .Lamp => "redstone_lamp",
+        .Wire => "redstone_wire",
+        .Torch => "redstone_torch",
+        .WallTorch => "redstone_wall_torch",
+        .Repeater => "repeater",
+        .Button => "button",
+        .Comparator => "comparator",
+        .Observer => "observer",
+        .Trapdoor => "trapdoor",
+        .Gate => "fence_gate",
+        .Door => "door",
+        .NoteBlock => "note_block",
+        .Piston => "piston",
+        .PistonHead => "piston_head",
+        .MovingPiston => "moving_piston",
+    }
+}

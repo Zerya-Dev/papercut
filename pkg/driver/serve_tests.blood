@@ -1,0 +1,95 @@
+namespace driver
+
+fn serve_sample(ready: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, Players, world.Journal } fails { std.sys.IoError, world.LoadError }
+{
+    let d = new_driver()?
+    d.serve(ready)?
+}
+
+/// The test runner's end of the connection.
+struct Runner { fd: std.os.Fd, received: std.bytes.Bytes }
+
+/// Waits until `Driver.serve` has written its ports.
+fn connect(ready: str) -> Runner needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tries: u64 = 0
+    while !std.sys.Fs.exists(ready)? && tries < 10000 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        tries += 1
+    }
+    let ports = std.json.decode<Ready>(std.sys.Fs.read_text(ready)?)?
+    Runner { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.driver), .None)?, received: std.bytes.Bytes.new() }
+}
+
+/// The next line, or nothing when the server closed the connection.
+fn Runner.read_line(mut r: Runner) -> str needs { std.sys.Net } fails { std.Malformed } {
+    loop {
+        let end = r.received.view_of().find_byte(0, r.received.len(), '\n')
+        if end < r.received.len() {
+            let line = std.text.from_utf8_slice(r.received.view_range(0, end))?
+            r.received.consume(end + 1)
+            return line
+        }
+        if !receive(r.fd, mut r.received) { return "" }
+    }
+}
+
+fn Runner.ask(mut r: Runner, method: str, params: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Net.send(r.fd, "{\"id\":1,\"method\":\"$method\",\"params\":$params}\n")?
+    r.read_line()?.replace("{\"id\":1,\"result\":", "")
+}
+
+/// Two clicks on a lever: every change of the lamp and the hashes of every tick.
+fn Runner.play_lamp(mut r: Runner, clicks_before: u64) -> (Vec<str>, Vec<str>) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let changes: Vec<str> = []
+    let hashes: Vec<str> = []
+    let state = ""
+    assert r.ask("reset", r#"{"seed":"42"}"#)? == "{}}"
+    assert r.ask("scene", LAMP_SCENE)? == "{}}"
+    for tick in 1..=12u64 {
+        let clicks = clicks_before + if tick < 6 { 1 } else { 2 }
+        assert r.ask("step", "{\"ticks\":1,\"received\":{\"Clicker\":$clicks}}")? == "{\"tick\":$tick}}"
+        let now = r.ask("papercut:block", r#"{"pos":[1,64,0]}"#)?
+        if now != state { changes.push("$tick: ${if now.contains("lit=true") { "on" } else { "off" }}") }
+        state = now
+        hashes.push(r.ask("papercut:hash", "{}")?)
+    }
+    (changes, hashes)
+}
+
+test "a runner plays the same scene twice over TCP and gets the same ticks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, world.Journal.Off, Players.Stub } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let ready = folder.join("ready.json")?
+        scope {
+            let server = fork { serve_sample(ready) ?? () }
+            defer std.tasks.Task.join_ok(move server)
+            let runner = connect(ready)?
+            // Closing the connection ends the server.
+            defer std.sys.Net.close_quiet(move runner.fd)
+            assert runner.ask("step", r#"{"ticks":1,"received":{}}"#)? == "{\"tick\":1}}"
+            let (changes, hashes) = runner.play_lamp(0)?
+            assert changes == ["1: on", "9: off"]
+            let (changes_again, hashes_again) = runner.play_lamp(2)?
+            assert changes_again == changes
+            assert hashes_again == hashes
+        }
+    }
+}
+
+test "a web page cannot use the driver" {
+    provide { std.sys.Host, std.tasks.PoolTasks, world.Journal.Off, Players.Stub } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let ready = folder.join("ready.json")?
+        scope {
+            let server = fork { serve_sample(ready) ?? () }
+            defer std.tasks.Task.join_ok(move server)
+            let page = connect(ready)?
+            defer std.sys.Net.close_quiet(move page.fd)
+            std.sys.Net.send(page.fd, "POST / HTTP/1.1\r\nHost: x\r\n\r\n{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":1}}\n")?
+            assert page.read_line()? == ""
+        }
+    }
+}

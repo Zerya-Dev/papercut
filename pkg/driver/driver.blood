@@ -1,0 +1,93 @@
+namespace driver
+
+const RECEIVE_TIMEOUT_NS: u64 = 10000000000
+
+/// Exact steps, the clock, and the probes of `mpt/PROTOCOL.md` for which there is no packet in `net` yet.
+const CAPABILITIES: [str; 6] =
+    ["exact-step", "run", "no-probe:particles", "no-probe:inventory", "no-probe:health", "no-probe:window"]
+
+/// The server side of `mpt/PROTOCOL.md`, for a server that exists only for a test: time passes only inside `step`, or
+/// by the clock after `run`.
+pub struct Driver {
+    pub engine: world.Engine,
+    pub engine_version: str,
+    pub minecraft: str,
+    /// When the next tick is due, while the clock decides.
+    pub next_tick: Option<u64> = .None,
+}
+
+pub fn Driver.answer(mut d: Driver, line: [u8]) -> str needs { Players, world.Journal } fails { std.sys.IoError } {
+    let request = std.json.Cursor.new(line)
+    let result: Result<str, Refusal> = try { .Ok(d.handle(request)?) } catch {
+        Refusal { code, message } => .Err(Refusal { code, message }),
+        std.json.Bad { .. } => .Err(wrong_shape()),
+        _ => ?
+    }
+    reply(id_of(request), result)
+}
+
+fn Driver.handle(mut d: Driver, request: std.json.Cursor) -> str
+    needs { Players, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+{
+    let method = request.field("method")?.as_str()?
+    let params = request.field("params")?
+    match method {
+        "hello" => hello(params, d.engine_version, d.minecraft, CAPABILITIES.to_vec(), QUESTIONS.to_vec())?,
+        "reset" => d.reset(params)?,
+        "scene" => {
+            place(mut d.engine, params)?
+            "{}"
+        }
+        "step" => d.step(params)?,
+        "run" => d.run(),
+        _ => question(d.engine, method, params)? ?? { fail unknown_method(method) },
+    }
+}
+
+fn Driver.reset(mut d: Driver, params: std.json.Cursor) -> str
+    needs { Players, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+{
+    let text = params.field("seed")?.as_str()?
+    let seed = std.num.parse_i64(text) ?? {
+        fail Refusal { code: .Invalid, message: "seed is not a signed 64-bit integer: $text" }
+    }
+    d.next_tick = .None
+    d.engine.reset(seed)?
+    let outputs = d.engine.take_outputs()
+    Players.restart(d.engine, outputs)
+    "{}"
+}
+
+fn Driver.step(mut d: Driver, params: std.json.Cursor) -> str
+    needs { Players, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+{
+    let ticks = params.field("ticks")?.as_u64()?
+    d.next_tick = .None
+    if ticks == 0 { fail Refusal { code: .Invalid, message: "a step needs at least one tick" } }
+    let received = read_received(params.field("received")?)?
+    let .Some(inputs) = Players.take_inputs(received, RECEIVE_TIMEOUT_NS) else { fail packets_missing() }
+    for i in 0..ticks {
+        if i > 0 { inputs = Players.take_inputs([], 0) ?? [] }
+        d.engine.tick(inputs)?
+        let outputs = d.engine.take_outputs()
+        let _ = Players.deliver(d.engine, outputs)
+    }
+    std.json.encode(AtTick { tick: d.engine.world.tick })
+}
+
+fn Driver.run(mut d: Driver) -> str {
+    d.next_tick = .Some(0)
+    "{}"
+}
+
+fn read_received(move players: std.json.Cursor) -> Vec<Received> fails { std.json.Bad } {
+    let received: Vec<Received> = []
+    while players.next_field()? is .Some(player) {
+        received.push(Received { player: player.key_str()?, packets: player.value.as_u64()? })
+    }
+    received
+}
+
+fn packets_missing() -> Refusal {
+    Refusal { code: .Timeout, message: "the players' packets did not arrive within 10 seconds" }
+}

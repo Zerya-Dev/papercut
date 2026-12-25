@@ -31,9 +31,9 @@ extract:
 build: extract
     blood build papercut.main -o ./papercut
 
-# Build and run the server
-run: extract
-    blood run papercut.main
+# Build and run the server on port 25565, or another one: `just run --port 25570`
+run *arguments: extract
+    blood run papercut.main -- {{ arguments }}
 
 # Measure the world: loading, ticks, recording, replay (needs `just setup`)
 measure:

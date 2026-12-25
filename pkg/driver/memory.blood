@@ -1,0 +1,267 @@
+namespace driver
+
+/// Both leave alone what they cannot find out.
+pub service ProcessMemory {
+    /// Resident, and of these from files.
+    fn read(mut out: [u64])
+    /// In use on the heap, and freed but kept.
+    fn read_heap(mut out: [u64])
+}
+
+pub extern service ProcessCalls {
+    fn process(mut out: [u64]) = "papercut_process";
+    fn heap(mut out: [u64]) = "papercut_heap";
+}
+
+pub layer ProcessMemory.System: ProcessMemory needs { ProcessCalls } {
+    fn read(mut out: [u64]) { ProcessCalls.process(mut out) }
+    fn read_heap(mut out: [u64]) { ProcessCalls.heap(mut out) }
+}
+
+const RECENT_NS: u64 = 600 * SECOND_NS
+/// Before the values of the parts in a row of the history.
+const RESIDENT: u64 = 0
+const HEAP: u64 = 1
+const FIRST_PART: u64 = 2
+const PART_VALUES: u64 = 3
+
+/// All sizes are bytes, and missing where this system does not tell them.
+@derive(std.Json)
+pub struct MemoryReport {
+    pub tick: u64,
+    /// What the system counts for this process, now and at most.
+    pub resident: Option<u64>,
+    pub peak: Option<u64>,
+    /// What the program asked for and did not free, so it is also what the parts add up to.
+    pub heap: Option<u64>,
+    /// Freed by the program and kept for its next requests.
+    pub freed: Option<u64>,
+    /// The program and its libraries, which come from files.
+    pub program: Option<u64>,
+    /// Resident but none of the above: the stacks of threads, and what malloc needs for itself.
+    pub rest: Option<u64>,
+    /// Asked for or freed, but not resident, because nobody has written to it or it went back to the system.
+    pub untouched: Option<u64>,
+    pub parts: Vec<PartMemory>,
+    /// What belongs to each player. The parts already contain it.
+    pub players: Vec<PlayerMemory>,
+    /// Compared with up to ten minutes ago, and with the first sample after the start.
+    pub recent: Option<Growth>,
+    @std.Json(rename: "sinceStart") pub since_start: Option<Growth>,
+    pub rising: Vec<Rising>,
+    /// The times over which something would have been found in `rising`, the shortest first. Empty in the first minutes.
+    @std.Json(rename: "checkedMs") pub checked_ms: Vec<u64>,
+    /// The same for `other` and the whole heap, which are looked at less often when that takes long.
+    @std.Json(rename: "checkedHeapMs") pub checked_heap_ms: Vec<u64>,
+    /// The pause of the server after its own last look, and how long that look took.
+    @std.Json(rename: "lookEveryMs") pub look_every_ms: u64,
+    @std.Json(rename: "heapEveryMs") pub heap_every_ms: u64,
+    @std.Json(rename: "lastTookNs") pub last_took_ns: u64,
+    @std.Json(rename: "lastHeapTookNs") pub last_heap_took_ns: u64,
+    /// How long this look took, and how much of it went into the heap. The ticks wait for it.
+    @std.Json(rename: "tookNs") pub took_ns: u64,
+    @std.Json(rename: "heapTookNs") pub heap_took_ns: u64,
+    pub history: Option<MemoryHistory>,
+}
+
+/// `other` is the last one: the part of the heap that nobody here explains. Without the size of the heap it is missing.
+@derive(std.Json)
+pub struct PartMemory { pub part: str, pub count: u64, pub used: u64, pub held: u64 }
+
+@derive(std.Json)
+pub struct PlayerMemory { pub player: str, pub held: u64 }
+
+/// What changed since an earlier sample, with the parts in the order of the report.
+@derive(std.Json)
+pub struct Growth {
+    @std.Json(rename: "overMs") pub over_ms: u64,
+    pub resident: Option<i64>,
+    /// Missing when the look back then left out the heap.
+    pub heap: Option<i64>,
+    pub held: Vec<Option<i64>>,
+}
+
+/// Something that rises and does not come back down. `from` and `to` count its things, if it has things to count.
+@derive(std.Json)
+pub struct Rising {
+    pub what: str,
+    @std.Json(rename: "overMs") pub over_ms: u64,
+    pub bytes: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// One column for each value, the oldest sample first: a few since the start, then all of the last hour. `parts` holds
+/// what each part used. Values that nobody knows are missing.
+@derive(std.Json)
+pub struct MemoryHistory {
+    @std.Json(rename: "agoMs") pub ago_ms: Vec<u64>,
+    pub ticks: Vec<u64>,
+    pub resident: Vec<Option<u64>>,
+    pub heap: Vec<Option<u64>>,
+    pub parts: Vec<Vec<Option<u64>>>,
+}
+
+struct Look {
+    row: Row,
+    freed: u64,
+    program: u64,
+    parts: Vec<PartMemory>,
+    players: Vec<PlayerMemory>,
+    took_ns: u64,
+    heap_took_ns: u64,
+}
+
+fn Live.look(l: Live, engine: world.Engine, now: u64, with_heap: bool) -> Look needs { Players, ProcessMemory } {
+    let began = std.perf.now_ns()
+    let all = engine.memory()
+    all.join(Players.memory())
+    all.parts.push(world.Holder { part: "tools", room: l.room() })
+    all.parts.push(world.Holder { part: "memory history", room: l.memory.room() })
+    let process = [UNKNOWN; 2]
+    ProcessMemory.read(mut process)
+    let heap = [UNKNOWN; 2]
+    let before_heap = std.perf.now_ns()
+    if with_heap { ProcessMemory.read_heap(mut heap) }
+    let heap_took_ns = std.perf.now_ns() - before_heap
+    let parts = [
+        PartMemory { part: h.part.clone(), count: h.room.count, used: h.room.used, held: h.room.held } for h in all.parts
+    ]
+    let explained: u64 = 0
+    for p in parts { explained += p.held }
+    let values: Vec<u64> = Vec.with_capacity(FIRST_PART + (parts.len() + 1) * PART_VALUES)
+    values.push(process[0])
+    values.push(heap[0])
+    for p in parts { for v in [p.count, p.used, p.held] { values.push(v) } }
+    let other = if heap[0] == UNKNOWN { UNKNOWN } else if heap[0] > explained { heap[0] - explained } else { 0 }
+    for v in [0u64, other, other] { values.push(v) }
+    if other != UNKNOWN { parts.push(PartMemory { part: "other", count: 0, used: other, held: other }) }
+    Look {
+        row: Row { ns: now, tick: engine.world.tick, values },
+        freed: heap[1],
+        program: process[1],
+        parts,
+        players: [PlayerMemory { player: p.part.clone(), held: p.room.held } for p in all.players],
+        took_ns: std.perf.now_ns() - began,
+        heap_took_ns,
+    }
+}
+
+/// The connections of tools.
+fn Live.room(l: Live) -> world.Room {
+    let room = world.Room.from_map(l.connections)
+    room.add(l.serving)
+    l.connections.for_each { _, c => room.add(c.room()) }
+    room.counting(l.connections.len() + if l.serving.held > 0 { 1 } else { 0 })
+}
+
+fn Connection.room(c: Connection) -> world.Room {
+    let room = world.Room.from_bytes(c.received)
+    room.add(world.Room.from_bytes(c.answers))
+    room
+}
+
+fn Live.remember_memory(mut l: Live, engine: world.Engine, now: u64) needs { Players, ProcessMemory } {
+    let Look { row, took_ns, heap_took_ns, .. } = l.look(engine, now, now >= l.memory.heap_due)
+    l.memory.took_ns = took_ns - heap_took_ns
+    l.memory.due = now + rest_after(l.memory.took_ns)
+    if row.values[HEAP] != UNKNOWN {
+        l.memory.heap_took_ns = heap_took_ns
+        l.memory.heap_due = now + rest_after(heap_took_ns)
+    }
+    l.memory.add(row)
+}
+
+/// Whoever asks gets everything, also when that takes long.
+fn Live.report_memory(l: Live, engine: world.Engine, now: u64, with_history: bool) -> MemoryReport
+    needs { Players, ProcessMemory }
+{
+    let Look { row, freed, program, parts, players, took_ns, heap_took_ns } = l.look(engine, now, true)
+    let h = l.memory
+    let (resident, heap) = (known(row.values[RESIDENT]), known(row.values[HEAP]))
+    let is_whole = resident.is_some() && heap.is_some() && freed != UNKNOWN && program != UNKNOWN
+    let counted = if is_whole { row.values[HEAP] + freed + program } else { 0 }
+    let (now_resident, peak) = (resident ?? 0, std.perf.peak_rss_bytes())
+    MemoryReport {
+        tick: row.tick,
+        resident,
+        peak: if peak is .Some(most) { .Some(std.num.max(most, now_resident)) } else { .None },
+        heap,
+        freed: known(freed),
+        program: known(program),
+        rest: if is_whole { .Some(if now_resident > counted { now_resident - counted } else { 0 }) } else { .None },
+        untouched: if is_whole { .Some(if counted > now_resident { counted - now_resident } else { 0 }) } else { .None },
+        players,
+        recent: h.recent_index(now).map({ move i => growth(h.recent[i], row, parts.len()) }),
+        since_start: if h.kept.is_empty() { .None } else { .Some(growth(h.kept[0], row, parts.len())) },
+        rising: h.rising(parts),
+        checked_ms: [ns / 1000000 for ns in h.checked(FIRST_PART + 1)],
+        checked_heap_ms: [ns / 1000000 for ns in h.checked(HEAP)],
+        look_every_ms: rest_after(h.took_ns) / 1000000,
+        heap_every_ms: rest_after(h.heap_took_ns) / 1000000,
+        last_took_ns: h.took_ns,
+        last_heap_took_ns: h.heap_took_ns,
+        took_ns,
+        heap_took_ns,
+        history: if with_history { .Some(h.columns(parts.len(), now)) } else { .None },
+        parts,
+    }
+}
+
+fn known(value: u64) -> Option<u64> { if value == UNKNOWN { .None } else { .Some(value) } }
+
+/// The first sample that is not older than ten minutes.
+fn History.recent_index(h: History, now: u64) -> Option<u64> { h.recent.find_index({ row => row.ns + RECENT_NS >= now }) }
+
+fn growth(then: Row, now: Row, parts: u64) -> Growth {
+    Growth {
+        over_ms: (now.ns - then.ns) / 1000000,
+        resident: change(then, now, RESIDENT),
+        heap: change(then, now, HEAP),
+        held: [change(then, now, FIRST_PART + i * PART_VALUES + 2) for i in 0..parts],
+    }
+}
+
+fn change(then: Row, now: Row, at: u64) -> Option<i64> {
+    if then.values[at] == UNKNOWN || now.values[at] == UNKNOWN { return .None }
+    .Some(now.values[at].to_i64() - then.values[at].to_i64())
+}
+
+fn History.rising(h: History, parts: Vec<PartMemory>) -> Vec<Rising> {
+    let found: Vec<Rising> = []
+    for i in 0..parts.len() {
+        let at = FIRST_PART + i * PART_VALUES
+        if h.rising_at(parts[i].part, at + 1, .Some(at)) is .Some(rising) { found.push(rising) }
+    }
+    if h.rising_at("heap", HEAP, .None) is .Some(rising) { found.push(rising) }
+    if h.rising_at("resident", RESIDENT, .None) is .Some(rising) { found.push(rising) }
+    found
+}
+
+fn History.rising_at(h: History, what: str, at: u64, counted: Option<u64>) -> Option<Rising> {
+    let .Some(rise) = h.rise(at) else { return .None }
+    let (from, to) = (rise.from.values[at], rise.to.values[at])
+    .Some(Rising {
+        what: what.clone(),
+        over_ms: rise.over_ns / 1000000,
+        bytes: if to > from { to - from } else { 0 },
+        from: if counted is .Some(c) { rise.from.values[c] } else { 0 },
+        to: if counted is .Some(c) { rise.to.values[c] } else { 0 },
+    })
+}
+
+fn History.columns(h: History, parts: u64, now: u64) -> MemoryHistory {
+    let start = if h.recent.is_empty() { now } else { h.recent[0].ns }
+    let c = MemoryHistory { ago_ms: [], ticks: [], resident: [], heap: [], parts: [[] for _ in 0..parts] }
+    for row in h.kept { if row.ns < start { c.push(row, now) } }
+    for row in h.recent { c.push(row, now) }
+    c
+}
+
+fn MemoryHistory.push(mut c: MemoryHistory, row: Row, now: u64) {
+    c.ago_ms.push((now - row.ns) / 1000000)
+    c.ticks.push(row.tick)
+    c.resident.push(known(row.values[RESIDENT]))
+    c.heap.push(known(row.values[HEAP]))
+    for i in 0..c.parts.len() { c.parts[i].push(known(row.values[FIRST_PART + i * PART_VALUES + 1])) }
+}

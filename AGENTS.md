@@ -3,7 +3,7 @@
 A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
 
 - `app`: the program. `pkg/world`: state, tick, recording. `pkg/net`: packets and connections. They meet only through
-  the types in `pkg/world/contract.blood`.
+  the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 

@@ -1,0 +1,484 @@
+namespace driver
+
+const LISTENER: u64 = 0
+const STOP: u64 = 1
+/// How long tools go unheard while a step waits for packets.
+const PACKET_WAIT_NS: u64 = 5000000
+const READ_SIZE: u64 = 65536
+const MAX_CONNECTIONS: u64 = 64
+const LIVE_REQUESTS: [str; 5] =
+    ["papercut:status", "papercut:pause", "papercut:resume", "papercut:profile", "papercut:memory"]
+/// The longest request, and the most answers that may wait for a tool that does not read them.
+const MAX_BUFFER: u64 = 16777216
+
+/// Where a server announces its control unless the owner chooses another place.
+pub const CONTROL_FILE: str = ".papercut/control.json"
+
+pub struct LiveOptions {
+    /// 0 picks a free port.
+    pub port: u16 = 0,
+    /// Where tools find the server: a JSON file with the port and the recording.
+    pub announce: str = CONTROL_FILE,
+    /// The file this server records to, for questions about the past.
+    pub recording: Option<str> = .None,
+    pub engine_version: str = "",
+    pub minecraft: str = "",
+}
+
+/// The clock of a normal server, and the control over it that tools get when it is turned on. It speaks the lines of
+/// `mpt/PROTOCOL.md`, but the server belongs to its players: connections come and go, and nothing here ends it.
+pub struct Live {
+    pub pace: Pace = Pace {},
+    priv options: LiveOptions = LiveOptions {},
+    priv poller: Option<std.sys.Poller> = .None,
+    priv listener: i32 = -1,
+    priv connections: Map<u64, Connection> = Map.new(),
+    /// Also the token of the next connection, so it starts after `STOP`.
+    priv next_id: u64 = 2,
+    priv step: Option<PendingStep> = .None,
+    priv profile: Option<PendingProfile> = .None,
+    priv memory: History = History {},
+    /// The buffers of the connection that is answered now, which is not among `connections` for that time.
+    priv serving: world.Room = world.Room {},
+    priv is_stopping: bool = false,
+}
+
+/// A step answers after its last tick.
+struct PendingStep { connection: u64, id: i64, packets: Packets }
+
+/// A profile answers after its last tick, or when the server is paused before it.
+@derive(Copy)
+struct PendingProfile { connection: u64, id: i64, ticks: u64 }
+
+/// What the players of a step may have sent.
+enum Packets {
+    Everything
+    /// Exactly these before the first tick, and nothing in the later ones.
+    Exactly { received: Vec<Received>, deadline: u64 }
+    Taken
+}
+
+struct Connection {
+    fd: i32,
+    received: std.bytes.Bytes = std.bytes.Bytes.new(),
+    answers: std.bytes.Bytes = std.bytes.Bytes.new(),
+    waits_to_write: bool = false,
+    is_over: bool = false,
+}
+
+@derive(std.Json)
+pub struct Announcement { pub driver: u16, pub recording: Option<str> }
+
+@derive(std.Json)
+pub struct Status {
+    pub tick: u64,
+    /// `running`, `paused` or `stepping`.
+    pub mode: str,
+    @std.Json(rename: "ticksPerSecond") pub rate: Option<f64>,
+    @std.Json(rename: "tickTimes") pub times: Option<TickTimes>,
+    pub players: u64,
+    pub scheduled: u64,
+    pub recording: Option<str>,
+    /// The recording reaches up to `tick` once its file has this size, which a slow disk may delay.
+    @std.Json(rename: "recordingBytes") pub recording_bytes: u64,
+    /// Why the server stopped recording, if it did.
+    @std.Json(rename: "recordingEnded") pub recording_ended: Option<str>,
+}
+
+/// The clock alone, which nobody can control.
+pub fn Live.new() -> Live needs { std.sys.Poll } fails { std.sys.IoError } {
+    Live { poller: .Some(std.sys.Poll.open()?) }
+}
+
+/// Makes `wait_for_tick` return false as soon as something can be read here, even when the server is paused.
+pub fn Live.stop_on(mut l: Live, signal: std.os.BorrowedFd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(poller) = std.mem.take(mut l.poller) else { return }
+    std.sys.Poll.register_fd(mut poller, signal, token(STOP), std.sys.Interest.of(.Readable))?
+    l.poller = .Some(move poller)
+}
+
+/// Lets every program on this machine control the server, so it must be the owner's explicit choice.
+pub fn Live.allow_control(mut l: Live, move options: LiveOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError }
+{
+    let .Some(poller) = std.mem.take(mut l.poller) else { return }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(options.port), std.sys.ListenOptions {})?
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), token(LISTENER), std.sys.Interest.of(.Readable))?
+        let announcement = Announcement {
+            driver: std.sys.Net.local_port(listener)?, recording: options.recording.clone(),
+        }
+        if std.path.parent_view(options.announce) is .Some(folder) && !folder.is_empty() {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        std.sys.Fs.write_atomic(options.announce, std.json.encode(announcement))?
+        .None
+    } catch { e => .Some(e) }
+    if move failure is .Some(e) {
+        std.sys.Net.close_quiet(move listener)
+        fail e
+    }
+    l.poller = .Some(move poller)
+    l.listener = std.os.into_raw(move listener)
+    l.options = options
+}
+
+/// Ends the tick that ran since the last call, answers tools, and returns when the next tick has to start.
+/// This is the whole wait between two ticks, and it lasts as long as the server is paused. False when the server has
+/// to stop.
+pub fn Live.wait_for_tick(mut l: Live, mut engine: world.Engine) -> bool
+    needs { Players, ProcessMemory, std.sys.Net, std.sys.Poll, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    engine.end_tick()
+    let step_ended = l.pace.end_tick(std.sys.Clock.now())
+    if l.profile is .Some(p) && engine.profiled_ticks() == .Some(p.ticks) { l.answer_profile(mut engine)? }
+    if step_ended { l.answer_step(mut engine)? }
+    let now = std.sys.Clock.now()
+    if l.listener >= 0 && now >= l.memory.due { l.remember_memory(engine, now) }
+    let events: Vec<std.sys.PollEvent> = []
+    while move std.mem.take(mut l.poller) is .Some(poller) {
+        l.send_answers(mut poller)
+        let _ = std.sys.Poll.wait(mut poller, mut events, l.pace.until_tick(std.sys.Clock.now()))?
+        for event in events { l.serve(mut poller, event, mut engine)? }
+        l.poller = .Some(move poller)
+        if l.is_stopping { return false }
+        let now = std.sys.Clock.now()
+        if l.pace.until_tick(now) == .Some(0) {
+            l.pace.start_tick(now)
+            engine.begin_tick()
+            return true
+        }
+    }
+    false
+}
+
+/// The input of the tick that `wait_for_tick` just started. `.None` when the tick has to wait, because a step names
+/// packets that have not arrived; `wait_for_tick` then says when to try again.
+pub fn Live.take_inputs(mut l: Live, mut engine: world.Engine) -> Option<Vec<world.Input>>
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    engine.begin(.Receive)
+    let inputs = l.inputs_of_tick(mut engine)?
+    engine.end()
+    inputs
+}
+
+fn Live.inputs_of_tick(mut l: Live, mut engine: world.Engine) -> Option<Vec<world.Input>>
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let .Some(step) = std.mem.take(mut l.step) else { return .Some(Players.take_everything()) }
+    let (inputs, is_late) = match step.packets {
+        .Everything => (Option.Some(Players.take_everything()), false),
+        .Taken => (Players.take_inputs([], 0), false),
+        .Exactly { received, deadline } => {
+            (Players.take_inputs(received, PACKET_WAIT_NS), std.sys.Clock.now() >= deadline)
+        }
+    }
+    if inputs.is_some() && step.packets is .Exactly { .. } { step.packets = .Taken }
+    l.step = .Some(move step)
+    if inputs.is_none() {
+        l.pace.put_off_tick()
+        if is_late {
+            l.pace.pause()
+            l.end_step(.Err(packets_missing()), mut engine)?
+        }
+    }
+    inputs
+}
+
+/// Sends the players what the tick changed. False when the network has ended.
+pub fn Live.deliver(_l: Live, mut engine: world.Engine) -> bool needs { Players } {
+    let outputs = engine.take_outputs()
+    engine.begin(.Send)
+    let is_running = Players.deliver(engine, outputs)
+    engine.end()
+    is_running
+}
+
+/// Closes every connection and removes the announcement.
+pub fn Live.close(mut l: Live) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(poller) = std.mem.take(mut l.poller) else { return }
+    l.connections.for_each_mut { _, mut c => c.is_over = true }
+    l.send_answers(mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+    if l.listener >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(l.listener))
+        std.sys.Fs.remove(l.options.announce) ?? ()
+    }
+}
+
+fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
+
+fn Live.serve(mut l: Live, mut poller: std.sys.Poller, event: std.sys.PollEvent, mut engine: world.Engine)
+    needs { Players, ProcessMemory, std.sys.Net, std.sys.Poll, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let id = event.token.raw
+    if id == LISTENER {
+        l.accept(mut poller)
+        return
+    }
+    if id == STOP {
+        l.is_stopping = true
+        return
+    }
+    let .Some(c) = l.connections.remove(id) else { return }
+    if event.readable || event.hangup || event.error { c.receive() }
+    l.serving = c.room()
+    let failure: Option<std.sys.IoError> = try {
+        l.answer_lines(id, mut c, mut engine)?
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }) }
+    c.flush(mut poller, id)
+    l.connections.insert(id, move c)
+    l.serving = world.Room {}
+    if failure is .Some(e) { fail e }
+}
+
+fn Live.accept(mut l: Live, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while true {
+        let listener = std.os.from_raw(l.listener)
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = std.os.into_raw(move listener)
+        let .Some(client) = move next else { return }
+        let id = l.next_id
+        l.next_id += 1
+        let is_watched = l.connections.len() < MAX_CONNECTIONS && try {
+            std.sys.Poll.register_fd(mut poller, client.borrow(), token(id), std.sys.Interest.of(.Readable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if is_watched {
+            l.connections.insert(id, Connection { fd: std.os.into_raw(move client) })
+        } else {
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+/// Answers the lines that have arrived, in order: whatever follows a step or a profile waits until that has ended.
+fn Live.answer_lines(mut l: Live, id: u64, mut c: Connection, mut engine: world.Engine)
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let start: u64 = 0
+    while !c.is_over && !l.owes_answer(id) {
+        let end = c.received.view_of().find_byte(start, c.received.len(), '\n')
+        if end == c.received.len() { break }
+        let line = c.received.view_range(start, end).to_vec()
+        start = end + 1
+        // A web page can make a browser send HTTP here, with a request of its choice in the body.
+        if !is_request(line) {
+            c.is_over = true
+            break
+        }
+        if l.answer(id, line, mut engine)? is .Some(answer) { c.answers.push_bytes(answer) }
+    }
+    c.received.consume(start)
+    if c.received.len() > MAX_BUFFER || c.answers.len() > MAX_BUFFER { c.is_over = true }
+}
+
+fn is_request(line: [u8]) -> bool {
+    try {
+        let _ = std.json.Cursor.new(line).field("method")?.as_str()?
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn Live.owes_answer(l: Live, id: u64) -> bool {
+    (l.step is .Some(step) && step.connection == id) || (l.profile is .Some(profile) && profile.connection == id)
+}
+
+/// The answer to one line, or `.None` when it comes later.
+fn Live.answer(mut l: Live, connection: u64, line: [u8], mut engine: world.Engine) -> Option<str>
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let request = std.json.Cursor.new(line)
+    let id = id_of(request)
+    let result: Result<str, Refusal> = try {
+        let method = request.field("method")?.as_str()?
+        let params = request.field("params")?
+        if method == "step" {
+            l.start_step(connection, id, params)?
+            return .None
+        }
+        if method == "papercut:profile" {
+            l.start_profile(connection, id, params, mut engine)?
+            return .None
+        }
+        .Ok(l.handle(method, params, mut engine)?)
+    } catch {
+        Refusal { code, message } => .Err(Refusal { code, message }),
+        std.json.Bad { .. } => .Err(wrong_shape()),
+        _ => ?
+    }
+    .Some(reply(id, result))
+}
+
+fn Live.handle(mut l: Live, method: str, params: std.json.Cursor, mut engine: world.Engine) -> str
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
+{
+    match method {
+        "hello" => {
+            let extensions = QUESTIONS.to_vec()
+            for name in LIVE_REQUESTS { extensions.push(name.clone()) }
+            hello(params, l.options.engine_version, l.options.minecraft, [], extensions)?
+        }
+        "scene" => {
+            place(mut engine, params)?
+            "{}"
+        }
+        "papercut:pause" => {
+            l.pace.pause()
+            l.answer_step(mut engine)?
+            l.answer_profile(mut engine)?
+            std.json.encode(AtTick { tick: engine.world.tick })
+        }
+        "papercut:resume" => {
+            l.pace.resume()
+            l.answer_step(mut engine)?
+            std.json.encode(AtTick { tick: engine.world.tick })
+        }
+        "papercut:status" => {
+            // Whoever asks may read the recording next, and it should reach up to now.
+            engine.flush()?
+            std.json.encode(l.status(engine))
+        }
+        "papercut:memory" => {
+            let with_history = if params.get_field("history")? is .Some(wanted) { wanted.as_bool()? } else { false }
+            std.json.encode(l.report_memory(engine, std.sys.Clock.now(), with_history))
+        }
+        "reset" => fail Refusal { code: .Unsupported, message: "a running server cannot be reset, it has players" },
+        _ => question(engine, method, params)? ?? { fail unknown_method(method) },
+    }
+}
+
+fn Live.start_step(mut l: Live, connection: u64, id: i64, params: std.json.Cursor)
+    needs { std.sys.Clock } fails { Refusal, std.json.Bad }
+{
+    let ticks = params.field("ticks")?.as_u64()?
+    if ticks == 0 { fail Refusal { code: .Invalid, message: "a step needs at least one tick" } }
+    let packets: Packets = match params.get_field("received")? {
+        .Some(received) => {
+            .Exactly { received: read_received(received)?, deadline: std.sys.Clock.now() + RECEIVE_TIMEOUT_NS }
+        }
+        .None => .Everything,
+    }
+    match l.pace.mode {
+        .Running => fail Refusal { code: .Invalid, message: "the server is running, pause it first" },
+        .Stepping { .. } => fail Refusal { code: .Invalid, message: "another step is still running" },
+        .Paused => l.pace.step(ticks),
+    }
+    l.step = .Some(PendingStep { connection, id, packets })
+}
+
+fn Live.start_profile(mut l: Live, connection: u64, id: i64, params: std.json.Cursor, mut engine: world.Engine)
+    needs { Players } fails { Refusal, std.json.Bad }
+{
+    let ticks = params.field("ticks")?.as_u64()?
+    let with_timeline = if params.get_field("timeline")? is .Some(wanted) { wanted.as_bool()? } else { false }
+    if ticks == 0 || ticks > PROFILE_LIMIT {
+        fail Refusal { code: .Invalid, message: "a profile covers 1 to $PROFILE_LIMIT ticks" }
+    }
+    if l.profile is .Some(_) { fail Refusal { code: .Invalid, message: "another profile is still running" } }
+    if l.pace.mode != .Running {
+        fail Refusal { code: .Invalid, message: "the server is paused, so a profile would never end" }
+    }
+    engine.start_profile(if with_timeline { TIMELINE_LIMIT } else { 0 })
+    Players.start_load()
+    l.profile = .Some(PendingProfile { connection, id, ticks })
+}
+
+fn Live.answer_profile(mut l: Live, mut engine: world.Engine)
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let .Some(profile) = std.mem.take(mut l.profile) else { return }
+    let report = finish_profile(mut engine, Players.take_load())
+    let .Some(c) = l.connections.remove(profile.connection) else { return }
+    c.answers.push_bytes(reply(profile.id, .Ok(std.json.encode(report))))
+    l.answer_lines(profile.connection, mut c, mut engine)?
+    l.connections.insert(profile.connection, move c)
+}
+
+/// Answers the step that has ended or was cut short, and goes on with what its connection sent after it.
+fn Live.answer_step(mut l: Live, mut engine: world.Engine)
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    l.end_step(.Ok(std.json.encode(AtTick { tick: engine.world.tick })), mut engine)?
+}
+
+fn Live.end_step(mut l: Live, move result: Result<str, Refusal>, mut engine: world.Engine)
+    needs { Players, ProcessMemory, std.sys.Clock, world.Journal } fails { std.sys.IoError }
+{
+    let .Some(step) = std.mem.take(mut l.step) else { return }
+    let .Some(c) = l.connections.remove(step.connection) else { return }
+    c.answers.push_bytes(reply(step.id, result))
+    l.answer_lines(step.connection, mut c, mut engine)?
+    l.connections.insert(step.connection, move c)
+}
+
+fn Live.status(l: Live, engine: world.Engine) -> Status needs { world.Journal } {
+    let world.Progress { bytes, ended } = world.Journal.progress()
+    Status {
+        tick: engine.world.tick,
+        mode: match l.pace.mode { .Running => "running", .Paused => "paused", .Stepping { .. } => "stepping" },
+        rate: l.pace.rate(),
+        times: l.pace.times(),
+        players: engine.world.players.len(),
+        scheduled: engine.scheduled().len(),
+        recording: l.options.recording.clone(),
+        recording_bytes: bytes,
+        recording_ended: ended,
+    }
+}
+
+/// Sends answers that were not caused by their own connection, and closes the connections that have ended.
+fn Live.send_answers(mut l: Live, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let finished: Vec<u64> = []
+    l.connections.for_each_mut { id, mut c =>
+        if !c.answers.is_empty() && !c.waits_to_write { c.flush(mut poller, id) }
+        if c.is_over { finished.push(id) }
+    }
+    for id in finished {
+        let .Some(c) = l.connections.remove(id) else { continue }
+        std.sys.Poll.deregister(mut poller, c.fd) ?? ()
+        std.sys.Net.close_quiet(std.os.from_raw(c.fd))
+    }
+}
+
+fn Connection.receive(mut c: Connection) needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.fd)
+    let has_ended = try { std.sys.Net.recv_upto(fd, mut c.received, READ_SIZE)? == 0 } catch {
+        std.sys.IoError { kind, .. } => kind != .WouldBlock && kind != .Other(std.os.EINTR)
+    }
+    let _ = std.os.into_raw(move fd)
+    if has_ended { c.is_over = true }
+}
+
+/// Sends what fits, and asks to hear when there is room for the rest.
+fn Connection.flush(mut c: Connection, mut poller: std.sys.Poller, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    if c.is_over { return }
+    let fd = std.os.from_raw(c.fd)
+    let sent: u64 = 0
+    while sent < c.answers.len() {
+        let more: u64 = try { std.sys.Net.send_from(fd, c.answers, sent)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock && kind != .Other(std.os.EINTR) { c.is_over = true }
+                0
+            }
+        }
+        if more == 0 { break }
+        sent += more
+    }
+    let _ = std.os.into_raw(move fd)
+    c.answers.consume(sent)
+    let must_wait = !c.answers.is_empty()
+    if must_wait != c.waits_to_write && !c.is_over {
+        let interest = std.sys.Interest.of(.Readable)
+        if must_wait { interest = interest.with(.Writable) }
+        try {
+            std.sys.Poll.modify(mut poller, c.fd, token(id), interest)?
+            c.waits_to_write = must_wait
+        } catch { std.sys.IoError { .. } => c.is_over = true }
+    }
+}

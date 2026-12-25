@@ -1,0 +1,68 @@
+namespace driver
+
+@derive(Copy, std.Json)
+struct Ready { game: u16, driver: u16 }
+
+/// Opens the driver port, writes both ports to `ready_path` and serves one connection until it closes.
+pub fn Driver.serve(mut d: Driver, ready_path: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, Players, world.Journal } fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let ready = Ready { game: Players.game_port(), driver: std.sys.Net.local_port(listener)? }
+    std.sys.Fs.write_atomic(ready_path, std.json.encode(ready))?
+    let connection = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move connection)
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Poll.register_fd(mut poll, connection.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let received = std.bytes.Bytes.new()
+    loop {
+        d.tick_until_readable(mut poll)?
+        if !receive(connection, mut received) { break }
+        let start: u64 = 0
+        while true {
+            let end = received.view_of().find_byte(start, received.len(), '\n')
+            if end == received.len() { break }
+            let line = received.view_range(start, end)
+            // A web page can reach this port with an HTTP request whose body holds requests.
+            if line.is_empty() || line[0] != '{' { return d.engine.flush()? }
+            let answer = d.answer(line)?
+            if !send(connection, answer) { break }
+            start = end + 1
+        }
+        received.consume(start)
+    }
+    d.engine.flush()?
+}
+
+/// After `run` the clock decides when a tick comes, between any two requests.
+fn Driver.tick_until_readable(mut d: Driver, mut poll: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Clock, Players, world.Journal } fails { std.sys.IoError }
+{
+    let ready: Vec<std.sys.PollEvent> = []
+    while d.next_tick is .Some(next) {
+        let now = std.sys.Clock.now()
+        let left: u64 = if next > now { next - now } else { 0 }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(left))?
+        if !ready.is_empty() { break }
+        if std.sys.Clock.now() < next { continue }
+        d.engine.tick(Players.take_everything())?
+        let outputs = d.engine.take_outputs()
+        let _ = Players.deliver(d.engine, outputs)
+        d.next_tick = .Some(std.num.max(next + TICK_NS, std.sys.Clock.now()))
+    }
+}
+
+/// Whether the runner is still there. If not, the next `receive` ends the connection.
+fn send(connection: std.os.Fd, answer: str) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(connection, answer)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether anything arrived. A killed runner may end the connection with an error instead of a clean close.
+fn receive(connection: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.recv(connection, mut into)? > 0 } catch { std.sys.IoError { .. } => false }
+}

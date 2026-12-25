@@ -1,0 +1,246 @@
+namespace driver
+
+const KB: u64 = 1024
+
+/// The size of a list of `n` that doubles whenever it is full.
+fn doubled(n: u64) -> u64 {
+    let size: u64 = 1
+    while size < n { size *= 2 }
+    size
+}
+
+/// Up for 50 samples and down for 50.
+fn wave(i: u64) -> u64 { if i / 50 % 2 == 0 { i % 50 } else { 50 - i % 50 } }
+
+const MB: u64 = 1024 * KB
+const MINUTE: u64 = 60 * SECOND_NS
+const HOUR: u64 = 60 * MINUTE
+
+/// The values of a server with one part.
+fn row(ns: u64, bytes: u64, things: u64) -> Row {
+    Row { ns, tick: ns / 50000000, values: [100 * MB + bytes, 50 * MB + bytes, things, bytes, bytes] }
+}
+
+/// A server that is up for this long and looks at itself every five seconds. Its part grows by `per_minute` for the
+/// last `leaks` of that time.
+fn history_of(up: u64, leaks: u64, per_minute: u64) -> History {
+    let h = History { heap_due: 1 }
+    let now: u64 = 0
+    while now <= up {
+        let lost = if now + leaks > up { (now + leaks - up) / SECOND_NS * per_minute / 60 } else { 0 }
+        h.add(row(now, lost, 5))
+        now += LOOK_EVERY
+    }
+    h
+}
+
+fn lists() -> Vec<PartMemory> { [PartMemory { part: "lists", count: 5, used: 0, held: 0 }] }
+
+test "a steady leak is found, however long the server was up before" {
+    for (up, leaks) in [(3 * MINUTE, 3 * MINUTE), (24 * HOUR, 4 * HOUR), (72 * HOUR, 12 * HOUR), (168 * HOUR, 24 * HOUR), (168 * HOUR, HOUR / 3)] {
+        let h = history_of(up, leaks, 10 * MB)
+        let found = h.rising(lists())
+        assert [r.what.clone() for r in found] == ["lists", "heap", "resident"]
+        for r in found { assert r.bytes >= 9 * MB * (r.over_ms / 60000) && r.over_ms <= leaks / 1000000 * 3 / 2 }
+        assert h.recent_index(up) is .Some(_)
+    }
+}
+
+test "a leak that is too slow for an hour is found since the start" {
+    let h = history_of(72 * HOUR, 72 * HOUR, KB)
+    assert rise_in(h.recent, 3) is .None
+    assert h.rising(lists())[0].over_ms > 71 * HOUR / 1000000
+}
+
+test "a server that is level for long is not said to rise, and over which times" {
+    let h = history_of(72 * HOUR, 0, 0)
+    assert h.rising(lists()).is_empty()
+    assert [ns / MINUTE for ns in h.checked(3)] == [14, 29, 60, 1056, 2144, 4320]
+    assert history_of(MINUTE, 0, 0).checked(3).is_empty()
+    assert [ns / MINUTE for ns in history_of(3 * MINUTE, 0, 0).checked(3)] == [3]
+}
+
+test "a wave that goes down does not rise, whatever its low points do" {
+    let h = History { heap_due: 1 }
+    let top = 500 * MB
+    let found: u64 = 0
+    for i in 0..7 * 24 * 720u64 {
+        let of_day = i * LOOK_EVERY % (24 * HOUR)
+        let half = if of_day < 12 * HOUR { of_day } else { 24 * HOUR - of_day }
+        h.add(row(i * LOOK_EVERY, half / SECOND_NS * (top / 43200), 5))
+        if i % 60 != 0 { continue }
+        for r in h.rising(lists()) {
+            found += 1
+            assert r.bytes >= LEAST_RISE
+        }
+    }
+    // Its way up is a rise.
+    assert found > 0
+}
+
+test "the history covers the whole run and never grows past its bound" {
+    for up in [HOUR, 24 * HOUR, 168 * HOUR] {
+        let h = history_of(up, 0, 0)
+        assert h.recent.len() <= RECENT_TIME / LOOK_EVERY + 1 && h.recent[h.recent.len() - 1].ns == up
+        assert h.kept.len() <= MOST_KEPT && h.kept[0].ns == 0
+        assert up - h.kept[h.kept.len() - 1].ns <= h.kept_every
+        for k in 1..h.kept.len() { assert h.kept[k].ns - h.kept[k - 1].ns <= h.kept_every * 2 }
+    }
+}
+
+test "the history does not find itself" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessMemory.Level } {
+        let e = new_engine()?
+        let l = Live {}
+        l.remember_memory(e, 0)
+        let before = l.memory.room()
+        for i in 1..1500u64 { l.remember_memory(e, i * LOOK_EVERY) }
+        let after = l.memory.room()
+        assert after.used == before.used && after.held == before.held && after.count > 720
+        let r = l.report_memory(e, 1500 * LOOK_EVERY, false)
+        assert r.rising.is_empty() && r.checked_ms.len() > 3
+    }
+}
+
+test "without the heap the parts are still looked at" {
+    let h = History { heap_due: 1 }
+    for i in 0..720u64 {
+        let r = row(i * LOOK_EVERY, i * 100 * KB, 5)
+        if i % 100 != 0 { r.values[HEAP] = UNKNOWN }
+        h.add(r)
+    }
+    assert h.kept.len() == 8
+    assert [r.what.clone() for r in h.rising(lists())] == ["lists", "resident"]
+    assert h.checked(HEAP).is_empty() && !h.checked(RESIDENT).is_empty()
+}
+
+test "what grows with every sample rises" {
+    assert rises_since([4 * KB * i for i in 0..48u64]) == .Some(0)
+    // Up and down in every sample, but the low points go up.
+    assert rises_since([8 * KB * i + i % 4 * 100 * KB for i in 0..48u64]) == .Some(0)
+    // A list doubles when it is full, so its room makes ever longer steps.
+    assert rises_since([doubled(i + 1) * 64 * KB for i in 0..200u64]) is .Some(_)
+    // It starts late.
+    assert rises_since([if i < 120 { 0 } else { (i - 120) * 8 * KB } for i in 0..200u64]) is .Some(_)
+}
+
+test "what is only busy does not rise" {
+    let level = 3000 * KB
+    assert rises_since([level for _ in 0..200u64]) is .None
+    assert rises_since([level + i * 7919 % 41 * 50 * KB for i in 0..200u64]) is .None
+    // Players join once and stay.
+    assert rises_since([if i < 60 { level } else { level * 2 } for i in 0..200u64]) is .None
+    // Many build at first, then fewer: it filled up and is level now.
+    assert rises_since([level + std.num.min(i, 20) * 100 * KB for i in 0..200u64]) is .None
+    // Slow waves.
+    assert rises_since([level + wave(i) * 40 * KB for i in 0..200u64]) is .None
+    assert rises_since([i * 3000 * KB for i in 0..LEAST_SAMPLES - 1]) is .None
+}
+
+test "the report says what rises, and whether there is more of it" {
+    let h = history_of(5 * MINUTE, 5 * MINUTE, MB)
+    let found = h.rising(lists())
+    assert found[0].bytes == 5 * MB && found[0].from == 5 && found[0].to == 5
+    let more = History { heap_due: 1 }
+    for i in 0..60u64 { more.add(row(i * LOOK_EVERY, 10 * KB * i, i)) }
+    assert more.rising(lists())[0].to == 59
+}
+
+test "growth compares with ten minutes ago and with the start" {
+    let h = history_of(2 * HOUR, 2 * HOUR, MB)
+    let now = row(2 * HOUR, 120 * MB, 5)
+    let .Some(at) = h.recent_index(now.ns) else {
+        assert false
+        return
+    }
+    let recent = growth(h.recent[at], now, 1)
+    assert recent.over_ms == 600000 && recent.heap == .Some((10 * MB).to_i64()) && recent.held[0] == recent.heap
+    assert growth(h.kept[0], now, 1).over_ms == 7200000
+}
+
+layer ProcessMemory.Unknown: ProcessMemory {
+    fn read(mut _out: [u64]) {}
+    fn read_heap(mut _out: [u64]) {}
+}
+
+layer ProcessMemory.Level: ProcessMemory {
+    fn read(mut out: [u64]) { out[0] = 50 * MB }
+    fn read_heap(mut out: [u64]) { out[0] = 40 * MB }
+}
+
+/// Going through the heap takes a millisecond here.
+layer ProcessMemory.Slow: ProcessMemory {
+    fn read(mut out: [u64]) { out[0] = 50 * MB }
+    fn read_heap(mut out: [u64]) {
+        let end = std.perf.now_ns() + 1000000
+        while std.perf.now_ns() < end {}
+        out[0] = 40 * MB
+        out[1] = 0
+    }
+}
+
+test "a running server says what holds its memory" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessCalls, ProcessMemory.System } {
+        let e = new_engine()?
+        let l = Live {}
+        let ballast: Vec<u8> = Vec.with_capacity(3000000)
+        l.remember_memory(e, 0)
+        let r = l.report_memory(e, 7 * SECOND_NS, true)
+        let heap = r.heap ?? 0
+        assert (r.resident ?? 0) > 0 && (r.peak ?? 0) >= (r.resident ?? 0) && heap >= 3000000
+        let held: u64 = 0
+        for p in r.parts { held += p.held }
+        assert held == heap
+        let other = r.parts[r.parts.len() - 1]
+        assert other.part == "other" && other.held >= 3000000
+        let .Some(columns) = r.history else { return }
+        assert columns.parts.len() == r.parts.len() && columns.ago_ms == [7000]
+        assert r.checked_ms.is_empty() && r.rising.is_empty()
+        assert ballast.is_empty()
+        assert !tell(mut l, mut e, "papercut:memory", "{}")?.contains("agoMs")
+        assert tell(mut l, mut e, "papercut:memory", r#"{"history":true}"#)?.contains("agoMs")
+    }
+}
+
+test "what the system does not tell is missing, not zero" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessMemory.Unknown } {
+        let e = new_engine()?
+        let l = Live {}
+        for i in 0..100u64 { l.remember_memory(e, i * LOOK_EVERY) }
+        let r = l.report_memory(e, 100 * LOOK_EVERY, true)
+        assert r.resident is .None && r.heap is .None && r.freed is .None && r.program is .None && r.rest is .None
+        assert r.parts[r.parts.len() - 1].part == "memory history" && r.parts[0].held > 0
+        assert !r.checked_ms.is_empty() && r.checked_heap_ms.is_empty() && l.memory.kept.len() > 5
+        let json = std.json.encode(r)
+        assert json.contains("\"resident\":null") && json.contains("\"heap\":null")
+    }
+}
+
+test "a slow look at the heap comes back later, a fast one of the parts does not" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessMemory.Slow } {
+        let e = new_engine()?
+        let l = Live {}
+        l.remember_memory(e, 0)
+        assert l.memory.heap_due >= 10 * SECOND_NS
+        l.remember_memory(e, LOOK_EVERY)
+        assert l.memory.recent[0].values[HEAP] == 40 * MB && l.memory.recent[1].values[HEAP] == UNKNOWN
+        l.remember_memory(e, l.memory.heap_due)
+        assert l.memory.recent[2].values[HEAP] == 40 * MB
+        assert l.report_memory(e, HOUR, false).heap_every_ms >= 10000
+        // Three lost ticks come back after 25 minutes.
+        assert rest_after(150000000) == 25 * MINUTE && rest_after(60000) == LOOK_EVERY
+    }
+}
+
+test "a process that was stopped in the middle of a look does not forget to look, and says when" {
+    provide { world.Journal.Off, std.sys.Clock.Fixed, Players.Nobody, ProcessMemory.Level } {
+        assert rest_after(SECOND_NS) == HOUR / 2 && rest_after(HOUR) == HOUR / 2
+        let e = new_engine()?
+        let l = Live {}
+        l.remember_memory(e, 0)
+        assert l.report_memory(e, SECOND_NS, false).look_every_ms == 5000
+        l.memory.took_ns = SECOND_NS
+        let r = l.report_memory(e, SECOND_NS, false)
+        assert r.look_every_ms == 1800000 && r.last_took_ns == SECOND_NS && r.took_ns < SECOND_NS
+    }
+}
