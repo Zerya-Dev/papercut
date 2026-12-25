@@ -9,13 +9,18 @@ set -m
 job=$!
 exec 2>/dev/null
 trap '' HUP INT TERM PIPE
-while read -r _ <&3; do kill -TERM -- "-$job"; done
-kill -9 -- "-$job"
-wait "$job"
 # A JVM needs a moment to give its memory back. Zombies are only waiting for an init that may not collect them.
 alive() { kill -0 -- "-$job" && ps -A -o pgid= -o stat= | grep -Eq "^ *$job +([^Z]|Z[^ ]*l)"; }
-tries=0
-while alive && [ "$tries" -lt 250 ]; do tries=$((tries + 1)); sleep 0.02; done
+end() {
+  kill -9 -- "-$job"
+  wait "$job"
+  tries=0
+  while alive && [ "$tries" -lt 250 ]; do tries=$((tries + 1)); sleep 0.02; done
+}
+while read -r order <&3; do
+  if [ "$order" = kill ]; then end; echo killed >&3; else kill -TERM -- "-$job"; fi
+done
+end
 [ -z "$MPT_REMOVE" ] || rm -rf -- "$MPT_REMOVE"
 [ "$tries" -lt 250 ]
 `
@@ -36,7 +41,7 @@ export interface Command {
 export class Supervised {
   readonly stdin: Writable
   readonly stdout: Readable
-  /** The exit code of the command, or `undefined` when it was stopped by us. */
+  /** The exit code of the command, "killed" after `kill`, or `undefined` when it was stopped by us. */
   readonly exited: Promise<string | undefined>
   /** Resolves when the command has ended and all of its output is in the log. */
   readonly closed: Promise<void>
@@ -99,6 +104,12 @@ export class Supervised {
   /** Asks the command to end by itself. */
   terminate(): void {
     this.#control.write("terminate\n")
+  }
+
+  /** Ends the command without a chance to do anything more, as a crash or a power cut would. Its folder stays. */
+  async kill(): Promise<void> {
+    this.#control.write("kill\n")
+    await this.exited
   }
 
   /** Resolves when the process and everything it started are gone. */

@@ -1,7 +1,7 @@
 // The test player that belongs to the fake server.
 import { connect, type Socket } from "node:net"
 import { createInterface } from "node:readline"
-import type { Event, LostSight, PlayerRequest, Received, Status, Welcome } from "../protocol.ts"
+import type { Event, LostSight, PlayerRequest, Pos, Received, Status, Welcome } from "../protocol.ts"
 import type { FromPlayer, ToPlayer } from "./packets.ts"
 
 interface Player {
@@ -12,6 +12,8 @@ interface Player {
   open: ({ kind: "block"; pos: [number, number, number]; state: string } | { kind: "message"; text: string; keys: string })[]
   marker: number
   gone: boolean
+  /** What it was sent when it joined. */
+  blocks: { pos: Pos; state: string }[]
   /** The first and the last x that it sees. */
   edges: [number, number]
   outOfSight?: LostSight
@@ -25,12 +27,13 @@ const stubborn = process.argv.includes("--stubborn")
 function join(key: string, name: string, port: number, view?: number): Promise<unknown> {
   return new Promise((resolve) => {
     const socket = connect(port, "127.0.0.1").setNoDelay(true)
-    const player: Player = { socket, sent: 0, events: [], open: [], marker: -1, gone: false, edges: view === undefined ? [-48, 63] : [-160, 175], welcome: welcomeOf(name), wake: () => {} }
+    const player: Player = { socket, sent: 0, events: [], open: [], marker: -1, gone: false, blocks: [], edges: view === undefined ? [-48, 63] : [-160, 175], welcome: welcomeOf(name), wake: () => {} }
     players.set(key, player)
     socket.write(`${JSON.stringify({ type: "login", name } satisfies FromPlayer)}\n`)
     socket.on("error", () => {})
     createInterface({ input: socket }).on("error", () => {}).on("line", (line) => {
       const packet = JSON.parse(line) as ToPlayer
+      if (packet.type === "world") player.blocks = packet.blocks
       if (packet.type === "welcome") {
         if (packet.compression !== undefined) player.welcome.compression = packet.compression
         resolve({ sent: 0 })
@@ -94,6 +97,7 @@ async function answer(request: PlayerRequest): Promise<unknown> {
     players.delete(params.player)
     return {}
   }
+  if ((method as string) === "debug:blocks") return { blocks: player.blocks }
   if (method === "player:welcome") return player.welcome
   if (method === "player:received") return { chunks: 1, center: [0, 0], biomes: ["plains"], faults: [] } satisfies Received
   if (method === "player:send") {

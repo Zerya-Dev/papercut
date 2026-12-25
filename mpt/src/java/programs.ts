@@ -4,6 +4,7 @@ import { basename, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Failure } from "../failure.ts"
 import { Supervised } from "../process.ts"
+import { get, SavedWorld } from "../saved/index.ts"
 import { built, classPath, command, compile, download, type Game, java, locked, minecraft, say } from "./build.ts"
 import { checkEula } from "./eula.ts"
 
@@ -20,15 +21,27 @@ const LIBRARIES = {
 
 const VANILLA_START_TIMEOUT = 120_000
 
-function serverProperties(): string {
+const MODES = ["survival", "creative", "adventure", "spectator"]
+
+/** Vanilla lets these settings win over what the world says, so that a world from another server would lose them. */
+function keptByWorld(folder: string): { difficulty: string; mode: string } {
+  try {
+    const level = new SavedWorld(join(folder, "world")).read("level.dat")
+    return { difficulty: get(level, "Data.difficulty_settings.difficulty", "text"), mode: MODES[get(level, "Data.GameType", "int")]! }
+  } catch {
+    return { difficulty: "easy", mode: "creative" }
+  }
+}
+
+function serverProperties({ difficulty, mode }: { difficulty: string; mode: string }): string {
   const distance = process.env.MPT_VIEW ?? "6"
   return `server-ip=127.0.0.1
 server-port=0
 online-mode=false
 enforce-secure-profile=false
 white-list=false
-gamemode=creative
-difficulty=easy
+gamemode=${mode}
+difficulty=${difficulty}
 spawn-protection=0
 max-players=200
 view-distance=${distance}
@@ -187,7 +200,7 @@ async function trainVanilla(build: string, cache: string): Promise<void> {
 
 function prepareFolder(folder: string): void {
   mkdirSync(folder, { recursive: true })
-  writeFileSync(join(folder, "server.properties"), serverProperties())
+  writeFileSync(join(folder, "server.properties"), serverProperties(keptByWorld(folder)))
   writeFileSync(join(folder, "eula.txt"), "eula=true\n")
 }
 

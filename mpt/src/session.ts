@@ -77,6 +77,9 @@ export class Session {
   /** People who joined by themselves, and how many packets the server has to have from each before the next tick. */
   guests: Record<string, number> = {}
   readonly #workdir: string
+  /** Whose server runs, in the chain of the engine. */
+  #turn = 0
+  #isRunning = true
   #server: Supervised
   /** The first process removes the folder when it is let go, so it is kept until the end. */
   readonly #stopped: Supervised[] = []
@@ -115,18 +118,19 @@ export class Session {
     this.compression = compression
     this.#players = players
     this.#workdir = mkdtempSync(join(tmpdir(), "mpt-"))
-    this.#server = this.#startServer({ remove: this.#workdir })
+    this.#server = this.#startServer(engine.chain?.[0] ?? engine, { remove: this.#workdir })
     void players.process.exited.then((code) => this.#break(`the test player exited with ${code}`, players.process))
   }
 
-  #startServer(more: { env?: Record<string, string>; remove?: string }): Supervised {
-    rmSync(this.#readyFile, { force: true })
+  #startServer(engine: Engine, more: { env?: Record<string, string>; remove?: string }, readyFile = this.#readyFile): Supervised {
+    rmSync(readyFile, { force: true })
     const server = new Supervised({
-      command: this.engine.server.map((part) => part.replace("{workdir}", this.#workdir)),
-      cwd: this.engine.cwd,
+      command: engine.server.map((part) => part.replace("{workdir}", this.#workdir)),
+      cwd: engine.cwd,
       ...more,
       env: {
-        MPT_READY: this.#readyFile,
+        MPT_READY: readyFile,
+        MPT_WORLD: join(this.#workdir, "world"),
         ...(this.viewDistance !== undefined && { MPT_VIEW: String(this.viewDistance) }),
         ...(this.compression !== undefined && { MPT_COMPRESSION: String(this.compression) }),
         ...more.env,
@@ -218,19 +222,79 @@ export class Session {
     }
   }
 
-  /** Saves the world, starts the server again and leaves everybody outside. */
-  async restart(): Promise<void> {
-    await this.#drive("stop", {})
+  /** The folder of the world, for a look into its files. */
+  get world(): string {
+    this.#requireSavedWorld("does not say that it keeps the world where others find it")
+    return join(this.#workdir, "world")
+  }
+
+  /** The server saves the world and ends, or is killed in the middle of whatever it does. Everybody is outside then. */
+  async stop({ kill = false } = {}): Promise<void> {
+    if (!this.#isRunning) throw new Failure("error", "the server does not run, so it cannot stop")
+    if (this.#next !== this.#current) this.#requireSavedWorld(`cannot give its world to ${this.#next.name}`)
+    if (!kill) await this.#drive("stop", {})
     this.worn = true
     this.#socket = undefined
+    if (kill) await this.#server.kill()
+    else await this.#exit()
+    this.#isRunning = false
+    for (const player of this.players) await this.leaveNow(player)
+    await this.#sendVisitorsAway()
+    this.#stopped.push(this.#server)
+    this.#earlier = this.tick
+  }
+
+  async #exit(): Promise<void> {
     const exit = await Promise.race([this.#server.exited, sleep(START_TIMEOUT, "timeout", { ref: false })])
     if (exit === "timeout") throw new Failure("error", `the server did not stop within ${START_TIMEOUT / 1000} s${reasonIn(this.#server)}`)
     if (exit !== "0") throw new Failure("error", `the server exited with code ${exit} when it was asked to stop${reasonIn(this.#server)}`)
-    for (const player of this.players) await this.leaveNow(player)
-    this.#stopped.push(this.#server)
-    this.#earlier = this.tick
-    this.#server = this.#startServer({ env: { MPT_RESTARTED: "1" } })
+  }
+
+  /** The next server of the chain goes on with the world, or the same one again. */
+  async start(): Promise<void> {
+    if (this.#isRunning) throw new Failure("error", "the server runs already")
+    const isAnother = this.#next !== this.#current
+    this.#server = this.#startServer(this.#next, { env: { MPT_RESTARTED: "1" } })
+    this.#isRunning = true
+    this.#turn++
     await this.#connect()
+    if (isAnother) this.#requireSavedWorld("cannot go on with the world of another server")
+  }
+
+  /**
+   * Starts the next server once more on the world, also while one runs there, and tells how it ended before it was ready.
+   * One that gets ready is killed.
+   */
+  async refusal(): Promise<{ code: string | undefined; reason: string | undefined } | undefined> {
+    this.worn = true
+    const readyFile = join(this.#workdir, "refused.json")
+    const server = this.#startServer(this.#next, { env: { MPT_RESTARTED: "1" } }, readyFile)
+    this.#stopped.push(server)
+    try {
+      await this.#ready(server, readyFile)
+      return undefined
+    } catch (error) {
+      if (!server.hasEnded) throw error
+      const code = await server.exited
+      // The last of its output comes when the shell around it is gone, too.
+      await server.stop()
+      await server.closed
+      return { code, reason: lastLine(server) }
+    } finally {
+      await server.stop()
+    }
+  }
+
+  get #current(): Engine {
+    return this.engine.chain?.[Math.min(this.#turn, this.engine.chain.length - 1)] ?? this.engine
+  }
+
+  get #next(): Engine {
+    return this.engine.chain?.[Math.min(this.#turn + 1, this.engine.chain.length - 1)] ?? this.engine
+  }
+
+  #requireSavedWorld(otherwise: string): void {
+    if (!this.hello.capabilities.includes("saves-world")) throw new Failure("unsupported", `${this.hello.engine} ${otherwise} ("saves-world" in mpt/docs/protocol.md)`)
   }
 
   status(): Promise<Status> {
@@ -295,9 +359,13 @@ export class Session {
   /** Sends away the visitors of the last test, and lets the others see that they are gone. */
   async dismiss(): Promise<void> {
     if (!this.#visitors.size) return
+    await this.#sendVisitorsAway()
+    await this.step(1)
+  }
+
+  async #sendVisitorsAway(): Promise<void> {
     await Promise.all([...this.#visitors.keys()].map((player) => this.#players.rpc.request("leave", { player })))
     this.#visitors.clear()
-    await this.step(1)
   }
 
   /** Each caller connects, sends these bytes and hangs up. The server must do the same then. */
@@ -454,13 +522,12 @@ export class Session {
     }
   }
 
-  async #ready(): Promise<Ready> {
-    const file = this.#readyFile
+  async #ready(server = this.#server, file = this.#readyFile): Promise<Ready> {
     const deadline = Date.now() + START_TIMEOUT
     let exit: { code: string | undefined } | undefined
-    void this.#server.exited.then((code) => (exit = { code }))
+    void server.exited.then((code) => (exit = { code }))
     while (!existsSync(file)) {
-      if (exit) throw new Failure("error", `the server exited with ${exit.code} before it was ready${reasonIn(this.#server)}`)
+      if (exit) throw new Failure("error", `the server exited with ${exit.code} before it was ready${reasonIn(server)}`)
       if (Date.now() > deadline) throw new Failure("error", `timeout: the server was not ready within ${START_TIMEOUT / 1000} s`)
       await sleep(10)
     }
@@ -529,6 +596,7 @@ export class Session {
   }
 
   async #drive<T>(method: string, params: unknown): Promise<T> {
+    if (!this.#isRunning) throw new Failure("error", `the server is stopped, so it cannot answer ${method}`)
     return this.#driver!.request<T>(method, params)
   }
 
@@ -552,9 +620,11 @@ export class Session {
   }
 }
 
+const lastLine = (process: Supervised): string | undefined => process.log.findLast((line) => line.trim() !== "")?.trim()
+
 function reasonIn(process: Supervised): string {
-  const line = process.log.findLast((line) => line.trim() !== "")
-  return line ? `: ${line.trim()}` : ""
+  const line = lastLine(process)
+  return line ? `: ${line}` : ""
 }
 
 function section(name: string, lines: string[]): string[] {

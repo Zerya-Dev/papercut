@@ -76,9 +76,7 @@ test.each<[string, Body]>([
   ["seeds of mobs", async ({ scene }) => void (await scene.spawn("cow", "0 1 0", "{}", { seed: "1" }))],
   ["the inside of entities", async ({ server }) => void (await server.entities())],
   ["give", async ({ player }) => player.give("diamond", 1, { slot: "hotbar.0" })],
-  ["restart", async ({ server }) => server.restart()],
   ["data packs", async ({ server }) => server.addPack("mine", {})],
-  ["join during a test", async ({ player }) => (await player.leave(), await player.join())],
 ])("a driver that does not know %s is unsupported", async (_, body) => {
   const { stopped } = await play(body)
   expect(stopped).toMatchObject({ outcome: "unsupported" })

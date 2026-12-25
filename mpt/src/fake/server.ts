@@ -1,10 +1,11 @@
 // A stand-in for a Minecraft server that follows docs/protocol.md, for testing the runner. Between it and the fake player
 // the Minecraft protocol is replaced by JSON lines.
-import { appendFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { createServer, type AddressInfo, type Socket } from "node:net"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { DriverErrorCode, DriverRequest, Hello } from "../protocol.ts"
+import type { DriverErrorCode, DriverRequest, Hello, Pos } from "../protocol.ts"
 import type { FromPlayer, ToPlayer } from "./packets.ts"
 import { type Behaviour, World } from "./world.ts"
 
@@ -28,6 +29,8 @@ const compression = process.env.MPT_COMPRESSION
 const starts = process.argv.find((argument) => argument.startsWith("--starts="))?.slice("--starts=".length)
 if (starts) appendFileSync(starts, ".")
 const world = new World(behaviour, starts ? statSync(starts).size : 0)
+const saved = join(process.env.MPT_WORLD ?? ".", "blocks.json")
+if (process.env.MPT_RESTARTED) world.scene(JSON.parse(readFileSync(saved, "utf8")))
 const waiting: Client[] = []
 const clients = new Map<string, Client>()
 let tick = 0
@@ -109,7 +112,7 @@ async function answer(request: DriverRequest): Promise<unknown> {
         engine: `fake-${behaviour}`,
         engineVersion: "1",
         minecraft: version,
-        capabilities: behaviour === "unsupported" ? [] : ["exact-step"],
+        capabilities: behaviour === "unsupported" ? [] : ["exact-step", ...(behaviour === "own-format" ? [] : ["saves-world"])],
         extensions: [],
       } satisfies Hello
     case "reset":
@@ -136,6 +139,14 @@ async function answer(request: DriverRequest): Promise<unknown> {
         runTick()
       }
       return { tick }
+    case "connect":
+      welcomeAll(world.blocks)
+      return {}
+    case "stop":
+      mkdirSync(join(saved, ".."), { recursive: true })
+      writeFileSync(saved, JSON.stringify(world.blocks))
+      setTimeout(() => process.exit(0), 10)
+      return {}
     default:
       throw new Refused("unsupported", `no method ${method}`)
   }
@@ -181,14 +192,19 @@ async function receive(counts: Record<string, number>): Promise<void> {
   }
 }
 
-function runTick(): void {
-  tick++
+function welcomeAll(blocks?: { pos: Pos; state: string }[]): void {
   for (const client of waiting.splice(0)) {
     const other = clients.get(client.name)
     if (other) kick(other, "somebody else has your name")
     clients.set(client.name, client)
+    if (blocks) send(client, { type: "world", blocks })
     send(client, { type: "welcome", ...(compression && { compression: Number(compression) }) })
   }
+}
+
+function runTick(): void {
+  tick++
+  welcomeAll()
   world.tick(tick)
   endTick()
 }

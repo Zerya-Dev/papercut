@@ -351,6 +351,9 @@ export type Operation = { source?: Source } & (
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
+  /** The same in two parts, so that the test could look into the world in between. A killed server could not save. */
+  | { tick: number; kind: "stop"; killed?: true }
+  | { tick: number; kind: "start" }
   /** A data pack appeared in the folder of the world, in place of one with the same name. Nothing has read it yet. */
   | { tick: number; kind: "pack"; name: string; files: Record<string, string> }
 )

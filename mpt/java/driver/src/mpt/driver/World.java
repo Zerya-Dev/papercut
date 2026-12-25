@@ -16,6 +16,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +58,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.storage.LevelResource;
 
@@ -332,11 +334,18 @@ public final class World {
         neverSave();
     }
 
-    /** Until the server stops, which turns saving on again. */
+    /** Until the server stops or a test uses `/save-on`. */
     private void neverSave() {
         for (ServerLevel level : server.getAllLevels()) {
             level.noSave = true;
         }
+    }
+
+    /** Vanilla would save the seed that the world was made with, not the one of the last reset. */
+    void keepSeed(long seed) {
+        WorldGenSettings made = server.getWorldGenSettings();
+        var settings = new WorldGenSettings(made.options().withSeed(OptionalLong.of(seed)), made.dimensions());
+        server.getDataStorage().set(WorldGenSettings.TYPE, settings);
     }
 
     private <T> void copyRule(GameRules from, GameRules to, GameRule<T> rule) {

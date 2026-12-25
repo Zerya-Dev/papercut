@@ -136,6 +136,11 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
 - A player falls only by saying so: moves of at most 10 blocks downwards, the last one with `{ ground: true }`. Hurt
   players heal, unless the rule `natural_health_regeneration` is off. `player.respawn()` brings back a dead one.
 - `player.pick("2 1 0")` is the click with the middle button. Which slot it chose is in `player.inventory`.
+- `server.stop()` and `server.start()` are the two halves of a restart. In between, `new SavedWorld(server.world)` from
+  `mpt/saved` reads and changes the files of the world. `server.stop({ kill: true })` gives no chance to save, and
+  `server.refuses()` tells whether a server ends instead of starting on this world.
+- `-e vanilla+papercut` lets Papercut go on after the first restart of a test. The expected result is the one of vanilla
+  alone, so write the test for one server, and give each server of a chain of three its own restart.
 - `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
 - A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`. So does the
   answer "NAME has no ... yet" of a server with this name, which knows the command but lacks something for it.
