@@ -2,7 +2,7 @@ namespace world
 
 const OUTPUT_SALT: u64 = 0x6f757470
 
-/// All blocks. A section that is missing is air.
+/// All blocks that are loaded. A section that is missing is air.
 pub struct Chunks {
     /// The lowest and the highest block that can exist.
     pub heights: Heights,
@@ -18,6 +18,9 @@ pub struct Chunks {
     priv free_packed: Vec<u64> = [],
     priv outputs: Map<u64, u8> = Map.new(),
     priv hash: u64 = 0,
+    /// Without a source: everything is loaded and runs, and all of it was air once.
+    priv is_endless: bool = true,
+    priv columns: Map<ChunkPos, Column> = Map.new(),
 }
 
 pub fn Chunks.new(heights: Heights) -> Chunks { Chunks { heights } }
@@ -93,8 +96,10 @@ fn Chunks.set_output(mut chunks: Chunks, pos: BlockPos, strength: u8) {
     if strength == 0 { let _ = chunks.outputs.remove(key) } else { let _ = chunks.outputs.insert(key, strength) }
 }
 
-/// Whether a block can be here.
-pub fn Chunks.holds(chunks: Chunks, pos: BlockPos) -> bool { chunks.heights.has(pos) }
+/// Whether a block can be here now.
+pub fn Chunks.holds(chunks: Chunks, pos: BlockPos) -> bool {
+    chunks.heights.has(pos) && (chunks.is_endless || chunks.sections.find(section_key(pos)) != MISSING || chunks.is_loaded(ChunkPos.of(pos)))
+}
 
 /// Appends the 4096 states of the section that holds `pos`, ordered by y, then z, then x. Nothing when it is all air.
 pub fn Chunks.copy_section(chunks: Chunks, pos: BlockPos, mut into: Vec<u16>) {
@@ -143,6 +148,13 @@ fn Chunks.open_section(mut chunks: Chunks, key: u64, origin: BlockPos) -> Sectio
 
 /// Its cells still hold what was there before.
 fn Chunks.reserve_open(mut chunks: Chunks, origin: BlockPos) -> SectionPlace {
+    if !chunks.is_endless {
+        let section = ((origin.y - chunks.heights.min_y()) >> 4).to_u16()
+        let _ = chunks.columns.modify(ChunkPos.of(origin), { mut c =>
+            c.is_changed = true
+            if !c.changed.contains(section) { c.changed.push(section) }
+        })
+    }
     if (try chunks.free_open.pop()) is .Ok(number) {
         chunks.origins[number] = origin
         chunks.open_hashes[number] = 0
@@ -175,8 +187,9 @@ fn Chunks.pack_in(mut chunks: Chunks, key: u64, move cells: Cells) {
     chunks.sections.put(key, SectionPlace.packed(number))
 }
 
-/// Every position that is not air, section by section in the order they were opened.
-pub fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
+/// Every position that is not air, section by section in the order they were opened. Only for a world without a source,
+/// because it leaves out packed sections.
+fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
     let found: Vec<BlockPos> = []
     for section in 0..chunks.origins.len() {
         let o = chunks.origins[section]
@@ -185,6 +198,28 @@ pub fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
                 let n = i.to_i32()
                 found.push(BlockPos { x: o.x + (n & 15), y: o.y + (n >> 8), z: o.z + (n >> 4 & 15) })
             }
+        }
+    }
+    found
+}
+
+/// Where two worlds have different blocks.
+pub fn Chunks.different_from(a: Chunks, b: Chunks) -> Vec<BlockPos> {
+    let found: Vec<BlockPos> = []
+    let keys = [slot.key for slot in a.sections.slots if slot.key != NO_SECTION]
+    for slot in b.sections.slots { if slot.key != NO_SECTION && a.sections.find(slot.key) == MISSING { keys.push(slot.key) } }
+    for key in keys {
+        let (here, there) = (a.sections.find(key), b.sections.find(key))
+        let are_packed = here != MISSING && there != MISSING && !here.is_open() && !there.is_open()
+        if are_packed && a.packed[here.number()] == b.packed[there.number()] { continue }
+        let corner = corner_of_section(key)
+        let (ours, theirs): (Vec<u16>, Vec<u16>) = ([], [])
+        a.copy_section(corner, mut ours)
+        b.copy_section(corner, mut theirs)
+        for i in 0..SECTION_CELLS {
+            if (ours.get_cloned(i) ?? BlockState.AIR.id) == (theirs.get_cloned(i) ?? BlockState.AIR.id) { continue }
+            let n = i.to_i32()
+            found.push(BlockPos { x: corner.x + (n & 15), y: corner.y + (n >> 8), z: corner.z + (n >> 4 & 15) })
         }
     }
     found

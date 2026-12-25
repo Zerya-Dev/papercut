@@ -13,15 +13,19 @@ pub struct ScheduledTick { pub tick: u64, pub priority: i8, pub order: u64, pub 
 @derive(Copy, Eq, Hash)
 struct TickKey { pos: BlockPos, block: u16 }
 
-/// One queue for the whole world. Vanilla keeps one for each chunk and merges them. The order is the same as long as
-/// no tick runs late, so this has to change together with unloaded chunks.
+/// How many ticks run at once, the others are late.
+const TICK_LIMIT: u64 = 65536
+
+/// One queue for the whole world. Vanilla keeps one for each chunk and merges them. The order is the same as long as no
+/// tick runs late, and `order_late` takes care of those.
 pub struct Schedule {
     priv waiting: std.BinaryHeap<std.Reverse<ScheduledTick>>,
     priv waiting_keys: Set<TickKey>,
+    /// Due, but their chunks do not run.
+    priv parked: Map<ChunkPos, Vec<ScheduledTick>>,
     priv due: Vec<ScheduledTick>,
     priv next_due: u64,
     priv due_keys: Set<TickKey>,
-    priv next_order: u64,
     priv hash: u64,
 }
 
@@ -29,10 +33,10 @@ pub fn Schedule.new() -> Schedule {
     Schedule {
         waiting: std.BinaryHeap.new(),
         waiting_keys: Set.new(),
+        parked: Map.new(),
         due: [],
         next_due: 0,
         due_keys: Set.new(),
-        next_order: 0,
         hash: 0,
     }
 }
@@ -43,10 +47,10 @@ fn ScheduledTick.entry(t: ScheduledTick) -> u64 {
     mix2(mix2(mix2(t.pos.pack(), t.block.to_u64()), t.tick), t.order << 8 | (t.priority + 8).to_u64())
 }
 
-/// A block has at most one waiting tick. A second request changes nothing, not even the time.
-fn Schedule.add(mut s: Schedule, pos: BlockPos, block: u16, tick: u64, priority: i8) {
-    let scheduled = ScheduledTick { tick, priority, order: s.next_order, block, pos }
-    s.next_order += 1
+/// A block has at most one waiting tick. A second request changes nothing, not even the time. `order` is another one for
+/// every request.
+fn Schedule.add(mut s: Schedule, pos: BlockPos, block: u16, tick: u64, priority: i8, order: u64) {
+    let scheduled = ScheduledTick { tick, priority, order, block, pos }
     if s.waiting_keys.insert(scheduled.key()) {
         s.waiting.push(std.Reverse { value: scheduled })
         s.hash = replaced(s.hash, 0, scheduled.entry())
@@ -54,17 +58,80 @@ fn Schedule.add(mut s: Schedule, pos: BlockPos, block: u16, tick: u64, priority:
 }
 
 /// Moves everything due into the running list. What a running tick schedules waits for a later tick.
-fn Schedule.start(mut s: Schedule, tick: u64) {
+fn Schedule.start(mut s: Schedule, tick: u64, chunks: Chunks) {
     s.due.clear()
     s.due_keys.clear()
     s.next_due = 0
-    while s.waiting.peek_cloned() is .Some(top) && top.value.tick <= tick {
+    let is_late = false
+    let last: Option<ChunkPos> = .None
+    let runs = true
+    while s.waiting.peek_cloned() is .Some(top) && top.value.tick <= tick && s.due.len() < TICK_LIMIT {
         let _ = s.waiting.pop()
+        if !chunks.is_endless {
+            let chunk = ChunkPos.of(top.value.pos)
+            if last != .Some(chunk) {
+                last = .Some(chunk)
+                runs = chunks.runs_blocks(chunk)
+            }
+            if !runs {
+                s.parked.push_entry(chunk, top.value)
+                continue
+            }
+        }
+        if top.value.tick < tick { is_late = true }
         s.waiting_keys.remove(top.value.key())
         s.hash = replaced(s.hash, top.value.entry(), 0)
         s.due_keys.insert(top.value.key())
         s.due.push(top.value)
     }
+    if is_late { s.due = order_late(s.due) }
+}
+
+/// In one chunk the time decides first. Between chunks it does not count: the one whose next tick has the higher
+/// priority, or was asked for earlier, goes first.
+fn order_late(due: Vec<ScheduledTick>) -> Vec<ScheduledTick> {
+    let chunks: Map<ChunkPos, Vec<ScheduledTick>> = Map.new()
+    for tick in due { chunks.push_entry(ChunkPos.of(tick.pos), tick) }
+    let queues = chunks.values_view()
+    let next: Vec<u64> = Vec.filled(queues.len(), 0u64)
+    let heads: std.BinaryHeap<std.Reverse<(i8, u64, u64)>> = std.BinaryHeap.new()
+    for i in 0..queues.len() { heads.push(std.Reverse { value: (queues[i][0].priority, queues[i][0].order, i) }) }
+    let ordered: Vec<ScheduledTick> = []
+    while heads.pop() is .Some(head) {
+        let i = head.value.2
+        ordered.push(queues[i][next[i]])
+        next[i] += 1
+        if next[i] < queues[i].len() {
+            let tick = queues[i][next[i]]
+            heads.push(std.Reverse { value: (tick.priority, tick.order, i) })
+        }
+    }
+    ordered
+}
+
+/// The chunk runs again.
+fn Schedule.wake(mut s: Schedule, chunk: ChunkPos) {
+    let parked: Vec<ScheduledTick> = s.parked.remove(chunk) ?? []
+    for tick in parked { s.waiting.push(std.Reverse { value: tick }) }
+}
+
+/// Removes the ticks of these chunks, in the order in which they were asked for.
+fn Schedule.take(mut s: Schedule, chunks: Set<ChunkPos>) -> Vec<ScheduledTick> {
+    let taken: Vec<ScheduledTick> = []
+    for chunk in chunks.items_view() { taken.append_move(s.parked.remove(chunk) ?? []) }
+    if !s.waiting.is_empty() {
+        let left: std.BinaryHeap<std.Reverse<ScheduledTick>> = std.BinaryHeap.new()
+        for tick in move std.mem.replace(mut s.waiting, std.BinaryHeap.new()).into_vec() {
+            if chunks.contains(ChunkPos.of(tick.value.pos)) { taken.push(tick.value) } else { left.push(tick) }
+        }
+        s.waiting = left
+    }
+    for tick in taken {
+        s.waiting_keys.remove(tick.key())
+        s.hash = replaced(s.hash, tick.entry(), 0)
+    }
+    taken.sort_by { a, b => a.order.cmp(b.order) }
+    taken
 }
 
 fn Schedule.next(mut s: Schedule) -> Option<ScheduledTick> {
@@ -84,6 +151,7 @@ fn Schedule.is_due(s: Schedule, pos: BlockPos, block: u16) -> bool { s.due_keys.
 /// Everything that waits, in the order it will run.
 pub fn Schedule.list(s: Schedule) -> Vec<ScheduledTick> {
     let ticks = [t.value for t in s.waiting.clone().into_vec()]
+    s.parked.for_each { _, parked => for tick in parked { ticks.push(tick) } }
     ticks.sort()
     ticks
 }

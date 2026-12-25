@@ -1,0 +1,186 @@
+namespace world
+
+const KEPT_SALT: u64 = 0x6b657074
+const POWER_REACH: i32 = 2
+const WHOLE_NEIGHBOURHOOD: u8 = 9
+
+/// Ticks that a chunk keeps when it goes count from the moment in which it runs again.
+@derive(Copy, Eq, Show)
+struct RestingTick { pos: BlockPos, block: u16, rest: i64, priority: i8 }
+
+/// How far players load the world and let it run, in chunks.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Distances { pub view: i32, pub simulation: i32 }
+
+/// Chunks up to this far from a player are loaded. The ones that he sees need complete neighbours.
+fn Distances.loading(d: Distances) -> i32 { d.view + 2 }
+
+/// Blocks tick up to this far, entities one chunk less.
+fn Distances.running(d: Distances) -> i32 { std.num.min(d.view, d.simulation) + 1 }
+
+/// A chunk that a player wants to have loaded.
+struct Column {
+    /// Players who are near enough to load it, to let its blocks tick, and to let its entities tick.
+    loaders: u16 = 0,
+    runners: u16 = 0,
+    walkers: u16 = 0,
+    is_loaded: bool = false,
+    /// It is not what its source gives any more.
+    is_changed: bool = false,
+    /// The sections in which blocks changed.
+    changed: Vec<u16> = [],
+    /// The loaded ones of the 3 x 3 chunks around, itself included.
+    around: u8 = 0,
+    /// What the chunk was when it was loaded.
+    hash: u64 = 0,
+    biomes: Vec<Cells> = [],
+    /// Time stands still for them until the chunk runs.
+    resting: Vec<RestingTick> = [],
+    marks: Marks = Marks {},
+}
+
+/// What a chunk has beside its blocks and what the source gave.
+struct Business {
+    /// What comparators give, by `BlockPos.pack`.
+    outputs: Vec<(u64, u8)> = [],
+    resting: Vec<RestingTick> = [],
+    moving: Vec<Moving> = [],
+    strokes: Vec<Stroke> = [],
+}
+
+/// What the source does not know about a changed chunk that nobody is near.
+struct KeptChunk {
+    /// Only those in which blocks changed.
+    sections: Vec<(u16, Cells)>,
+    /// `Chunk.hash` of the whole chunk.
+    whole: u64,
+    /// The marks of the source were followed already.
+    is_settled: bool,
+    business: Business,
+    hash: u64 = 0,
+}
+
+fn Column.is_ready(c: Column) -> bool { c.around == WHOLE_NEIGHBOURHOOD && c.is_loaded }
+
+fn Chunks.column(chunks: Chunks, pos: ChunkPos) -> Option<view Column> { chunks.columns.get_view(pos) }
+
+pub fn Chunks.is_loaded(chunks: Chunks, pos: ChunkPos) -> bool {
+    chunks.is_endless || (chunks.column(pos) is .Some(c) && c.is_loaded)
+}
+
+pub fn Chunks.count_loaded(chunks: Chunks) -> u64 {
+    let count: u64 = 0
+    for c in chunks.columns.values_view() { if c.is_loaded { count += 1 } }
+    count
+}
+
+/// Whether it can be shown to players: its neighbours are loaded too.
+pub fn Chunks.is_ready(chunks: Chunks, pos: ChunkPos) -> bool {
+    chunks.is_endless || (chunks.column(pos) is .Some(c) && c.is_ready())
+}
+
+/// Whether scheduled ticks and pistons have their turn in this chunk.
+pub fn Chunks.runs_blocks(chunks: Chunks, pos: ChunkPos) -> bool {
+    chunks.is_endless || (chunks.column(pos) is .Some(c) && c.is_ready() && c.runners > 0)
+}
+
+pub fn Chunks.runs_entities(chunks: Chunks, pos: ChunkPos) -> bool {
+    chunks.is_endless || (chunks.column(pos) is .Some(c) && c.is_ready() && c.walkers > 0)
+}
+
+/// Changes so close to a chunk that is not loaded that something there may have missed them.
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub changes: u64 = 0,
+    /// Of the last one.
+    pub tick: u64 = 0,
+    pub pos: Option<BlockPos> = .None,
+}
+
+/// Whether what happens at `pos` reaches into a chunk that is not loaded. Power reaches two blocks far.
+fn Chunks.is_beside_nothing(chunks: Chunks, pos: BlockPos) -> bool {
+    if chunks.is_endless { return false }
+    let (x, z) = (pos.x & 15, pos.z & 15)
+    if x >= POWER_REACH && x < 16 - POWER_REACH && z >= POWER_REACH && z < 16 - POWER_REACH { return false }
+    if chunks.is_ready(ChunkPos.of(pos)) { return false }
+    for (dx, dz) in [(-POWER_REACH, 0i32), (POWER_REACH, 0), (0, -POWER_REACH), (0, POWER_REACH)] {
+        if !chunks.is_loaded(ChunkPos { x: (pos.x + dx) >> 4, z: (pos.z + dz) >> 4 }) { return true }
+    }
+    false
+}
+
+/// The biomes of a loaded chunk, a section each. None in a world without a source.
+pub fn Chunks.biomes(chunks: Chunks, pos: ChunkPos) -> Vec<Cells> {
+    if chunks.column(pos) is .Some(c) { c.biomes.clone() } else { [] }
+}
+
+fn Cells.hash(c: Cells) -> u64 {
+    let hash = mix2(c.bits.to_u64(), c.one.to_u64())
+    for value in c.palette { hash = mix2(hash, value.to_u64()) }
+    for word in c.words { hash = mix2(hash, word) }
+    hash
+}
+
+/// Never 0, so that it also counts that the chunk is loaded.
+pub fn Chunk.hash(c: Chunk) -> u64 {
+    let hash = mix2(c.pos.x.to_i64().to_u64(), c.pos.z.to_i64().to_u64())
+    for s in c.sections { hash = mix2(hash, mix2(s.blocks.hash(), s.biomes.hash())) }
+    for code in c.marks.codes { hash = mix2(hash, code.to_u64()) }
+    for wakeup in c.wakeups { hash = mix2(hash, wakeup.entry()) }
+    hash | 1
+}
+
+/// Puts the blocks into the world. The number of loaded neighbours follows.
+fn Chunks.load(mut chunks: Chunks, move chunk: Chunk, hash: u64) {
+    let Chunk { pos, sections, marks, .. } = move chunk
+    let biomes: Vec<Cells> = []
+    let i: u64 = 0
+    for section in move sections {
+        let Section { blocks, biomes: here } = move section
+        chunks.pack_in(section_key(chunks.heights.section_corner(pos, i)), move blocks)
+        biomes.push(move here)
+        i += 1
+    }
+    chunks.hash = replaced(chunks.hash, 0, hash)
+    let _ = chunks.columns.modify(pos, { mut c =>
+        c.is_loaded = true
+        c.hash = hash
+        c.biomes = std.mem.take(mut biomes)
+        c.marks = std.mem.take(mut marks)
+    })
+}
+
+/// Takes the blocks out of the world. Returns what the source cannot give again.
+fn Chunks.unload(mut chunks: Chunks, pos: ChunkPos, move column: Column) -> Option<KeptChunk> {
+    let sections: Vec<Section> = []
+    let i: u64 = 0
+    chunks.hash = replaced(chunks.hash, column.hash, 0)
+    for biomes in move column.biomes {
+        let key = section_key(chunks.heights.section_corner(pos, i))
+        let blocks = chunks.take_section(key, column.is_changed)
+        if column.is_changed { sections.push(Section { blocks, biomes }) }
+        i += 1
+    }
+    if !column.is_changed { return .None }
+    let is_settled = column.marks.codes.is_empty()
+    let whole = Chunk { pos, sections, marks: move column.marks }
+    let hash = whole.hash()
+    let changed = [(number, std.mem.replace(mut whole.sections[number.to_u64()].blocks, Cells.filled(BlockState.AIR.id))) for number in column.changed]
+    .Some(KeptChunk { sections: changed, whole: hash, is_settled, business: Business { resting: move column.resting } })
+}
+
+/// Empties the section, and packs its blocks if `keep`.
+fn Chunks.take_section(mut chunks: Chunks, key: u64, keep: bool) -> Cells {
+    let place = chunks.sections.find(key)
+    if place == MISSING { return Cells.filled(BlockState.AIR.id) }
+    chunks.sections.remove(key)
+    let number = place.number()
+    if !place.is_open() {
+        chunks.free_packed.push(number)
+        return std.mem.replace(mut chunks.packed[number], Cells.filled(BlockState.AIR.id))
+    }
+    chunks.free_open.push(number)
+    chunks.hash = replaced(chunks.hash, chunks.open_hashes[number], 0)
+    if !keep { return Cells.filled(BlockState.AIR.id) }
+    Cells.from_blocks(chunks.open_states(place))
+}
