@@ -1,35 +1,39 @@
 # Entities
 
-`pkg/entity` moves mobs, lets them think and finds their way. It knows blocks only through its trait `Terrain`, so its
-tests need no world. `World.herd` in `pkg/world` holds all mobs, and `pkg/world/mobs.blood` connects the two. Kinds of
-mobs come from [data packs](data-packs.md).
+`pkg/entity` moves mobs and items, lets mobs think and finds their way. It knows blocks only through its trait `Terrain`,
+so its tests need no world. `World.herd` and `World.drops` in `pkg/world` hold them all, `pkg/world/mobs.blood` connects
+the two packages, and `pkg/net/mobs.blood` tells players about them.
 
-- Mobs act one after another by rising id, after the blocks of a tick. Players push them after that.
-- Each mob has one source of random numbers, seeded from the seed of the world and its id. It is the 48-bit generator of
-  Java, and everything is drawn in vanilla's order. That is why a change of the order is a bug, even if nobody can see it.
-- Players and mobs take their ids from one counter. Half of the mobs think in even ticks and half in odd ones, by age and
-  id, so the first number is a multiple of 1024.
-- All mobs act in every tick, also with no player near: the world says yes to every place in `Terrain.is_active` so far.
-  They stay in memory, and none are saved yet.
-- The world does not know its light, so mobs take every place for fully lit (15).
-- A player has a velocity on the server too, but only for how he pushes mobs. His own game says where he is.
+## A new mob
 
-## What players are told
+A kind of mob is a file in a data pack: its size, attributes, sounds, food, young and goals. Start from
+[cow.json](../packs/papercut/data/papercut/papercut/mob/cow.json), the fields are in [data-packs.md](data-packs.md).
 
-`pkg/net/mobs.blood` looks at each mob once per tick and sends its place every third tick, or at once after a hit, a push
-or a jump. A bounce in between becomes a corner of the next way. Events such as a hit or a sound go out at once.
+A goal that does not exist yet needs code: a variant of `Task` and its file in `kinds.blood`, and an arm in `can_start`,
+`goes_on`, `start` and `act` in `mind.blood`. Goals of company with others of the kind are in `young.blood`.
 
-## Compared with vanilla
+Two rules keep a mob equal to vanilla:
 
-`pkg/driver/recorded` has cows that vanilla moved, each with a seed and a value for every tick. The test there wants them
-exactly equal. `PAPERCUT_RECORDED` names a folder with more of them.
+- Each mob draws random numbers from one source of its own, in vanilla's order. A change of the order is a bug, even if
+  nobody can see it. So a goal also has to draw a number that it then does not use.
+- Ids decide who acts first and in which ticks a mob thinks. Players, mobs, items and even the orbs of experience that do
+  not exist yet take theirs from one counter.
 
-Missing: calves and breeding, drops and experience, currents of water, fire and lava, ladders, the damage of
-tools, particles of a landing, and pistons that push mobs.
+## Players
 
-Known to differ: a mob presses longer than in vanilla against something shut before it gives up. With its middle over an
-edge or beside a post it begins its way in another cell. What it sees exactly through the corner between two blocks, or
-along the side of one, can differ too.
+Players are not saved yet: whoever leaves loses what they carry, and comes back as somebody new.
+
+## Recordings of vanilla
+
+`pkg/driver/recorded` has mobs and items as they were on vanilla, with a seed and every value of every tick, and
+`recorded/food` the same for hunger and health. The tests want them exactly equal. A mob without a recording is not done.
+`PAPERCUT_RECORDED` and `PAPERCUT_RECORDED_FOOD` name folders with more recordings:
+
+```bash
+PAPERCUT_RECORDED=/path/to/folder blood test pkg/driver -k vanilla
+```
+
+What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `players` and `survival`.
 
 ## Speed
 
