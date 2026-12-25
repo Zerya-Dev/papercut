@@ -1,0 +1,99 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "clone <begin> <end> <destination> [<masking> [<mode>]]", level: 2, lacks: "clone <begin> <end> <destination> strict, clone <begin> <end> to, clone from")
+struct Clone { begin: BlockPlace, end: BlockPlace, destination: BlockPlace, masking: Masking = .Replace, mode: CloneMode = .Normal }
+
+@derive(Eq, Show, Syntax)
+enum Masking {
+    @Syntax(usage: "filtered <filter>") Filtered { filter: BlockFilter }
+    Masked
+    Replace
+}
+
+@derive(Copy, Eq, Show, Syntax)
+enum CloneMode { Force, Move, Normal }
+
+/// A block on its way to another place, with everything that belongs to it.
+struct Copied { from: BlockPos, to: BlockPos, state: BlockState, output: u8, data: nbt.Compound }
+
+/// The blocks from `low` to `high`, both included.
+@derive(Copy, Eq, Show)
+struct Cuboid { low: BlockPos, high: BlockPos }
+
+fn Cuboid.between(a: BlockPos, b: BlockPos) -> Cuboid {
+    Cuboid {
+        low: BlockPos { x: std.num.min(a.x, b.x), y: std.num.min(a.y, b.y), z: std.num.min(a.z, b.z) },
+        high: BlockPos { x: std.num.max(a.x, b.x), y: std.num.max(a.y, b.y), z: std.num.max(a.z, b.z) },
+    }
+}
+
+fn Cuboid.size(b: Cuboid) -> i64 { (b.high.x - b.low.x + 1).to_i64() * (b.high.y - b.low.y + 1).to_i64() * (b.high.z - b.low.z + 1).to_i64() }
+
+fn Cuboid.has(b: Cuboid, pos: BlockPos) -> bool {
+    pos.x >= b.low.x && pos.x <= b.high.x && pos.y >= b.low.y && pos.y <= b.high.y && pos.z >= b.low.z && pos.z <= b.high.z
+}
+
+fn Cuboid.meets(b: Cuboid, other: Cuboid) -> bool {
+    b.low.x <= other.high.x && b.high.x >= other.low.x && b.low.y <= other.high.y && b.high.y >= other.low.y && b.low.z <= other.high.z && b.high.z >= other.low.z
+}
+
+/// Beginning at `low`.
+fn Cuboid.moved_to(b: Cuboid, low: BlockPos) -> Cuboid { Cuboid { low, high: low.shifted(b.high.x - b.low.x, b.high.y - b.low.y, b.high.z - b.low.z) } }
+
+fn BlockPos.shifted(pos: BlockPos, x: i32, y: i32, z: i32) -> BlockPos { BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z } }
+
+fn World.has_all_of(w: World, area: Cuboid) -> bool {
+    for x in area.low.x >> 4..=area.high.x >> 4 {
+        for z in area.low.z >> 4..=area.high.z >> 4 { if !w.chunks.is_loaded(ChunkPos { x, z }) { return false } }
+    }
+    true
+}
+
+impl Command for Clone {
+    fn run(c: Clone, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        let old = Cuboid.between(c.begin.seen_from(w, source)?, c.end.seen_from(w, source)?)
+        let new = old.moved_to(c.destination.seen_from(w, source)?)
+        if c.mode == .Normal && old.meets(new) { fail Failure { key: "commands.clone.overlap" } }
+        if old.size() > MOST_FILLED { fail Failure { key: "commands.clone.toobig", words: [number_word(MOST_FILLED), number_word(old.size())] } }
+        if !w.has_all_of(old) || !w.has_all_of(new) { fail Failure { key: "argument.pos.unloaded" } }
+        let copies = w.copy_blocks(blocks, old, new, c.masking)
+        if copies.is_empty() { fail Failure { key: "commands.clone.failed" } }
+        let ticks = [tick for tick in w.schedule.list() if old.has(tick.pos)]
+        if c.mode == .Move { for one in copies { w.replace(blocks, one.from, BlockState.AIR, true) } }
+        for one in copies {
+            w.replace(blocks, one.to, one.state, true)
+            w.chunks.set_output(one.to, one.output)
+            let _ = w.chunks.keep_data(one.to, one.data.clone())
+        }
+        for one in copies { w.tell_round(blocks, one.to, blocks.block_of(one.state)) }
+        for tick in ticks {
+            let pos = tick.pos.shifted(new.low.x - old.low.x, new.low.y - old.low.y, new.low.z - old.low.z)
+            if blocks.block_of(w.chunks.get(pos)) == tick.block { w.schedule_tick(pos, tick.block, (tick.tick - w.tick).to_u32(), tick.priority) }
+        }
+        w.answer(source, "commands.clone.success", [number_word(copies.len().to_i64())])
+        copies.len().to_i64()
+    }
+}
+
+fn World.copy_blocks(w: World, blocks: Blocks, from: Cuboid, to: Cuboid, masking: Masking) -> Vec<Copied> {
+    let copies: Vec<Copied> = []
+    for z in from.low.z..=from.high.z {
+        for y in from.low.y..=from.high.y {
+            for x in from.low.x..=from.high.x {
+                let pos = BlockPos { x, y, z }
+                let state = w.chunks.get(pos)
+                let is_wanted = match masking {
+                    .Filtered { filter } => w.has_wanted(blocks, pos, filter),
+                    .Masked => state != BlockState.AIR,
+                    .Replace => true,
+                }
+                let there = pos.shifted(to.low.x - from.low.x, to.low.y - from.low.y, to.low.z - from.low.z)
+                if is_wanted && w.chunks.holds(there) {
+                    copies.push(Copied { from: pos, to: there, state, output: w.chunks.output(pos), data: w.chunks.data_of_block(pos) })
+                }
+            }
+        }
+    }
+    copies
+}
