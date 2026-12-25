@@ -35,7 +35,10 @@ export interface Hello {
   engine: string
   engineVersion: string
   minecraft: string
-  /** Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, and `no-probe:sound` or another kind that this server never sends. */
+  /**
+   * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `no-probe:sound` or another kind that this
+   * server never sends, and `no-item:water_bucket` or another item that it does not know.
+   */
   capabilities: string[]
   /** Engine-specific methods, for example `papercut:hash`. They never count towards the ranking. */
   extensions: string[]

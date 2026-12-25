@@ -61,6 +61,16 @@ test("a server can say that it has no sounds", async () => {
   })
 })
 
+test("a server can say that it does not know an item", async () => {
+  const knowsNoBuckets = (session: Session) => session.hello.capabilities.push("no-item:water_bucket")
+  const hold = (item: string): Body => async ({ player, step }) => (await player.hold(item), await step())
+  expect((await play(hold("minecraft:water_bucket"), {}, knowsNoBuckets)).stopped).toMatchObject({
+    outcome: "unsupported",
+    message: "fake-correct does not know what water_bucket does",
+  })
+  expect((await play(hold("stone"), {}, knowsNoBuckets)).stopped).toBeUndefined()
+})
+
 test.each<[string, Body]>([
   ["spawn", async ({ scene }) => void (await scene.spawn("cow", "0 1 0"))],
   ["seeds of mobs", async ({ scene }) => void (await scene.spawn("cow", "0 1 0", "{}", { seed: "1" }))],
