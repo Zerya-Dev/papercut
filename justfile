@@ -6,60 +6,13 @@ extractor := "blood run extractor.main --"
 default:
     @just --list --unsorted
 
-# Fetch Minecraft source and data into .mc (instant when cached)
+# Fetch Minecraft's source and data, which most of the others need (instant when cached)
+[group("start here")]
 setup:
     @{{ extractor }} setup
 
-# Typecheck
-check:
-    blood check
-
-# Run the linter
-lint:
-    blood lint
-
-# Run the tests
-test:
-    blood test
-
-# Ask the game for the facts that its reports leave out (instant when done)
-[private]
-extract:
-    @{{ extractor }} extract
-
-# Build ./papercut
-build: extract
-    blood build papercut.main -o ./papercut
-
-# Build and run the server on port 25565, or another one: `just run --port 25570`
-run *arguments: extract
-    blood run papercut.main -- {{ arguments }}
-
-# Measure the world: loading, ticks, recording, replay (needs `just setup`)
-measure:
-    blood run --release measure.main
-
-# Everything to run before you finish. The workflow on GitHub does the same without Minecraft's data
-ci: guard check lint test build
-
-# Fail if the repo contains Mojang files
-guard:
-    @{{ extractor }} guard
-
-# Show what changed between two Minecraft versions
-mc-diff old new:
-    @{{ extractor }} diff {{ quote(old) }} {{ quote(new) }}
-
-# Owner only: read and accept the Minecraft EULA
-mc-eula:
-    @{{ extractor }} eula
-
-# Fail if the owner did not accept the EULA. For everything that starts a Minecraft server
-[private]
-mc-eula-check:
-    @{{ extractor }} eula-check
-
 # Say what is missing and how to fix it
+[group("start here")]
 doctor:
     #!/usr/bin/env sh
     # The rest of the doctor is a Blood program, which needs these two.
@@ -69,3 +22,117 @@ doctor:
     command -v blood > /dev/null || missing "Blood $version" "curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh | sh -s -- --version $version"
     command -v clang > /dev/null || missing "Clang 16 or newer" "install the \`clang\` package of your system"
     $ready && {{ extractor }} doctor
+
+# Build and start the server on port 25565, or another one: `just run --port 25570`
+[group("start here")]
+run *arguments: extract
+    blood run papercut.main -- {{ arguments }}
+
+# Build ./papercut
+[group("start here")]
+build: extract
+    blood build papercut.main -o ./papercut
+
+# Typecheck
+[group("start here")]
+check:
+    blood check
+
+# Run the linter
+[group("start here")]
+lint:
+    blood lint
+
+# Run the tests
+[group("start here")]
+test:
+    blood test
+
+# Everything to run before you finish. The workflow on GitHub does the same without Minecraft's data
+[group("start here")]
+ci: ci-parts
+
+# Run MPT: `just mpt --help`
+[group("compare with vanilla"), no-cd, positional-arguments]
+mpt *args: mpt-install
+    @node "{{ justfile_directory() }}/mpt/src/cli.ts" "$@"
+
+# MPT itself: types, tests against fake servers
+[group("check one part")]
+mpt-check *arguments: mpt-install
+    @just mpt-check-parts {{ arguments }}
+
+# How long loading, ticks, recording and replay take
+[group("look into it")]
+measure:
+    blood run --release measure.main
+
+# Fail if the repo contains Mojang files
+[group("Minecraft's files")]
+guard:
+    @{{ extractor }} guard
+
+# Show what changed between two Minecraft versions
+[group("Minecraft's files")]
+mc-diff old new:
+    @{{ extractor }} diff {{ quote(old) }} {{ quote(new) }}
+
+# Owner only: read and accept the Minecraft EULA
+[group("Minecraft's files")]
+mc-eula:
+    @{{ extractor }} eula
+
+# Fail if the owner did not accept the EULA. For everything that starts a Minecraft server
+[private]
+mc-eula-check:
+    @{{ extractor }} eula-check
+
+# Ask the game for the facts that its reports leave out (instant when done)
+[private]
+extract:
+    @{{ extractor }} extract
+
+[private]
+mpt-install:
+    @cmp -s mpt/pnpm-lock.yaml mpt/node_modules/.pnpm/lock.yaml || pnpm --dir mpt install --frozen-lockfile
+
+# With --unless-passed the tests run only when something changed since they last passed here
+[private]
+mpt-check-parts *arguments:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Otherwise Ctrl-C counts as a success when pnpm ends with status 0
+    trap 'exit 130' INT TERM
+    mkdir -p .papercut
+    passed=.papercut/mpt-check.passed
+    started=$(mktemp .papercut/mpt-check.XXXXXX)
+    trap 'rm -f "$started"' EXIT
+    # The tests open nothing of what is left out here. The scenes in mpt/tests only matter for the typecheck.
+    counted() {
+        find -L justfile mpt \
+            \( -name node_modules -o -path mpt/java -o -path mpt/tests \) -prune -o \
+            "$@" ! -name '*.md' ! -path 'mpt/engines/*.txt' -print0 | sort -z
+    }
+    inputs=$({
+        (cd mpt && node -v && pnpm -v)
+        env | grep -E '^(MPT|NODE)_' | sort || true
+        counted -type f | xargs -0 sha256sum
+    } | sha256sum)
+    if [ "{{ arguments }}" = --unless-passed ] && [ "$inputs" = "$(cat "$passed" 2>/dev/null)" ]; then
+        echo "mpt-check: the tests of MPT passed before with the same files, only the typecheck runs"
+        pnpm --silent --dir mpt typecheck
+        exit
+    fi
+    rm -f "$passed"
+    pnpm --dir mpt check
+    # Not after an edit while the tests ran, also one that was taken back. Folders show a file that came and went.
+    if [ -z "$(counted \( -type f -o -type d \) -cnewer "$started" | tr -d '\0')" ]; then echo "$inputs" >"$passed"; fi
+
+[private]
+ci-parts: check-all
+
+[parallel, private]
+check-all: papercut-check (mpt-check "--unless-passed")
+
+[private]
+papercut-check: guard check lint test build

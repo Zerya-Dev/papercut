@@ -4,12 +4,15 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 
 - `app`: the program. `pkg/world`: state, tick, recording. `pkg/net`: packets and connections. They meet only through
   the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server.
+- `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
+  `mpt/docs/protocol.md` and `mpt/src/protocol.ts`.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 
 - `blood guide` prints the syntax and core rules, `blood guide std` the standard library signatures,
   `blood guide list` all topics.
-- `just` lists the recipes. Run `just ci` once before you finish. `just doctor` says what is missing.
+- `just` lists the recipes. Run `just ci` once before you finish. It leaves out MPT's own tests if they passed here with
+  the same files, `just mpt-check` always runs them. `just doctor` says what is missing.
 
 ## Minecraft source and data
 

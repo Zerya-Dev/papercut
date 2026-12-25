@@ -1,0 +1,204 @@
+// A stand-in for a Minecraft server that follows docs/protocol.md, for testing the runner. Between it and the fake player
+// the Minecraft protocol is replaced by JSON lines.
+import { appendFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { createServer, type AddressInfo, type Socket } from "node:net"
+import { createInterface } from "node:readline"
+import type { DriverErrorCode, DriverRequest, Hello } from "../protocol.ts"
+import type { FromPlayer, ToPlayer } from "./packets.ts"
+import { type Behaviour, World } from "./world.ts"
+
+interface Client {
+  socket: Socket
+  name: string
+  received: (FromPlayer | undefined)[]
+  handled: number
+  /** After a reset, until the player has accepted its new position. */
+  dropping: boolean
+}
+
+const [behaviour = "correct", version = "26.4.1"] = process.argv.slice(2) as [Behaviour?, string?, ...string[]]
+// A stubborn server ignores its lost driver, so only the runner's supervision can stop it.
+const stubborn = process.argv.includes("--stubborn")
+
+const compression = process.env.MPT_COMPRESSION
+
+const starts = process.argv.find((argument) => argument.startsWith("--starts="))?.slice("--starts=".length)
+if (starts) appendFileSync(starts, ".")
+const world = new World(behaviour, starts ? statSync(starts).size : 0)
+const waiting: Client[] = []
+const clients = new Map<string, Client>()
+let tick = 0
+
+class Refused extends Error {
+  readonly code: DriverErrorCode
+
+  constructor(code: DriverErrorCode, message: string) {
+    super(message)
+    this.code = code
+  }
+}
+
+const send = (client: Client, packet: ToPlayer) => client.socket.write(`${JSON.stringify(packet)}\n`)
+
+const game = createServer({ noDelay: true }, (socket) => {
+  const client: Client = { socket, name: "", received: [], handled: 0, dropping: false }
+  socket.on("error", () => {})
+  createInterface({ input: socket }).on("error", () => {}).on("line", (line) => {
+    const packet = parse(line)
+    if (!packet && !client.name) socket.destroy()
+    else if (packet?.type === "status") send(client, { type: "status", minecraft: version })
+    else if (packet?.type === "login") {
+      client.name = packet.name
+      waiting.push(client)
+    } else if (client.dropping) {
+      client.handled++
+      client.dropping = packet?.type !== "accept"
+    } else client.received.push(packet)
+  })
+  socket.on("close", () => {
+    if (clients.get(client.name) === client) clients.delete(client.name)
+  })
+})
+
+function parse(line: string): FromPlayer | undefined {
+  try {
+    return JSON.parse(line) as FromPlayer
+  } catch {
+    return undefined
+  }
+}
+
+function kick(client: Client, reason: string): void {
+  send(client, { type: "kick", reason })
+  client.socket.end()
+  if (clients.get(client.name) === client) clients.delete(client.name)
+}
+
+const driver = createServer({ noDelay: true }, (socket) => {
+  socket.on("error", () => {})
+  socket.on("close", () => {
+    if (!stubborn) process.exit(0)
+  })
+  let queue = Promise.resolve()
+  createInterface({ input: socket }).on("line", (line) => {
+    const request = JSON.parse(line) as DriverRequest
+    if (process.env.MPT_READY) appendFileSync(`${process.env.MPT_READY}.rec`, `${request.method}\n`)
+    queue = queue.then(async () => {
+      try {
+        socket.write(`${JSON.stringify({ id: request.id, result: await answer(request) })}\n`)
+      } catch (error) {
+        const code = error instanceof Refused ? error.code : "internal"
+        socket.write(`${JSON.stringify({ id: request.id, error: { code, message: (error as Error).message } })}\n`)
+      }
+    })
+  })
+})
+
+async function answer(request: DriverRequest): Promise<unknown> {
+  const { method, params } = request as Exclude<DriverRequest, { method: `${string}:${string}` }>
+  switch (method) {
+    case "hello":
+      return {
+        protocol: 1,
+        engine: `fake-${behaviour}`,
+        engineVersion: "1",
+        minecraft: version,
+        capabilities: behaviour === "unsupported" ? [] : ["exact-step"],
+        extensions: [],
+      } satisfies Hello
+    case "reset":
+      tick = 0
+      world.reset()
+      for (const client of clients.values()) {
+        client.handled += client.received.splice(0).length
+        client.dropping = true
+      }
+      endTick()
+      return {}
+    case "scene":
+      try {
+        world.scene(params.blocks)
+      } catch (error) {
+        throw new Refused("invalid", (error as Error).message)
+      }
+      return {}
+    case "step":
+      await receive(params.received)
+      const ticks = behaviour === "short" && params.ticks > 1 ? params.ticks - 1 : params.ticks
+      for (let count = 0; count < ticks; count++) runTick()
+      return { tick }
+    default:
+      throw new Refused("unsupported", `no method ${method}`)
+  }
+}
+
+async function receive(counts: Record<string, number>): Promise<void> {
+  const deadline = Date.now() + 10_000
+  for (const [name, count] of Object.entries(counts)) {
+    const client = clients.get(name)
+    if (!client) continue
+    while (client.handled + client.received.length < count) {
+      if (Date.now() > deadline) throw new Refused("timeout", `${name} sent fewer than ${count} packets`)
+      await new Promise((resolve) => setTimeout(resolve, 1))
+    }
+    for (const packet of client.received.splice(0, count - client.handled)) {
+      client.handled++
+      if (!packet) {
+        kick(client, "that is not a packet")
+        break
+      }
+      if (packet.type !== "act") continue
+      if (behaviour === "crash") {
+        console.error("fake server: segmentation fault")
+        process.exit(3)
+      }
+      if (behaviour === "hang") await new Promise(() => {})
+      if (behaviour === "kick") {
+        kick(client, "flying is not allowed")
+        return
+      }
+      if (packet.action.kind === "command") {
+        send(client, { type: "message", text: `${behaviour === "wrong" ? "unknown command" : "did"} ${packet.action.text}` })
+      }
+      world.act(name, packet.action)
+    }
+  }
+}
+
+function runTick(): void {
+  tick++
+  for (const client of waiting.splice(0)) {
+    const other = clients.get(client.name)
+    if (other) kick(other, "somebody else has your name")
+    clients.set(client.name, client)
+    send(client, { type: "welcome", ...(compression && { compression: Number(compression) }) })
+  }
+  world.tick(tick)
+  endTick()
+}
+
+let held: ToPlayer[] = []
+
+function endTick(): void {
+  const changes = world.takeChanges().map(({ pos, state }): ToPlayer => ({ type: "block", pos, state }))
+  const late = behaviour === "late" && tick > 1
+  const packets = behaviour === "nothing" ? [] : late ? held : [...held, ...changes]
+  held = late ? changes : []
+  for (const client of clients.values()) {
+    for (const packet of packets) send(client, packet)
+    if (behaviour === "misnumbered") send(client, { type: "marker", tick: tick - 1 })
+    send(client, { type: "marker", tick })
+  }
+}
+
+const port = (server: typeof game) => (server.address() as AddressInfo).port
+
+game.listen(0, "127.0.0.1", () =>
+  driver.listen(0, "127.0.0.1", () => {
+    const file = process.env.MPT_READY
+    if (!file || behaviour === "slow-start") return
+    const tests = process.argv.find((argument) => argument.startsWith("--tests="))?.slice("--tests=".length)
+    writeFileSync(`${file}.partial`, JSON.stringify({ game: port(game), driver: port(driver), tests }))
+    renameSync(`${file}.partial`, file)
+  }),
+)
