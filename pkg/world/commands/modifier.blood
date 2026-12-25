@@ -1,0 +1,75 @@
+namespace world
+
+/// Changes of stacks, written out: `{type:set_count,count:5}` or a list of them.
+@derive(Eq, Show)
+struct ItemModifier { steps: Vec<ItemChange> }
+
+@derive(Eq, Show)
+enum ItemChange {
+    Count { count: i64, adds: bool }
+    Parts { parts: Vec<item.Part> }
+}
+
+impl Syntax for ItemModifier {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ItemModifier, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> ItemModifier fails { Confusion, Missing } {
+        let at = line.at
+        if line.peek() != '{' && line.peek() != '[' {
+            let id = line.id()?
+            fail no_such_element(id, "item_modifier", line.at)
+        }
+        let written = line.nbt()?
+        let modifier = ItemModifier { steps: [] }
+        let steps: Vec<nbt.Value> = if written is .List(list) { list.items().to_vec() } else { [written] }
+        for step in steps {
+            let .Compound(fields) = step else { fail unreadable("Not a map: ${step.format()}", at) }
+            try { modifier.steps.push(read_change(blocks.items.components, fields)?) } catch {
+                item.Wrong { why } => fail unreadable(why, at),
+                Missing { what } => { line.lacking = .Some(what) },
+            }
+        }
+        modifier
+    }
+}
+
+fn unreadable(why: str, at: u64) -> Confusion { Confusion { key: "argument.resource_or_id.failed_to_parse", words: [text_word(why)], at } }
+
+fn read_change(known: item.Components, fields: nbt.Compound) -> ItemChange fails { item.Wrong, Missing } {
+    let kind = pack.full_id(fields.text("type") ?? fail item.Wrong { why: "No key type in ${nbt.Value.Compound(fields.clone()).format()}" })
+    let usual: Vec<str> = match kind {
+        "minecraft:set_count" => ["type", "count", "add"],
+        "minecraft:set_name" => ["type", "name", "target"],
+        "minecraft:set_components" => ["type", "components"],
+        _ => fail Missing { what: "item modifier ${short_name(kind)}" },
+    }
+    for field in fields.fields {
+        let name = field.name.to_str()
+        if !usual.contains(name) { fail Missing { what: "$name in the item modifier ${short_name(kind)}" } }
+    }
+    if kind == "minecraft:set_count" {
+        let count = fields.whole("count") ?? fail Missing { what: "counts of item modifiers that are no number" }
+        return .Count { count, adds: fields.whole("add") == .Some(1) }
+    }
+    let written = nbt.Compound.new()
+    if kind == "minecraft:set_name" {
+        let place = fields.text("target") ?? "custom_name"
+        if fields.get("name") is .Some(name) { written.set("minecraft:$place", name.to_owned()) }
+    } else if fields.compound("components") is .Some(components) { written = components.to_owned() }
+    .Parts { parts: known.read_changes(written)? }
+}
+
+fn World.modified(mut w: World, blocks: Blocks, stack: item.Stack, modifier: ItemModifier) -> item.Stack {
+    let changed = stack
+    for step in modifier.steps {
+        if changed.is_empty() { return changed }
+        match step {
+            .Count { count, adds } => {
+                let sum = std.num.clamp(count, -1000, 1000) + (if adds { changed.count.to_i64() } else { 0 })
+                changed = changed.of(std.num.clamp(sum, 0, blocks.shelf(w.variants).most(changed).to_i64()).to_u8())
+            },
+            .Parts { parts } => changed = w.variants.changed(blocks.items, changed, parts),
+        }
+    }
+    changed
+}
