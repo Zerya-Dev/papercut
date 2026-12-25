@@ -21,7 +21,13 @@ To rebuild a version, for example after a Vineflower update, delete its folder a
 ## Facts from the code
 
 Mojang's data generator does not write everything that a server must know. `just build` and `just run` ask the game for
-the rest and put it in `.papercut/minecraft/`:
+the rest and put it in `.papercut/minecraft/`. This folder is a data pack:
+
+- `data/minecraft/papercut/`: all blocks, their shapes and the items that place them, see [data-packs.md](data-packs.md)
+- `data/minecraft/<other folders>`: links to Mojang's files in the cache. Never write or delete through them
+- `pack.mcmeta`
+
+The server also reads these files beside the pack:
 
 - `block_states.json`: per state id if it is air or holds a fluid, its light, its closed faces and its sounds
 - `placing_items.json`: the block that each item places
@@ -30,7 +36,8 @@ the rest and put it in `.papercut/minecraft/`:
 `stamp` holds the version, the hash of `pkg/extractor` and the hash of each file. When one of them does not match, the
 next build extracts again.
 
-For a new kind of data, add a class to `pkg/extractor/java/dev/papercut/extractor/extractors/` and list it in `Main`.
+For a new fact, add a line to `BlockFacts` or `BlockShapes` in `pkg/extractor/java/dev/papercut/extractor/pack/`. For a
+new kind of file in the pack, add a class there, and list it in `Main`.
 
 ## Update Minecraft
 
