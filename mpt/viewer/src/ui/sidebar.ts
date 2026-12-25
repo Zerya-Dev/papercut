@@ -1,13 +1,15 @@
 import type { Actions } from "../actions.ts"
-import { type Catalog, catalog, codeOf, hasResult, isOld, latestRun, type State, stateOf, type TestNode } from "../model/catalog.ts"
-import { countKinds, engineOf, enginesShown, families, type Filter, type Kind, KINDS, NO_FILTER, type Section, sections } from "../model/list.ts"
+import { type Catalog, catalog, codeOf, isOld, latestRun, type State, stateOf, type TestNode } from "../model/catalog.ts"
+import { BROKEN, countKinds, families, type Filter, type Kind, KINDS, NO_FILTER, type Section, sections } from "../model/list.ts"
 import { lastOf } from "../model/once.ts"
-import type { AppState, Store } from "../state.ts"
+import { serversOn } from "../model/servers.ts"
+import { type AppState, isBusy, isRunnable, pageServers, type Store } from "../state.ts"
+import { runControls } from "./controls.ts"
 import { h, render } from "./dom.ts"
+import { jobStatus } from "./job.ts"
 import { together, type TreeRow, treeView } from "./tree.ts"
-import { ago, count, icon, STATE_WORDS, stateMark } from "./words.ts"
-
-const ORDER: State[] = ["running", "queued", "fail", "error", "setup-failed", "flaky", "unconfirmed", "pass", "recorded", "explored", "unsupported", "not-run"]
+import { ago, count, STATE_WORDS, stateMark } from "./words.ts"
+import { plainReason } from "../model/steps.ts"
 
 const KIND_WORDS: Record<Kind, { name: string; state?: State }> = {
   failed: { name: "Failed", state: "fail" },
@@ -19,8 +21,8 @@ const KIND_WORDS: Record<Kind, { name: string; state?: State }> = {
 }
 const SECTION_NAMES: Record<Exclude<Section["kind"], "subject">, string> = { failed: "Failed", changed: "Changed", "in-scene": "Only in the scene", unsupported: "Unsupported", gone: "Removed or renamed" }
 
-const listed = lastOf((all: Catalog, filter: Filter) => sections(all, filter))
-const isNarrow = ({ text, kinds }: Filter) => text.trim() !== "" || kinds.size > 0
+const listed = lastOf((all: Catalog, filter: Filter, main: AppState["main"], others: AppState["others"]) => sections(all, filter, serversOn(all.engines, main, others)))
+const isNarrow = ({ text, kinds, result }: Filter) => text.trim() !== "" || kinds.size > 0 || result !== undefined
 
 export interface Sidebar {
   element: HTMLElement
@@ -29,7 +31,8 @@ export interface Sidebar {
   order(): TestNode[]
 }
 
-export function sidebar(store: Store, actions: Actions): Sidebar {
+/** `benches` takes the place of the tests when a person switches to them. */
+export function sidebar(store: Store, actions: Actions, benches: HTMLElement): Sidebar {
   const search = h("input", {
     type: "search",
     id: "search",
@@ -47,7 +50,6 @@ export function sidebar(store: Store, actions: Actions): Sidebar {
   })
   const commit = h("span", { class: "commit" })
   const counts = h("div", { class: "filters", role: "group", "aria-label": "Show only" })
-  const running = h("section", { class: "runner", "aria-label": "Run tests" })
   const none = h("div", { class: "panel", hidden: true })
   /** Rows that a person opened or closed, against what they do by themselves. */
   let turned = new Map<string, boolean>()
@@ -65,37 +67,36 @@ export function sidebar(store: Store, actions: Actions): Sidebar {
     run(key) {
       const { state } = store
       const all = catalog(state.tests, state.runs)
-      const engine = engineOf(all, state.filter)
-      const section = listed(all, state.filter).find(({ id }) => sectionKey(id) === key)
+      const section = listed(all, state.filter, state.main, state.others).find(({ id }) => sectionKey(id) === key)
       const tests = section?.tests.filter((test) => test.listed).map(({ file, name }) => ({ file, name }))
-      if (engine && tests?.length) actions.run({ engine, tests })
+      if (tests?.length) actions.run({ tests }, pageServers(state).filter((name) => isRunnable(state, name)))
     },
-  })
+  }, { withSum: false })
 
   const update = () => {
     const { state } = store
     const all = catalog(state.tests, state.runs)
-    const shown = listed(all, state.filter)
+    const shown = listed(all, state.filter, state.main, state.others)
     const rows = treeRows(all, shown, state, turned)
-    const nothing = emptyTree(store, actions, all, rows, state)
+    const nothing = emptyTree(actions, all, rows, state)
     none.hidden = !nothing
     render(none, nothing)
     tree.element.hidden = Boolean(nothing)
-    tree.show(state.filter.compare ? enginesShown(all, state.filter) : [], rows, currentRow(rows, shown, state))
+    const on = pageServers(state)
+    tree.show(on.length > 1 ? on : [], rows, currentRow(rows, shown, state))
   }
 
   store.listen((state, changed) => {
     if (changed("about")) render(commit, commitMark(state))
-    if (!changed("runs", "tests", "job", "filter", "runId", "test", "about")) return
+    if (!changed("runs", "tests", "job", "benchJob", "filter", "main", "others", "runId", "test", "about")) return
     const all = catalog(state.tests, state.runs)
     if (changed("filter")) {
       turned = new Map()
       revealed = undefined
       if (search.value !== state.filter.text) search.value = state.filter.text
     }
-    if (changed("test", "filter") || (changed("runs", "tests") && all.tests.length > 0)) reveal(listed(all, state.filter), state)
-    if (changed("runs", "tests", "filter")) render(counts, state.runs && kindChips(all, store, actions))
-    if (changed("runs", "tests", "job", "filter")) render(running, runControls(all, state, actions))
+    if (changed("test", "filter", "main", "others") || (changed("runs", "tests") && all.tests.length > 0)) reveal(listed(all, state.filter, state.main, state.others), state)
+    if (changed("runs", "tests", "filter", "main", "others")) render(counts, state.runs && kindChips(all, store, actions))
     update()
   })
 
@@ -110,30 +111,40 @@ export function sidebar(store: Store, actions: Actions): Sidebar {
     if (family && family.length > 1) turned.set(familyKey(section, family), true)
   }
 
+  const parts = [[false, "Tests"], [true, "Benchmarks"]] as const
+  const switcher = h("nav", { class: "tab-bar page-tabs", role: "tablist", "aria-label": "What the page shows" },
+    parts.map(([isBench, name]) => h("button", { role: "tab", "data-key": name, onclick: () => actions.showBenches(isBench) }, name)))
+  const tools = h("div", { class: "tools" }, search, runControls(store, actions), jobStatus(store, actions), counts)
+  const tests = h("div", { class: "tests-side" }, tools, none, tree.element)
+  store.listen(({ isBench }, changed) => {
+    if (!changed("isBench")) return
+    parts.forEach(([value], index) => switcher.children[index]!.setAttribute("aria-selected", String(value === isBench)))
+    tests.hidden = isBench
+    benches.hidden = !isBench
+  })
+
   return {
     element: h("aside", {},
       h("header", { class: "side-bar" },
         h("h1", {}, "Minecraft Platform Test"), commit,
-        h("button", { class: "quiet", title: "Keyboard shortcuts (?)", onclick: () => actions.help() }, "Keys")),
-      h("div", { class: "tools" }, search, running, counts),
-      none, tree.element),
+        h("button", { class: "help", "aria-label": "Keyboard shortcuts", title: "Keyboard shortcuts (?)", onclick: () => actions.help() }, "?")),
+      switcher, tests, benches),
     focus: tree.focus,
-    order: () => listed(catalog(store.state.tests, store.state.runs), store.state.filter).flatMap(({ tests }) => families(tests).flat()),
+    order: () => listed(catalog(store.state.tests, store.state.runs), store.state.filter, store.state.main, store.state.others).flatMap(({ tests }) => families(tests).flat()),
   }
 }
 
-function commitMark({ about: { commit, runs } }: AppState): Node[] {
-  if (!commit) return []
-  return [
-    h("code", { title: `The code is at ${commit.hash}${commit.isDirty ? ", with changes that are not committed" : ""}. Results from before it are paler.` }, commit.hash, commit.isDirty && h("b", { "aria-label": "with uncommitted changes" }, "*")),
-    ...(runs ? [h("code", { class: "other", title: `The runs are beside other code, ${runs.hash}` }, `runs ${runs.hash}`)] : []),
-  ]
-}
+/** Only when the results are from other code. */
+const commitMark = ({ about: { runs } }: AppState): Node | false =>
+  runs !== undefined && h("span", { class: "other", title: `The runs are beside other code, commit ${runs.hash}` }, "Runs of other code")
 
 function kindChips(all: Catalog, store: Store, actions: Actions): Node[] {
   const { filter } = store.state
-  const amounts = countKinds(all, filter)
-  return KINDS.filter((kind) => amounts.has(kind) || filter.kinds.has(kind)).map((kind) => {
+  const amounts = countKinds(all, pageServers(store.state))
+  const { result } = filter
+  const only = result && h("button", { class: "filter", "data-key": "chip result", "aria-pressed": "true", title: "Show all tests again", onclick: () => actions.setFilter({ result: undefined }) },
+    stateMark(result.state), `${STATE_WORDS[result.state]} on ${result.server}`)
+  const chips = KINDS.filter((kind) => amounts.has(kind) || filter.kinds.has(kind)).map((kind) => {
     const { name, state } = KIND_WORDS[kind]
     const on = filter.kinds.has(kind)
     const toggle = () => {
@@ -145,55 +156,33 @@ function kindChips(all: Catalog, store: Store, actions: Actions): Node[] {
     return h("button", { class: "filter", "data-key": `chip ${kind}`, "aria-pressed": String(on), onclick: toggle },
       state && stateMark(state), name, " ", h("b", {}, amount))
   })
+  return only ? [only, ...chips] : chips
 }
 
-function runControls(all: Catalog, { tests, job, filter }: AppState, actions: Actions): Node[] {
-  if (!tests) return []
-  const engine = engineOf(all, filter)
-  const home = all.engines[0]
-  const isRunning = job?.status === "running"
-  const canRun = tests.runner && engine !== undefined && tests.engines.includes(engine)
-  const engines = h("select", { "aria-label": "Server", title: "The server that the list shows and runs", "data-key": "engine", onchange: () => actions.setFilter({ engine: engines.value === home ? undefined : engines.value }) },
-    all.engines.map((name) => h("option", { value: name, selected: name === engine }, name)))
-  const done = job?.tests.filter(({ state }) => state !== "queued" && state !== "running").length ?? 0
-  const now = job?.tests.find(({ state }) => state === "running")
-  return [
-    h("div", { class: "row" },
-      isRunning
-        ? h("button", { "data-key": "run", "data-run": "stop", onclick: () => actions.stop() }, icon("stop"), "Stop")
-        : tests.runner && h("button", { "data-key": "run", "data-run": engine, disabled: !canRun, onclick: () => engine && actions.run({ engine }) }, icon("play"), "Run all"),
-      all.engines.length > 0 && h("span", {}, tests.runner ? "on" : "Results of"),
-      all.engines.length > 0 && engines,
-      engine !== home && h("button", { class: "quiet", "data-key": "home", onclick: () => actions.setFilter({ engine: undefined }) }, `Back to ${home}`),
-      all.engines.length > 1 && h("button", { class: "compare", "data-key": "compare", "aria-pressed": String(filter.compare), title: "Show the results of every server side by side", onclick: () => actions.setFilter({ compare: !filter.compare }) }, "Compare")),
-    !tests.runner && h("p", { class: "note" }, tests.error ? `The tests could not be listed: ${tests.error}` : "This viewer only shows finished runs. Start it with mpt view to run tests from here."),
-    isRunning && h("progress", { max: Math.max(job.tests.length, 1), value: done, "aria-label": "Finished tests" }),
-    isRunning && h("p", { class: "note one-line" }, `${done} of ${job.tests.length} on ${job.request.engine}: ${now?.name ?? job.log.at(-1) ?? "starting"}`),
-    job?.status === "broken" && h("p", { class: "problem", role: "alert" }, `The last run broke: ${job.message}`),
-    job?.status === "stopped" && h("p", { class: "note" }, `Stopped after ${count(job.tests.length, "test")}.`),
-    job?.status === "done" && h("p", { class: "note" }, summary(job.request.engine, job.tests)),
-  ].filter((node) => node instanceof Node)
+const MOST_REASON = 300
+
+/** What a test did on a server, and why when it did not pass. */
+function resultIn(test: TestNode, server: string, job: AppState["job"]): string {
+  const state = stateOf(test, server, job)
+  const run = latestRun(test, server)
+  const reason = run?.outcome === state && run.reason !== undefined ? plainReason(run.reason) : undefined
+  return `${server}: ${STATE_WORDS[state]}${reason === undefined ? "" : `, ${reason.length > MOST_REASON ? `${reason.slice(0, MOST_REASON)}…` : reason}`}`
 }
 
-function summary(engine: string, tests: { state: State }[]): string {
-  const parts = ORDER.flatMap((state) => {
-    const amount = tests.filter((test) => test.state === state).length
-    return amount ? `${amount} ${STATE_WORDS[state].toLowerCase()}` : []
-  })
-  return `Finished on ${engine}: ${parts.join(", ") || "no tests"}.`
-}
+const amountsOf = (states: readonly State[]): string =>
+  [...Map.groupBy(states, (state) => state)].sort(([a], [b]) => Number(BROKEN.includes(b)) - Number(BROKEN.includes(a)))
+    .map(([state, all]) => `${all.length} ${STATE_WORDS[state].toLowerCase()}`).join(", ")
 
 const keyOf = (...parts: string[]): string => JSON.stringify(parts)
 const sectionKey = (id: string): string => keyOf("section", id)
 const familyKey = ({ id }: Section, [first]: TestNode[]): string => keyOf("family", id, first!.file, first!.statement)
 
 function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turned: ReadonlyMap<string, boolean>): TreeRow[] {
-  const { filter, job, tests } = state
+  const { filter, job } = state
   const code = codeOf(state.about)
-  const engines = enginesShown(all, filter)
-  const columns = filter.compare ? engines : []
-  const engine = engineOf(all, filter)
-  const canRun = tests?.runner && engine !== undefined && tests.engines.includes(engine) && job?.status !== "running"
+  const engines = pageServers(state)
+  const columns = engines.length > 1 ? engines : []
+  const canRun = isBusy(state) ? [] : engines.filter((name) => isRunnable(state, name))
   const statesOf = (inside: readonly TestNode[]) => {
     const states = inside.map((test) => engines.map((name) => stateOf(test, name, job)))
     const old = inside.map((test) => engines.map((name) => isOld(test, name, job, code)))
@@ -201,6 +190,7 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
     return {
       state,
       states: ofColumns,
+      labels: columns.map((name, index) => `${name}: ${amountsOf(states.map((each) => each[index]!))}`),
       // A group is only as fresh as the oldest result that its mark stands for.
       isOld: states.some((each, test) => each.some((one, index) => one === state && old[test]![index])),
       areOld: ofColumns.map((one, index) => states.some((each, test) => each[index] === one && old[test]![index]!)),
@@ -212,7 +202,8 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
     return {
       key: test.key, level, name, ...statesOf([test]),
       ...(before && { note: `was ${STATE_WORDS[before].toLowerCase()}` }),
-      title: () => `${test.name}\n${test.file}\n${runs[0] ? `Last run ${ago(runs[0].modified)}` : "Not run yet"}${runs[0] && !hasResult(runs[0]) && runs[0].reason ? `\n${runs[0].reason}` : ""}`,
+      title: () => [test.file, runs[0] ? `Last run ${ago(runs[0].modified)}` : "Not run yet", ...runs.filter(({ reason }) => reason !== undefined).map((run) => resultIn(test, run.engine, job))].join("\n"),
+      labels: columns.map((name) => resultIn(test, name, job)),
     }
   }
   const rows = shown.flatMap((section): TreeRow[] => {
@@ -222,7 +213,7 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
     const listedHere = inside.filter((test) => test.listed).length
     const top: TreeRow = {
       key, level: 0, name: subject ?? SECTION_NAMES[kind as keyof typeof SECTION_NAMES], note: String(inside.length), ...statesOf(inside), expanded,
-      ...(canRun && listedHere > 0 && { run: `Run ${count(listedHere, "test")} on ${engine}` }),
+      ...(canRun.length > 0 && listedHere > 0 && { run: `Run ${count(listedHere, "test")} on ${canRun.join(", then ")}` }),
     }
     if (!expanded) return [top]
     const label = ({ name, statement }: TestNode) => (subject === undefined ? name : statement)
@@ -254,9 +245,9 @@ function currentRow(rows: readonly TreeRow[], shown: readonly Section[], { test,
   return rows.some(({ key }) => key === family) ? family : sectionKey(section.id)
 }
 
-function emptyTree(store: Store, actions: Actions, all: Catalog, rows: readonly TreeRow[], { runs }: AppState): Node | undefined {
+function emptyTree(actions: Actions, all: Catalog, rows: readonly TreeRow[], { runs }: AppState): Node | undefined {
   if (!runs) return h("p", { class: "note" }, "Loading runs")
   if (rows.length > 0) return undefined
   if (all.tests.length === 0) return h("p", { class: "note" }, "No runs yet. They appear here as soon as a test finishes.")
-  return h("p", { class: "note" }, "No test matches. ", h("button", { "data-key": "clear", onclick: () => actions.setFilter({ ...NO_FILTER, engine: store.state.filter.engine, compare: store.state.filter.compare }) }, "Clear the filter"))
+  return h("p", { class: "note" }, "No test matches. ", h("button", { "data-key": "clear", onclick: () => actions.setFilter(NO_FILTER) }, "Clear the filter"))
 }

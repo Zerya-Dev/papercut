@@ -1,12 +1,13 @@
-import { sameTest } from "../../shared/job.ts"
-import { type Direction, type Network, type NetworkRequest, RECORDED } from "../../shared/network.ts"
+import { type Job, sameTest } from "../../shared/job.ts"
+import { type Direction, type Network, type NetworkRequest, plainName, RECORDED } from "../../shared/network.ts"
 import type { Actions } from "../actions.ts"
+import { durationOf, progressOf } from "../model/job.ts"
 import { describeDifference, filterRows, type Mark, NO_FILTER, type PacketFilter, type PacketRow, rowOfTick, rowsOf } from "../model/network.ts"
 import type { AppState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
 import { bytesOf, fieldsOf } from "./packet.ts"
 import { rowList } from "./rows.ts"
-import { ago, count } from "./words.ts"
+import { ago, count, icon } from "./words.ts"
 
 export interface PacketClient {
   network(request: NetworkRequest): Promise<Network>
@@ -32,6 +33,8 @@ export function networkView(store: Store, actions: Actions, client: PacketClient
   let request: NetworkRequest | undefined
   let asked = 0
   let seenJob = 0
+  let seenPhases = 0
+  let clock: ReturnType<typeof setInterval> | undefined
   let filter: PacketFilter = NO_FILTER
   let rows: PacketRow[] = []
   let shown: PacketRow[] = []
@@ -146,12 +149,30 @@ export function networkView(store: Store, actions: Actions, client: PacketClient
     if (loaded.state !== "ready") return
     const { comparison, recorded, record } = loaded
     const { runs, runId, job } = store.state
+    const recording = recordingOf(store.state)
     const run = runs?.find(({ id }) => id === runId)
     render(facts,
       h("p", {}, `${count(shown.length, "packet")} of ${rows.length.toLocaleString("en")}${hidden && `, ${hidden}`}`),
-      h("p", { class: comparison && "error" in comparison ? "problem" : "" }, comparisonText(comparison, record.find((engine) => engine !== engineName()), rows)),
+      h("p", { class: comparison && "error" in comparison ? "problem" : "" }, comparisonText(comparison, recording ? undefined : record.find((engine) => engine !== engineName()), rows)),
       h("p", { title: "These packets come from a separate run of the test through the packet proxy." }, `Recorded ${ago(recorded)}${run && run.modified > recorded + NEWER_BY_MS ? ", before the open run" : ""}`),
-      record.length > 0 && h("button", { class: "quiet", "data-key": "record-again", disabled: !canRecord() || job?.status === "running", onclick: startRecording }, `Record ${record.length > 1 ? record.join(" and ") : "again"}`))
+      recording ? progressRow(recording) : record.length > 0 && h("button", { class: "quiet", "data-key": "record-again", disabled: !canRecord() || job?.status === "running", onclick: startRecording }, `Record ${record.length > 1 ? record.join(" and ") : "again"}`))
+  }
+
+  /** The job of the page, while it records the test that is open. */
+  function recordingOf({ job }: AppState): Job | undefined {
+    const isThis = request && job?.status === "running" && job.request.engine.endsWith(RECORDED) && job.request.name === request.name && plainName(job.request.engine) === engineName()
+    return isThis ? job : undefined
+  }
+
+  function wordsOf(job: Job): string {
+    const last = job.phases.at(-1)
+    return `${progressOf(job)}${last ? `, ${durationOf(last, Date.now())}` : ""}`
+  }
+
+  function progressRow(job: Job): HTMLElement {
+    return h("div", { class: "row" },
+      h("p", { class: "note recording-now" }, wordsOf(job)),
+      h("button", { "data-key": "stop", onclick: () => actions.stop() }, icon("stop"), "Stop"))
   }
 
   const canRecord = () => {
@@ -183,13 +204,13 @@ export function networkView(store: Store, actions: Actions, client: PacketClient
   function messageOf(state: Exclude<Loaded, Ready>, { job, opened }: AppState): Node[] {
     if (!opened) return [h("p", { class: "note" }, "Open a run to see its packets.")]
     if (state.state === "loading") return [h("p", { class: "note" }, "Reading the packets")]
-    const recording = request && job?.status === "running" && job.request.engine.endsWith(RECORDED) && job.request.name === request.name
+    const recording = recordingOf(store.state)
     const engine = engineName()
     const again = state.state === "none" ? state.record : []
     return [
       h("p", { class: state.state === "failed" ? "problem" : "" }, state.state === "failed" ? `The packets cannot be shown: ${state.message}` : `No recording has the packets of this test on ${engine}.`),
       recording
-        ? h("div", { class: "row" }, h("p", { class: "note", role: "status" }, "Recording. Starting the servers takes a moment."), h("button", { "data-key": "stop", onclick: () => actions.stop() }, "Stop"))
+        ? progressRow(recording)
         : again.length > 0 && canRecord() && [
           h("p", { class: "note" }, `This runs the test once more, on ${again.join(" and ")} behind the packet proxy. The open run stays as it is.`),
           h("button", { "data-key": "record", disabled: job?.status === "running", title: job?.status === "running" ? "Another run is still going" : undefined, onclick: startRecording }, "Record the packets"),
@@ -199,34 +220,42 @@ export function networkView(store: Store, actions: Actions, client: PacketClient
     ].flat().filter((node) => node instanceof Node)
   }
 
-  async function load() {
+  /** `quietly` leaves what is shown until there is something new. */
+  async function load(quietly = false) {
     const turn = ++asked
     const wanted = request!
+    let kept: number | undefined
     try {
       const next = await client.network(wanted)
       if (turn !== asked) return
+      const before = loaded
       loaded = next
+      if (before.state === "ready" && next.state === "ready" && isSameRecording(before, next)) return drawAll()
+      if (before.state === "ready" && next.state === "ready" && before.recorded === next.recorded) kept = selected?.own
       rows = next.state === "ready" ? rowsOf(next.packets, next.comparison && !("error" in next.comparison) ? next.comparison.differences : []) : []
     } catch (error) {
-      if (turn !== asked) return
+      if (turn !== asked || (quietly && loaded.state !== "loading")) return
       loaded = { state: "failed", message: (error as Error).message }
       rows = []
     }
-    selected = undefined
-    detail.hidden = true
+    selected = kept === undefined ? undefined : rows.find(({ own }) => own === kept)
     drawAll()
+    if (selected) return
+    detail.hidden = true
     list.reveal(rowOfTick(shown, store.state.tick))
   }
 
   store.listen((state, changed) => {
-    if (state.view !== "network") return
+    if (state.view !== "network") return clearInterval(clock)
     const { opened, job, tick } = state
     const next: NetworkRequest | undefined = opened && {
       file: opened.run.test.file, name: opened.run.test.name, engine: opened.run.engineName ?? opened.run.engine.engine, ...(opened.player && { player: opened.player }),
     }
     const finished = job && job.status !== "running" && job.id !== seenJob && job.request.engine.endsWith(RECORDED)
     if (finished) seenJob = job.id
-    if (JSON.stringify(next) !== JSON.stringify(request) || (next && finished)) {
+    const isSame = JSON.stringify(next) === JSON.stringify(request)
+    if (isSame && next && finished && loaded.state === "ready") return void load()
+    if (!isSame || (next && finished)) {
       if (!next || !request || !sameTest(next, request)) filter = { ...NO_FILTER, everything: filter.everything }
       text.value = filter.text
       request = next
@@ -237,6 +266,12 @@ export function networkView(store: Store, actions: Actions, client: PacketClient
     }
     // Somebody may have recorded this test from a terminal.
     if (next && loaded.state === "none" && changed("runs")) void load()
+    const recording = recordingOf(state)
+    clearInterval(clock)
+    if (recording) clock = setInterval(() => view.querySelectorAll(".recording-now").forEach((words) => (words.textContent = wordsOf(recording))), 1000)
+    const phases = recording?.phases.length ?? 0
+    if (phases > seenPhases) void load(true)
+    seenPhases = phases
     if (changed("job", "runs", "tests", "runId", "view")) drawAll()
     if (changed("tick", "view")) {
       list.show(shown, selected?.key)
@@ -256,6 +291,9 @@ function signOf({ differences }: PacketRow, mark: Mark): string {
   const moved = differences.find((difference) => difference.moved !== undefined)?.moved
   return mark === "moved" && moved !== undefined ? `${moved > 0 ? "+" : "−"}${count(Math.abs(moved), "tick")}` : mark
 }
+
+const isSameRecording = (one: Ready, other: Ready): boolean => one.capture === other.capture && one.recorded === other.recorded
+  && JSON.stringify(one.comparison) === JSON.stringify(other.comparison)
 
 function comparisonText(comparison: Ready["comparison"], lacking: string | undefined, rows: readonly PacketRow[]): string {
   if (!comparison) return lacking ? `No recording of ${lacking} to compare with` : ""

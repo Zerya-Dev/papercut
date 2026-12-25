@@ -3,6 +3,8 @@ import type { RunProgress, TestRef } from "./runner.ts"
 /** The end of the name of an engine that runs behind the proxy. */
 export const RECORDED = "-recorded"
 
+export const plainName = (engine: string): string => (engine.endsWith(RECORDED) ? engine.slice(0, -RECORDED.length) : engine)
+
 /** Whoever records packets offers them here. Captures hold data of Mojang, so they never leave this machine. */
 export interface PacketSource {
   /** The packets of the newest recording of a test, and what is different in them from the reference. */
@@ -13,7 +15,7 @@ export interface PacketSource {
   bytes(capture: string, n: number): Promise<string>
   /** Whether `record` can run this engine. */
   records(engine: string): Promise<boolean>
-  /** Runs the test again and records it, on all engines that `Network.record` names. */
+  /** Runs the test again and records it, on the engine and then on the reference, if that has no recording that fits. */
   record(request: NetworkRequest, signal: AbortSignal): AsyncIterable<RunProgress>
 }
 

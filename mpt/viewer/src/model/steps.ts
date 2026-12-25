@@ -1,5 +1,7 @@
+import { lastOf } from "./once.ts"
 import type { Operation, RunFile, Source } from "../../../src/protocol.ts"
 import { blockName, contrast, parseBlock } from "./block.ts"
+import { judgeChecks } from "./checks.ts"
 import { AIR, byPosition, changesAt, effectTick, keyOf, stateAt, type Timeline, timeline } from "./world.ts"
 
 export type StepKind = "scene" | "join" | "leave" | "use" | "break" | "move" | "hold" | "command" | "spawn" | "give" | "restart" | "other" | "time" | "check" | "change" | "end"
@@ -20,6 +22,8 @@ export interface Step {
   player?: string
   /** Where the test asked for it. */
   source?: Source
+  /** The one of two servers that this is about. */
+  server?: string
   lines: StepLine[]
 }
 
@@ -30,6 +34,9 @@ export interface StepLine {
   expected?: string
   actual?: string
 }
+
+/** The runner puts one of its own words before some reasons. */
+export const plainReason = (reason: string): string => reason.replace(/^(?:unsupported|invalid): /, "")
 
 /** The scene is there after this tick: `run.ts` places it in the first one. */
 const FIRST_TICK = 1
@@ -82,7 +89,7 @@ function withEnd(steps: Step[], run: RunFile): Step[] {
   const { outcome, reason, comparison, lastTick } = run
   if (["pass", "recorded", "explored", "unconfirmed"].includes(outcome) || steps.some(({ state }) => state === "fail")) return steps
   const first = outcome === "fail" ? comparison?.first : undefined
-  if (!first) return [...steps, { id: "end", kind: "end", state: outcome === "flaky" ? "flaky" : outcome === "unsupported" ? "not-reached" : "fail", tick: lastTick, title: reason ?? outcome, lines: [] }]
+  if (!first) return [...steps, { id: "end", kind: "end", state: outcome === "flaky" ? "flaky" : outcome === "unsupported" ? "not-reached" : "fail", tick: lastTick, title: plainReason(reason ?? outcome), lines: [] }]
   const step: Step = { id: "first", kind: "check", state: "fail", tick: first.tick, title: first.where, lines: [{ text: first.where, expected: text(first.expected), actual: text(first.actual) }] }
   const next = steps.findIndex(({ tick }) => tick > first.tick)
   return steps.toSpliced(next < 0 ? steps.length : next, 0, step)
@@ -111,17 +118,16 @@ function tickChecks(run: RunFile, players: readonly string[]): Step[] {
 
 /** The checks that the test itself wrote. Those of one tick that passed are one step. */
 function namedChecks(run: RunFile): Step[] {
-  const expected = run.comparison?.expectedChecks
-  const steps = run.checks.map(({ tick, name, value, source }, index): Step => {
-    const wanted = expected?.[index]
-    const equal = wanted && wanted.name === name && JSON.stringify(wanted.value) === JSON.stringify(value)
+  const all = judgeChecks(run).map(({ name, got, wanted, state }, index): Step => {
+    const common = { id: `check ${index}`, kind: "check" as const, state, title: name }
+    if (!got) return { ...common, tick: run.lastTick + 1, lines: [{ text: `${name}: ${text(wanted!.value)}` }] }
+    const { tick, value, source } = got
     return {
-      id: `check ${index}`, kind: "check", state: !expected ? "done" : equal ? "pass" : "fail", tick, title: name, ...(source && { source }),
-      lines: [{ text: equal || !expected ? `${name}: ${text(value)}` : name, ...(expected && !equal && { expected: wanted ? text(wanted.value) : "no such check", actual: text(value) }) }],
+      ...common, tick, ...(source && { source }),
+      lines: [state === "fail" ? { text: name, expected: wanted ? text(wanted.value) : "no such check", actual: text(value) } : { text: `${name}: ${text(value)}` }],
     }
   })
-  const missing = (expected ?? []).slice(run.checks.length).map(({ name, value }, index): Step => (
-    { id: `check ${run.checks.length + index}`, kind: "check", state: "not-reached", tick: run.lastTick + 1, title: name, lines: [{ text: `${name}: ${text(value)}` }] }))
+  const [steps, missing] = [all.slice(0, run.checks.length), all.slice(run.checks.length)]
   const folded = [...Map.groupBy(steps, ({ tick, state }) => `${tick} ${state}`).values()].flatMap((group) =>
     group[0]!.state === "fail" || group.length === 1 ? group : [{ ...group[0]!, title: amount(group.length, "check"), lines: group.flatMap(({ lines }) => lines) }])
   return [...folded, ...missing]
@@ -154,10 +160,10 @@ export function comparesBlocks({ comparison }: RunFile): boolean {
 }
 
 /** The first tick in which two runs of a test are not the same. */
-export function partingTick(a: Timeline, b: Timeline): number | undefined {
+export const partingTick = lastOf((a: Timeline, b: Timeline): number | undefined => {
   const ticks = [...new Set([...a.changeTicks, ...b.changeTicks])].sort((left, right) => left - right)
   return ticks.find((tick) => comparedChanges(a, b, tick).some(({ equal }) => !equal))
-}
+})
 
 function lineOf({ key, before, expected, actual, equal }: ComparedChange): StepLine {
   if (equal) return { where: key, text: happening(before, (actual ?? expected)!) }
@@ -248,3 +254,22 @@ function titleOf(operation: Operation, views: ReadonlyMap<string, Timeline>): st
 
 const text = (value: unknown): string => (typeof value === "string" ? value : (JSON.stringify(value) ?? "nothing"))
 const amount = (number: number, one: string): string => `${number.toLocaleString("en")} ${one}${number === 1 ? "" : "s"}`
+
+export interface ServerSteps {
+  name: string
+  steps: readonly Step[]
+}
+
+/** All steps of the first server, and in their place those that went wrong only on the second. */
+export function stepsOfBoth(first: ServerSteps, second: ServerSteps): Step[] {
+  const isSame = (a: Step, b: Step) => a.tick === b.tick && a.player === b.player && (a.id === b.id || a.title === b.title)
+  const onlyOn = (own: ServerSteps, other: ServerSteps) =>
+    new Set(own.steps.filter((step) => step.state === "fail" && !other.steps.some((each) => each.state === "fail" && isSame(step, each))))
+  const [ofFirst, ofSecond] = [onlyOn(first, second), onlyOn(second, first)]
+  const steps = first.steps.map((step) => (ofFirst.has(step) ? { ...step, server: first.name } : step))
+  for (const step of ofSecond) {
+    const next = steps.findIndex(({ tick }) => tick > step.tick)
+    steps.splice(next < 0 ? steps.length : next, 0, { ...step, id: `${second.name} ${step.id}`, server: second.name })
+  }
+  return steps
+}

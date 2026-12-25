@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest"
 import type { Event, RunFile } from "../../src/protocol.ts"
-import { currentStep, openRun } from "../src/model/opened.ts"
-import { partingTick, stepsOf } from "../src/model/steps.ts"
+import { currentStep, openRun, troubleOf } from "../src/model/opened.ts"
+import { partingTick, stepsOf, stepsOfBoth } from "../src/model/steps.ts"
 import { timeline } from "../src/model/world.ts"
 
 const LAMP: [number, number, number] = [1, 0, 0]
@@ -75,13 +75,45 @@ describe("the steps of a test", () => {
 
 test("the first failed step is the one to show, until a person chooses another", () => {
   const opened = openRun("x", run([lamp(3, true)], [lamp(2, true)], { outcome: "fail" }))
-  expect(currentStep(opened, 2, undefined)).toMatchObject({ kind: "check", state: "fail" })
-  expect(currentStep(opened, 2, "scene")).toMatchObject({ kind: "scene" })
-  expect(currentStep(opened, 7, undefined)).toMatchObject({ tick: 3 })
+  expect(currentStep(opened.steps, 2, undefined)).toMatchObject({ kind: "check", state: "fail" })
+  expect(currentStep(opened.steps, 2, "scene")).toMatchObject({ kind: "scene" })
+  expect(currentStep(opened.steps, 7, undefined)).toMatchObject({ tick: 3 })
 })
 
 test("two servers part at the first tick that differs", () => {
   const seen = (...events: Event[]) => timeline(run([], undefined).scene, events)
   expect(partingTick(seen(lamp(2, true), lamp(4, false)), seen(lamp(2, true), lamp(5, false)))).toBe(4)
   expect(partingTick(seen(lamp(2, true)), seen(lamp(2, true)))).toBeUndefined()
+})
+
+describe("two servers", () => {
+  const steps = (file: RunFile) => openRun("x", file).steps
+  const both = (left: RunFile, right: RunFile) => stepsOfBoth({ name: "papercut", steps: steps(left) }, { name: "pumpkin", steps: steps(right) })
+    .filter(({ server }) => server !== undefined).map(({ tick, title, state, server }) => [server, tick, title, state])
+  const good = run([lamp(2, true)], [lamp(2, true)])
+  const wrong = run([], [lamp(2, true)], { outcome: "fail" })
+  const broken = run([], undefined, { outcome: "error", reason: "invalid: the server closed the connection", lastTick: 5 })
+
+  test("a step that failed on one of them says on which", () => {
+    expect(both(good, wrong)).toEqual([["pumpkin", 2, "redstone_lamp lights up", "fail"]])
+    expect(both(wrong, good)).toEqual([["papercut", 2, "redstone_lamp lights up", "fail"]])
+    expect(both(good, broken)).toEqual([["pumpkin", 5, "the server closed the connection", "fail"]])
+    expect(both(good, good)).toEqual([])
+  })
+
+  test("a step that failed on both belongs to none of them", () => {
+    expect(both(wrong, wrong)).toEqual([])
+  })
+
+  test("the steps stay in order, each with a name of its own", () => {
+    const all = stepsOfBoth({ name: "papercut", steps: steps(good) }, { name: "pumpkin", steps: steps(wrong) })
+    expect(all.map(({ tick }) => tick)).toEqual(all.map(({ tick }) => tick).toSorted((a, b) => a - b))
+    expect(new Set(all.map(({ id }) => id)).size).toBe(all.length)
+  })
+
+  test("a run that went wrong is worth looking at where it did", () => {
+    expect(troubleOf(openRun("x", good))).toBeUndefined()
+    expect(troubleOf(openRun("x", wrong))).toMatchObject({ tick: 2 })
+    expect(troubleOf(openRun("x", broken))).toMatchObject({ tick: 5 })
+  })
 })

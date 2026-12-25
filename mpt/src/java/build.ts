@@ -131,6 +131,11 @@ async function lock(): Promise<void> {
   }
 }
 
+/** Whether `built` would have nothing to do. */
+export function isBuilt(part: Part): boolean {
+  return existsSync(join(BUILD, `${part}-${fingerprint(part, minecraft().server)}`, "done"))
+}
+
 /** Returns the folder with the current build. Its name is a hash of everything it is made of. */
 export async function built(part: Part, assemble: (target: string, game: Game) => Promise<void>): Promise<string> {
   const game = minecraft()

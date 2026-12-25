@@ -1,7 +1,7 @@
 import type { Outcome } from "../../../src/protocol.ts"
 import { contrast } from "../model/block.ts"
 import type { State } from "../model/catalog.ts"
-import { svg } from "./dom.ts"
+import { h, svg } from "./dom.ts"
 
 export const STATE_WORDS: Record<State, string> = {
   pass: "Pass",
@@ -62,6 +62,10 @@ const ICONS = {
   previousChange: "M13 3 7.5 8l5.5 5zM4 3h2v10H4z",
   nextChange: "M3 3l5.5 5L3 13zM10 3h2v10h-2z",
   stop: "M3.5 3.5h9v9h-9z",
+  fullscreen: "M2 2h4.5v1.6H3.6v2.9H2zM9.5 2H14v4.5h-1.6V3.6H9.5zM2 9.5h1.6v2.9h2.9V14H2zM12.4 9.5H14V14H9.5v-1.6h2.9z",
+  closer: "M7.2 3h1.6v4.2H13v1.6H8.8V13H7.2V8.8H3V7.2h4.2z",
+  farther: "M3 7.2h10v1.6H3z",
+  whole: "M2 3h1.6v10H2zM12.4 3H14v10h-1.6zM4.4 8 7 5.4v1.8h2V5.4L11.6 8 9 10.6V8.8H7v1.8z",
 }
 
 export function icon(name: keyof typeof ICONS): SVGSVGElement {
@@ -88,6 +92,9 @@ export function show(value: unknown): string {
   if (value === undefined) return "nothing"
   return typeof value === "string" ? value : JSON.stringify(value)
 }
+
+/** A long block state or list may go on in the next line after a comma, a bracket or an underscore, and not in the middle of a word. */
+export const breakable = (text: string): (string | HTMLElement)[] => text.split(/(?<=[,[{:_])/).flatMap((part, index) => (index === 0 ? [part] : [h("wbr"), part]))
 
 export function showDifference({ expected, actual }: { expected?: unknown; actual?: unknown }): { expected: string; actual: string } {
   if (typeof expected === "string" && typeof actual === "string") return contrast(expected, actual)

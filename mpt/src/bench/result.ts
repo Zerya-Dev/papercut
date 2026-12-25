@@ -1,5 +1,5 @@
 import type { Sample } from "./live.ts"
-import { type Comparison, type Metric, middle } from "./stats.ts"
+import { type Comparison, FEWEST_ROUNDS, type Metric, middle } from "./stats.ts"
 
 /** One run of `mpt bench`, in `.mpt/bench/<start>.json`, written after every round. */
 export interface BenchFile {
@@ -16,7 +16,7 @@ export interface BenchFile {
   /** The smallest share that counts as a difference. */
   least: number
   /** Which scenes, as on the command line. */
-  asked: { files: string[]; name?: string }
+  asked: { files: string[]; name?: string; names?: string[] }
   /** Of the servers and scenes. A run goes on only with the same ones. */
   fingerprint: string
   machine: { processor: string; cores: number; memoryGb: number }
@@ -75,12 +75,15 @@ export const METRICS: (Metric & { key: keyof Sample })[] = [
   { key: "slowClickMs", name: "slow click", unit: "ms", digits: 1, matters: 10 },
 ]
 
+export const tooShort = (rounds: number): string => `${rounds} rounds are too few to say which server is better. That needs ${FEWEST_ROUNDS}.`
+
 export function describe(file: BenchFile): string {
   const names = file.engines.map(({ name }) => name)
   const lines = [
     `${file.mode} bench of ${file.started}, ${file.warmUpSeconds} s to warm up and ${file.seconds} s to measure in each round`,
     ...file.engines.map(({ name, version }) => `  ${name}: ${version}`),
   ]
+  if (file.rounds < FEWEST_ROUNDS) lines.push(tooShort(file.rounds))
   if (file.played < file.rounds) lines.push(`${file.played} of ${file.rounds} rounds were played`)
   if (!file.calm) {
     const others = file.scenes.flatMap(({ samples }) => samples.map(({ othersCores }) => othersCores))
@@ -122,7 +125,7 @@ export function describe(file: BenchFile): string {
   const isCompared = ({ round }: { round: number }) => !file.leftOut.includes(round)
   const tooFew = (comparisons: MetricComparison[], others: string[]) => {
     const missing = others.filter((name) => !comparisons.some(({ engine }) => engine === name))
-    if (missing.length) lines.push(`  too few rounds to compare: ${missing.join(", ")}`)
+    if (missing.length && file.rounds >= FEWEST_ROUNDS) lines.push(`  too few rounds to compare: ${missing.join(", ")}`)
   }
 
   lines.push("", "starting a server")

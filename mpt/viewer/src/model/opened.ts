@@ -1,4 +1,5 @@
 import type { BlockState, RunFile } from "../../../src/protocol.ts"
+import { RECORDING } from "./servers.ts"
 import { comparesBlocks, type Step, stepsOf } from "./steps.ts"
 import { mismatches, type Signal, signals } from "./signal.ts"
 import { effectTick, keyOf, lastTickOf, playersOf, stateAt, timeline, type Timeline } from "./world.ts"
@@ -78,12 +79,24 @@ function firstWrongPlayer(run: RunFile, players: string[]): string | undefined {
   return first && players.find((player) => first.where === player || WHERE.exec(first.where)?.[2] === player)
 }
 
+/** The first thing that went wrong, or where the run ended when it broke. */
+export function troubleOf({ difference, steps }: Opened): { tick: number; key?: string | undefined } | undefined {
+  return difference ?? steps.find(({ state }) => state === "fail")
+}
+
+/** What the reference did when the test was recorded, as if it were a run. */
+export function recordedOf({ id, run, expected, player, lastTick }: Opened): Opened | undefined {
+  if (!expected) return undefined
+  const { comparison, reason, notes, probes, ...rest } = run
+  return openRun(`${id} recorded`, { ...rest, engineName: RECORDING, outcome: "recorded", observed: comparison!.expected, checks: [], lastTick }, player)
+}
+
 export function blockBefore(opened: Opened, pos: [number, number, number], tick: number): BlockState {
   return stateAt(opened.actual, keyOf(pos), tick)
 }
 
 /** The step to show for a tick: the chosen one, a failed one, or the last that happened. */
-export function currentStep({ steps }: Opened, tick: number, chosen: string | undefined): Step | undefined {
+export function currentStep(steps: readonly Step[], tick: number, chosen: string | undefined): Step | undefined {
   return steps.find(({ id }) => id === chosen)
     ?? steps.find((step) => step.tick === tick && step.state === "fail")
     ?? steps.findLast((step) => step.tick <= tick && step.state !== "not-reached")

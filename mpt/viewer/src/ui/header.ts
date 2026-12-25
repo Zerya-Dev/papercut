@@ -1,72 +1,53 @@
 import type { Actions } from "../actions.ts"
-import { catalog, hasResult, latestRun, type Run, stateOf, type TestNode } from "../model/catalog.ts"
-import { engineOf } from "../model/list.ts"
-import type { AppState, Store } from "../state.ts"
+import { serverChoices } from "../model/choices.ts"
+import { catalog, hasResult, latestRun, type TestNode } from "../model/catalog.ts"
+import { type AppState, isBusy, needOf, pageServers, serverShown, serversToRun, type Store } from "../state.ts"
+import { compareSwitch, runMenu } from "./controls.ts"
 import { h, render } from "./dom.ts"
-import { ago, icon, STATE_WORDS, stateMark } from "./words.ts"
+import { icon } from "./words.ts"
+import { plainReason } from "../model/steps.ts"
 
-/** Which test is open, on which engine, and the ways to look at it. */
+/** Which test is open. The switch for comparing is for a phone, which has no room for the list beside it. */
 export function testHeader(store: Store, actions: Actions): HTMLElement {
-  const header = h("header", { class: "test-header" })
+  const [name, run] = [h("div", { class: "contents" }), h("div", { class: "contents" })]
   const instead = h("p", { class: "instead note", hidden: true })
   store.listen((state, changed) => {
-    if (!changed("runs", "tests", "job", "runId", "test", "filter", "live")) return
+    if (!changed("runs", "tests", "job", "benchJob", "runId", "test", "server", "main", "others", "live", "awaited")) return
     const all = catalog(state.tests, state.runs)
     const test = state.test && all.find(state.test)
-    const engine = engineOf(all, state.filter)
-    render(header, state.test ? content(state, all.engines, engine, test, actions) : state.runId && [backButton(() => actions.close()), h("h2", {}, state.runId)])
-    const reason = test && engine !== undefined && !state.live ? insteadOf(test, engine, state.runId) : undefined
+    const title = state.test?.name ?? state.runId
+    render(name, title !== undefined && [backButton(() => actions.close()), h("h2", { title }, title)],
+      state.test && h("p", { class: "place position one-line" }, test?.line ? `${state.test.file}:${test.line}` : state.test.file))
+    render(run, test?.listed && runButton(state, actions))
+    const [main] = pageServers(state)
+    const reason = test && main !== undefined && !state.awaited && !state.server ? insteadOf(test, main, serverShown(state)) : undefined
     instead.hidden = reason === undefined
     instead.textContent = reason ?? ""
   })
-  return h("div", { class: "test-top" }, header, instead)
+  const more = runMenu(store, "Run this test", (state) => (state.test && catalog(state.tests, state.runs).find(state.test)?.listed ? serverChoices(serversToRun(state)) : []),
+    ({ servers }) => store.state.test && actions.run(store.state.test, servers))
+  return h("div", { class: "test-top" }, h("header", { class: "test-header" }, name, compareSwitch(store, actions), h("div", { class: "split" }, run, more)), instead)
 }
 
 /** Why another server is shown than the one that the list is about. */
-function insteadOf(test: TestNode, engine: string, runId: string | undefined): string | undefined {
-  const own = latestRun(test, engine)
-  const open = test.runs.find(({ id }) => id === runId)
-  if (!own || !open || hasResult(own) || open.engine === engine) return undefined
-  return `This is ${open.engine}. The test does not run on ${engine}${own.reason ? `: ${own.reason}` : "."}`
+function insteadOf(test: TestNode, main: string, shown: string | undefined): string | undefined {
+  const own = latestRun(test, main)
+  if (shown === undefined || shown === main || (own && hasResult(own))) return undefined
+  if (!own) return `This is ${shown}. The test has not run on ${main} yet.`
+  return `This is ${shown}. The test does not run on ${main}${own.reason ? `: ${plainReason(own.reason)}` : "."}`
 }
 
-function content(state: AppState, engines: string[], engine: string | undefined, test: TestNode | undefined, actions: Actions): Node[] {
-  const { runId, job } = state
-  const ref = state.test!
-  const open = test?.runs.find((run) => run.id === runId)
-  const canRun = state.tests?.runner && test?.listed && engine !== undefined && state.tests.engines.includes(engine)
-  return [
-    backButton(() => actions.close()),
-    h("h2", { title: ref.name }, ref.name),
-    h("p", { class: "place position one-line" }, test?.line ? `${ref.file}:${test.line}` : ref.file),
-    h("div", { class: "servers", role: "group", "aria-label": "Engine" }, test && engines.filter((name) => latestRun(test, name) || name === engine).map((name) => engineButton(test, name, open, state, actions))),
-    open && !state.live && earlier(test!, open, actions),
-    canRun && h("button", { class: "main-action", "data-key": "run-test", disabled: job?.status === "running", "data-engine": engine, title: `Run on ${engine} (R)`, onclick: () => actions.run({ engine, ...ref }) }, icon("play"), "Run"),
-  ].filter((node) => node instanceof Node)
+/** Runs the open test, on every server that the page compares. */
+export function runButton(state: AppState, actions: Actions): HTMLElement | false {
+  const names = serversToRun(state)
+  const [first] = names
+  if (first === undefined || !state.test) return false
+  const { test } = state
+  const need = names.length === 1 ? needOf(state, first)?.text : names.join(", then ")
+  return h("button", { class: "main-action", "data-key": "run-test", "data-run": [test.file, test.name, ...names].join("\n"), disabled: isBusy(state), title: `Run this test (R)${need ? `\n${need}` : ""}`, onclick: () => actions.run(test, names) },
+    icon("play"), names.length === 1 ? `Run on ${first}` : names.length === 2 ? "Run on both" : `Run on ${names.length} servers`)
 }
 
 export function backButton(back: () => void): HTMLElement {
   return h("button", { class: "back", "data-key": "back", "aria-label": "Back to the tests", onclick: back }, icon("previous"))
-}
-
-function engineButton(test: TestNode, engine: string, open: Run | undefined, { job, live, opened }: AppState, actions: Actions): HTMLElement {
-  const run = latestRun(test, engine)
-  const state = stateOf(test, engine, job)
-  const isPossible = run && hasResult(run)
-  return h("button", {
-    class: run && !isPossible ? "impossible" : undefined,
-    "data-key": `engine ${engine}`,
-    "data-run": run?.id,
-    "aria-pressed": String((live ? opened?.run.engineName : open?.engine) === engine),
-    disabled: !run,
-    title: run && !isPossible ? `This test does not run on ${engine}` : `${engine}: ${STATE_WORDS[state].toLowerCase()}`,
-    onclick: () => run && actions.openRun(run.id),
-  }, stateMark(state), h("span", {}, engine))
-}
-
-function earlier(test: TestNode, open: Run, actions: Actions): HTMLElement | false {
-  const runs = test.runs.filter((run) => run.engine === open.engine)
-  if (runs.length < 2) return false
-  return h("select", { "aria-label": "Earlier runs", "data-key": "earlier", onchange: (event: Event) => actions.openRun((event.target as HTMLSelectElement).value) },
-    runs.map((run) => h("option", { value: run.id, selected: run.id === open.id }, `${ago(run.modified)}, ${STATE_WORDS[run.outcome].toLowerCase()}`)))
 }

@@ -68,16 +68,22 @@ function facesOfBoxes(
   hidden: Hidden | undefined,
   light: (...normal: Rgb) => number,
 ): Faces {
-  const numbers: number[] = []
+  const faces = new Float32Array(boxes.length * SIDES.length * CORNERS * FLOATS)
+  let at = 0
   for (const { from, to, color } of boxes) {
     for (const { side, normal, corners } of SIDES) {
       if (hidden?.[side] && touches(from, to, normal)) continue
       corners.forEach((corner, index) => {
-        numbers.push(...corner.map((end, axis) => (end ? to[axis]! : from[axis]!)), ...texture(index), ...limit, ...color, light(...normal))
+        corner.forEach((end, axis) => (faces[at + axis] = end ? to[axis]! : from[axis]!))
+        faces.set(texture(index), at + 3)
+        faces.set(limit, at + 5)
+        faces.set(color, at + 9)
+        faces[at + 12] = light(...normal)
+        at += FLOATS
       })
     }
   }
-  return new Float32Array(numbers)
+  return faces.slice(0, at)
 }
 
 function touches(from: Rgb, to: Rgb, normal: Rgb): boolean {

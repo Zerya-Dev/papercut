@@ -1,10 +1,13 @@
 import type { SceneActions } from "../actions.ts"
 import type { Opened } from "../model/opened.ts"
-import type { Signal } from "../model/signal.ts"
-import { effectTick, jump, windowFrom, windowWidth } from "../model/world.ts"
+import { RECORDING } from "../model/servers.ts"
+import { mismatches, type Signal, signals } from "../model/signal.ts"
+import { holds, type Range } from "../model/range.ts"
+import { effectTick, jump } from "../model/world.ts"
 import type { AppState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
-import { axis, lane, laneBox, scrub, type Span } from "./lanes.ts"
+import { axis, lane, laneBox, scrub } from "./lanes.ts"
+import { rangeInput } from "./range.ts"
 import { describeOperation } from "./tick-panel.ts"
 import { icon } from "./words.ts"
 
@@ -19,22 +22,23 @@ export function signalsView(store: Store, actions: SceneActions): HTMLElement {
   const head = h("div", { class: "playhead" })
   const top = h("div", { class: "top" })
   const track = h("div", { class: "track" }, top, lanes, head)
-  let span: Span = { from: 0, ticks: 1 }
-  scrub(track, () => span, actions.seek)
+  rangeInput(track, top, store, actions, ({ ctrlKey }) => ctrlKey)
+  scrub(track, () => store.state.range, actions.seek)
   const body = h("div", { class: "signals" }, legend, labels, track)
 
+  let lines: Lines = { signals: [], wrong: new Map(), names: [] }
   store.listen((state, changed) => {
-    const { opened, tick, selected, side, view } = state
+    const { opened, tick, selected, view, range } = state
     if (!opened || view !== "signals") return
-    const isNew = changed("opened", "side", "view")
-    const from = windowFrom(span.from, tick, opened.lastTick)
-    const moved = from !== span.from
+    const isNew = changed("opened", "beside", "name", "view")
+    if (isNew) lines = linesOf(state, opened)
+    const moved = changed("range")
     if (isNew || moved) {
-      span = { from, ticks: windowWidth(opened.lastTick) }
+      const span = range
       track.style.setProperty("--ticks", String(span.ticks))
       top.replaceChildren(axis(span), marks(opened, span))
-      const inside = opened.signals.filter((signal) => changesIn(signal, span))
-      lanes.replaceChildren(...inside.slice(0, MOST_LANES).map((signal) => row(opened, signal, span, side)))
+      const inside = lines.signals.filter((signal) => changesIn(signal, span))
+      lanes.replaceChildren(...inside.slice(0, MOST_LANES).map((signal) => row(lines, signal, span)))
       render(labels, inside.slice(0, MOST_LANES).map(({ key, name, property }) =>
         h("button", {
           class: "label",
@@ -45,11 +49,12 @@ export function signalsView(store: Store, actions: SceneActions): HTMLElement {
           onpointerenter: () => actions.hover(key),
           onpointerleave: () => actions.hover(undefined),
         }, h("span", { class: "name" }, name), h("span", { class: "position" }, key), h("span", { class: "property" }, property ?? "block"))),
-      inside.length === 0 && h("p", { class: "note" }, opened.signals.length === 0 ? "No block changed." : `No block changed in ticks ${from} to ${from + span.ticks - 1}.`),
+      inside.length === 0 && h("p", { class: "note" }, lines.signals.length === 0 ? "No block changed." : `No block changed in ticks ${span.from} to ${span.from + span.ticks - 1}.`),
       inside.length > MOST_LANES && h("p", { class: "note" }, `The first ${MOST_LANES} of ${inside.length} blocks.`))
     }
-    if (isNew || changed("tick")) {
-      head.style.setProperty("--tick", String(tick - span.from))
+    if (isNew || changed("tick", "range")) {
+      head.hidden = !holds(range, tick)
+      head.style.setProperty("--tick", String(tick - range.from))
     }
     if (isNew || changed("selected") || moved) {
       for (const element of body.querySelectorAll<HTMLElement>("[data-block]")) {
@@ -59,7 +64,8 @@ export function signalsView(store: Store, actions: SceneActions): HTMLElement {
       }
     }
     if (isNew) {
-      render(legend, opened.expected && h("p", { class: "lines" }, h("span", { class: side === "actual" ? "key strong" : "key" }, "actual"), h("span", { class: side === "expected" ? "key wanted strong" : "key wanted" }, "expected")))
+      const [name, other] = lines.names
+      render(legend, other !== undefined && h("p", { class: "lines" }, h("span", { class: "key strong" }, name), h("span", { class: "key wanted" }, other)))
     }
   })
   return body
@@ -99,20 +105,33 @@ function controls({ tick, playing, speed, growing }: AppState, opened: Opened, s
 }
 
 /** In a long run only the blocks that change in the visible ticks are worth a line. */
-function changesIn({ lines }: Signal, { from, ticks }: Span): boolean {
+function changesIn({ lines }: Signal, { from, ticks }: Range): boolean {
   return lines.some((line) => line.slice(1).some(({ tick }) => tick >= from && tick < from + ticks)) || new Set(lines.map(([first]) => first?.state)).size > 1
 }
 
-function row(opened: Opened, { key, lines: [actual, expected] }: Signal, span: Span, side: AppState["side"]): HTMLElement {
-  const paths = [
-    expected && lane(expected, span, side === "expected" ? "expected strong" : "expected"),
-    lane(actual!, span, side === "actual" ? "actual strong" : "actual"),
-  ].filter((path) => path !== undefined)
-  return h("div", { class: "row", "data-block": key }, laneBox(span, opened.wrong.get(key) ?? [], ...(side === "expected" ? paths.reverse() : paths)))
+interface Lines {
+  signals: readonly Signal[]
+  wrong: ReadonlyMap<string, readonly [number, number][]>
+  /** What the lines stand for. The second one is only there when something is compared. */
+  names: (string | undefined)[]
+}
+
+/** The open run and the one in the second scene, or else what was recorded. */
+function linesOf({ beside, name }: AppState, opened: Opened): Lines {
+  if (!beside) return { signals: opened.signals, wrong: opened.wrong, names: [name, opened.expected && RECORDING] }
+  const all = signals([opened.actual, beside.opened.actual])
+  const last = Math.min(opened.lastTick, beside.opened.lastTick)
+  const wrong = new Map(all.map(({ key, lines }) => [key, mismatches(lines[0]!, lines[1]!, last).filter(([from]) => from <= last)]))
+  return { signals: all.toSorted((a, b) => Number(wrong.get(b.key)!.length > 0) - Number(wrong.get(a.key)!.length > 0)), wrong, names: [name, beside.name] }
+}
+
+function row({ wrong }: Lines, { key, lines: [own, other] }: Signal, span: Range): HTMLElement {
+  return h("div", { class: "row", "data-block": key },
+    laneBox(span, wrong.get(key) ?? [], ...(other ? [lane(other, span, "expected")] : []), lane(own!, span, "actual strong")))
 }
 
 /** Things that are not blocks: what was done, said and checked. */
-function marks(opened: Opened, { from, ticks }: Span): HTMLElement {
+function marks(opened: Opened, { from, ticks }: Range): HTMLElement {
   const { run, actual, difference } = opened
   const at = (tick: number, className: string, title: string) =>
     tick >= from && tick < from + ticks && h("i", { class: className, title: `Tick ${tick}: ${title}`, style: `left: ${((tick - from + 0.5) / ticks) * 100}%` })

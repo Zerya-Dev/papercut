@@ -13,10 +13,13 @@ export interface TreeRow {
   /** Whether `state`, and each of `states`, is from older code. */
   isOld?: boolean
   areOld?: boolean[]
+  /** What each of `states` means in words. */
+  labels?: string[]
   /** A few words at the end, such as how many tests are inside. */
   note?: string
   /** Only for rows with other rows inside. */
   expanded?: boolean
+  /** What the row does not say itself. */
   title?: string | (() => string)
   /** A button that shows when the row is under the pointer. */
   run?: string
@@ -36,8 +39,8 @@ export interface Tree {
 
 const SPARE = 12
 
-/** A list of any length: only the rows in view are in the page. */
-export function treeView(actions: TreeActions): Tree {
+/** A list of any length: only the rows in view are in the page. `withSum` puts one mark for all columns before the name. */
+export function treeView(actions: TreeActions, { withSum = true } = {}): Tree {
   const head = h("div", { class: "tree-head", "aria-hidden": "true" })
   const window = h("div", { class: "tree-window" })
   const space = h("div", { class: "tree-space" }, window)
@@ -93,7 +96,7 @@ export function treeView(actions: TreeActions): Tree {
 
   const idOf = (key: string) => `row ${key}`.replaceAll(/\s/g, "_")
 
-  function row({ key, level, name, state, states, isOld, areOld, note, expanded, title, run }: TreeRow): HTMLElement {
+  function row({ key, level, name, state, states, isOld, areOld, labels, note, expanded, run }: TreeRow): HTMLElement {
     return h("div", {
       class: `tree-row level-${level}${expanded === undefined ? "" : " parent"}${BROKEN.includes(state) ? ` ${state === "flaky" ? "flaky" : "broken"}` : ""}${key === cursor ? " cursor" : ""}`,
       id: idOf(key),
@@ -102,15 +105,14 @@ export function treeView(actions: TreeActions): Tree {
       "aria-level": level + 1,
       "aria-selected": String(key === current),
       ...(expanded !== undefined && { "aria-expanded": String(expanded) }),
-      title: typeof title === "function" ? title() : (title ?? name),
     },
     expanded !== undefined && h("span", { class: "twist", "aria-hidden": "true" }),
-    stateMark(state, undefined, isOld),
+    (withSum || columns.length === 0) && stateMark(state, undefined, isOld),
     h("span", { class: "name" }, name),
     run !== undefined && h("button", { class: "run", tabindex: -1, "data-run": key, title: run, "aria-label": run }, icon("play")),
     note !== undefined && h("span", { class: "row-note" }, note),
     states.map((each, index) => {
-      const label = `${columns[index]}: ${STATE_WORDS[each].toLowerCase()}`
+      const label = labels?.[index] ?? `${columns[index]}: ${STATE_WORDS[each].toLowerCase()}`
       return h("span", { class: "cell", title: label }, stateMark(each, label, areOld?.[index]))
     }))
   }
@@ -141,6 +143,14 @@ export function treeView(actions: TreeActions): Tree {
     if (run !== undefined) return actions.run?.(run)
     const key = target.closest<HTMLElement>(".tree-row")?.dataset.key
     if (key !== undefined) activate(key)
+  })
+  // On the list and not on the row, which must stay the same between the press and the release of a click.
+  list.addEventListener("pointerover", (event) => {
+    const element = (event.target as Element).closest<HTMLElement>(".tree-row")
+    const found = rows.find(({ key }) => key === element?.dataset.key)
+    const name = element?.querySelector<HTMLElement>(".name")
+    const isCut = name && (name.scrollWidth > name.clientWidth || name.scrollHeight > name.clientHeight + 1)
+    list.title = [isCut && found?.name, typeof found?.title === "function" ? found.title() : found?.title].filter(Boolean).join("\n")
   })
   list.addEventListener("keydown", (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return

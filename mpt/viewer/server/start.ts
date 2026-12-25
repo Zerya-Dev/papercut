@@ -3,10 +3,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { basename, dirname, join, resolve } from "node:path"
 import { createServer as createVite } from "vite"
 import type { About, ServerEvent, Tests } from "../shared/api.ts"
+import { type BenchRunner, type BenchWish, ROUNDS, SCENE } from "../shared/bench.ts"
 import { sameTest } from "../shared/job.ts"
 import { type Network, type NetworkRequest, type PacketSource, RECORDED } from "../shared/network.ts"
-import type { RunRequest, TestList, TestRef, TestRunner } from "../shared/runner.ts"
+import type { JobRequest, RunRequest, TestList, TestRef, TestRunner } from "../shared/runner.ts"
 import { Assets } from "./assets.ts"
+import { Benches } from "./benches.ts"
 import { commitOf } from "./commit.ts"
 import { findEditor } from "./editor.ts"
 import { refusal, secure } from "./guard.ts"
@@ -18,6 +20,8 @@ export interface ViewerOptions {
   runs: string
   /** Lets the page list tests and run them. Without it the page only shows run files. */
   runner?: TestRunner
+  /** Lets the page measure servers. Without it the page only shows finished benchmarks. */
+  benches?: BenchRunner
   /** Lets the page show the packets of a test. */
   packets?: PacketSource
   /** Tried first, then the ports after it, so that saved links usually keep working. 0 takes any free port. */
@@ -38,6 +42,8 @@ export interface Viewer {
 }
 
 const HOME = resolve(import.meta.dirname, "..")
+/** How a benchmark is judged is written down only once. */
+const BENCH = resolve(HOME, "../src/bench")
 const DEFAULT_PORT = 26410
 const PORTS_TRIED = 20
 /** Enough for the names of all tests. */
@@ -59,6 +65,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
     (version, status) => send({ kind: "assets", version, status }),
   )
   const jobs = new Jobs(options.runner, send)
+  const benches = new Benches(isHome ? join(given, "bench") : undefined, options.benches, jobs, send)
   let listed: TestList | undefined
   const editor = options.project === undefined ? undefined : findEditor()
 
@@ -68,7 +75,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
     appType: "spa",
     logLevel: "warn",
     clearScreen: false,
-    server: { middlewareMode: true, hmr: false, ws: false, watch: null, fs: { allow: [HOME] } },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null, fs: { allow: [HOME, BENCH] } },
     optimizeDeps: { include: ["deepslate", "fflate", "gl-matrix"] },
   })
 
@@ -92,6 +99,8 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
       return { runner: false, error: error instanceof Error ? error.message : String(error) }
     }
   }
+
+  const busy = () => (benches.current?.status === "running" ? "a benchmark is still going" : "another run is still going")
 
   async function api(request: IncomingMessage, response: ServerResponse, url: URL) {
     const query = (name: string) => url.searchParams.get(name) ?? ""
@@ -140,7 +149,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
       }
       case "GET /api/events":
         response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" })
-        for (const event of jobs.news()) response.write(`data: ${JSON.stringify(event)}\n\n`)
+        for (const event of [...jobs.news(), { kind: "bench", job: benches.current } satisfies ServerEvent]) response.write(`data: ${JSON.stringify(event)}\n\n`)
         pages.add(response)
         response.on("close", () => pages.delete(response))
         return
@@ -151,12 +160,33 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
         return json(response, {})
       }
       case "POST /api/job": {
-        const wanted = runRequest(await body(request))
+        const wanted = jobRequest(await body(request))
         await tests()
         if (!options.runner || !listed) return fail(response, 404, "this viewer cannot run tests")
-        if (!wanted || !allowed(wanted, listed)) return fail(response, 400, "no such engine or test")
-        return jobs.start(wanted, listed.tests.filter((test) => covers(wanted, test))) ? json(response, {}) : fail(response, 409, "another run is still going")
+        if (!wanted || ![wanted.engine, ...(wanted.more ?? [])].every((engine) => allowed({ ...wanted, engine }, listed!))) return fail(response, 400, "no such engine or test")
+        return jobs.start(wanted, listed.tests.filter((test) => covers(wanted, test))) ? json(response, {}) : fail(response, 409, busy())
       }
+      case "GET /api/benches":
+        return json(response, await benches.list())
+      case "GET /api/bench": {
+        const text = await benches.read(query("id"))
+        return text === undefined ? fail(response, 404, "no such benchmark") : reply(response, "application/json", text)
+      }
+      case "POST /api/bench": {
+        const wanted = benchWish(await body(request))
+        await tests()
+        if (!options.benches) return fail(response, 404, "this viewer cannot measure servers")
+        const isKnown = wanted === "continue" || (wanted
+          && wanted.engines.every((name) => Object.hasOwn(options.benches!.needs(), name))
+          && wanted.scenes.every((name) => name.startsWith(SCENE) && listed?.tests.some((test) => test.name === name)))
+        if (!wanted || !isKnown) return fail(response, 400, "no such server or scene")
+        if (!benches.start(wanted)) return fail(response, 409, busy())
+        return json(response, {})
+      }
+      case "POST /api/bench/stop":
+        await body(request)
+        benches.stop()
+        return json(response, {})
       case "POST /api/record": {
         const wanted = networkRequest(await body(request) as Record<string, unknown>)
         await tests()
@@ -165,7 +195,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
         if (!await packets.records(wanted.engine)) return fail(response, 400, `nothing records the packets of ${wanted.engine}`)
         const { file, name, engine } = wanted
         const started = jobs.record({ engine: `${engine.replace(RECORDED, "")}${RECORDED}`, file, name }, [wanted], (signal) => packets.record(wanted, signal))
-        return started ? json(response, {}) : fail(response, 409, "another run is still going")
+        return started ? json(response, {}) : fail(response, 409, busy())
       }
       case "POST /api/job/stop":
         await body(request)
@@ -189,12 +219,14 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
   })
 
   await runs.watch(() => send({ kind: "runs" }))
+  await benches.watch()
   await listen(server, options.port ?? DEFAULT_PORT)
   return {
     url: `http://127.0.0.1:${portOf(server)}/`,
     show: (request, stop) => jobs.show(request, stop),
     async close() {
       jobs.stop()
+      benches.close()
       runs.close()
       server.closeAllConnections()
       await new Promise((done) => server.close(done))
@@ -221,6 +253,20 @@ async function body(request: IncomingMessage): Promise<unknown> {
   } catch {
     throw new BadBody("the body is not JSON")
   }
+}
+
+function jobRequest(value: unknown): JobRequest | undefined {
+  const wanted = runRequest(value)
+  const { more } = value as { more?: unknown }
+  if (!wanted || more === undefined) return wanted
+  return Array.isArray(more) && more.every((name) => typeof name === "string") ? { ...wanted, more } : undefined
+}
+
+function benchWish(value: unknown): BenchWish | "continue" | undefined {
+  if (value === "continue") return value
+  const { engines, scenes, rounds } = value as Record<string, unknown>
+  const areNames = (list: unknown): list is string[] => Array.isArray(list) && list.length > 0 && list.every((name) => typeof name === "string") && new Set(list).size === list.length
+  return areNames(engines) && areNames(scenes) && ROUNDS.some((each) => each === rounds) ? { engines, scenes, rounds: rounds as number } : undefined
 }
 
 function runRequest(value: unknown): RunRequest | undefined {

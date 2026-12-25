@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import type { Engine } from "../engines.ts"
+import type { Engine, NamedCommand } from "../engines.ts"
 
 /** One file in `mpt/engines`. See the README there. */
 export interface Description {
@@ -14,7 +14,7 @@ export interface Description {
   internal?: boolean
   /** Whether running it means running Mojang's server, which needs the accepted EULA. */
   eula: boolean
-  downloads?: { url: string; to: string; sha256?: string; sha1?: string; executable?: boolean }[]
+  downloads?: { url: string; to: string; sha256?: string; sha1?: string; executable?: boolean; bytes?: number }[]
   /** Runs once after the download, in its folder. */
   prepare?: string[]
   /** `{files}` is the folder with the downloads, `{mc}` the Minecraft data, `{port}` the port it must listen on. */
@@ -72,20 +72,24 @@ export const readDescription = (file: string): Description => JSON.parse(readFil
 export const filesOf = (name: string, { version }: Description): string =>
   join(process.env.MPT_CACHE ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "papercut/servers"), `${name}-${version}`)
 
+export const isDownloaded = (name: string, description: Description): boolean => !description.downloads || existsSync(filesOf(name, description))
+
 /** The library that `plugin.build` makes. */
 export const pluginFile = (file: string, plugin: Plugin): string => resolve(dirname(file), plugin.folder, plugin.file)
 
 /** Servers that MPT starts unchanged. Without a plugin it has only ordinary commands to drive them. */
-export function describedEngines(player: string[], preparePlayer: string[]): Engine[] {
+export function describedEngines(player: string[], preparePlayer: NamedCommand): Engine[] {
   if (!existsSync(ENGINES)) return []
   return readdirSync(ENGINES)
     .filter((file) => file.endsWith(".json"))
     .map((file) => resolve(ENGINES, file))
     .map((file) => {
-      const { plugin, internal } = readDescription(file)
-      const before = [["node", PREPARE, file], preparePlayer]
+      const description = readDescription(file)
+      const { plugin, internal } = description
+      const name = nameOf(file)
+      const before = [{ command: ["node", PREPARE, file], doing: `${isDownloaded(name, description) ? "Checking" : "Downloading"} ${name}` }, preparePlayer]
       const engine = {
-        name: nameOf(file),
+        name,
         server: ["node", SERVER, file, "{workdir}"],
         player,
         cwd: REPOSITORY,
@@ -94,7 +98,7 @@ export function describedEngines(player: string[], preparePlayer: string[]): Eng
       }
       if (!plugin) return { ...engine, before, withoutDriver: true }
       const folder = resolve(dirname(file), plugin.folder)
-      const build = plugin.build.map((part) => part.replace("{plugin}", folder))
+      const build = { command: plugin.build.map((part) => part.replace("{plugin}", folder)), doing: `Building the driver of ${name}` }
       // A benchmark lets the server run by its own clock and needs no plugin.
       return { ...engine, before: [...before, build], measured: { before } }
     })

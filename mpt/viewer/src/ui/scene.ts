@@ -6,6 +6,7 @@ import type { Opened } from "../model/opened.ts"
 import { type Bounds, Camera } from "../scene/camera.ts"
 import type { Rgb } from "../scene/faces.ts"
 import { Looks } from "../scene/looks.ts"
+import { numbersWithRoom, type Spot } from "../scene/labels.ts"
 import { pick } from "../scene/pick.ts"
 import { type Mark, SceneRenderer } from "../scene/renderer.ts"
 import type { AppState, Store } from "../state.ts"
@@ -13,7 +14,6 @@ import { h, render } from "./dom.ts"
 
 const TURN = 0.008
 const KEY_TURN = 0.18
-const MOST_LABELS = 14
 const CLICK_DISTANCE = 4
 
 export interface SceneView {
@@ -31,7 +31,7 @@ export interface SceneView {
 }
 
 type MarkKind = "differs" | "changed" | "used" | "selected"
-const MARK_WORDS: Record<MarkKind, string> = { differs: "Not as expected", changed: "Changed in this tick", used: "Used by the player", selected: "Selected" }
+const MARK_WORDS: Record<MarkKind, string> = { differs: "Not as recorded", changed: "Changed in this tick", used: "Used by the player", selected: "Selected" }
 
 /** Several scenes that share a camera turn together. */
 export function sceneView(store: Store, actions: SceneActions, camera = new Camera()): SceneView {
@@ -78,9 +78,9 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     if (!camera.isFlying) placeLabels()
   }
 
-  const labelAt = (text: string | number, point: Pos, className = ""): HTMLElement | undefined => {
+  const spotAt = (text: string, point: Pos): Spot | undefined => {
     const spot = camera.project(point, aspect())
-    return spot && h("span", { class: className, style: `left: ${(spot[0] + 1) * 50}%; top: ${(1 - spot[1]) * 50}%` }, text)
+    return spot && { text, x: ((spot[0] + 1) / 2) * canvas.clientWidth, y: ((1 - spot[1]) / 2) * canvas.clientHeight }
   }
 
   let labelled: string | undefined
@@ -88,67 +88,61 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   /** Coordinates stand on the two sides of the grid that are nearer to the camera. */
   function placeLabels() {
     const { min, max } = bounds
-    const seen = [min, max, ...camera.position(), ...camera.target, aspect()].join()
+    const seen = [min, max, ...camera.position(), ...camera.target, canvas.clientWidth, canvas.clientHeight].join()
     if (seen === labelled) return
     labelled = seen
     const [eyeX, , eyeZ] = camera.position() as unknown as Pos
     const nearZ = eyeZ > (min[2] + max[2]) / 2 ? max[2] + 1.5 : min[2] - 1.5
     const nearX = eyeX > (min[0] + max[0]) / 2 ? max[0] + 1.5 : min[0] - 1.5
-    const every = (length: number) => Math.ceil(length / MOST_LABELS)
-    const numbers = (axis: 0 | 2, point: (value: number) => Pos) => {
-      const step = every(max[axis] - min[axis])
-      const values = Array.from({ length: Math.ceil((max[axis] - min[axis]) / step) }, (_, index) => min[axis] + index * step)
-      return values.map((value) => labelAt(value, point(value + 0.5)))
-    }
-    labels.replaceChildren(...[
-      ...numbers(0, (x) => [x, min[1], nearZ]),
-      ...numbers(2, (z) => [nearX, min[1], z]),
-      labelAt("x", [max[0] + 1.2, min[1], nearZ], "axis-name"),
-      labelAt("z", [nearX, min[1], max[2] + 1.2], "axis-name"),
-    ].filter((label) => label !== undefined))
+    const names = [spotAt("x", [max[0] + 1.2, min[1], nearZ]), spotAt("z", [nearX, min[1], max[2] + 1.2])].filter((spot) => spot !== undefined)
+    const alongX = numbersWithRoom(min[0], max[0], (x) => spotAt(String(x), [x + 0.5, min[1], nearZ]), names)
+    const alongZ = numbersWithRoom(min[2], max[2], (z) => spotAt(String(z), [nearX, min[1], z + 0.5]), [...names, ...alongX])
+    const label = (className: string) => ({ text, x, y }: Spot) => h("span", { class: className, style: `left: ${x}px; top: ${y}px` }, text)
+    labels.replaceChildren(...names.map(label("axis-name")), ...[...alongX, ...alongZ].map(label("")))
   }
 
-  /** A scene that grows stays in view until somebody moves the camera. */
-  let moved = false
-  /** In a long scene the camera goes with what changes. The person may turn and zoom, and it still does. */
   let follow: ReturnType<typeof followed>
-  let isFollowing = false
-  function frame() {
+  /** A scene that grows, or gets another size, stays in view until somebody moves the camera. */
+  function fit() {
     // A hidden scene must not move the camera that it shares.
     if (canvas.clientWidth === 0 || camera.isFlying) return
-    isFollowing = follow !== undefined && (moved || !isFollowing)
-    moved = false
-    camera.frame(isFollowing ? follow!(store.state.tick) : bounds, aspect())
+    camera.frame(camera.isFollowing && follow ? follow(store.state.tick) : bounds, aspect())
     redraw()
   }
+  function frame() {
+    camera.isFollowing = follow !== undefined && (camera.isMoved || !camera.isFollowing)
+    camera.isMoved = false
+    fit()
+  }
 
-  new ResizeObserver(redraw).observe(canvas)
+  // At once, because a canvas of another size than its place is blurred until it is drawn again.
+  new ResizeObserver(() => {
+    if (!camera.isMoved && store.state.opened) fit()
+    draw()
+  }).observe(canvas)
 
-  let framed: string | undefined
   store.listen((state, changed) => {
-    const { opened } = state
+    const { opened, tick } = state
     if (!opened) return
-    if (changed("opened")) {
+    if (changed("opened", "beside")) {
       const before = JSON.stringify(bounds)
-      const timelines = timelinesOf(opened)
+      const timelines = timelinesOf(opened, state.beside?.opened)
       bounds = boundsOf(timelines)
       follow = followed(timelines)
-      if (framed !== opened.id || (!moved && JSON.stringify(bounds) !== before)) {
-        framed = opened.id
-        isFollowing = false
-        canvas.clientWidth > 0 ? frame() : requestAnimationFrame(frame)
-      }
+      const test = JSON.stringify([opened.run.test.file, opened.run.test.name])
+      const isNew = camera.framed !== test
+      if (isNew) Object.assign(camera, { framed: test, isMoved: false, isFollowing: follow !== undefined })
+      if (isNew || (!camera.isMoved && JSON.stringify(bounds) !== before)) canvas.clientWidth > 0 ? fit() : requestAnimationFrame(fit)
     }
-    if (!changed("opened", "tick", "before", "side", "selected", "hovered")) return
-    const shown = shownTimeline(state, opened)
-    const shownTick = state.before ?? state.tick
-    if (isFollowing && follow && !camera.isFlying) camera.lookAt(follow(shownTick))
-    renderer.setWorld(worldAt(shown, shownTick))
-    renderer.setTick(shownTick)
+    if (!changed("opened", "beside", "tick", "selected", "hovered")) return
+    if (camera.isFollowing && follow && !camera.isFlying) camera.lookAt(follow(tick))
+    renderer.setWorld(worldAt(opened.actual, tick))
+    renderer.setTick(tick)
     const kinds = markedBlocks(state, opened)
     marks = [...kinds].map(([key, kind]) => ({ key, color: colour(`--mark-${kind}`) }))
     const present = [...new Set(kinds.values())]
-    render(legend, (Object.keys(MARK_WORDS) as MarkKind[]).filter((kind) => present.includes(kind)).map((kind) => h("li", { class: kind }, MARK_WORDS[kind])))
+    const words = (kind: MarkKind) => (kind === "differs" && state.beside ? "Not the same on both" : MARK_WORDS[kind])
+    render(legend, (Object.keys(MARK_WORDS) as MarkKind[]).filter((kind) => present.includes(kind)).map((kind) => h("li", { class: kind }, words(kind))))
     redraw()
   })
 
@@ -157,7 +151,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     if (!opened) return undefined
     const { left, top, width, height } = canvas.getBoundingClientRect()
     const ray = camera.ray(((event.clientX - left) / width) * 2 - 1, 1 - ((event.clientY - top) / height) * 2, aspect())
-    const world = worldAt(shownTimeline(store.state, opened), store.state.before ?? store.state.tick)
+    const world = worldAt(opened.actual, store.state.tick)
     const found = pick(camera.position(), ray, bounds, (pos) => world.has(keyOf(pos)))
     return found && keyOf(found)
   }
@@ -175,9 +169,9 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     if (!drag) return showTip(event)
     const [dx, dy] = [event.clientX - drag.x, event.clientY - drag.y]
     drag = { x: event.clientX, y: event.clientY, moved: drag.moved + Math.abs(dx) + Math.abs(dy) }
-    moved = true
+    camera.isMoved = true
     if (event.buttons === 2 || event.shiftKey) {
-      isFollowing = false
+      camera.isFollowing = false
       camera.pan(-dx / canvas.clientHeight, dy / canvas.clientHeight)
     } else camera.turn(-dx * TURN, dy * TURN)
     redraw()
@@ -194,17 +188,17 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault()
     if (camera.isFlying) return
-    moved = true
+    camera.isMoved = true
     camera.zoom(Math.exp(event.deltaY * 0.0012))
     redraw()
   }, { passive: false })
 
   function showTip(event: PointerEvent) {
     const key = blockUnder(event)
-    const { opened, tick, before } = store.state
+    const { opened, tick } = store.state
     tip.hidden = key === undefined
     if (key === undefined || !opened) return
-    tip.textContent = `${key}  ${stateAt(shownTimeline(store.state, opened), key, before ?? tick)}`
+    tip.textContent = `${key}  ${stateAt(opened.actual, key, tick)}`
     const { left, top, width } = canvas.getBoundingClientRect()
     tip.style.left = `${Math.min(event.clientX - left + 14, width - tip.offsetWidth - 8)}px`
     tip.style.top = `${event.clientY - top + 18}px`
@@ -221,12 +215,12 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
       store.set({ opened: store.state.opened && { ...store.state.opened } })
     },
     turn(yaw, pitch) {
-      moved = true
+      camera.isMoved = true
       camera.turn(yaw * KEY_TURN, pitch * KEY_TURN)
       redraw()
     },
     zoom(factor) {
-      moved = true
+      camera.isMoved = true
       camera.zoom(factor)
       redraw()
     },
@@ -239,29 +233,27 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   }
 }
 
-function shownTimeline({ side }: AppState, { actual, expected }: Opened) {
-  return side === "expected" && expected ? expected : actual
-}
-
 /** One mark for each block, the most important one. */
 function markedBlocks(state: AppState, opened: Opened): Map<string, MarkKind> {
-  const { tick, selected, hovered } = state
-  const { run, actual, expected, difference } = opened
+  const { tick, selected, hovered, beside } = state
+  const { run, actual, difference } = opened
+  const other = beside ? beside.opened.actual : opened.expected
   const marked = new Map<string, MarkKind>()
   const mark = (key: string | undefined, kind: MarkKind) => {
     if (key !== undefined && !marked.has(key)) marked.set(key, kind)
   }
-  if (expected) for (const key of differences(worldAt(actual, tick), worldAt(expected, tick))) mark(key, "differs")
-  if (difference?.tick === tick) mark(difference.key, "differs")
+  if (other) for (const key of differences(worldAt(actual, tick), worldAt(other, tick))) mark(key, "differs")
+  if (!beside && difference?.tick === tick) mark(difference.key, "differs")
   mark(selected, "selected")
   mark(hovered, "selected")
   for (const operation of run.operations) {
     if (operation.kind !== "act" || effectTick(operation, run) !== tick) continue
     if (operation.action.kind === "use" || operation.action.kind === "break") mark(keyOf(operation.action.pos), "used")
   }
-  for (const { key } of changesAt(shownTimeline(state, opened), tick)) mark(key, "changed")
+  for (const { key } of changesAt(actual, tick)) mark(key, "changed")
   return marked
 }
 
-/** The scenes of both sides, so that the camera stays when a person looks at the other one. */
-export const timelinesOf = ({ actual, expected }: Opened): Timeline[] => (expected ? [actual, expected] : [actual])
+/** Everything that the scenes on the page show at some time, so that all of them can be seen from the same place. */
+export const timelinesOf = ({ actual, expected }: Opened, beside?: Opened): Timeline[] =>
+  [actual, expected, beside?.actual, beside?.expected].filter((timeline) => timeline !== undefined)

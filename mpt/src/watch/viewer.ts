@@ -35,9 +35,9 @@ export async function openViewer(watch: Watch, from: string): Promise<{ url: str
     const isShown = (title: string) => title.endsWith(suffix)
     switch (event.kind) {
       case "build":
-        return { kind: "log", text: `building ${event.engine}` }
+        return { kind: "phase", name: `Building ${event.engine}` }
       case "built":
-        return { kind: "log", text: event.error ?? `built ${event.engine} in ${(event.ms / 1000).toFixed(1)} s` }
+        return { kind: "log", text: `${event.error ?? `built ${event.engine} in ${(event.ms / 1000).toFixed(1)} s`}\n` }
       case "queued":
         return { kind: "queued", tests: event.tests.filter(({ title }) => isShown(title)).map(({ file, title }) => ref(file, title)) }
       case "started":
@@ -51,7 +51,7 @@ export async function openViewer(watch: Watch, from: string): Promise<{ url: str
       }
       case "problem":
       case "log":
-        return { kind: "log", text: event.text }
+        return { kind: "log", text: `${event.text}\n` }
       default:
         return undefined
     }

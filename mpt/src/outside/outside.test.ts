@@ -69,7 +69,7 @@ test("every engine file is complete and pinned", () => {
     })
     for (const download of downloads) expect(download.sha256 ?? download.sha1, `${file}: ${download.url}`).toMatch(/^[0-9a-f]{40,64}$/)
   }
-  const reachable = Object.fromEntries(describedEngines([], []).map(({ name, withoutDriver = false }) => [name, !withoutDriver]))
+  const reachable = Object.fromEntries(describedEngines([], { command: [], doing: "" }).map(({ name, withoutDriver = false }) => [name, !withoutDriver]))
   expect(reachable).toMatchObject({ paper: false, pumpkin: true })
 })
 
@@ -89,7 +89,7 @@ test("a download that is not the pinned one is refused in one sentence", () => {
     const prepare = fileURLToPath(new URL("prepare.ts", import.meta.url))
     const { status, stderr } = spawnSync("node", [prepare, description], { encoding: "utf8", env: { ...process.env, MPT_CACHE: join(home, "cache") } })
     expect(status).toBe(1)
-    expect(stderr.trim().split("\n")).toEqual([expect.stringMatching(/is not the build "of-monday" that nightly\.json pins, so MPT does not run it/)])
+    expect(stderr.trim().split("\n")).toEqual([expect.stringMatching(/^downloading file:/), expect.stringMatching(/is not the build "of-monday" that nightly\.json pins, so MPT does not run it/)])
     expect(readdirSync(join(home, "cache"))).toEqual([])
   } finally {
     rmSync(home, { recursive: true, force: true })

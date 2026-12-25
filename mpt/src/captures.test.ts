@@ -10,7 +10,7 @@ const request = { file: "lever.test.ts", name: TEST, engine: "papercut", player:
 
 /** Answers like `mpt/proxy`, and writes down what it was asked. */
 const PROXY = `
-import { appendFileSync, readdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs"
 const [command, ...args] = process.argv.slice(2)
 const home = process.env.MPT_CAPTURES
 appendFileSync(home + "/asked", JSON.stringify([command, ...args]) + "\\n")
@@ -23,7 +23,13 @@ if (command === "compare") {
   process.exit(1)
 }
 if (command === "explore") {
-  if (args.includes("hangs")) setInterval(() => {}, 1000)
+  if (args.includes("slow")) {
+    const folder = home + "/" + args.at(-1).replace("-recorded", "")
+    mkdirSync(folder)
+    writeFileSync(folder + "/1.raw", "")
+    writeFileSync(folder + "/tests", JSON.stringify({ at: Date.now(), test: "slow" }) + "\\n")
+    setTimeout(() => {}, 700)
+  } else if (args.includes("hangs")) setInterval(() => {}, 1000)
   else if (args.includes("breaks")) { console.error("the server did not start"); process.exit(2) }
 }
 `
@@ -55,7 +61,7 @@ function capture(name: string, at: number, lines = LINES, tests = [TEST]) {
 const asked = () => readFileSync(join(home, "asked"), "utf8").split("\n").filter(Boolean).map((each) => JSON.parse(each) as string[])
 
 test("without a recording it says what one would run", async () => {
-  expect(await captures.network(request)).toEqual({ state: "none", record: ["vanilla", "papercut"] })
+  expect(await captures.network(request)).toEqual({ state: "none", record: ["papercut", "vanilla"] })
   capture("vanilla", 5)
   capture("papercut", 5, LINES, ["another test"])
   expect(await captures.network(request)).toEqual({ state: "none", record: ["papercut"] })
@@ -84,7 +90,7 @@ test("the newest recording of the test is compared with the newest of vanilla, o
 
 test("packets without a decoder's end are decoded before anything else asks for them", async () => {
   capture("papercut", 5, "")
-  expect(await captures.network({ ...request, engine: "papercut-recorded" })).toMatchObject({ state: "ready", capture: "papercut/1", record: ["vanilla", "papercut"] })
+  expect(await captures.network({ ...request, engine: "papercut-recorded" })).toMatchObject({ state: "ready", capture: "papercut/1", record: ["papercut", "vanilla"] })
   expect(asked().map(([command]) => command)).toEqual(["captures", "list"])
 })
 
@@ -130,12 +136,44 @@ test("knows which engines it can record", async () => {
   expect(await Promise.all(["papercut", "papercut-recorded", "vanilla", "paper", "toString", ""].map((engine) => captures.records(engine)))).toEqual([true, true, true, false, false, false])
 })
 
-test("records on the engine, and on vanilla when that is missing", async () => {
-  expect((await recordAll(TEST)).map(({ kind }) => kind)).toEqual(["started", "finished"])
+const phasesOf = (all: RunProgress[]) => all.flatMap((each) => (each.kind === "phase" ? [each.name] : []))
+const recordedOn = () => asked().filter(([command]) => command === "explore").map((all) => all.at(-1))
+
+test("records on the engine, and then on vanilla when that is missing", async () => {
+  const first = await recordAll(TEST)
+  expect([first.at(0)?.kind, first.at(-1)?.kind]).toEqual(["started", "finished"])
+  expect(phasesOf(first).filter((name) => !name.startsWith("Running"))).toEqual([
+    "Starting papercut behind the proxy", "Reading the packets of papercut", "Starting vanilla behind the proxy", "Reading the packets of vanilla",
+  ])
+  expect(asked()[0]).toEqual(["explore", join(home, "lever.test.ts"), "-t", TEST, "-e", "papercut-recorded"])
   capture("vanilla", 5)
   await recordAll(TEST)
-  const command = ["explore", join(home, "lever.test.ts"), "-t", TEST]
-  expect(asked()).toEqual([[...command, "-e", "vanilla-recorded", "-e", "papercut-recorded"], [...command, "-e", "papercut-recorded"]])
+  expect(recordedOn()).toEqual(["papercut-recorded", "vanilla-recorded", "papercut-recorded"])
+})
+
+test("a recording of vanilla in another version is not used", async () => {
+  const of = (version: string) => LINES.replace('"format":1', `"format":1,"minecraft":"${version}"`)
+  capture("papercut", 5, of("2.0"))
+  capture("vanilla", 9, of("1.0"))
+  expect(await captures.network(request)).toMatchObject({ state: "ready", record: ["papercut", "vanilla"] })
+  expect(await captures.network(request)).not.toHaveProperty("comparison")
+  await recordAll(TEST)
+  expect(recordedOn()).toEqual(["papercut-recorded", "vanilla-recorded"])
+  capture("vanilla-2", 3, of("2.0"))
+  expect(await captures.network(request)).toMatchObject({ record: ["papercut"], comparison: { capture: "vanilla-2/1" } })
+})
+
+test("the packets of the engine can be read while vanilla is recorded", async () => {
+  const seen: unknown[] = []
+  for await (const progress of captures.record({ ...request, name: "slow" }, new AbortController().signal)) {
+    if (progress.kind === "phase") seen.push([progress.name, (await captures.network({ ...request, name: "slow" })).state])
+  }
+  expect(seen).toEqual([
+    ["Starting papercut behind the proxy", "none"], ["Running the test on papercut", "none"], ["Reading the packets of papercut", "ready"],
+    ["Starting vanilla behind the proxy", "ready"], ["Running the test on vanilla", "ready"], ["Reading the packets of vanilla", "ready"],
+  ])
+  expect(asked().filter(([command]) => command === "captures").map(([, name]) => name).sort()).toEqual(["papercut", "vanilla"])
+  expect(await captures.network({ ...request, name: "slow" })).toMatchObject({ comparison: { reference: "vanilla" } })
 })
 
 test("a recording that breaks says why, and one that hangs can be stopped", async () => {
@@ -145,5 +183,5 @@ test("a recording that breaks says why, and one that hangs can be stopped", asyn
   const hanging = recordAll("hangs", stop.signal)
   await expect.poll(() => asked().length).toBe(2)
   stop.abort()
-  expect((await hanging).map(({ kind }) => kind)).toEqual(["started"])
+  expect((await hanging).map(({ kind }) => kind)).toEqual(["started", "phase"])
 })

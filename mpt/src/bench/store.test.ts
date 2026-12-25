@@ -12,16 +12,17 @@ function folder(): string {
   return path
 }
 
-test("the newest run without an end is the one to go on with", () => {
+test("the newest run without an end is the one to go on with, once it has a round", () => {
   const project = folder()
   expect(() => findUnfinished(project)).toThrow("stopped before its end")
-  const write = (day: number, isEnded: boolean) => {
-    const file = { started: `2026-01-0${day}T00:00:00.000Z`, fingerprint: "a", ...(isEnded && { isEnded }) } as BenchFile
+  const write = (day: number, isEnded: boolean, played = 1) => {
+    const file = { started: `2026-01-0${day}T00:00:00.000Z`, fingerprint: "a", played, ...(isEnded && { isEnded }) } as BenchFile
     save(pathOf(project, file), file)
   }
   write(1, false)
   write(2, false)
   write(3, true)
+  write(4, false, 0)
   expect(findUnfinished(project).file.started).toBe("2026-01-02T00:00:00.000Z")
 })
 

@@ -102,19 +102,6 @@ export function jump(ticks: readonly number[], from: number, direction: 1 | -1):
   return direction === 1 ? ticks.find((tick) => tick > from) : ticks.findLast((tick) => tick < from)
 }
 
-const WIDEST_WINDOW = 240
-
-/** The first of the ticks to show. A long run does not fit, so the window stays until `tick` leaves it, and ends at the last tick. */
-export function windowFrom(before: number, tick: number, lastTick: number): number {
-  const furthest = Math.max(0, lastTick + 1 - WIDEST_WINDOW)
-  if (tick === lastTick) return furthest
-  if (tick >= before && tick < before + WIDEST_WINDOW) return Math.min(before, furthest)
-  const margin = Math.round(WIDEST_WINDOW * (tick < before ? 0.75 : 0.25))
-  return Math.min(furthest, Math.max(0, tick - margin))
-}
-
-export const windowWidth = (lastTick: number): number => Math.min(lastTick + 1, WIDEST_WINDOW)
-
 export function lastTickOf(run: RunFile): number {
   const seen = [...Object.values(run.observed), ...Object.values(run.comparison?.expected ?? {})].flat()
   return seen.reduce((last, event) => Math.max(last, event.tick), run.lastTick)

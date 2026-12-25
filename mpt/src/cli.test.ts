@@ -201,8 +201,10 @@ test.concurrent("another program can list tests, run one and stop a run", async 
     lever: test,
     source: expect.stringContaining('test("a lever turns a lamp on and off"'),
     progress: [
+      { kind: "phase", name: "Starting wrong" },
       { kind: "queued", tests: [test] },
       { kind: "started", test },
+      { kind: "phase", name: "Running the tests" },
       { kind: "finished", test, outcome: "fail", reason: expect.stringContaining("tick 9") },
     ],
   })
@@ -321,6 +323,46 @@ test.concurrent("an engine that cannot start is one short message", async () => 
   const refused = { server: ["node"], player: ["node"], before: [["bash", "-c", "echo not allowed >&2; exit 1"]] }
   writeFileSync(join(project.folder, "engines.json"), JSON.stringify({ refused }))
   expect((await project.mpt("test", "-e", "refused")).text).toBe("error: cannot start refused: not allowed\n\nno test ran\n")
+})
+
+test.concurrent("whoever runs tests hears how a server is prepared, and why no test ran", async () => {
+  const project = new Project("empty")
+  project.write("a.test.ts", press("one"))
+  const { server, ...correct } = fakeEngine("correct", { marker: project.folder })
+  const say = (text: string, code = 0) => ["bash", "-c", `echo ${text} >&2; exit ${code}`]
+  const step = (doing: string, command: string[]) => ({ doing, command })
+  const engines = {
+    offline: { ...correct, server, before: [step("Building the server", say("compiling")), step("Building its driver", say("'failed to resolve address for github.com'", 101))] },
+    dying: { ...correct, server: [process.execPath, "-e", "console.error('no memory'); process.exit(3)"] },
+    slow: { ...correct, server, before: [step("Building the server", ["sleep", "600"])] },
+  }
+  writeFileSync(join(project.folder, "engines.json"), JSON.stringify(engines))
+  const { text } = await project.script(`
+    const runner = new Runner(process.cwd() + "/tests")
+    for (const engine of ["offline", "dying", "slow"]) {
+      const seen = []
+      const stop = new AbortController()
+      try {
+        for await (const progress of runner.run({ engine, steps: true }, stop.signal)) {
+          seen.push(progress)
+          if (engine === "slow") stop.abort()
+        }
+      } catch ({ message }) {
+        seen.push({ message })
+      }
+      console.log(JSON.stringify(seen))
+    }`)
+  const [offline, dying, slow] = text.trim().split("\n").map((line) => JSON.parse(line) as ({ kind: string; text?: string } & { message?: string })[])
+  expect(offline).toEqual([
+    { kind: "phase", name: "Building the server" },
+    { kind: "log", text: "compiling\n" },
+    { kind: "phase", name: "Building its driver" },
+    { kind: "log", text: "failed to resolve address for github.com\n" },
+    { message: "Building its driver failed, so no test ran. It needs the internet and could not reach it. Check the connection, then run it again." },
+  ])
+  expect(dying!.at(-1)!.message).toMatch(/^dying did not start, so no test ran: /)
+  expect(dying!.map(({ text }) => text ?? "").join("")).toContain("no memory")
+  expect(slow).toEqual([{ kind: "phase", name: "Building the server" }])
 })
 
 test.concurrent("a draft is never a pass until fresh servers confirm it", async () => {

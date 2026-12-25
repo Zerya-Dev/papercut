@@ -1,7 +1,7 @@
-import type { RunFile } from "../../src/protocol.ts"
+import type { Outcome, RunFile } from "../../src/protocol.ts"
 import type { RunSummary } from "./api.ts"
 
-const OUTCOMES = ["pass", "fail", "unsupported", "setup-failed", "error", "flaky", "recorded", "explored", "unconfirmed"]
+export const OUTCOMES: readonly Outcome[] = ["pass", "fail", "unsupported", "setup-failed", "error", "flaky", "recorded", "explored", "unconfirmed"]
 
 export class BrokenRunFile extends Error {}
 
@@ -27,7 +27,7 @@ export function parseRunFile(text: string): RunFile {
   const engine = object(file.engine, "engine")
   for (const key of ["engine", "engineVersion", "minecraft"]) string(engine[key], `engine.${key}`)
   if (file.engineName !== undefined) string(file.engineName, "engineName")
-  if (!OUTCOMES.includes(file.outcome as string)) throw wrong("outcome", `one of ${OUTCOMES.join(", ")}`, file.outcome)
+  if (!OUTCOMES.includes(file.outcome as Outcome)) throw wrong("outcome", `one of ${OUTCOMES.join(", ")}`, file.outcome)
   position(file.origin, "origin")
   number(file.lastTick, "lastTick")
   list(file.scene, "scene", (block, at) => {

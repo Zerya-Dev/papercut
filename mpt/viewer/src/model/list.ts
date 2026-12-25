@@ -11,31 +11,20 @@ export interface Filter {
   text: string
   /** Empty means all. */
   kinds: ReadonlySet<Kind>
-  /** The server whose results the list shows. Without one it is the server under development. */
-  engine: string | undefined
-  /** Whether every server has a column. */
-  compare: boolean
+  /** Only tests with this result on this server. */
+  result?: { server: string; state: State } | undefined
 }
 
-export const NO_FILTER: Filter = { text: "", kinds: new Set(), engine: undefined, compare: false }
+export const NO_FILTER: Filter = { text: "", kinds: new Set() }
 
-export const engineOf = ({ engines }: Catalog, { engine }: Filter): string | undefined =>
-  engine !== undefined && engines.includes(engine) ? engine : engines[0]
-
-export function enginesShown(all: Catalog, filter: Filter): string[] {
-  if (filter.compare) return all.engines.filter((engine) => all.tests.some((test) => latestRun(test, engine)))
-  const engine = engineOf(all, filter)
-  return engine === undefined ? [] : [engine]
-}
-
-/** By the last result and not by what runs now, so that a test does not jump around while it runs. */
+/** By the last result and not by what runs now, so that a test does not jump around while it runs. Without a problem, the first server decides. */
 export function kindOf(test: TestNode, engines: readonly string[]): Kind {
   const runs = engines.flatMap((engine) => latestRun(test, engine) ?? [])
   if (runs.some(({ outcome }) => BROKEN.includes(outcome))) return "failed"
   if (runs.some(({ before }) => before !== undefined)) return "changed"
-  if (runs.some(({ outcome }) => outcome === "pass")) return "passed"
-  if (runs.some(({ outcome }) => outcome !== "unsupported")) return "other"
-  return runs.length > 0 ? "unsupported" : "not-run"
+  const [first] = runs
+  if (!first) return "not-run"
+  return first.outcome === "pass" ? "passed" : first.outcome === "unsupported" ? "unsupported" : "other"
 }
 
 export interface Section {
@@ -50,8 +39,7 @@ const PLACES: Partial<Record<Kind, Section["kind"]>> = { failed: "failed", chang
 const ORDER: Section["kind"][] = ["failed", "changed", "subject", "in-scene", "unsupported", "gone"]
 
 /** What needs attention comes first, then the subjects, and what the server cannot run comes last. */
-export function sections(all: Catalog, filter: Filter): Section[] {
-  const engines = enginesShown(all, filter)
+export function sections(all: Catalog, filter: Filter, engines: readonly string[]): Section[] {
   const words = searchable(filter.text).split(/\s+/).filter(Boolean)
   const found = new Map<string, Section>()
   for (const test of all.tests) {
@@ -59,13 +47,14 @@ export function sections(all: Catalog, filter: Filter): Section[] {
     if (!isNamed && !words.every((word) => test.text.includes(word) || test.blocks.includes(word))) continue
     const own = kindOf(test, engines)
     if (filter.kinds.size > 0 && !filter.kinds.has(own)) continue
+    if (filter.result && latestRun(test, filter.result.server)?.outcome !== filter.result.state) continue
     const kind = PLACES[own] ?? (isNamed ? "subject" : "in-scene")
     const id = kind === "subject" ? `subject ${test.subject}` : kind
     const section = found.get(id) ?? { id, kind, ...(kind === "subject" && { subject: test.subject }), tests: [] }
     found.set(id, section)
     section.tests.push(test)
   }
-  const gone = filter.kinds.size > 0 ? [] : all.gone.filter(({ text }) => words.every((word) => text.includes(word)))
+  const gone = filter.kinds.size > 0 || filter.result ? [] : all.gone.filter(({ text }) => words.every((word) => text.includes(word)))
   if (gone.length > 0) found.set("gone", { id: "gone", kind: "gone", tests: gone })
   // What broke just now is more interesting than what has failed for a long time.
   const isOld = (test: TestNode) => Number(!engines.some((engine) => latestRun(test, engine)?.before !== undefined))
@@ -78,8 +67,7 @@ export function families(tests: readonly TestNode[]): TestNode[][] {
   return [...Map.groupBy(tests, ({ file, subject, statement, variant, key }) => JSON.stringify(variant === undefined ? [key] : [file, subject, statement])).values()]
 }
 
-export function countKinds(all: Catalog, filter: Filter): Map<Kind, number> {
-  const engines = enginesShown(all, filter)
+export function countKinds(all: Catalog, engines: readonly string[]): Map<Kind, number> {
   const counts = new Map<Kind, number>()
   for (const test of all.tests) {
     const kind = kindOf(test, engines)

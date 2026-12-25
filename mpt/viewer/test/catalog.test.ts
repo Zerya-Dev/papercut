@@ -55,7 +55,7 @@ describe("the catalog", () => {
   })
 
   test("a run that is going on hides the old result, only on its engine", () => {
-    const job: Job = { id: 1, request: { engine: "papercut" }, status: "running", tests: [{ ...lever, state: "running" }], log: [] }
+    const job: Job = { id: 1, request: { engine: "papercut" }, status: "running", tests: [{ ...lever, state: "running" }], log: [], began: 0, phases: [], earlier: [] }
     const node = list.find(lever)!
     expect(stateOf(node, "papercut", job)).toBe("running")
     expect(stateOf(node, "vanilla", job)).toBe("recorded")
@@ -67,7 +67,7 @@ describe("the catalog", () => {
     const node = catalog(tests, [run]).find(lever)!
     const at = (made: number) => ({ hash: "abc", made, isDirty: false })
     expect([isOld(node, "papercut", null, at(1001)), isOld(node, "papercut", null, at(999)), isOld(node, "papercut", null, undefined), isOld(node, "vanilla", null, at(1001))]).toEqual([true, false, false, false])
-    const job: Job = { id: 1, request: { engine: "papercut" }, status: "running", tests: [{ ...lever, state: "running" }], log: [] }
+    const job: Job = { id: 1, request: { engine: "papercut" }, status: "running", tests: [{ ...lever, state: "running" }], log: [], began: 0, phases: [], earlier: [] }
     expect(isOld(node, "papercut", job, at(1001))).toBe(false)
     expect(codeOf({ commit: at(1), runs: at(2) })?.made).toBe(2)
   })
@@ -87,25 +87,25 @@ describe("the catalog", () => {
 })
 
 test("a job follows its progress and ignores updates of another one", () => {
-  const start: Job = { id: 2, request: { engine: "papercut" }, status: "running", tests: [], log: [] }
+  const start: Job = { id: 2, request: { engine: "papercut" }, status: "running", tests: [], log: [], began: 0, phases: [], earlier: [] }
   const job = [
-    { id: 2, kind: "progress" as const, progress: { kind: "queued" as const, tests: [lever] } },
-    { id: 1, kind: "end" as const, status: "broken" as const },
-    { id: 2, kind: "progress" as const, progress: { kind: "finished" as const, test: lever, outcome: "fail" as const, reason: "no" } },
-    { id: 2, kind: "end" as const, status: "done" as const },
+    { id: 2, at: 5, kind: "progress" as const, progress: { kind: "queued" as const, tests: [lever] } },
+    { id: 1, at: 5, kind: "end" as const, status: "broken" as const },
+    { id: 2, at: 6, kind: "progress" as const, progress: { kind: "finished" as const, test: lever, outcome: "fail" as const, reason: "no" } },
+    { id: 2, at: 7, kind: "end" as const, status: "done" as const },
   ].reduce(advance, start)
   expect(job).toMatchObject({ status: "done", tests: [{ ...lever, state: "fail", reason: "no" }] })
-  const cutShort = advance({ ...start, tests: [{ ...lever, state: "queued" }] }, { id: 2, kind: "end", status: "stopped" })
+  const cutShort = advance({ ...start, tests: [{ ...lever, state: "queued" }] }, { id: 2, at: 0, kind: "end", status: "stopped" })
   expect(cutShort.tests).toEqual([])
 })
 
 test("an address survives a round trip", () => {
-  const filter = { text: "slime & honey", kinds: new Set(["failed", "changed"] as const), engine: "vanilla", compare: true }
-  const address = { run: "a b/ü&x.json", view: "engines", tick: 12, side: "expected", player: "Sam", block: "-1 2 3", filter } as const
+  const filter = { text: "slime & honey", kinds: new Set(["failed", "changed"] as const) }
+  const address = { run: "a b/ü&x.json", view: "servers", tick: 12, isRecording: true, main: "vanilla", others: ["papercut", "a, b"], compared: "pumpkin", player: "Sam", block: "-1 2 3", filter } as const
   expect(readAddress(writeAddress(address))).toEqual(address)
-  expect(readAddress(writeAddress({ filter, view: "changes", side: "actual" }))).toEqual({ filter, view: "changes", side: "actual" })
-  expect(readAddress(writeAddress({ test: lever, view: "changes", side: "actual" }))).toEqual({ test: lever, view: "changes", side: "actual", filter: NO_FILTER })
-  expect(readAddress("?tick=x&view=y&block=1&show=all")).toEqual({ view: "changes", side: "actual", filter: NO_FILTER })
+  expect(readAddress(writeAddress({ filter, view: "changes", isRecording: false }))).toEqual({ filter, view: "changes", isRecording: false })
+  expect(readAddress(writeAddress({ test: lever, view: "changes", isRecording: false }))).toEqual({ test: lever, view: "changes", isRecording: false, filter: NO_FILTER })
+  expect(readAddress("?tick=x&view=y&block=1&show=all")).toEqual({ view: "changes", isRecording: false, filter: NO_FILTER })
 })
 
 test("a link that names only a test keeps its tick for every run of it", () => {

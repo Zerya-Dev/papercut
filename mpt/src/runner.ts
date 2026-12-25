@@ -1,10 +1,12 @@
+import { readFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { join, relative } from "node:path"
 import type { TestCase, TestModule } from "vitest/node"
 import type { Outcome, RunStep } from "./protocol.ts"
-import { lacking, loadEngines } from "./engines.ts"
-import { messageOf } from "./failure.ts"
+import { findEngine, loadEngines, prepare, Unprepared } from "./engines.ts"
+import { Failure, messageOf } from "./failure.ts"
 import { projectOf } from "./files.ts"
+import { explain, type Need, needOf } from "./needs.ts"
 import { DEFAULT_TESTS } from "./paths.ts"
 import { collectTests, runTests } from "./start.ts"
 import { listenToSteps } from "./steps.ts"
@@ -16,6 +18,7 @@ export interface TestRef {
 }
 
 export type RunProgress =
+  | { kind: "phase"; name: string }
   | { kind: "queued"; tests: TestRef[] }
   | { kind: "started"; test: TestRef }
   /** Only when asked for with `steps`, between `started` and `finished`. A preview: the run file has it all. */
@@ -33,7 +36,7 @@ export class Runner {
     this.project = projectOf(tests)
   }
 
-  async list(): Promise<{ engines: string[]; internal: string[]; tests: (TestRef & { line?: number })[] }> {
+  async list(): Promise<{ engines: string[]; internal: string[]; needs: Record<string, Need>; tests: (TestRef & { line?: number })[] }> {
     const tests = await collectTests(this.#tests, (modules) =>
       modules.flatMap((module) =>
         [...module.children.allTests()].map((test) => ({
@@ -42,8 +45,13 @@ export class Runner {
         })),
       ),
     )
-    const engines = [...loadEngines().values()].filter((engine) => !lacking(engine))
-    return { engines: engines.map(({ name }) => name), internal: engines.filter(({ internal }) => internal).map(({ name }) => name), tests }
+    const engines = [...loadEngines().values()]
+    return {
+      engines: engines.map(({ name }) => name),
+      internal: engines.filter(({ internal }) => internal).map(({ name }) => name),
+      needs: Object.fromEntries(engines.map((engine) => [engine.name, needOf(engine)])),
+      tests,
+    }
   }
 
   source(file: string): Promise<string> {
@@ -57,8 +65,19 @@ export class Runner {
       ready.push(progress)
       wake()
     }
+    const engine = findEngine(request.engine)
+    const outcomes: { outcome: Outcome; reason: string | undefined }[] = []
+    const problems: string[] = []
+    let isPlaying = false
+    const playing = () => {
+      if (!isPlaying) push({ kind: "phase", name: "Running the tests" })
+      isPlaying = true
+    }
     const reporter = {
-      ...(request.steps && listenToSteps((test, engine, step) => push({ kind: "step", test: this.#ref(test), engine, step }))),
+      ...(request.steps && listenToSteps((test, engine, step) => {
+        playing()
+        push({ kind: "step", test: this.#ref(test), engine, step })
+      })),
       onTestModuleCollected: (module: TestModule) => {
         const tests = [...module.children.allTests()].filter((test) => test.options.mode === "run")
         push({ kind: "queued", tests: tests.map((test) => this.#ref(test)) })
@@ -68,28 +87,55 @@ export class Runner {
       },
       onTestCaseResult: (test: TestCase) => {
         const report = test.meta().mpt
-        if (report) {
-          push({ kind: "finished", test: this.#ref(test), outcome: report.outcome, ...(report.reason && { reason: report.reason }) })
+        if (!report) {
+          if (test.result().state === "failed") problems.push(`${test.name}: ${test.result().errors?.[0]?.message}`)
+          return
         }
+        outcomes.push({ outcome: report.outcome, reason: report.reason })
+        if (report.outcome !== "error") playing()
+        if (report.log) push({ kind: "log", text: readFileSync(report.log, "utf8") })
+        push({ kind: "finished", test: this.#ref(test), outcome: report.outcome, ...(report.reason && { reason: report.reason }) })
       },
-      onTestModuleEnd: (module: TestModule) => {
-        for (const error of module.errors()) push({ kind: "log", text: `${module.moduleId}: ${error.message}` })
+      onTestRunEnd: (modules: readonly TestModule[], errors: readonly { message?: string }[]) => {
+        for (const module of modules) for (const error of module.errors()) problems.push(`${relative(this.project, module.moduleId)}: ${error.message}`)
+        for (const error of errors) problems.push(error.message ?? String(error))
       },
     }
     const files = request.tests ? [...new Set(request.tests.map(({ file }) => file))] : request.file ? [request.file] : []
     let ended: { error?: unknown } | undefined
-    const running = runTests(
-      {
-        mode: "test",
-        engines: [request.engine],
-        from: this.#tests,
-        name: request.tests?.map(({ name }) => name) ?? request.name,
-        exact: true,
-        ...(files.length > 0 && { files: files.map((file) => join(this.project, file)) }),
-      },
-      reporter,
-      signal,
-    ).then(
+    const play = async () => {
+      await prepare(engine, {
+        onStep: (doing) => push({ kind: "phase", name: doing }),
+        onOutput: (text) => push({ kind: "log", text }),
+        signal,
+      })
+      if (signal.aborted) return
+      push({ kind: "phase", name: `Starting ${engine.name}` })
+      await runTests(
+        {
+          mode: "test",
+          engines: [engine.name],
+          from: this.#tests,
+          name: request.tests?.map(({ name }) => name) ?? request.name,
+          exact: true,
+          isPrepared: true,
+          ...(files.length > 0 && { files: files.map((file) => join(this.project, file)) }),
+        },
+        reporter,
+        signal,
+      )
+      if (!signal.aborted) check()
+    }
+    const check = () => {
+      for (const problem of problems) push({ kind: "log", text: `${problem}\n` })
+      const [first] = outcomes
+      if (problems.length > 0) throw new Failure("error", first ? `Not everything ran. ${problems[0]}` : `No test ran. ${problems[0]}`)
+      if (first && request.steps && !isPlaying && outcomes.every(({ reason }) => reason === first.reason)) {
+        push({ kind: "log", text: `${first.reason}\n` })
+        throw new Failure("error", `${engine.name} did not start, so no test ran: ${first.reason?.split("\n")[0]}`)
+      }
+    }
+    const running = play().then(
       () => (ended = {}),
       (error: unknown) => (ended = { error }),
     )
@@ -102,7 +148,9 @@ export class Runner {
         if (ready.length || ended) resolve()
       })
     }
-    if (ended.error) throw new Error(messageOf(ended.error))
+    const { error } = ended
+    if (error instanceof Unprepared) throw new Error(explain(error.doing, error.output))
+    if (error) throw new Error(messageOf(error))
   }
 
   #ref(test: TestCase): TestRef {
