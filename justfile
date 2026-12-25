@@ -54,7 +54,7 @@ test: extract
         blood test --skip-tag minecraft
     fi
 
-# Everything to run before you finish. GitHub has no Minecraft data and stops before `mpt-test`
+# Everything to run before you finish. GitHub runs the same parts, each in a job of its own
 [group("start here")]
 ci: dev
     @.blood/dev queue ci just ci-parts
@@ -238,10 +238,14 @@ mpt-check-parts *arguments:
     if [ -z "$(counted \( -type f -o -type d \) -cnewer "$started" | tr -d '\0')" ]; then echo "$inputs" >"$passed"; fi
 
 [private]
-ci-parts: check-all mpt-test driver-check control-check
+ci-parts: check-all behaviour-check
 
 [parallel, private]
 check-all: papercut-check (mpt-check "--unless-passed")
 
 [private]
 papercut-check: guard check lint test build
+
+# Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
+[private]
+behaviour-check: mpt-test driver-check control-check
