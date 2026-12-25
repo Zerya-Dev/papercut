@@ -13,7 +13,7 @@ const OPS: str = "ops.json"
 const FLAT: str = "flat"
 const OVERWORLD: str = "overworld"
 const OTHER_DIMENSIONS: [str; 2] = ["the_nether", "the_end"]
-const FLOOR: str = "stone"
+const FLOOR: str = "minecraft:stone"
 const FLOOR_Y: i32 = 65
 /// Threads that make chunks leave some of the others to the tick and the network.
 const OTHER_THREADS: u64 = 4
@@ -29,9 +29,9 @@ const UNCOMPRESSED: i64 = -1
 struct Refused { message: str }
 
 pub fn main() -> u8 needs {
-    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
 } {
-    provide { std.tasks.PoolTasks, driver.ProcessCalls, driver.ProcessMemory.System } {
+    provide { std.tasks.PoolTasks, driver.ProcessCalls, driver.ProcessMemory.System, save.FileLockCalls, save.FileLock.System } {
         driver.ProcessCalls.share_heaps(HEAPS)
         try {
             let args = std.os.args()
@@ -44,7 +44,7 @@ pub fn main() -> u8 needs {
             }
             0
         } catch {
-            Refused { message } | net.DataError { what: message } => complain(message),
+            save.Refused { why: message } | Refused { message } | net.DataError { what: message } => complain(message),
             pack.BadPack { place, why } => complain(pack.BadPack { place, why }.text()),
             std.sys.IoError { path, kind } => complain("$path: $kind"),
         }
@@ -110,21 +110,34 @@ fn distance_from(value: str) -> i32 fails { Refused } {
 }
 
 fn serve_players(network: net.Network)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    needs { net.Memories, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
     try { network.run()? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("network: $path $kind") }
 }
 
 /// Runs only the ticks that the MPT driver asks for, until its connection closes.
 fn drive(ready: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-    fails { Refused, std.sys.IoError, pack.BadPack, net.DataError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, save.FileLock }
+    fails { Refused, save.Refused, std.sys.IoError, pack.BadPack, net.DataError }
 {
     // Off unless MPT asks for it, because packets are then easier to look at.
     let compression: Option<u64> = if std.sys.Env.var("MPT_COMPRESSION") is .Some(value) { compression_from(value)? } else { .None }
-    let folder = "$ready.world"
-    let (game, marks, _) = load_world(folder, compression)?
-    let Game { blocks, data, notes, .. } = game
+    let kept = std.sys.Env.var("MPT_WORLD")
+    let folder = kept ?? "$ready.world"
+    let lock = save.lock_folder(folder)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let (game, marks, packs) = load_world(folder, compression)?
+    let Game { blocks, data, notes, biomes, .. } = game
+    let found: Option<save.Folder> = if kept.is_some() { save.open_folder(folder, std.sys.Clock.wall())? } else { .None }
+    let lacks_ground = false
+    if found is .Some(world) {
+        lacks_ground = world.level.ground(dimension_id(OVERWORLD), normal_dimensions(packs)?)? is .Normal
+        for note in world.notes { notes.push(note.clone()) }
+    }
+    let level = if found is .Some(world) { world.level.clone() } else { test_level(0, world.GameState {}) }
+    // In tests players join at the same place in every world. The one of the file stays as it is.
+    let state = world.GameState { spawn: world.SPAWN, ..level.state() }
+    if kept.is_some() && found.is_none() { save.begin_folder(folder, mut level)? }
     for note in notes { std.sys.Stdio.eprintln(note) }
     // Nothing here may depend on real time, so nobody is kicked for silence and all chunks come at once.
     let options = net.Options { kick_silent: false, follow_pace: false }
@@ -133,16 +146,40 @@ fn drive(ready: str)
     let recording = std.sys.Fs.open("$ready.rec", .Truncate)?
     let last_marks = Mutex.new(marks)
     defer { let _ = Mutex.into_inner(move last_marks) }
-    provide { world.Journal.File(move recording), driver.Players.Online(network), driver.Reloader.AtOnce(network, folder, last_marks) } {
-        let engine = world.Engine.new(move blocks, 0)?
-        let d = driver.Driver { engine, engine_version: VERSION, minecraft: MINECRAFT }
+    let store = std.sync.Shared.new(save.Store.new(folder, dimension_id(OVERWORLD), world.OVERWORLD, names_of(blocks, biomes), state.spawn))
+    defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+    let keeping = Mutex.new(Keeping { store: std.sync.Shared.share(store), cutter: save.Cutter.new(state.clone()), biomes })
+    defer Keeping.release(Mutex.into_inner(move keeping))
+    provide { world.Journal.File(move recording), driver.Players.Online(network), driver.Reloader.AtOnce(network, folder, last_marks, keeping) } {
+        let engine = world.Engine.new(move blocks, level.seed())?
+        engine.be_saved()
+        if kept.is_some() { engine.go_on(state, false, new_identity()?)? }
+        if found.is_some() {
+            let seed = level.seed()
+            let chunks: Vec<world.Delivery> = []
+            for chunk in move read_all(store)? { chunks.push(world.Delivery.new(seed, move chunk)) }
+            engine.bring(chunks)?
+        }
+        let d = driver.Driver { engine, engine_version: VERSION, minecraft: MINECRAFT, saves: kept.is_some(), lacks_ground }
         scope {
             network.load(data, false)
-            let io = fork { serve_players(network) }
+            let io = fork { provide { net.Memories.OnDisk(store) } { serve_players(network) } }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
-            d.serve(ready, std.sys.Fs.resolve("$folder/datapacks")?)?
+            let datapacks = std.sys.Fs.resolve("$folder/datapacks")?
+            if kept.is_none() { provide { driver.Keeper.Off } { return d.serve(ready, datapacks)? } }
+            let writer = fork { save.write_moments(store, level) }
+            defer std.tasks.Task.join_ok(move writer)
+            defer store.with { s => s.finish() }
+            provide { driver.Keeper.Disk(keeping) } { d.serve(ready, datapacks)? }
         }
+    }
+}
+
+fn read_all(store: std.sync.Shared<save.Store>) -> Vec<world.Chunk> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match store.with({ s => s.try_all_chunks() }) {
+        .Ok(chunks) => chunks,
+        .Err(e) => fail e,
     }
 }
 
@@ -161,34 +198,56 @@ fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks, pack.
 /// Runs 20 ticks per second until Ctrl-C.
 fn play(settings: Settings)
     needs {
-        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-        driver.ProcessMemory,
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+        driver.ProcessMemory, save.FileLock,
     }
-    fails { std.sys.IoError, pack.BadPack, net.DataError }
+    fails { Refused, save.Refused, std.sys.IoError, pack.BadPack, net.DataError }
 {
+    let lock = save.lock_folder(settings.world)?
+    defer std.sys.Fs.close_quiet(move lock)
     let (game, marks, packs) = load_world(settings.world, settings.compression)?
-    let Game { blocks, data, notes, .. } = game
-    let is_flat = settings.dimension == FLAT
-    let seed = settings.seed ?? world.mix2(std.sys.Clock.wall().ns.to_u64(), 0).to_i64()
-    let kind: world.SourceKind = if is_flat {
-        .Flat { heights: world.OVERWORLD, layers: flat_layers(blocks)?, biome: data.plains.to_u16() }
-    } else { terrain.kind_of(packs, "minecraft:${settings.dimension}")? }
-    let (source, spawn) = open_terrain(kind, seed, blocks, packs, mut notes)?
+    let Game { blocks, data, notes, biomes, .. } = game
+    // Before anything is written: who runs into a port in use must leave the world alone.
+    let options = net.Options { rights: net.Rights { ops: read_ops()? }, view: settings.distances.view, simulation: settings.distances.simulation }
+    let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), options)?
+    defer net.Network.close(move network)
+    let found = save.open_folder(settings.world, std.sys.Clock.wall())?
+    let dimension = dimension_id(settings.dimension)
+    let normal = normal_dimensions(packs)?
+    let ground: save.Ground = if found is .Some(world) { world.level.ground(dimension, normal)? } else if settings.dimension == FLAT { one_layer() } else { .Normal }
+    if found is .Some(world) { for note in world.notes { notes.push(note.clone()) } }
+    let is_flat = ground is .Flat { .. }
+    if settings.dimension == FLAT && !is_flat { fail Refused { message: "the world in ${settings.world} is not flat" } }
+    let seed = if found is .Some(world) { world.level.seed() } else { settings.seed ?? world.mix2(std.sys.Clock.wall().ns.to_u64(), 0).to_i64() }
+    if settings.seed is .Some(wanted) && wanted != seed { notes.push("The world has the seed $seed, so --seed $wanted counts for nothing") }
+    let kind: world.SourceKind = match ground {
+        .Flat { layers, biome } => .Flat { heights: world.OVERWORLD, layers: states_of(layers, blocks)?, biome: biome_of(biome, biomes)? },
+        .Normal => terrain.kind_of(packs, dimension)?,
+    }
+    let source = open_terrain(kind, seed, blocks, packs, mut notes)?
     defer terrain.release(move source)
     for note in notes { std.sys.Stdio.eprintln(note) }
+    let level = if found is .Some(world) { world.level.clone() } else {
+        let spawn = if is_flat { world.SPAWN } else { find_dry_spawn(source, blocks, seed)? }
+        let dimensions = if ground is .Flat { layers, biome } { save.flat_overworld(layers, biome) } else { normal }
+        let new = save.Level.new(std.path.file_name(std.sys.Fs.resolve(settings.world)?) ?? "world", seed, dimension, dimensions, true, [], world.GameState { spawn })
+        save.begin_folder(settings.world, mut new)?
+        new
+    }
+    let state = level.state()
+    // Whoever plays in another dimension than the one with the spawn begins there as in a new world.
+    let spawn = if level.spawn_dimension() == dimension { state.spawn } else { find_dry_spawn(source, blocks, seed)? }
+    state.spawn = spawn
+    let store = std.sync.Shared.new(save.Store.new(settings.world, dimension, source.with { s => s.heights }, names_of(blocks, biomes), spawn))
+    defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
+    let keeping = Keeping { store: std.sync.Shared.share(store), cutter: save.Cutter.new(level.state()), biomes }
+    defer Keeping.release(move keeping)
     let origin = Origin { source: source.with { s => s.kind.clone() }, biomes: data.biomes.clone() }
     let exchange = Exchange.new()
     defer Exchange.release(move exchange)
     let reloads = Reloads {}
     let live = driver.Live.new()?
-    let options = net.Options {
-        rights: net.Rights { ops: read_ops()? }, view: settings.distances.view, simulation: settings.distances.simulation,
-        dimension: net.Dimension {
-            name: if is_flat { OVERWORLD } else { settings.dimension.clone() }, sea_level: source.with { s => s.sea_level }, is_flat, spawn,
-        },
-    }
-    let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), options)?
-    defer net.Network.close(move network)
+    network.be_in(net.Dimension { name: if is_flat { OVERWORLD } else { settings.dimension.clone() }, sea_level: source.with { s => s.sea_level }, is_flat, spawn })
     std.sys.Fs.make_dir_all(".papercut")?
     let recording_path = ".papercut/${std.sys.Clock.wall().ns / 1000000}.rec"
     let recording = std.sys.Fs.open(recording_path, .Truncate)?
@@ -198,7 +257,7 @@ fn play(settings: Settings)
     let loader = world.Loader.new()
     defer world.Loader.release(move loader)
     provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.Opened(source) } {
-        scope {
+        provide { world.ChunkSource.Kept(store) } { scope {
             // Opened before other threads start, so that they inherit it and leave the signals to this one.
             let interrupts = std.sys.Signals.open([.Int, .Term])?
             let writer = fork { recorder.run(recording) }
@@ -209,6 +268,11 @@ fn play(settings: Settings)
             if std.sys.Signals.poll_fd(interrupts) is .Some(signal) { live.stop_on(signal)? }
             defer live.close()
             let engine = world.Engine.streamed(move blocks, seed, settings.distances, spawn)?
+            engine.be_saved()
+            engine.go_on(state, true, new_identity()?)?
+            let keeper = fork { save.write_moments(store, level) }
+            defer std.tasks.Task.join_ok(move keeper)
+            defer store.with { s => s.finish() }
             let makers = fork { make_chunks(loader) }
             defer std.tasks.Task.join_ok(move makers)
             defer loader.stop()
@@ -225,22 +289,27 @@ fn play(settings: Settings)
             std.sys.Stdio.eprintln("Dimension: ${settings.dimension}, seed $seed")
             std.sys.Stdio.eprintln("Papercut for Minecraft $MINECRAFT is on 127.0.0.1:${network.port}, recording to $recording_path")
             network.load(data, false)
-            let io = fork { serve_players(network) }
+            let io = fork { provide { net.Memories.OnDisk(store) } { serve_players(network) } }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
             let reader = fork { read_when_asked(settings, exchange, marks, origin) }
             defer std.tasks.Task.join_ok(move reader)
             defer exchange.asked.close()
             while live.wait_for_tick(mut engine)? {
-                reloads.follow(exchange, mut engine, network)?
+                if reloads.follow(exchange, mut engine, network)? { keeping.use_blocks(engine.blocks) }
                 let .Some(inputs) = live.take_inputs(mut engine)? else { continue }
+                keeping.cutter.recall(mut inputs)
                 engine.bring(loader.take())?
                 engine.tick(inputs)?
+                keeping.after_tick(mut engine)?
                 loader.order(engine.take_orders())
                 if !live.deliver(mut engine) { break }
             }
+            std.sys.Stdio.eprintln("Saving the world")
+            let is_saved = keeping.save_now(mut engine)?
             engine.flush()?
-        }
+            if !is_saved { fail Refused { message: "The disk did not take all of the last changes of the world, see above" } }
+        } }
     }
     std.sys.Stdio.eprintln("Stopped")
 }
@@ -254,23 +323,35 @@ fn read_ops() -> Option<Vec<net.Op>> needs { std.sys.Fs, std.sys.Stdio } fails {
     .Some(net.read_ops(std.sys.Fs.read(OPS)?)?)
 }
 
-/// The terrain and where players start in it. Starts the threads that all others use later. They have to leave the signals to
-/// the one that opens them in `play`.
-fn open_terrain(kind: world.SourceKind, seed: i64, blocks: world.Blocks, packs: pack.Packs, mut notes: Vec<str>) -> (std.sync.Shared<terrain.Source>, world.BlockPos)
+/// Starts the threads that all others use later. They have to leave the signals to the one that opens them in `play`.
+fn open_terrain(kind: world.SourceKind, seed: i64, blocks: world.Blocks, packs: pack.Packs, mut notes: Vec<str>) -> std.sync.Shared<terrain.Source>
     needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, pack.BadPack }
 {
     let interrupts = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move interrupts) ?? ()
-    let source = std.sync.Shared.new(terrain.Source.open(kind, seed, blocks, packs, mut notes)?)
-    let spawn = if kind is .Generated { .. } { provide { world.ChunkSource.Opened(source) } { world.find_spawn(blocks, seed) } } else { world.SPAWN }
-    (move source, spawn)
+    std.sync.Shared.new(terrain.Source.open(kind, seed, blocks, packs, mut notes)?)
 }
 
-fn flat_layers(blocks: world.Blocks) -> Vec<u16> fails { pack.BadPack } {
-    let floor = try { blocks.parse(FLOOR)? } catch { world.BadState { message } => fail pack.BadPack { place: "", why: message } }
-    let layers = Vec.filled((FLOOR_Y - world.OVERWORLD.min_y()).to_u64(), world.BlockState.AIR.id)
-    layers.push(floor.id)
-    layers
+/// With its threads, as in `open_terrain`.
+fn find_dry_spawn(source: std.sync.Shared<terrain.Source>, blocks: world.Blocks, seed: i64) -> world.BlockPos
+    needs { std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let interrupts = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.SignalWatcher.close(move interrupts) ?? ()
+    provide { world.ChunkSource.Opened(source) } { world.find_spawn(blocks, seed) }
+}
+
+fn one_layer() -> save.Ground {
+    .Flat { layers: [("minecraft:air", (FLOOR_Y - world.OVERWORLD.min_y()).to_u64()), (FLOOR, 1)], biome: "minecraft:plains" }
+}
+
+fn states_of(layers: [(str, u64)], blocks: world.Blocks) -> Vec<u16> fails { pack.BadPack } {
+    let states: Vec<u16> = []
+    for (name, count) in layers {
+        let state = try { blocks.parse(save.short_name(name))? } catch { world.BadState { message } => fail pack.BadPack { place: "world_gen_settings.dat", why: message } }
+        for _ in 0..count { states.push(state.id) }
+    }
+    states
 }
 
 /// Until the loader stops.
@@ -278,4 +359,11 @@ fn make_chunks(loader: world.Loader) needs { world.ChunkSource, std.tasks.Tasks 
     let threads = std.tasks.Tasks.width()
     let makers = if threads > OTHER_THREADS { threads - OTHER_THREADS } else { 1 }
     std.tasks.par_for(Vec.from_fn(makers, { i => i }), { _ => loader.run() })
+}
+
+fn biome_of(name: str, biomes: [str]) -> u16 fails { pack.BadPack } {
+    match biomes.find_index({ known => known == name }) {
+        .Some(number) => number.to_u16(),
+        .None => fail pack.BadPack { place: "world_gen_settings.dat", why: "unknown biome: $name" },
+    }
 }

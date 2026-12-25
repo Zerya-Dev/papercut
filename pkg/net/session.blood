@@ -144,7 +144,7 @@ priv fn Io.take_load(mut io: Io, woke: Option<Woke>) -> NetworkLoad {
 }
 
 /// Serves the connections until `stop`, and starts with the first `load`. Give it a thread of its own.
-pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn Network.run(n: Network) needs { Memories, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Data { data, .. } = n.parcels.recv() ?? { return } else { return }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, n.listener, token(LISTENER), std.sys.Interest.of(.Readable))?
@@ -274,7 +274,7 @@ fn Io.accept_all(mut io: Io, listener: i32, now: u64) needs { std.sys.Net, std.s
 /// Reads and writes whatever one connection is ready for.
 priv fn Io.serve(
     mut io: Io, n: Network, data: GameData, mut unpacker: Unpacker, id: u32, event: std.sys.PollEvent, now: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { Memories, std.sys.Net, std.sys.Poll } {
     let .Some(s) = io.sessions.remove(id) else { return }
     if event.readable || event.hangup || event.error {
         // With the start of a packet the session reads on in its own buffer: copying it back and forth for every byte
@@ -372,7 +372,7 @@ priv fn merged(first: Request, second: Request) -> Option<Request> {
 }
 
 /// Handles one packet of a client that is not in the game yet.
-fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) fails { BadPacket } {
+fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) needs { Memories } fails { BadPacket } {
     match s.phase {
         .Handshake => {
             let .Some(.Intention { protocol, next, .. }) = data.packets.handshake_in.read(body)? else {
@@ -444,11 +444,20 @@ fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Sessio
                     }
                 }
             }
+            // The client reads the packets of the game from here on, also a goodbye.
+            s.phase = .Entering
             if present >= n.options.max_players {
                 s.goodbye(data, "The server is full", now)
                 return
             }
-            s.phase = .Entering
+            let saved: Vec<world.Belongings> = match Memories.of_player(s.profile.uuid) {
+                .Belongings(.Some(b)) => [b],
+                .Belongings(.None) => [],
+                .Refused(why) => {
+                    s.goodbye(data, why, now)
+                    return
+                },
+            }
             s.deadline = now + KEEP_ALIVE_EVERY
             s.level = n.options.rights.level_of(s.profile.uuid)
             n.inbox.with { mut inbox =>
@@ -456,7 +465,7 @@ fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Sessio
                 for m in mut inbox.mailboxes { if m.profile.uuid == s.profile.uuid { m.gone = true } }
                 inbox.mailboxes.push(Mailbox {
                     player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
-                    received: 0, letters: [], bytes: 0, announced: false, gone: false,
+                    received: 0, letters: [], bytes: 0, saved, announced: false, gone: false,
                 })
             }
         },
@@ -525,6 +534,9 @@ priv fn place_of(frame: Frame, player: world.PlayerId) -> Place {
     for p in frame.places { if p.0 == player { return p.1 } }
     JOINING_PLACE
 }
+
+/// How somebody plays who joins in this frame.
+priv fn mode_in(frame: Frame, player: world.PlayerId) -> world.Mode { if return_in(frame, player) is .Some(at) { frame.returned[at].mode } else { .Creative } }
 
 priv fn return_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.returned.find_index({ r => r.player == player }) }
 
@@ -661,7 +673,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 if io.sessions.get_view(player.raw) is .Some(s) {
                     if s.phase == .Entering {
                         joined.push(player.raw)
-                        io.listed.insert(player.raw, Listed { profile: s.profile.clone(), skin: s.settings.skin, mode: .Creative })
+                        io.listed.insert(player.raw, Listed { profile: s.profile.clone(), skin: s.settings.skin, mode: mode_in(frame, player) })
                     }
                 }
             },
@@ -730,7 +742,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 }
             },
             .TimeChanged => {
-                packets.put(mut news, PlayOut.time(data, frame.tick, frame.day_time))
+                packets.put(mut news, PlayOut.time(data, frame.age, frame.day_time))
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
             .Reply { player, key, words, failed } => {
@@ -776,11 +788,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
         let entering = s.phase == .Entering && (if s.returns { returned.is_some() } else { joined.contains(id) })
         if entering {
             s.phase = .Play
-            put_enter(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty, options)
+            let own: Returned = if returned is .Some(at) { frame.returned[at].clone() } else { Returned { player } }
+            put_enter(mut s.outbox, data, own, s.level, frame.age, frame.day_time, frame.difficulty, options)
             for who in io.listed.values_view() { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
-            if returned is .Some(at) {
-                if io.listed.get_view(id) is .Some(own) { put_comeback(mut s.outbox, data, own.mode, frame.returned[at]) }
-            }
+            put_condition(mut s.outbox, data, own)
             s.returns = false
         }
         if s.phase == .Play && !io.listed.contains(id) { s.goodbye(data, "You left the world", now) }
@@ -802,7 +813,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 s.chunks = Set.new()
             }
             for t in frame.teleports { if t.0 == player { packets.put(mut s.outbox, PlayOut.position(t.1)) } }
-            if reborn is .Some(mode) { put_return(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty, options.dimension) }
+            if reborn is .Some(mode) { put_return(mut s.outbox, data, player, s.level, frame.age, frame.day_time, frame.difficulty, options.dimension) }
             for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, frame.looks, bag.1) } }
             // Otherwise it would not hear of the blocks that a reset takes away.
             if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }

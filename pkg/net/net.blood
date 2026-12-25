@@ -67,6 +67,7 @@ priv struct Mailbox {
     received: u64,
     letters: Vec<Letter>,
     bytes: u64,
+    saved: Vec<world.Belongings> = [],
     announced: bool,
     /// The client has new registries and starts anew in the same world.
     returned: bool = false,
@@ -82,12 +83,15 @@ struct Reborn { player: world.PlayerId, mode: world.Mode, seen: Vec<i32> }
 
 /// What a client that has forgotten the world has to learn about its player.
 struct Returned {
-    player: world.PlayerId, selected: i32, health: f32, food: world.Food, tuned: Vec<entity.Tuned>, effects: Vec<(world.EffectKind, world.Dose)>, aura: world.Aura,
+    player: world.PlayerId, mode: world.Mode = .Creative, selected: i32 = 0, health: f32 = world.FULL_HEALTH, food: world.Food = world.Food {},
+    tuned: Vec<entity.Tuned> = [], effects: Vec<(world.EffectKind, world.Dose)> = [], aura: world.Aura = world.Aura {},
 }
 
 /// One finished tick on its way to the network thread.
 struct Frame {
     tick: i64,
+    /// Ticks that the world has lived, also before this start.
+    age: i64,
     day_time: i64,
     difficulty: world.Difficulty,
     outputs: Vec<world.Output>,
@@ -138,6 +142,9 @@ pub fn Network.open(address: std.sys.SocketAddr, options: Options) -> Network ne
     }
 }
 
+/// Before anybody is served.
+pub fn Network.be_in(mut n: Network, move dimension: Dimension) { n.options.dimension = move dimension }
+
 /// How many play packets each connected player has sent since they joined.
 pub fn Network.received(n: Network) -> Map<str, u64> {
     n.inbox.with { mut inbox =>
@@ -169,13 +176,17 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
     let left: Vec<world.PlayerId> = []
     let returned: Vec<world.PlayerId> = []
     n.inbox.with { mut inbox =>
+        let present = [m.profile.uuid for m in inbox.mailboxes if m.announced]
         for m in mut inbox.mailboxes {
             if !m.announced {
-                if m.gone { continue }
+                // Whoever logs in twice has to leave first, or he would take his things along twice.
+                let is_here = std.slice.any(present, { uuid => uuid == m.profile.uuid })
+                if m.gone || is_here { continue }
                 m.announced = true
+                present.push(m.profile.uuid)
                 inputs.push(.Join {
                     player: m.player, uuid_high: m.profile.uuid.high, uuid_low: m.profile.uuid.low,
-                    name: m.profile.name.clone(), level: m.level,
+                    name: m.profile.name.clone(), level: m.level, saved: std.mem.take(mut m.saved),
                 })
             }
             let last: u64 = if counts is .Some(c) { c.get_cloned_str(m.profile.name) ?? 0 } else { m.received }
@@ -256,7 +267,7 @@ fn Frame.shown_stacks(f: Frame) -> Vec<item.Stack> {
 /// `PlayerJoined`. False once `run` has ended.
 pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
     let frame = Frame {
-        tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
+        tick: engine.world.tick.to_i64(), age: engine.world.age(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
         views: [], chunks: ChunkNews {}, light: LightNews {}, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
@@ -273,7 +284,10 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                     for s in mut seats {
                         if s.player == player {
                             s.in_world = true
-                            s.tuned = s.returned(engine).tuned
+                            s.take_up(engine)
+                            let returned = s.returned(engine)
+                            s.tuned = returned.tuned.clone()
+                            frame.returned.push(returned)
                             frame.teleports.push((player, s.follow(engine)))
                         }
                     }

@@ -7,6 +7,8 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   `pkg/dev`: what the justfile runs for you while you develop, not a part of the server.
 - `pkg/pack`: finds data packs and says which of their files count. It knows nothing about blocks.
 - `pkg/nbt`: the format of saved worlds, of structures and of some data in packets, also as text in commands.
+- `pkg/save`: worlds and players on the disk, in vanilla's format. One thread writes, and everything that it writes together
+  is from one tick.
 - `pkg/item`: items, bags and loot tables, without a world around them.
 - `pkg/worldgen`: makes chunks from data packs and a seed, see [docs/world-generation.md](docs/world-generation.md).
   `pkg/generator` is the program with which MPT compares them, `pkg/rng` the random numbers. `pkg/terrain` makes them for a
@@ -59,7 +61,8 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - A found bug becomes a test: `papercut export --tick FROM TO --area X Y Z X Y Z` writes a run file of MPT, which
   `just mpt replay .papercut/run.json -e vanilla` plays on vanilla. `papercut inputs` and `changes` find the ticks.
 - After a crash: `papercut status --recording FILE`, then `inputs`, `changes` and `diff`. The recording of a server is in
-  `.papercut/`, the one of an MPT run next to its `MPT_READY` file.
+  `.papercut/`, the one of an MPT run next to its `MPT_READY` file. It has the names of players, what they
+  write and what they carry, so nobody but the owner of the server may pass one on.
 - `just proxy` shows what a server really sends. Reach for it when a client misbehaves although the MPT events are equal,
   or before writing a packet: `just proxy explore <file> -t <name> -e vanilla-recorded -e papercut-recorded --name try`
   records both, `just proxy compare vanilla-try papercut-try --test joining` compares joining, `--test <name>` a test.
