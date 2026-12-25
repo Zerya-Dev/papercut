@@ -1,0 +1,223 @@
+namespace tool
+
+/// How many causes are listed for a tick that did not reach the block.
+const CAUSE_LIMIT: u64 = 3
+
+/// One thing that happened to a block. `times` counts the same thing in a row.
+@derive(Eq, Show, std.Json)
+struct TraceLine {
+    tick: u64,
+    work: str,
+    from: Option<str> = .None,
+    to: Option<str> = .None,
+    cause: Option<str> = .None,
+    /// For a scheduled tick that was asked for: when it is due.
+    due: Option<u64> = .None,
+    /// How much work of this tick is missing, because there was too much of it.
+    @std.Json(rename: "leftOut") left_out: Option<u64> = .None,
+    times: u64 = 1,
+}
+
+@derive(Eq, Show, std.Json)
+struct Trace {
+    lines: Vec<TraceLine>,
+    /// When the last tick did not reach the block: what the latest busy tick after the last line did elsewhere.
+    elsewhere: Vec<str>,
+    @std.Json(rename: "elsewhereTick") elsewhere_tick: u64,
+    /// Set for a block that power does nothing to. Wires skip it with their power news, so none is listed.
+    @std.Json(rename: "ignoresPower") ignores_power: Option<str>,
+}
+
+@derive(Copy)
+struct Traced {
+    pos: world.BlockPos,
+    origin: world.BlockPos,
+    /// The most pieces of work to keep from one tick.
+    limit: u64 = driver.TIMELINE_LIMIT,
+}
+
+fn Call.trace(call: Call, setup: Setup) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    call.expect_words(3, 5, "trace X Y Z [FROM [TO]]")?
+    let origin = block_pos(call.origin)
+    let at = block_pos(call.position(0)?)
+    let traced = Traced { pos: world.BlockPos { x: at.x + origin.x, y: at.y + origin.y, z: at.z + origin.z }, origin }
+    let past = call.open_past(setup)?
+    let run = past.contents.choose(call.run)?
+    let (from, to) = call.range(3, run)?
+    if from == 0 || to > run.ticks { fail Trouble { message: "run ${run.run} has ticks 1 to ${run.ticks}" } }
+    let trace = past.trace(run, traced, from, to)?
+    if call.is_json { return json_answer(past.end, std.json.encode(trace)) }
+    trace_text(trace, to)
+}
+
+fn block_pos(at: [i32]) -> world.BlockPos { world.BlockPos { x: at[0], y: at[1], z: at[2] } }
+
+fn Past.trace(mut past: Past, run: Run, traced: Traced, from: u64, to: u64) -> Trace needs { std.sys.Stdio } fails { Trouble } {
+    let trace = Trace { lines: [], elsewhere: [], elsewhere_tick: 0, ignores_power: .None }
+    past.go_to(.Some(run.run), .Some(from - 1))?
+    let before = past.replay.engine.block(traced.pos)
+    while past.replay.engine.world.tick < to {
+        let waiting = past.waiting_at(traced.pos)
+        past.replay.engine.start_profile(traced.limit)
+        let .Some(done) = past.next()? else { break }
+        past.warn_of_other_code(done)
+        let profile = past.replay.engine.end_profile()
+        let engine = past.replay.engine
+        if done is .Ticked { .. } {
+            let tick = engine.world.tick
+            trace.lines.append_move(traced.lines_of(engine.blocks, profile, tick))
+            for due in past.waiting_at(traced.pos) {
+                if !waiting.contains(due) {
+                    trace.lines.push(TraceLine { tick, work: "${engine.blocks.name_of(due.block)} asks for a scheduled tick", due: .Some(due.tick) })
+                }
+            }
+            if profile.left_out > 0 {
+                trace.lines.push(TraceLine { tick, work: "too much work", left_out: .Some(profile.left_out) })
+            }
+            let is_reached = !trace.lines.is_empty() && trace.lines[trace.lines.len() - 1].tick == tick
+            let causes: Vec<str> = if is_reached { [] } else { traced.causes(engine.blocks, profile) }
+            if is_reached || !causes.is_empty() {
+                trace.elsewhere = causes
+                trace.elsewhere_tick = tick
+            }
+        } else if engine.block(traced.pos) != before {
+            trace.lines.push(TraceLine {
+                tick: engine.world.tick + 1,
+                work: "placed by a tool",
+                from: .Some(engine.blocks.format(before)),
+                to: .Some(engine.blocks.format(engine.block(traced.pos))),
+            })
+        }
+        before = past.replay.engine.block(traced.pos)
+    }
+    let blocks = past.replay.engine.blocks
+    if !blocks.hears_power(before) { trace.ignores_power = .Some(blocks.name_of(blocks.block_of(before)).to_owned()) }
+    trace
+}
+
+fn Past.waiting_at(past: Past, pos: world.BlockPos) -> Vec<world.ScheduledTick> {
+    [t for t in past.replay.engine.scheduled() if t.pos == pos]
+}
+
+/// The work on the block and every change of it, in the order in which they happened.
+fn Traced.lines_of(traced: Traced, blocks: world.Blocks, profile: world.Profile, tick: u64) -> Vec<TraceLine> {
+    let lines: Vec<TraceLine> = []
+    let changes = [c for c in profile.changes if c.pos == traced.pos && c.slice != world.NO_SLICE]
+    let next: u64 = 0
+    for i in 0..=profile.slices.len() {
+        while next < changes.len() && changes[next].began == i {
+            let c = changes[next]
+            next += 1
+            let (from, to) = if c.strength is .Some((old, new)) { ("strength=$old", "strength=$new") }
+                else { (blocks.format(c.from), blocks.format(c.to)) }
+            add_line(mut lines, TraceLine {
+                tick,
+                work: traced.work_of(blocks, profile.slices[c.slice.to_u64()]),
+                cause: traced.cause_of(blocks, profile, c.slice.to_u64()),
+                from: .Some(from),
+                to: .Some(to),
+            })
+        }
+        if i == profile.slices.len() || !is_on_block(profile.slices[i]) || profile.slices[i].pos != traced.pos { continue }
+        if changes.any({ c => c.slice.to_u64() == i }) { continue }
+        add_line(mut lines, TraceLine {
+            tick, work: traced.work_of(blocks, profile.slices[i]), cause: traced.cause_of(blocks, profile, i),
+        })
+    }
+    lines
+}
+
+/// The same work in a row is one line, from the first state to the last, unless it only led back to the first.
+fn add_line(mut lines: Vec<TraceLine>, move line: TraceLine) {
+    let last = lines.len()
+    let is_more = last > 0 && lines[last - 1].work == line.work && lines[last - 1].cause == line.cause
+        && lines[last - 1].to == line.from && (line.to is .None || lines[last - 1].from != line.to)
+    if is_more {
+        lines[last - 1].times += 1
+        lines[last - 1].to = line.to.clone()
+    } else {
+        lines.push(move line)
+    }
+}
+
+fn Traced.work_of(traced: Traced, blocks: world.Blocks, slice: world.Slice) -> str {
+    let is_here = is_on_block(slice) && slice.pos == traced.pos
+    if is_here { "${blocks.name_of(slice.block)} ${driver.work_name(slice.work)}" } else { traced.name_of(blocks, slice) }
+}
+
+fn is_on_block(slice: world.Slice) -> bool { !slice.work.is_part() && slice.work != .OtherInput }
+
+/// The outermost work that is more than a part of the tick, so the input or scheduled tick that started all of it.
+fn root_of(profile: world.Profile, slice: u64) -> u64 {
+    let root = slice
+    while profile.slices[root].parent != world.NO_SLICE {
+        let parent = profile.slices[root].parent.to_u64()
+        if profile.slices[parent].work.is_part() { break }
+        root = parent
+    }
+    root
+}
+
+/// What a player did and a scheduled tick have no cause. News without one comes from the part of the tick it is in.
+fn Traced.cause_of(traced: Traced, blocks: world.Blocks, profile: world.Profile, i: u64) -> Option<str> {
+    let root = root_of(profile, i)
+    let slice = profile.slices[root]
+    if root != i { return .Some(traced.name_of(blocks, slice)) }
+    let is_news = slice.work is .Neighbour | .Shape
+    if !is_news || slice.parent == world.NO_SLICE { return .None }
+    .Some(driver.work_name(profile.slices[slice.parent.to_u64()].work))
+}
+
+fn Traced.name_of(traced: Traced, blocks: world.Blocks, slice: world.Slice) -> str {
+    let name = driver.work_name(slice.work)
+    if !is_on_block(slice) { return name }
+    let (pos, origin) = (slice.pos, traced.origin)
+    "${blocks.name_of(slice.block)} $name at ${pos.x - origin.x} ${pos.y - origin.y} ${pos.z - origin.z}"
+}
+
+fn Traced.causes(traced: Traced, blocks: world.Blocks, profile: world.Profile) -> Vec<str> {
+    let found: Vec<str> = []
+    for i in 0..profile.slices.len() {
+        if profile.slices[i].work.is_part() || root_of(profile, i) != i { continue }
+        let name = traced.name_of(blocks, profile.slices[i])
+        let is_idle = !profile.changes.any({ c => c.slice != world.NO_SLICE && root_of(profile, c.slice.to_u64()) == i })
+        let line = if is_idle { "$name, changed no block" } else { "$name" }
+        if !found.contains(line) { found.push(line) }
+    }
+    found
+}
+
+fn trace_text(trace: Trace, last: u64) -> str {
+    let lines = [trace_line(line) for line in trace.lines]
+    if trace.lines.is_empty() || trace.lines[trace.lines.len() - 1].tick != last {
+        let ignored = if trace.ignores_power is .Some(block) { "power news from wires, which $block ignores, and shape news" } else { "news" }
+        lines.push("tick $last: nothing reached the block, not counting $ignored from wires that would change nothing")
+        let shown = std.num.min(trace.elsewhere.len(), CAUSE_LIMIT)
+        for cause in trace.elsewhere[..shown] { lines.push("tick ${trace.elsewhere_tick}: elsewhere, $cause") }
+        if trace.elsewhere.len() > shown { lines.push("tick ${trace.elsewhere_tick}: elsewhere, ${trace.elsewhere.len() - shown} more") }
+    }
+    joined(lines)
+}
+
+fn trace_line(line: TraceLine) -> str {
+    if line.due is .Some(due) { return "tick ${line.tick}: ${line.work} in tick $due, ${counted(due - line.tick, "tick")} later" }
+    if line.left_out is .Some(n) { return "tick ${line.tick}: too much work to keep, so $n pieces of work and changes are missing here" }
+    let work = if line.times == 1 { line.work.clone() } else { "${line.times} times ${line.work}" }
+    let result = if line.from is .Some(from) && line.to is .Some(to) { change_text(from, to) } else { "did not change it" }
+    let cause = if line.cause is .Some(cause) { ", caused by $cause" } else { "" }
+    "tick ${line.tick}: $work, $result$cause"
+}
+
+/// Only the properties that differ, or both states when it is another block.
+fn change_text(from: str, to: str) -> str {
+    let (old, new) = (from.split("["), to.split("["))
+    if old[0] != new[0] || old.len() != 2 || new.len() != 2 { return "$from -> $to" }
+    let (before, after) = (old[1].replace("]", "").split(","), new[1].replace("]", "").split(","))
+    let changed: Vec<str> = []
+    for i in 0..std.num.min(before.len(), after.len()) {
+        if before[i] != after[i] { changed.push("${before[i]} -> ${after[i]}") }
+    }
+    std.text.join(changed, ", ")
+}

@@ -1,0 +1,427 @@
+namespace tool
+
+/// A recording that is being repeated.
+struct Past {
+    path: str,
+    bytes: Vec<u8>,
+    replay: world.Replay,
+    contents: Contents,
+    /// Set when the server goes on without recording.
+    end: Option<RecordingEnd>,
+    is_warned: bool = false,
+}
+
+@derive(std.Json)
+struct RecordingEnd { tick: u64, @std.Json(rename: "serverTick") server_tick: u64, why: str }
+
+/// What a look through the entries shows, without repeating anything.
+struct Contents { runs: Vec<Run>, names: Map<u32, str>, unfinished: u64 }
+
+@derive(Copy, std.Json)
+struct Run { run: u64, seed: i64, ticks: u64 }
+
+@derive(std.Json)
+struct RecordingStatus { runs: Vec<Run>, bytes: u64, unfinished: u64 }
+
+@derive(std.Json)
+struct InputLine { tick: u64, player: Option<str>, does: str }
+
+@derive(std.Json)
+struct ChangeLine { tick: u64, from: str, to: str, by: str }
+
+@derive(std.Json)
+struct DifferenceReport { run: u64, tick: u64, part: str, details: Vec<str> }
+
+/// How many blocks and inputs a difference lists.
+const DETAIL_LIMIT: u64 = 20
+/// How long a question about the past waits for a slow disk.
+const DISK_WAIT_NS: u64 = 20000000000
+
+fn read_contents(bytes: [u8]) -> Contents fails { Trouble } {
+    let found = Contents { runs: [], names: Map.new(), unfinished: 0 }
+    let at: u64 = 0
+    while entry_at(bytes, mut at)? is .Some(entry) {
+        match entry {
+            .Reset { seed } => found.runs.push(Run { run: found.runs.len() + 1, seed, ticks: 0 }),
+            .Received { input } => {
+                found.unfinished += 1
+                if input is .Join { player, name, .. } { found.names.insert(player.raw, name.clone()) }
+            }
+            .Ticked { tick, .. } => {
+                found.unfinished = 0
+                let last = found.runs.len()
+                if last > 0 { found.runs[last - 1].ticks = tick }
+            }
+            .Start { .. } | .Placed { .. } => {}
+        }
+    }
+    found
+}
+
+fn entry_at(bytes: [u8], mut at: u64) -> Option<world.Entry> fails { Trouble } {
+    try { world.Entry.read(bytes, mut at)? } catch { world.BadRecording { message, .. } => fail broken(at, message) }
+}
+
+fn broken(at: u64, message: str) -> Trouble { Trouble { message: "cannot read the recording at byte $at: $message" } }
+
+/// The recording that was named, or the one that the running server is writing.
+fn Call.open_past(call: Call, setup: Setup) -> Past
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    if call.recording is .Some(path) { return open_recording(path, setup)? }
+    let status = call.find_server()?.wait_for_recording()?
+    let path = status.recording ?? { fail Trouble { message: "the running server does not record" } }
+    let .Some(why) = status.recording_ended else { return open_recording(path, setup)? }
+    if status.recording_bytes == 0 { fail Trouble { message: "the server could not record anything, $why" } }
+    let past = open_recording(path, setup)?
+    let runs = past.contents.runs.len()
+    let end = RecordingEnd { tick: if runs == 0 { 0 } else { past.contents.runs[runs - 1].ticks }, server_tick: status.tick, why }
+    std.sys.Stdio.eprintln("warning: the recording ended at tick ${end.tick}, ${end.why}; the server is at tick ${end.server_tick}")
+    past.end = .Some(end)
+    past
+}
+
+/// Waits until the file reaches the tick that the server names.
+fn Server.wait_for_recording(server: Server) -> driver.Status
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + DISK_WAIT_NS
+    let status = server.status()?
+    while status.recording is .Some(path) && std.sys.Fs.stat(path)?.len < status.recording_bytes {
+        if std.sys.Clock.now() > deadline { fail Trouble { message: "the disk is slow: $path does not reach tick ${status.tick} yet" } }
+        std.sys.Clock.sleep(std.time.millis(20))
+        // The write we wait for may fail meanwhile, and then the file never gets that long.
+        let now = server.status()?
+        if now.recording_ended is .Some(_) { status = now }
+    }
+    status
+}
+
+/// Asking also makes the server write what it still holds back.
+fn Server.status(server: Server) -> driver.Status needs { std.sys.Net } fails { Trouble, std.sys.IoError } {
+    read<driver.Status>(result_of(server.ask(request_line("papercut:status", "{}"))?)?)?
+}
+
+/// An answer that may be older than the server looks different, so that no program takes it for a complete one.
+fn json_answer(end: Option<RecordingEnd>, json: str) -> str {
+    if end is .Some(end) { "{\"recordingEnd\":${std.json.encode(end)},\"answer\":$json}\n" } else { "$json\n" }
+}
+
+fn open_recording(path: str, setup: Setup) -> Past needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    read_past(path, std.sys.Fs.read(path)?, load_blocks(setup)?)?
+}
+
+fn load_blocks(setup: Setup) -> world.Blocks needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    try { world.Blocks.load(setup.report, setup.rules)? } catch {
+        world.LoadError { message } => fail Trouble { message }
+        _ => ?
+    }
+}
+
+fn read_past(path: str, move bytes: Vec<u8>, move blocks: world.Blocks) -> Past fails { Trouble } {
+    let replay = try { world.Replay.new(move blocks, bytes)? } catch {
+        world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" }
+    }
+    let contents = read_contents(bytes)?
+    Past { path: path.clone(), bytes, replay, contents, end: .None }
+}
+
+fn Past.next(mut past: Past) -> Option<world.Replayed> fails { Trouble } {
+    try { past.replay.next(past.bytes)? } catch { world.BadRecording { at, message } => fail broken(at, message) }
+}
+
+/// The run that was asked for, or the last one.
+fn Contents.choose(contents: Contents, run: Option<u64>) -> Run fails { Trouble } {
+    let count = contents.runs.len()
+    let chosen = run ?? count
+    if chosen == 0 || chosen > count { fail Trouble { message: "the recording has no run $chosen, it has $count" } }
+    contents.runs[chosen - 1]
+}
+
+/// Repeats the recording up to the end of a tick, or to the end of the run.
+fn Past.go_to(mut past: Past, run: Option<u64>, tick: Option<u64>) needs { std.sys.Stdio } fails { Trouble } {
+    let chosen = past.contents.choose(run)?
+    let is_last = chosen.run == past.contents.runs.len()
+    // One tick more, to repeat the one in which the server may have crashed. A server that goes on had other inputs.
+    let limit = if is_last && past.end is .None { chosen.ticks + 1 } else { chosen.ticks }
+    if tick is .Some(wanted) && wanted > limit {
+        fail Trouble { message: "run ${chosen.run} ends at tick ${chosen.ticks}" }
+    }
+    while true {
+        let is_there = past.replay.run == chosen.run && tick == .Some(past.replay.engine.world.tick)
+        let is_at_end = tick is .None && !is_last && past.replay.run == chosen.run && past.is_before_reset()?
+        if is_there || is_at_end { break }
+        let .Some(done) = past.next()? else {
+            if tick is .Some(_) {
+                std.sys.Stdio.eprintln("note: the end of this tick was not recorded, so it runs here for the first time")
+                past.replay.run_unfinished()
+            }
+            break
+        }
+        past.warn_of_other_code(done)
+    }
+}
+
+/// Only the first tick that ends differently, everything after it follows from it.
+fn Past.warn_of_other_code(mut past: Past, done: world.Replayed) needs { std.sys.Stdio } {
+    let .Ticked { difference: .Some(part) } = done else { return }
+    if past.is_warned { return }
+    past.is_warned = true
+    let place = "tick ${past.replay.engine.world.tick} of run ${past.replay.run} in ${part_name(part)}"
+    std.sys.Stdio.eprintln("warning: today's code ends $place not as recorded in ${past.path}, so this may not be what happened")
+}
+
+fn Past.is_before_reset(past: Past) -> bool fails { Trouble } { past.peek()? is .Some(.Reset { .. }) }
+
+fn Past.peek(past: Past) -> Option<world.Entry> fails { Trouble } {
+    let at = past.replay.at
+    entry_at(past.bytes, mut at)?
+}
+
+fn Call.describe_recording(call: Call, path: str) -> str needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let Contents { runs, unfinished, .. } = read_contents(bytes)?
+    if call.is_json { return "${std.json.encode(RecordingStatus { runs, bytes: bytes.len(), unfinished })}\n" }
+    let lines = ["run ${r.run}: ${counted(r.ticks, "tick")}, seed ${r.seed}" for r in runs]
+    if unfinished > 0 && !runs.is_empty() {
+        let tick = runs[runs.len() - 1].ticks + 1
+        lines.push("${counted(unfinished, "input")} for tick $tick, whose end was not recorded: --tick $tick repeats it")
+    }
+    lines.push("${bytes.len()} bytes")
+    joined(lines)
+}
+
+/// The ticks from the words after `at`, checked against the run.
+fn Call.range(call: Call, at: u64, run: Run) -> (u64, u64) fails { Trouble } {
+    let from = call.optional_number(at)? ?? 1
+    let to = call.optional_number(at + 1)? ?? (if call.words.len() > at { from } else { run.ticks })
+    if from > to { fail Trouble { message: "the range ends before it starts" } }
+    (from, to)
+}
+
+fn Call.list_inputs(call: Call, setup: Setup) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    call.expect_words(1, 2, "inputs FROM [TO]")?
+    let past = call.open_past(setup)?
+    let run = past.contents.choose(call.run)?
+    let (from, to) = call.range(0, run)?
+    let lines = past.inputs_between(run, from, to)?
+    if call.is_json { return json_answer(past.end, std.json.encode(lines)) }
+    if lines.is_empty() { return "no inputs\n" }
+    joined([input_text(line) for line in lines])
+}
+
+fn input_text(line: InputLine) -> str { "tick ${line.tick}: ${line.player ?? "a tool"} ${line.does}" }
+
+fn Past.inputs_between(past: Past, run: Run, from: u64, to: u64) -> Vec<InputLine> fails { Trouble } {
+    let lines: Vec<InputLine> = []
+    let at: u64 = 0
+    let current: u64 = 0
+    let tick: u64 = 1
+    let blocks = past.replay.engine.blocks
+    while entry_at(past.bytes, mut at)? is .Some(entry) {
+        let is_wanted = current == run.run && tick >= from && tick <= to
+        match entry {
+            .Reset { .. } => {
+                current += 1
+                tick = 1
+            }
+            .Ticked { .. } => tick += 1,
+            .Placed { pos, state } => if is_wanted {
+                lines.push(InputLine { tick, player: .None, does: "places ${blocks.format(state)} at ${place_text(pos)}" })
+            },
+            .Received { input } => if is_wanted {
+                let (player, does) = describe(blocks, input)
+                let name: Option<str> = if player is .Some(id) {
+                    .Some(past.contents.names.get_cloned(id.raw) ?? "player ${id.raw}")
+                } else { .None }
+                lines.push(InputLine { tick, player: name, does })
+            },
+            .Start { .. } => {}
+        }
+    }
+    lines
+}
+
+fn describe(blocks: world.Blocks, input: world.Input) -> (Option<world.PlayerId>, str) {
+    match input {
+        .Join { player, .. } => (.Some(player), "joins"),
+        .Leave { player } => (.Some(player), "leaves"),
+        .Move { player, x, y, z, yaw, pitch, on_ground, .. } => {
+            let ground = if on_ground { " on the ground" } else { "" }
+            (.Some(player), "moves to $x $y $z, yaw $yaw pitch $pitch$ground")
+        }
+        .UseBlock { player, pos, face, point, .. } => {
+            let at = if point == face.middle() { "" } else { " at ${point.x} ${point.y} ${point.z}" }
+            (.Some(player), "uses ${place_text(pos)}, face ${face_name(face)}$at")
+        }
+        .BreakBlock { player, pos, .. } => (.Some(player), "breaks ${place_text(pos)}"),
+        .HoldBlock { player, state } => (.Some(player), "holds ${blocks.format(state)}"),
+        .Command { player, text } => (.Some(player), "runs /$text"),
+        .ToolSetBlock { pos, state } => (.None, "places ${blocks.format(state)} at ${place_text(pos)}"),
+    }
+}
+
+fn face_name(face: world.Face) -> str {
+    match face {
+        .Down => "down",
+        .Up => "up",
+        .North => "north",
+        .South => "south",
+        .West => "west",
+        .East => "east",
+    }
+}
+
+fn place_text(pos: world.BlockPos) -> str { "${pos.x} ${pos.y} ${pos.z}" }
+
+fn Call.list_changes(call: Call, setup: Setup) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    call.expect_words(3, 5, "changes X Y Z [FROM [TO]]")?
+    let at = call.position(0)?
+    let pos = world.BlockPos { x: at[0], y: at[1], z: at[2] }
+    let past = call.open_past(setup)?
+    let run = past.contents.choose(call.run)?
+    let (from, to) = call.range(3, run)?
+    let lines = past.changes_of(run, pos, from, to)?
+    if call.is_json { return json_answer(past.end, std.json.encode(lines)) }
+    if lines.is_empty() { return "no changes\n" }
+    joined(["tick ${c.tick}: ${c.from} -> ${c.to} by ${c.by}" for c in lines])
+}
+
+fn Past.changes_of(mut past: Past, run: Run, pos: world.BlockPos, from: u64, to: u64) -> Vec<ChangeLine>
+    needs { std.sys.Stdio } fails { Trouble }
+{
+    past.go_to(.Some(run.run), .Some(0))?
+    let lines: Vec<ChangeLine> = []
+    let before = past.replay.engine.block(pos)
+    while past.replay.engine.world.tick < to || past.replay.run < run.run {
+        let .Some(done) = past.next()? else { break }
+        past.warn_of_other_code(done)
+        let world_tick = past.replay.engine.world.tick
+        let (tick, by) = match done {
+            .Reset { .. } => break,
+            .Placed { .. } => (world_tick + 1, "a tool"),
+            .Ticked { .. } => (world_tick, "the game"),
+        }
+        let after = past.replay.engine.block(pos)
+        if after != before && tick >= from && tick <= to {
+            let blocks = past.replay.engine.blocks
+            lines.push(ChangeLine { tick, from: blocks.format(before), to: blocks.format(after), by })
+        }
+        before = after
+    }
+    lines
+}
+
+fn part_name(part: world.Part) -> str {
+    match part { .Blocks => "blocks", .Ticks => "scheduled ticks", .Players => "players", .Time => "time" }
+}
+
+fn Call.compare(call: Call, setup: Setup) -> (str, u8)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError }
+{
+    call.expect_words(1, 2, "diff FILE [FILE]")?
+    let first = open_recording(call.words[0], setup)?
+    let found = if call.words.len() == 2 {
+        let second = open_recording(call.words[1], setup)?
+        compare_recordings(mut first, mut second)?
+    } else {
+        first.compare_with_code()?
+    }
+    if call.is_json {
+        let status: u8 = if found is .Some(_) { 1 } else { 0 }
+        return ("${std.json.encode(found)}\n", status)
+    }
+    let .Some(d) = found else {
+        let ticks = if call.words.len() == 2 { first.recorded_ticks()?.len() } else { first.replay.ticks }
+        return ("no difference in ${counted(ticks, "tick")}\n", 0)
+    }
+    let lines: Vec<str> = ["tick ${d.tick} of run ${d.run} is the first with other ${d.part}"]
+    for line in d.details { lines.push(line.clone()) }
+    (joined(lines), 1)
+}
+
+fn Past.compare_with_code(mut past: Past) -> Option<DifferenceReport> fails { Trouble } {
+    while past.next()? is .Some(done) {
+        let .Ticked { difference: .Some(part) } = done else { continue }
+        let tick = past.replay.engine.world.tick
+        let details = past.input_details(tick, "input")?
+        // The recording has only the hash of the other world, so this shows one side.
+        let shown: u64 = 0
+        for output in past.replay.outputs {
+            if output is .BlockChanged { pos, state } && shown < DETAIL_LIMIT {
+                details.push("today this tick shows ${place_text(pos)} as ${past.replay.engine.blocks.format(state)}")
+                shown += 1
+            }
+        }
+        return .Some(DifferenceReport { run: past.replay.run, tick, part: part_name(part), details })
+    }
+    .None
+}
+
+fn Past.input_details(past: Past, tick: u64, label: str) -> Vec<str> fails { Trouble } {
+    let run = past.contents.choose(.Some(past.replay.run))?
+    let lines = past.inputs_between(run, tick, tick)?
+    ["$label: ${line.player ?? "a tool"} ${line.does}" for line in lines[..std.num.min(lines.len(), DETAIL_LIMIT)]]
+}
+
+@derive(Copy, Eq)
+struct RecordedTick { run: u64, tick: u64, hashes: world.Hashes }
+
+fn Past.recorded_ticks(past: Past) -> Vec<RecordedTick> fails { Trouble } {
+    let found: Vec<RecordedTick> = []
+    let run: u64 = 0
+    let at: u64 = 0
+    while entry_at(past.bytes, mut at)? is .Some(entry) {
+        match entry {
+            .Reset { .. } => run += 1,
+            .Ticked { tick, hashes } => found.push(RecordedTick { run, tick, hashes }),
+            .Start { .. } | .Placed { .. } | .Received { .. } => {}
+        }
+    }
+    found
+}
+
+/// Compares what was recorded, so it also works for two versions of the code. Only the details come from a replay.
+fn compare_recordings(mut a: Past, mut b: Past) -> Option<DifferenceReport> needs { std.sys.Stdio } fails { Trouble } {
+    let in_a = a.recorded_ticks()?
+    let in_b = b.recorded_ticks()?
+    let shared = std.num.min(in_a.len(), in_b.len())
+    let first: u64 = 0
+    while first < shared && in_a[first] == in_b[first] { first += 1 }
+    if first == shared {
+        if in_a.len() == in_b.len() { return .None }
+        let (next, path) = if in_a.len() > shared { (in_a[shared], a.path.clone()) } else { (in_b[shared], b.path.clone()) }
+        return .Some(DifferenceReport {
+            run: next.run, tick: next.tick, part: "length", details: ["only $path goes on until here"],
+        })
+    }
+    let at = in_a[first]
+    if at.run != in_b[first].run || at.tick != in_b[first].tick {
+        return .Some(DifferenceReport { run: at.run, tick: at.tick, part: "length", details: ["the other one was reset"] })
+    }
+    let part = world.Hashes.first_difference(at.hashes, in_b[first].hashes) ?? .Time
+    a.go_to(.Some(at.run), .Some(at.tick))?
+    b.go_to(.Some(at.run), .Some(at.tick))?
+    let details = a.input_details(at.tick, "first")?
+    details.append_move(b.input_details(at.tick, "second")?)
+    details.append_move(different_blocks(a.replay.engine, b.replay.engine))
+    .Some(DifferenceReport { run: at.run, tick: at.tick, part: part_name(part), details })
+}
+
+fn different_blocks(a: world.Engine, b: world.Engine) -> Vec<str> {
+    let positions = a.world.chunks.placed()
+    positions.append_move(b.world.chunks.placed())
+    positions.sort()
+    positions.dedup()
+    let lines: Vec<str> = []
+    for pos in positions {
+        if a.block(pos) != b.block(pos) && lines.len() < DETAIL_LIMIT {
+            lines.push("${place_text(pos)}: ${a.blocks.format(a.block(pos))} in the first, ${b.blocks.format(b.block(pos))} in the second")
+        }
+    }
+    lines
+}

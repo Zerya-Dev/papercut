@@ -57,7 +57,7 @@ replay. Content comes from data packs, and vanilla is one of them.
   does not answer, the first tick waits these 5 ms and the next ones do not wait. A crash in such a moment loses what
   is still in memory. In every other moment it loses nothing.
 - **The recording never stops the game.** After a write error, or when 64 MiB wait for the disk, the recording ends and
-  the server says so once. What is in the file stays readable, and every answer from it says
+  the server says so once and in `papercut status`. What is in the file stays readable, and every answer from it says
   where it ended. It does not start again, because a replay cannot skip a gap.
 - **Ctrl-C waits for the disk**, and says so after half a second. A second Ctrl-C ends the server without the rest.
 - **Whoever reads a running recording** asks the server first how long the file will be, and waits for that.

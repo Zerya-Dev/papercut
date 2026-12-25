@@ -1,0 +1,671 @@
+namespace tool
+
+/// MPT plays every scene with its corner here and lets every player join there (`ORIGIN` in mpt/src/run.ts).
+const RUN_ORIGIN: world.BlockPos = world.BlockPos { x: 1, y: 64, z: 1 }
+const JOINING_PLACE: Place = Place { x: 0.5, y: 66.0, z: 0.5, yaw: 0.0, pitch: 0.0 }
+/// Vanilla sends players back who move further in one tick, and allows more for up to five moves.
+const LONGEST_MOVE: f64 = 9.9
+const MOVES_IN_A_TICK: u64 = 5
+const DEFAULT_RUN_FILE: str = ".papercut/run.json"
+/// How many of the same kind a note names.
+const NAMED_IN_NOTE: u64 = 3
+
+@derive(Copy, Eq)
+struct Place { x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+
+struct Person { name: str, at: Place = JOINING_PLACE, held: world.BlockState = world.BlockState.AIR }
+
+@derive(Copy, Eq, Show)
+struct Change { tick: u64, pos: world.BlockPos, state: world.BlockState }
+
+@derive(Copy)
+struct Box { low: world.BlockPos, high: world.BlockPos }
+
+/// The blocks of an area after some tick, without air.
+struct View { states: Map<world.BlockPos, world.BlockState> }
+
+/// Whether the block looks different now.
+fn View.show(mut view: View, pos: world.BlockPos, state: world.BlockState) -> bool {
+    let before = view.states.replace(pos, state) ?? world.BlockState.AIR
+    before != state
+}
+
+/// What the recording says about the range. Ticks are those of the recording.
+struct Scenario {
+    box: Box,
+    from: u64,
+    to: u64,
+    scene: Vec<driver.Placed>,
+    /// Everybody who was there at the start.
+    people: Vec<Person>,
+    names: Map<u32, str>,
+    inputs: Vec<(u64, world.Input)> = [],
+    /// Only those that a player can see: something else is there than a tick before.
+    changes: Vec<Change> = [],
+    messages: Vec<(u64, u32, str)> = [],
+    notes: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+enum Action {
+    Move { to: Vec<f64>, yaw: f32, pitch: f32 }
+    Use { pos: Vec<i32>, face: str, at: Vec<f32> }
+    Break { pos: Vec<i32> }
+    Hold { item: str, count: u32 }
+    Command { text: str }
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+enum Operation {
+    Join { tick: u64, player: str }
+    Act { tick: u64, player: str, action: Action }
+    Step { tick: u64, ticks: u64 }
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+enum Seen {
+    Block { tick: u64, pos: Vec<i32>, state: str }
+    Message { tick: u64, text: str }
+}
+
+@derive(std.Json)
+struct TestName { file: str, name: str }
+
+/// `RunFile` in mpt/src/protocol.ts.
+@derive(std.Json)
+struct RunFile {
+    format: u32 = 1,
+    @std.Json(rename: "test") test_name: TestName,
+    engine: driver.Hello,
+    outcome: str = "explored",
+    origin: Vec<i32>,
+    scene: Vec<driver.Placed>,
+    operations: Vec<Operation> = [],
+    observed: Map<str, Vec<Seen>> = Map.new(),
+    checks: Vec<str> = [],
+    @std.Json(rename: "lastTick") last_tick: u64,
+}
+
+@derive(std.Json)
+struct ExportReport {
+    file: str,
+    blocks: u64,
+    players: Vec<str>,
+    actions: u64,
+    ticks: u64,
+    /// The tick of the recording that is tick 1 of the run.
+    from: u64,
+    notes: Vec<str>,
+    /// Where the run, played again on this server, stops being like the recording.
+    difference: Option<str>,
+}
+
+fn Call.export(call: Call, setup: Setup) -> (str, u8)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    call.expect_words(0, 1, "export [FILE] --tick FROM [TO] --area X Y Z X Y Z")?
+    if call.tick is .None || call.area.is_empty() {
+        fail Trouble { message: "expected: papercut export [FILE] --tick FROM [TO] --area X Y Z X Y Z" }
+    }
+    let from = call.tick ?? 0
+    let past = call.open_past(setup)?
+    let run = past.contents.choose(call.run)?
+    let to = call.last_tick ?? run.ticks
+    if from >= to || to > run.ticks {
+        fail Trouble { message: "from tick $from to $to is not a range of run ${run.run}, which has ticks 0 to ${run.ticks}" }
+    }
+    let scenario = past.scenario(run, from, to, Box.around(call.area))?
+    if !past.waiting_in(scenario.box).is_empty() {
+        let again = read_past(past.path, past.bytes.clone(), load_blocks(setup)?)?
+        again.is_warned = past.is_warned
+        scenario.notes.push(again.quiet_note(run, from, scenario.box)?)
+    }
+    past.follow(mut scenario)?
+
+    let path = if call.words.is_empty() { DEFAULT_RUN_FILE.clone() } else { call.words[0].clone() }
+    let Past { path: recording, replay, end, .. } = move past
+    let engine = world.Replay.into_engine(move replay)
+    let run = scenario.play(engine.blocks)
+    if run.is_holding() {
+        let text = std.sys.Fs.read_text(setup.items) ?? { fail Trouble { message: "cannot read ${setup.items}; run `just build`" } }
+        run.name_items(items_placing(text) ?? { fail Trouble { message: "${setup.items} has another shape; run `just build`" } })
+    }
+    let players = [a.name.clone() for a in run.actors]
+    let observed: Map<str, Vec<Seen>> = Map.new()
+    for name in players { observed.insert(name.clone(), scenario.seen_by(name, engine.blocks)) }
+    let difference = provide { world.Journal.Off } { scenario.play_again(run, move engine)? }
+    let actions = run.operations.count({ o => o is .Act { .. } })
+    let file = RunFile {
+        test_name: TestName { file: "recording.test.ts", name: "${file_name(recording)} ticks $from to $to" },
+        engine: driver.Hello {
+            engine_version: setup.version.clone(), minecraft: setup.minecraft.clone(), capabilities: ["exact-step"], extensions: [],
+        },
+        origin: coordinates_of(RUN_ORIGIN),
+        scene: std.mem.take(mut scenario.scene),
+        operations: std.mem.take(mut run.operations),
+        observed,
+        last_tick: scenario.run_tick(to),
+    }
+    if call.words.is_empty() { std.sys.Fs.make_dir_all(".papercut")? }
+    std.sys.Fs.write_atomic(path, "${std.json.encode(file)}\n")?
+
+    let report = ExportReport {
+        file: path,
+        blocks: file.scene.len(),
+        players,
+        actions,
+        ticks: to - from,
+        from,
+        notes: std.mem.take(mut scenario.notes),
+        difference,
+    }
+    let status: u8 = if report.difference is .None { 0 } else { 1 }
+    (if call.is_json { json_answer(end, std.json.encode(report)) } else { report.text() }, status)
+}
+
+fn ExportReport.text(r: ExportReport) -> str {
+    let who = if r.players.is_empty() { "nobody" } else { std.text.join(r.players, ", ") }
+    let lines: Vec<str> = [
+        "${r.file}: ${counted(r.blocks, "block")}, ${counted(r.actions, "action")} of $who, ${counted(r.ticks, "tick")}",
+        "tick ${r.from + 1} of the recording is tick 2 of the run",
+    ]
+    for note in r.notes { lines.push("note: $note") }
+    lines.push(if r.difference is .Some(difference) {
+        "played again, the run is not like the recording: $difference"
+    } else {
+        "played again, the run changes the same blocks as the recording"
+    })
+    joined(lines)
+}
+
+fn file_name(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    parts[parts.len() - 1].clone()
+}
+
+fn coordinates_of(pos: world.BlockPos) -> Vec<i32> { [pos.x, pos.y, pos.z] }
+
+fn Box.around(corners: Vec<i32>) -> Box {
+    let first = world.BlockPos { x: corners[0], y: corners[1], z: corners[2] }
+    Box { low: first, high: first }.with(world.BlockPos { x: corners[3], y: corners[4], z: corners[5] })
+}
+
+fn Box.has(box: Box, pos: world.BlockPos) -> bool {
+    pos.x >= box.low.x && pos.y >= box.low.y && pos.z >= box.low.z && pos.x <= box.high.x && pos.y <= box.high.y
+        && pos.z <= box.high.z
+}
+
+fn Box.with(box: Box, pos: world.BlockPos) -> Box {
+    Box {
+        low: world.BlockPos {
+            x: std.num.min(box.low.x, pos.x), y: std.num.min(box.low.y, pos.y), z: std.num.min(box.low.z, pos.z),
+        },
+        high: world.BlockPos {
+            x: std.num.max(box.high.x, pos.x), y: std.num.max(box.high.y, pos.y), z: std.num.max(box.high.z, pos.z),
+        },
+    }
+}
+
+/// From the recorded world to the position in the scene.
+fn Box.inside(box: Box, pos: world.BlockPos) -> world.BlockPos {
+    world.BlockPos { x: pos.x - box.low.x, y: pos.y - box.low.y, z: pos.z - box.low.z }
+}
+
+fn Box.outside(box: Box, inside: world.BlockPos) -> world.BlockPos {
+    world.BlockPos { x: inside.x + box.low.x, y: inside.y + box.low.y, z: inside.z + box.low.z }
+}
+
+/// Goes to the end of tick `from` and takes the scene, with everything a tool placed before the next tick.
+fn Past.scenario(mut past: Past, run: Run, from: u64, to: u64, box: Box) -> Scenario
+    needs { std.sys.Stdio } fails { Trouble }
+{
+    past.go_to(.Some(run.run), .Some(from))?
+    while past.peek()? is .Some(.Placed { .. }) { let _ = past.next()? }
+    let corners = std.json.encode(Between { from: coordinates_of(box.low), to: coordinates_of(box.high) })
+    let area = result_of(driver.answer_question(past.replay.engine, request_line("papercut:area", corners)))?
+    let scene = read<driver.Area>(area)?.blocks
+    let remembering = [pos for pos in past.replay.engine.world.hidden_state() if box.has(pos)]
+    for b in mut scene {
+        let pos = world.BlockPos { x: b.pos[0], y: b.pos[1], z: b.pos[2] }
+        if past.replay.engine.world.chunks.output(pos) > 0 { remembering.push(pos) }
+        b.pos = coordinates_of(box.inside(pos))
+    }
+    let people = [
+        Person { name: p.name.clone(), at: Place { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch }, held: p.held }
+        for p in past.replay.engine.world.players
+    ]
+    let s = Scenario { box, from, to, scene, people, names: past.contents.names.clone() }
+    if !remembering.is_empty() {
+        let places = some_of([place_text(pos) for pos in remembering])
+        s.notes.push("these blocks remember more than their state shows, which the run forgets: $places")
+    }
+    let beside = blocks_beside(past.replay.engine, box)
+    if !beside.is_empty() { s.notes.push("blocks that touch the area are not in the run: ${std.text.join(beside, ", ")}") }
+    s
+}
+
+fn some_of(names: Vec<str>) -> str {
+    let shown = std.num.min(names.len(), NAMED_IN_NOTE)
+    let rest = if names.len() > shown { " and ${names.len() - shown} more" } else { "" }
+    "${std.text.join(names[..shown].to_vec(), ", ")}$rest"
+}
+
+/// The names of the blocks around the box, with how often each is there.
+fn blocks_beside(engine: world.Engine, box: Box) -> Vec<str> {
+    let counts: Map<str, u64> = Map.new()
+    for pos in engine.world.chunks.placed() {
+        if box.has(pos) { continue }
+        let touches = [pos.step(world.Face.from_index(i)) for i in 0..6u8].any({ beside => box.has(beside) })
+        if touches {
+            let name = "${engine.blocks.name_of(engine.blocks.block_of(engine.block(pos)))}"
+            let count = (counts.get_cloned_str(name) ?? 0) + 1
+            counts.insert(name, count)
+        }
+    }
+    ["${counts.values_view()[i]} ${counts.keys_view()[i]}" for i in 0..counts.len()]
+}
+
+fn Past.waiting_in(past: Past, box: Box) -> Vec<world.ScheduledTick> {
+    [t for t in past.replay.engine.scheduled() if box.has(t.pos)]
+}
+
+/// Names the block ticks that a run cannot start with, and a better start.
+fn Past.quiet_note(mut past: Past, run: Run, from: u64, box: Box) -> str needs { std.sys.Stdio } fails { Trouble } {
+    past.go_to(.Some(run.run), .Some(0))?
+    let quiet: Option<u64> = .None
+    while past.replay.engine.world.tick < from {
+        if past.waiting_in(box).is_empty() { quiet = .Some(past.replay.engine.world.tick) }
+        if past.next()? is .None { break }
+    }
+    let blocks = past.replay.engine.blocks
+    let waiting = ["${blocks.name_of(t.block)} at ${place_text(t.pos)} in tick ${t.tick}" for t in past.waiting_in(box)]
+    let advice = if quiet is .Some(tick) { "; nothing waits after tick $tick" } else { "" }
+    "block ticks that wait after tick $from are not in the run: ${some_of(waiting)}$advice"
+}
+
+/// Repeats the range and keeps what a run can hold. The rest becomes notes.
+fn Past.follow(mut past: Past, mut s: Scenario) needs { std.sys.Stdio } fails { Trouble } {
+    let blocks_placed: Vec<str> = []
+    let clicks_outside: Vec<str> = []
+    let changed_outside: Vec<world.BlockPos> = []
+    let reached = s.box
+    let view = View { states: Map.new() }
+    for b in s.scene {
+        let pos = s.box.outside(world.BlockPos { x: b.pos[0], y: b.pos[1], z: b.pos[2] })
+        let _ = view.show(pos, past.replay.engine.block(pos))
+    }
+    while past.replay.engine.world.tick < s.to {
+        let .Some(done) = past.next()? else { break }
+        past.warn_of_other_code(done)
+        let tick = past.replay.engine.world.tick
+        if done is .Placed { pos, .. } {
+            blocks_placed.push("${place_text(pos)} before tick ${tick + 1}")
+            continue
+        }
+        for input in past.replay.inputs {
+            if input is .ToolSetBlock { pos, .. } {
+                blocks_placed.push("${place_text(pos)} in tick $tick")
+            } else if clicked(input) is .Some(pos) && !s.box.has(pos) {
+                clicks_outside.push("${place_text(pos)} in tick $tick")
+            } else {
+                s.inputs.push((tick, input.clone()))
+            }
+        }
+        for output in past.replay.outputs {
+            match output {
+                .Message { player, text } => s.messages.push((tick, player.raw, text.clone())),
+                .BlockChanged { pos, state } => if !s.box.has(pos) {
+                    changed_outside.push(pos)
+                    reached = reached.with(pos)
+                } else if view.show(pos, state) {
+                    s.changes.push(Change { tick, pos, state })
+                },
+                _ => {}
+            }
+        }
+    }
+    if !blocks_placed.is_empty() {
+        s.notes.push("a tool placed blocks after the start, which a run cannot do: ${some_of(blocks_placed)}")
+    }
+    if !clicks_outside.is_empty() {
+        s.notes.push("clicks on blocks outside the area are not in the run: ${some_of(clicks_outside)}")
+    }
+    changed_outside.sort()
+    changed_outside.dedup()
+    if !changed_outside.is_empty() {
+        let places = some_of([place_text(pos) for pos in changed_outside])
+        let whole = "--area ${place_text(reached.low)} ${place_text(reached.high)}"
+        s.notes.push("blocks outside the area changed too: $places; $whole has all of them")
+    }
+}
+
+fn clicked(input: world.Input) -> Option<world.BlockPos> {
+    match input {
+        .UseBlock { pos, .. } | .BreakBlock { pos, .. } => .Some(pos),
+        _ => .None,
+    }
+}
+
+/// Tick 1 of a run belongs to the scene.
+fn Scenario.run_tick(s: Scenario, tick: u64) -> u64 { tick - s.from + 1 }
+
+fn Scenario.pos_in_run(s: Scenario, pos: world.BlockPos) -> world.BlockPos {
+    let inside = s.box.inside(pos)
+    world.BlockPos { x: inside.x + RUN_ORIGIN.x, y: inside.y + RUN_ORIGIN.y, z: inside.z + RUN_ORIGIN.z }
+}
+
+struct Actor {
+    name: str,
+    /// Where the player is in the recorded world, and what the run has told the server about it so far.
+    now: Person,
+    told: Place = JOINING_PLACE,
+    told_held: world.BlockState = world.BlockState.AIR,
+}
+
+/// The players of a run and what they do, for the file and as inputs in the world where MPT plays it.
+struct Played { actors: Vec<Actor>, operations: Vec<Operation> = [], inputs: Vec<(u64, world.Input)> = [], stepped: u64 = 1 }
+
+/// Only what players do in the area. Their places count when somebody clicks, so other moves are left out.
+fn Scenario.play(mut s: Scenario, blocks: world.Blocks) -> Played {
+    let run = Played { actors: s.cast() }
+    for a in run.actors { run.operations.push(.Join { tick: 0, player: a.name.clone() }) }
+    let walkers: Vec<str> = []
+    let has_commands = false
+    for n in 0..s.inputs.len() {
+        let (tick, input) = s.inputs[n].clone()
+        if n == 0 || s.inputs[n - 1].0 != tick { s.turn_heads(mut run, blocks, n) }
+        let .Some(i) = s.actor_of(run.actors, input) else { continue }
+        let name = run.actors[i].name.clone()
+        match input {
+            .Join { .. } => {
+                run.actors[i].now = Person { name: name.clone() }
+                s.notes.push("$name joins in tick $tick, but is in the run from the start")
+            }
+            .Leave { .. } => s.notes.push("$name leaves in tick $tick, but stays in the run until the end"),
+            .Move { x, y, z, yaw, pitch, .. } => {
+                run.actors[i].now.at = Place { x, y, z, yaw, pitch }
+                let feet = world.BlockPos { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }
+                if s.box.has(feet) && !walkers.contains(name) { walkers.push(name) }
+            }
+            .HoldBlock { state, .. } => run.actors[i].now.held = state,
+            .UseBlock { pos, .. } | .BreakBlock { pos, .. } => {
+                for j in 0..run.actors.len() {
+                    if j == i || s.can_be_in_the_way(run.actors[j]) { s.bring_up_to_date(mut run, j, blocks, tick) }
+                }
+                let held = run.actors[i].now.held
+                if input is .UseBlock { .. } && held != run.actors[i].told_held {
+                    run.actors[i].told_held = held
+                    run.act(blocks, s.run_tick(tick), i, .HoldBlock { player: player_of(i), state: held })
+                }
+                let pos = s.pos_in_run(pos)
+                let click: world.Input = if input is .UseBlock { face, point, .. } {
+                    .UseBlock { player: player_of(i), pos, face, point, sequence: 0 }
+                } else {
+                    .BreakBlock { player: player_of(i), pos, sequence: 0 }
+                }
+                run.act(blocks, s.run_tick(tick), i, move click)
+            }
+            .Command { text, .. } => {
+                has_commands = true
+                run.act(blocks, s.run_tick(tick), i, .Command { player: player_of(i), text: text.clone() })
+            }
+            .ToolSetBlock { .. } => {}
+        }
+    }
+    run.step_to(s.run_tick(s.to))
+    if !walkers.is_empty() {
+        s.notes.push("moves are in the run only before a click, but ${some_of(walkers)} also walked through the area")
+    }
+    if has_commands { s.notes.push("commands are copied as they are: positions in them are those of the recorded world") }
+    run
+}
+
+/// Those who click or run a command, as they were at the start.
+fn Scenario.cast(mut s: Scenario) -> Vec<Actor> {
+    let names: Vec<str> = [person.name.clone() for person in s.people]
+    let active: Vec<str> = []
+    for (_, input) in s.inputs {
+        if input is .Join { name, .. } { names.push(name.clone()) }
+        let name = s.name_of(input) ?? continue
+        if (clicked(input) is .Some(_) || input is .Command { .. }) && !active.contains(name) { active.push(name) }
+    }
+    names.sort()
+    names.dedup()
+    let idle = [name.clone() for name in names if !active.contains(name)]
+    if !idle.is_empty() {
+        s.notes.push("${some_of(idle)} did nothing in the area and is not in the run, though a body can stop a block from being placed")
+    }
+    if active.is_empty() {
+        active.push("Tester")
+        s.notes.push("nobody did anything in the area, so Tester only watches")
+    }
+    let actors: Vec<Actor> = []
+    for name in active {
+        let start = s.people.find_index({ p => p.name == name })
+        let now = if start is .Some(i) { s.people[i].clone() } else { Person { name: name.clone() } }
+        actors.push(Actor { name: name.clone(), now })
+    }
+    actors
+}
+
+fn Scenario.name_of(s: Scenario, input: world.Input) -> Option<str> {
+    match input {
+        .Join { player, .. } | .Leave { player } | .Move { player, .. } | .UseBlock { player, .. }
+        | .BreakBlock { player, .. } | .HoldBlock { player, .. } | .Command { player, .. } => s.names.get_cloned(player.raw),
+        .ToolSetBlock { .. } => .None,
+    }
+}
+
+fn Scenario.actor_of(s: Scenario, actors: Vec<Actor>, input: world.Input) -> Option<u64> {
+    let name = s.name_of(input)?
+    actors.find_index({ a => a.name == name })
+}
+
+/// MPT connects the players of a run in order.
+fn player_of(actor: u64) -> world.PlayerId { world.PlayerId { raw: actor.to_u32() + 1 } }
+
+/// A block is placed towards where the head was a tick before, so a player who turned earlier turns earlier in the run.
+/// `first` is the first input of a tick.
+fn Scenario.turn_heads(mut s: Scenario, mut run: Played, blocks: world.Blocks, first: u64) {
+    let tick = s.inputs[first].0
+    let turning: Vec<u64> = []
+    for (at, input) in s.inputs[first..] {
+        if at != tick { break }
+        if clicked(input) is .None { continue }
+        let .Some(i) = s.actor_of(run.actors, input) else { continue }
+        if run.actors[i].now.at.yaw != run.actors[i].told.yaw && !turning.contains(i) { turning.push(i) }
+    }
+    for i in turning {
+        if tick - 1 > s.from {
+            s.bring_up_to_date(mut run, i, blocks, tick - 1)
+        } else {
+            s.notes.push("${run.actors[i].name} turned before the start and clicks in tick $tick, so a block may be placed another way: start a tick earlier")
+        }
+    }
+}
+
+/// A body stops a block from being placed, so it matters where it is and where the run still has it.
+fn Scenario.can_be_in_the_way(s: Scenario, actor: Actor) -> bool {
+    [s.place_in_run(actor.now.at), actor.told].any({ at =>
+        let (low, high) = (s.pos_in_run(s.box.low), s.pos_in_run(s.box.high))
+        at.x > low.x.to_f64() - 1.0 && at.x < high.x.to_f64() + 2.0 && at.z > low.z.to_f64() - 1.0 && at.z < high.z.to_f64() + 2.0
+            && at.y > low.y.to_f64() - 2.0 && at.y < high.y.to_f64() + 1.0
+    })
+}
+
+/// Moves the player of the run to where the recorded one is, in steps that vanilla accepts.
+fn Scenario.bring_up_to_date(mut s: Scenario, mut run: Played, i: u64, blocks: world.Blocks, tick: u64) {
+    let there = s.place_in_run(run.actors[i].now.at)
+    let told = run.actors[i].told
+    if there == told { return }
+    let (dx, dy, dz) = (there.x - told.x, there.y - told.y, there.z - told.z)
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+    if distance > LONGEST_MOVE {
+        let is_too_far = distance > LONGEST_MOVE * MOVES_IN_A_TICK.to_f64().sqrt()
+        let risk = if is_too_far { "vanilla refuses" } else { "vanilla refuses if a block is in the way" }
+        s.notes.push("${run.actors[i].name} moves ${rounded(distance, 1.0)} blocks at once in tick $tick, which $risk")
+    }
+    for step in 1..=MOVES_IN_A_TICK {
+        let part = LONGEST_MOVE * step.to_f64().sqrt() / distance
+        let is_last = part >= 1.0 || step == MOVES_IN_A_TICK
+        let at = if is_last { there } else {
+            Place { x: told.x + dx * part, y: told.y + dy * part, z: told.z + dz * part, ..there }
+        }
+        let to: world.Input = .Move { player: player_of(i), x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch, on_ground: false, flying: true }
+        run.act(blocks, s.run_tick(tick), i, move to)
+        if is_last { break }
+    }
+    run.actors[i].told = there
+}
+
+fn Scenario.place_in_run(s: Scenario, at: Place) -> Place {
+    Place {
+        x: at.x - (s.box.low.x - RUN_ORIGIN.x).to_f64(),
+        y: at.y - (s.box.low.y - RUN_ORIGIN.y).to_f64(),
+        z: at.z - (s.box.low.z - RUN_ORIGIN.z).to_f64(),
+        ..at
+    }
+}
+
+/// An input of run tick `tick`. In the file the positions count from the corner of the scene.
+fn Played.act(mut run: Played, blocks: world.Blocks, tick: u64, actor: u64, move input: world.Input) {
+    run.step_to(tick - 1)
+    if action_of(blocks, input) is .Some(action) {
+        run.operations.push(.Act { tick: tick - 1, player: run.actors[actor].name.clone(), action })
+    }
+    run.inputs.push((tick, move input))
+}
+
+fn Played.is_holding(run: Played) -> bool { run.operations.any({ o => o is .Act { action: .Hold { .. }, .. } }) }
+
+/// A recording knows only the block that somebody holds, and a run names the item that places it.
+fn Played.name_items(mut run: Played, item_of: Map<str, str>) {
+    for i in 0..run.operations.len() {
+        if run.operations[i] is .Act { tick, player, action: .Hold { item: block, count } } {
+            let item = item_of.get_cloned(block) ?? continue
+            run.operations[i] = .Act { tick, player: player.clone(), action: .Hold { item, count } }
+        }
+    }
+}
+
+@derive(std.Json)
+struct PlacingItems { data: Map<str, str> }
+
+/// The item that places each block, both without `minecraft:`.
+fn items_placing(facts: str) -> Map<str, str> fails { std.json.Bad } {
+    let PlacingItems { data } = std.json.decode<PlacingItems>(facts)?
+    let item_of: Map<str, str> = Map.new()
+    for i in 0..data.len() { item_of.insert(plain_name(data.values_view()[i]), plain_name(data.keys_view()[i])) }
+    item_of
+}
+
+fn plain_name(id: str) -> str { if id.starts_with("minecraft:") { id[10..].clone() } else { id.clone() } }
+
+fn Played.step_to(mut run: Played, tick: u64) {
+    if tick <= run.stepped { return }
+    run.operations.push(.Step { tick: run.stepped, ticks: tick - run.stepped })
+    run.stepped = tick
+}
+
+fn in_scene(pos: world.BlockPos) -> world.BlockPos {
+    world.BlockPos { x: pos.x - RUN_ORIGIN.x, y: pos.y - RUN_ORIGIN.y, z: pos.z - RUN_ORIGIN.z }
+}
+
+fn action_of(blocks: world.Blocks, input: world.Input) -> Option<Action> {
+    match input {
+        .Move { x, y, z, yaw, pitch, .. } => {
+            let to: Vec<f64> = [plain(x - RUN_ORIGIN.x.to_f64()), plain(y - RUN_ORIGIN.y.to_f64()), plain(z - RUN_ORIGIN.z.to_f64())]
+            .Some(.Move { to, yaw, pitch })
+        }
+        .UseBlock { pos, face, point, .. } => {
+            // A place in a test cannot have an exponent, which only smaller numbers need.
+            let at = [if v < 0.000001 { 0.0 } else { v } for v in [point.x, point.y, point.z]]
+            .Some(.Use { pos: coordinates_of(in_scene(pos)), face: face_name(face), at })
+        }
+        .BreakBlock { pos, .. } => .Some(.Break { pos: coordinates_of(in_scene(pos)) }),
+        .HoldBlock { state, .. } => {
+            .Some(.Hold { item: "${blocks.name_of(blocks.block_of(state))}", count: 1 })
+        }
+        .Command { text, .. } => .Some(.Command { text: text.clone() }),
+        _ => .None,
+    }
+}
+
+/// Without the noise of moving it, and never small enough for an exponent, which a place in a test cannot have.
+fn plain(value: f64) -> f64 { if value.abs() < 0.000001 { 0.0 } else { rounded(value, 1000000000.0) } }
+
+/// Everybody in the run sees the same blocks.
+fn Scenario.seen_by(s: Scenario, name: str, blocks: world.Blocks) -> Vec<Seen> {
+    let seen: Vec<(u64, Seen)> = []
+    for c in s.changes {
+        let tick = s.run_tick(c.tick)
+        seen.push((tick, .Block { tick, pos: coordinates_of(s.box.inside(c.pos)), state: blocks.format(c.state) }))
+    }
+    for (at, player, text) in s.messages {
+        let tick = s.run_tick(at)
+        if s.names.get_view(player) is .Some(receiver) && receiver == name { seen.push((tick, .Message { tick, text: text.clone() })) }
+    }
+    seen.sort_by { a, b => a.0.cmp(b.0) }
+    [one.1.clone() for one in seen]
+}
+
+/// Plays the run as MPT would and names the first difference from the recording. This finds what the notes cannot
+/// know, for example a wire that updates its neighbours in another order at the new position.
+fn Scenario.play_again(s: Scenario, run: Played, move engine: world.Engine) -> Option<str>
+    needs { world.Journal } fails { Trouble, std.sys.IoError }
+{
+    let first: Vec<world.Input> = [.Leave { player: p.id } for p in engine.world.players]
+    engine.tick(first)?
+    engine.tick([
+        .Join { player: player_of(i), uuid_high: 0, uuid_low: i, name: run.actors[i].name.clone() }
+        for i in 0..run.actors.len()
+    ])?
+    engine.reset(0)?
+    let scene: Vec<(world.BlockPos, world.BlockState)> = []
+    for b in s.scene {
+        let pos = world.BlockPos { x: b.pos[0] + RUN_ORIGIN.x, y: b.pos[1] + RUN_ORIGIN.y, z: b.pos[2] + RUN_ORIGIN.z }
+        let state = engine.blocks.parse(b.state) ?? { fail Trouble { message: "cannot place ${b.state}" } }
+        scene.push((pos, state))
+    }
+    engine.place(scene)?
+    engine.tick([])?
+    let _ = engine.take_outputs()
+    let view = View { states: Map.new() }
+    for (pos, state) in scene { let _ = view.show(pos, state) }
+
+    let next: u64 = 0
+    for tick in s.from + 1..=s.to {
+        let inputs: Vec<world.Input> = []
+        while next < run.inputs.len() && run.inputs[next].0 == s.run_tick(tick) {
+            inputs.push(run.inputs[next].1.clone())
+            next += 1
+        }
+        engine.tick(inputs)?
+        let recorded = [(s.pos_in_run(c.pos), c.state) for c in s.changes if c.tick == tick]
+        let again: Vec<(world.BlockPos, world.BlockState)> = []
+        for output in engine.take_outputs() {
+            if output is .BlockChanged { pos, state } && view.show(pos, state) { again.push((pos, state)) }
+        }
+        if difference(engine.blocks, mut recorded, mut again) is .Some(text) { return .Some("tick $tick of the recording, $text") }
+    }
+    .None
+}
+
+fn difference(
+    blocks: world.Blocks,
+    mut recorded: Vec<(world.BlockPos, world.BlockState)>,
+    mut again: Vec<(world.BlockPos, world.BlockState)>,
+) -> Option<str> {
+    recorded.sort_by { a, b => a.0.cmp(b.0) }
+    again.sort_by { a, b => a.0.cmp(b.0) }
+    let i: u64 = 0
+    while i < recorded.len() && i < again.len() && recorded[i] == again[i] { i += 1 }
+    if i == recorded.len() && i == again.len() { return .None }
+    let is_missing = i == again.len() || (i < recorded.len() && recorded[i].0 <= again[i].0)
+    let (pos, state) = if is_missing { recorded[i] } else { again[i] }
+    let who = if is_missing { "only the recording" } else { "only the run" }
+    .Some("${place_text(in_scene(pos))} of the scene: $who changes it to ${blocks.format(state)}")
+}

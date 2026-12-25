@@ -1,0 +1,266 @@
+/// The commands with which an agent or a person questions a running server or a recording, and controls the server.
+namespace tool
+
+pub const USAGE: str = r#"papercut [--port NUMBER] [--control [FILE]]
+Start a server. With --control every program on this machine can control it with the commands below.
+
+papercut <command> [options]
+
+Look at a running server, at a recording, or at an earlier tick of either:
+  status                      tick, tick times and players; for a recording, what is in it
+  block X Y Z                 the block at a position
+  area X Y Z X Y Z            every block in a box that is not air
+  ticks                       scheduled block ticks, in the order they will run
+  players                     where the players are and what they hold
+  hash                        one hash for each part of the state
+
+Look back, in a recording or in the one the running server is writing:
+  inputs FROM [TO]            what went into these ticks
+  changes X Y Z [FROM [TO]]   when a block changed, and into what
+  trace X Y Z [FROM [TO]]     the work that reached a block, what it changed there and what caused it.
+                              Wires leave out news that would change nothing, so it is not in the list: power news to a
+                              block that ignores power or twice while nothing has changed in between, and shape news to
+                              blocks that keep their shape
+  diff FILE                   the first tick that today's code ends differently
+  diff FILE FILE              the first tick in which two recordings differ
+
+Turn what happened into a test:
+  export [FILE] --tick FROM [TO] --area X Y Z X Y Z
+                              write the area and what players did there from tick FROM on as a run file of MPT, see
+                              mpt/docs/protocol.md, into .papercut/run.json if not given. Says what the file leaves out.
+
+Find out where the time and the memory go:
+  profile [N]                 measure the next N ticks of a running server, 100 if not given
+  profile [FROM [TO]]         with --recording: repeat it and measure these ticks, or all
+                              --timeline FILE also writes every piece of work, for https://ui.perfetto.dev
+                              both also count what the ticks ask the heap for
+  memory                      what holds the memory of a running server, and what of it keeps growing
+
+Control a running server that has control turned on:
+  pause                       stop the time for everybody
+  step [N]                    run N ticks of a paused server, 1 if not given
+  resume                      go on with 20 ticks per second
+  place X Y Z STATE ...       place blocks without causing updates, for example: place 0 65 0 lever[face=floor]
+
+Options:
+  --control FILE              where the server announced itself, .papercut/control.json if not given
+  --recording FILE            ask this recording instead of a server
+  --tick N                    the state right after tick N instead of the latest one
+  --run N                     ticks of this reset, counted from 1; the last one if not given
+  --timeline FILE             where profile writes a timeline
+  --origin X Y Z              for trace: count its positions from here
+  --json                      the answer as JSON. When the server stopped recording before it stopped running, an answer
+                              from its recording is {"recordingEnd": {"tick", "serverTick", "why"}, "answer": ...}
+
+Exit status: 0, or 1 when diff found a difference or export wrote a file that plays differently than the recording, or
+2 when something went wrong.
+"#
+
+/// The files that give state ids their meaning, and what this program calls itself.
+pub struct Setup {
+    pub report: str,
+    pub rules: str,
+    /// `placing_items.json` of the extractor.
+    pub items: str,
+    pub version: str,
+    pub minecraft: str,
+}
+
+@derive(Eq, Show)
+struct Trouble { message: str }
+
+struct Call {
+    command: str,
+    words: Vec<str> = [],
+    is_json: bool = false,
+    control: str = driver.CONTROL_FILE,
+    recording: Option<str> = .None,
+    tick: Option<u64> = .None,
+    last_tick: Option<u64> = .None,
+    area: Vec<i32> = [],
+    run: Option<u64> = .None,
+    timeline: Option<str> = .None,
+    origin: Vec<i32> = [0, 0, 0],
+}
+
+pub fn is_command(word: str) -> bool {
+    match word {
+        "status" | "block" | "area" | "ticks" | "players" | "hash" | "inputs" | "changes" | "trace" | "diff" | "pause"
+        | "step" | "resume" | "place" | "profile" | "memory" | "export" | "help" => true,
+        _ => false,
+    }
+}
+
+/// Runs one command and returns the exit status. The first argument is the command.
+pub fn run(args: [str], setup: Setup) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let call = parse(args)?
+        let (output, status) = call.run(setup)?
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(output)?
+        status
+    } catch {
+        Trouble { message } => {
+            std.sys.Stdio.eprintln(message)
+            2
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            2
+        }
+    }
+}
+
+fn parse(args: [str]) -> Call fails { Trouble } {
+    if args.is_empty() { return Call { command: "help" } }
+    let call = Call { command: args[0].clone() }
+    if !is_command(call.command) { fail Trouble { message: "unknown command ${call.command}, see papercut help" } }
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") {
+            call.words.push(word)
+            continue
+        }
+        if word == "--json" {
+            call.is_json = true
+            continue
+        }
+        if i == args.len() { fail Trouble { message: "$word needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        match word {
+            "--control" => call.control = value,
+            "--recording" => call.recording = .Some(value),
+            "--tick" => {
+                call.tick = .Some(whole(value)?)
+                if call.command == "export" && i < args.len() && is_number(args[i]) {
+                    call.last_tick = .Some(whole(args[i])?)
+                    i += 1
+                }
+            }
+            "--area" => {
+                if i + 5 > args.len() { fail Trouble { message: "--area needs X Y Z X Y Z" } }
+                call.area = coordinates(args[i - 1..i + 5])?
+                i += 5
+            }
+            "--origin" => {
+                if call.command != "trace" { fail Trouble { message: "--origin belongs to trace" } }
+                if i + 2 > args.len() { fail Trouble { message: "--origin needs X Y Z" } }
+                call.origin = coordinates(args[i - 1..i + 2])?
+                i += 2
+            }
+            "--run" => call.run = .Some(whole(value)?),
+            "--timeline" => call.timeline = .Some(value),
+            _ => fail Trouble { message: "unknown option $word, see papercut help" },
+        }
+    }
+    call
+}
+
+fn Call.run(call: Call, setup: Setup) -> (str, u8)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    match call.command {
+        "help" => (USAGE.clone(), 0),
+        "pause" | "step" | "resume" | "place" => {
+            if call.recording is .Some(_) || call.tick is .Some(_) || call.run is .Some(_) {
+                fail Trouble { message: "${call.command} works only on a running server" }
+            }
+            (call.control_server()?, 0)
+        }
+        "inputs" => (call.list_inputs(setup)?, 0),
+        "changes" => (call.list_changes(setup)?, 0),
+        "trace" => (call.trace(setup)?, 0),
+        "diff" => call.compare(setup)?,
+        "profile" => (call.profile(setup)?, 0),
+        "memory" => (call.memory()?, 0),
+        "export" => call.export(setup)?,
+        "status" => {
+            call.expect_words(0, 0, "status")?
+            (if call.recording is .Some(path) { call.describe_recording(path)? } else { call.describe_server()? }, 0)
+        }
+        _ => (call.look(setup)?, 0),
+    }
+}
+
+/// Questions about one state of the world: the running server answers them itself, everything else is a replay.
+fn Call.look(call: Call, setup: Setup) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    let params = match call.command {
+        "block" => {
+            call.expect_words(3, 3, "block X Y Z")?
+            std.json.encode(At { pos: call.position(0)? })
+        }
+        "area" => {
+            call.expect_words(6, 6, "area X Y Z X Y Z")?
+            std.json.encode(Between { from: call.position(0)?, to: call.position(3)? })
+        }
+        _ => {
+            call.expect_words(0, 0, call.command)?
+            "{}"
+        }
+    }
+    let line = request_line("papercut:${call.command}", params)
+    let end: Option<RecordingEnd> = .None
+    let answer = if call.recording is .None && call.tick is .None && call.run is .None {
+        call.find_server()?.ask(line)?
+    } else {
+        let past = call.open_past(setup)?
+        past.go_to(call.run, call.tick)?
+        end = past.end.clone()
+        driver.answer_question(past.replay.engine, line)
+    }
+    let result = result_of(answer)?
+    if call.is_json { json_answer(end, result) } else { text_of(call.command, result)? }
+}
+
+@derive(std.Json)
+struct At { pos: Vec<i32> }
+
+@derive(std.Json)
+struct Between { from: Vec<i32>, to: Vec<i32> }
+
+fn request_line(method: str, params: str) -> str { "{\"id\":1,\"method\":\"$method\",\"params\":$params}\n" }
+
+/// The JSON of the result, or the error as trouble.
+fn result_of(answer: str) -> str fails { Trouble } {
+    let bytes: [u8] = answer
+    let line = std.json.Cursor.new(bytes)
+    let refused = try {
+        if line.get_field("error")? is .Some(error) {
+            error.field("message")?.as_str()?
+        } else {
+            return line.field("result")?.raw()?.to_str()?
+        }
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => "the server gave an answer that is not part of the protocol" }
+    fail Trouble { message: refused }
+}
+
+fn Call.expect_words(call: Call, least: u64, most: u64, form: str) fails { Trouble } {
+    if call.words.len() < least || call.words.len() > most { fail Trouble { message: "expected: papercut $form" } }
+}
+
+fn Call.position(call: Call, from: u64) -> Vec<i32> fails { Trouble } { coordinates(call.words[from..from + 3])? }
+
+fn coordinates(words: [str]) -> Vec<i32> fails { Trouble } {
+    let found: Vec<i32> = []
+    for word in words {
+        found.push(std.num.parse_i32(word) ?? { fail Trouble { message: "$word is not a coordinate" } })
+    }
+    found
+}
+
+fn Call.optional_number(call: Call, at: u64) -> Option<u64> fails { Trouble } {
+    if at < call.words.len() { .Some(whole(call.words[at])?) } else { .None }
+}
+
+fn whole(word: str) -> u64 fails { Trouble } {
+    std.num.parse_u64(word) ?? { fail Trouble { message: "$word is not a whole number" } }
+}
+
+fn is_number(word: str) -> bool {
+    let bytes: [u8] = word
+    !bytes.is_empty() && bytes.all({ b => b >= '0' && b <= '9' })
+}
