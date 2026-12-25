@@ -48,7 +48,7 @@ test("player: four all see each other", { players }, async ({ players: all, step
 })
 
 test("player: a wrong command gets an error message", async ({ player, step, check }) => {
-  await player.command("hello \u017c \u{1f600}")
+  await player.command("hello \u017c \u{1f600}", { mayBeUnknown: true })
   await step(1)
   await player.command("setblock 0 400 0 stone")
   await step(1)

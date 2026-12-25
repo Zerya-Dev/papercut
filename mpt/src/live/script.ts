@@ -108,7 +108,7 @@ function call(action: Action): string {
     case "use-ahead":
       return `useAhead(${action.reach})`
     case "command":
-      return `command(${quote(action.text)})`
+      return `command(${quote(action.text)}${action.mayBeUnknown ? ", { mayBeUnknown: true }" : ""})`
     case "move": {
       const look = Object.entries({ yaw: action.yaw, pitch: action.pitch }).filter(([, value]) => value !== undefined)
       return `${action.mayBeRefused ? "tryMoveTo" : "moveTo"}(${quote(formatPos(action.to))}${look.length ? `, { ${look.map(([key, value]) => `${key}: ${value}`).join(", ")} }` : ""})`

@@ -6,6 +6,7 @@ export type Behaviour =
   | "correct"
   | "nothing" // answers every request, sends no block at all
   | "static" // stores the scene and ignores every action
+  | "commandless" // knows no command
   | "wrong" // a lamp goes out two ticks early
   | "unstable" // a lamp goes out after another time than in the process before, see `starts`
   | "dirty" // reset leaves the blocks in place
