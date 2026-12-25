@@ -182,7 +182,8 @@ export interface Received {
 
 export type Event =
   | { tick: number; kind: "block"; pos: Pos; state: BlockState }
-  | { tick: number; kind: "message"; text: string }
+  /** `keys` is the same message without the words of the game, see "Messages" in `mpt/docs/protocol.md`. */
+  | { tick: number; kind: "message"; text: string; keys?: string }
   | { tick: number; kind: "disconnect"; reason: string }
 
 /** Entities and windows have names such as `zombie`, `zombie#2`, `Tester` and `window`, never the server's numbers. */
@@ -354,4 +355,6 @@ export interface Difference {
   where: string
   expected: unknown
   actual: unknown
+  /** `actual` in the words of the player's language, if it holds keys of messages. */
+  reads?: string
 }

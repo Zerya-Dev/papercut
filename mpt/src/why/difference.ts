@@ -35,6 +35,8 @@ export interface Explained {
   where: string
   expected: unknown
   got: unknown
+  /** `got` in the words of the game, if it holds keys of messages. */
+  reads?: string
   /** Position in the scene, unless it is about a check or a player. */
   pos?: Pos
   /** What is wrong in a few words, for example "3 ticks late". */
@@ -55,7 +57,7 @@ export function explain(file: RunFile): Explained | undefined {
   const first = file.comparison?.first
   if (!first) return undefined
   const { tick, where } = first
-  const base = { tick, where, expected: first.expected, got: first.actual, before: before(file, tick) }
+  const base = { tick, where, expected: first.expected, got: first.actual, ...(first.reads && { reads: first.reads }), before: before(file, tick) }
   const [, position, player] = /^(-?\d+ -?\d+ -?\d+)(?: seen by (.+))?$/.exec(where) ?? []
   const pos = position?.split(" ").map(Number) as Pos | undefined
   const sides = sidesOf(file, player)

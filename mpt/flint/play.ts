@@ -153,7 +153,7 @@ class Game {
     for (const { command, answer, then } of this.#open.splice(0)) {
       const at = messages.findIndex((message, index) => index >= this.#read && answer.test(message))
       if (at < 0) {
-        const reply = messages[this.#read]?.replaceAll("\n", " ") ?? "no answer"
+        const reply = this.#context.player.messageKeys()[this.#read] ?? "no answer"
 const short = command.length > 90 ? `${command.slice(0, 90)}...` : command
         throw new Failure("unsupported", `/${short} answered "${reply}"`)
       }

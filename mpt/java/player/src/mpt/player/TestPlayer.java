@@ -709,6 +709,7 @@ final class TestPlayer {
         var event = new JsonObject();
         event.addProperty("kind", "message");
         event.addProperty("text", text.getString());
+        event.addProperty("keys", Messages.describe(text));
         observations.add(event);
     }
 

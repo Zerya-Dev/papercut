@@ -5,6 +5,7 @@ import { AIR, comparePos, formatPos } from "./blocks.ts"
 import type { Sample } from "./distribution.ts"
 
 export type Change = Extract<Event, { kind: "block" }>
+type Message = Extract<Event, { kind: "message" }>
 export type Check = { name: string; value: unknown }
 
 /** The part of a run that is compared, in one canonical form. */
@@ -169,20 +170,33 @@ export function firstCheckDifference(expected: Check[], actual: RunFile["checks"
   return undefined
 }
 
+/** What a player reads where a check has the keys of messages. The words come from the run, so nothing is recorded. */
+export function inWords(observed: RunFile["observed"], keyed: unknown): string | undefined {
+  if (typeof keyed !== "string") return undefined
+  const messages = Object.values(observed).flat().filter((event) => event.kind === "message")
+  const longestFirst = messages.toSorted((a, b) => (b.keys?.length ?? 0) - (a.keys?.length ?? 0))
+  const words = longestFirst.reduce((text, message) => (message.keys ? text.replaceAll(message.keys, () => message.text) : text), keyed)
+  return words === keyed ? undefined : words
+}
+
 /** Messages are compared apart from the blocks, because a server may be right about one and not about the other. */
 export function firstMessageDifference(a: RunFile, b: RunFile): Difference | undefined {
   const players = [...new Set([...Object.keys(a.observed), ...Object.keys(b.observed)])]
   const messagesOf = (file: RunFile, player: string) => (file.observed[player] ?? []).filter((event) => event.kind === "message")
-  const text = (message: { tick: number; text: string } | undefined, tick: number) =>
-    !message ? "no message" : message.tick === tick ? message.text : `no message ("${message.text}" at tick ${message.tick})`
+  const text = (message: Message | undefined, other: Message | undefined, tick: number) => {
+    if (!message) return "no message"
+    if (message.tick !== tick) return `no message ("${message.text}" at tick ${message.tick})`
+    return message.tick === other?.tick && message.text === other.text ? message.keys : message.text
+  }
   return players
     .flatMap((player): Difference[] => {
       const [left, right] = [messagesOf(a, player), messagesOf(b, player)]
       for (let index = 0; index < Math.max(left.length, right.length); index++) {
         const [one, other] = [left[index], right[index]]
-        if (one?.tick === other?.tick && one?.text === other?.text) continue
+        const hasSameKeys = one?.keys === other?.keys || one?.keys === undefined || other?.keys === undefined
+        if (one?.tick === other?.tick && one?.text === other?.text && hasSameKeys) continue
         const tick = Math.min(one?.tick ?? Infinity, other?.tick ?? Infinity)
-        return [{ tick, where: `message to ${player}`, expected: text(one, tick), actual: text(other, tick) }]
+        return [{ tick, where: `message to ${player}`, expected: text(one, other, tick), actual: text(other, one, tick) }]
       }
       return []
     })

@@ -84,6 +84,8 @@ export interface Player {
   items(): Promise<Items>
   /** Every message this player has received in this test. */
   messages(): string[]
+  /** The same without the words of the game: keys, arguments and colors, such as `red commands.setblock.failed`. */
+  messageKeys(): string[]
   /** Which part of the world this player has, and what was wrong with what the server sent. */
   received(): Promise<Received>
 
@@ -549,7 +551,11 @@ export class Run {
       received: () => this.#do(`what ${name} received`, () => this.#session.received(name)),
       items: () => this.#do(`items of ${name}`, () => this.#session.inventory(name)),
       digest: () => this.#digest(name),
-      messages: () => this.#file.observed[name]!.flatMap((event) => (event.kind === "message" ? [event.text] : [])),
+      messages: () => this.#messages(name).map(({ text }) => text),
+      messageKeys: () => this.#messages(name).map(({ keys }) => {
+        if (keys === undefined) throw new Failure("unsupported", "the test player does not know the keys of messages")
+        return keys
+      }),
     }
   }
 
@@ -904,6 +910,10 @@ export class Run {
     if (!this.onStep) return
     this.#locate(check, call)
     this.onStep({ kind: "check", index, check })
+  }
+
+  #messages(player: string) {
+    return this.#file.observed[player]!.filter((event) => event.kind === "message")
   }
 
   /** Everything that is not air for this player, by position in the scene. */

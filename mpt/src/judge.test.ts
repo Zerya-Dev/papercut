@@ -133,6 +133,13 @@ test("a last digest without any change shows nothing, an earlier one is fine", (
   expect(showsNothing(runOf(oneIsFarAway, [...digests(seen, 2, 5), ...digests([], 5)]))).toBe(true)
 })
 
+test("a check with keys of messages also says what the player reads", () => {
+  const says: Event = { tick: 3, kind: "message", text: "Too low", keys: "red argument.low(1)" }
+  const checks = (value: string) => [{ tick: 3, name: "answer", value }]
+  const run = judged(runOf([], checks("red argument.low(0)")), runOf([says], checks("red argument.low(1) | nothing")))
+  expect(run.comparison?.first).toMatchObject({ actual: "red argument.low(1) | nothing", reads: "Too low | nothing" })
+})
+
 test("two runs are compared by blocks and by checks", () => {
   expect(firstDifference(runOf([lamp(3, ON)]), runOf([lamp(3, ON)]))).toBeUndefined()
   expect(firstDifference(runOf([]), runOf([], [{ tick: 2, name: "a", value: 1 }]))?.where).toBe('check "a"')
@@ -149,5 +156,8 @@ test("messages are compared apart from the blocks", () => {
     expected: "done",
     actual: 'no message ("done" at tick 6)',
   })
+  const keyed = (keys: string) => runOf([{ ...says(4, "done"), keys } as Event])
+  expect(firstMessageDifference(keyed("a.done"), one)).toBeUndefined()
+  expect(firstMessageDifference(keyed("a.done"), keyed("red a.done"))).toMatchObject({ expected: "a.done", actual: "red a.done" })
   expect(firstMessageDifference(runOf({ Alex: [says(2, "hi")] }), runOf({ Alex: [] }))).toMatchObject({ tick: 2, actual: "no message" })
 })

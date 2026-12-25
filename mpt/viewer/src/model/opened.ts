@@ -37,6 +37,7 @@ export interface FirstDifference {
   where: string
   expected: unknown
   actual: unknown
+  reads: string | undefined
   /** The position in the scene, when the difference is about a block. */
   key: string | undefined
 }
@@ -71,7 +72,7 @@ function firstDifference(run: RunFile): FirstDifference | undefined {
   const first = run.comparison?.first
   if (!first) return undefined
   const key = WHERE.exec(first.where)?.[1]
-  return { tick: first.tick, where: first.where, expected: first.expected, actual: first.actual, key }
+  return { tick: first.tick, where: first.where, expected: first.expected, actual: first.actual, reads: first.reads, key }
 }
 
 function firstWrongPlayer(run: RunFile, players: string[]): string | undefined {

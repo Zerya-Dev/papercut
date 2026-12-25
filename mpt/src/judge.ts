@@ -2,7 +2,7 @@ import type { Difference, Outcome, RunFile } from "./protocol.ts"
 import type { Expected } from "./expected.ts"
 import { compareSamples, firstDistributionDifference } from "./distribution.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
-import { changesIn, Digest, firstChangeDifference, firstCheckDifference, firstSceneDifference, resultOf } from "./result.ts"
+import { changesIn, Digest, firstChangeDifference, firstCheckDifference, firstSceneDifference, inWords, resultOf } from "./result.ts"
 import type { Trial } from "./run.ts"
 
 export const show = (value: unknown): string => (typeof value === "string" ? value : JSON.stringify(value))
@@ -42,7 +42,8 @@ export function judge({ file, stopped }: Trial, expected: Expected | undefined, 
   if (distributions) file.comparison.distributions = distributions
   if (isDraft) file.comparison.draft = true
   if (!first) return isDraft ? end("unconfirmed", `matches a draft from a single run, ${howToRecord}`) : end("pass")
-  file.comparison.first = first
+  const reads = inWords(file.observed, first.actual)
+  file.comparison.first = reads === undefined ? first : { ...first, reads }
   return end("fail", describeDifference(first))
 }
 

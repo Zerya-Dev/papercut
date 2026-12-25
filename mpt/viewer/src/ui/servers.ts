@@ -47,6 +47,7 @@ function table(columns: Column[], actions: Actions): HTMLElement {
           h("p", {}, `Tick ${difference.tick}, ${difference.where}`),
           h("p", {}, "recorded ", h("code", {}, showDifference(difference).expected)),
           h("p", {}, "here ", h("code", {}, showDifference(difference).actual)),
+          difference.reads && h("p", {}, `which reads: ${difference.reads}`),
         ]
         : [run.reason ?? ""]),
       checks.map((name) => row(name, ({ opened }) => [h("code", {}, show(opened.run.checks.find((check) => check.name === name)?.value))])),

@@ -158,6 +158,8 @@ test("noise harms only its sender", async ({ server, player, step, check }) => {
 - `server.visit(names)` lets people in, all at the same moment, and sends them away after the test. `welcome()`,
   `received()` and `blocks()` say what they were sent. How many ticks a visit takes is different every time, so such a
   test compares only its checks, and what it builds should be at rest before.
+- `player.messageKeys()` gives the messages with keys, arguments and colors, `player.messages()` in the words of the game. Only
+  record the first ones: the words are Mojang's.
 - `player.received()` works for the players of the test as well. Its `faults` should be empty.
 - `player.saw("acknowledged")` has, for each click, the blocks that the player knew when the server confirmed it.
 - `server.call(callers)` opens a connection for each entry, sends its bytes and hangs up. `server.end()` returns the exit
