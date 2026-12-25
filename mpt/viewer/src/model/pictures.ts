@@ -1,3 +1,4 @@
+import type { Work } from "../frames.ts"
 import type { Range } from "./range.ts"
 
 const NARROWEST = 34
@@ -39,9 +40,9 @@ export function stagesOf(changed: readonly number[], difference: number | undefi
 export class Pictures<P> {
   private readonly all = new Map<number, { picture: P; size: number | undefined }>()
   private readonly make: (tick: number, like: P | undefined) => P
-  private readonly paint: (picture: P, tick: number, size: number) => void
+  private readonly paint: (picture: P, tick: number, size: number) => unknown
 
-  constructor(make: (tick: number, like: P | undefined) => P, paint: (picture: P, tick: number, size: number) => void) {
+  constructor(make: (tick: number, like: P | undefined) => P, paint: (picture: P, tick: number, size: number) => unknown) {
     this.make = make
     this.paint = paint
   }
@@ -55,12 +56,13 @@ export class Pictures<P> {
   }
 
   /** The work for those of these ticks that have no picture of this size. */
-  missing(ticks: readonly number[], size: number): (() => void)[] {
+  missing(ticks: readonly number[], size: number): Work[] {
     this.dropBesides(new Set(ticks))
     return ticks.filter((tick) => this.all.get(tick)?.size !== size).map((tick) => () => {
       const { picture } = this.all.get(tick)!
-      this.paint(picture, tick, size)
+      if (this.paint(picture, tick, size) === false) return false
       this.all.set(tick, { picture, size })
+      return true
     })
   }
 

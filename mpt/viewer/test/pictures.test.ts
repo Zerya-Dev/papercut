@@ -72,6 +72,30 @@ test("nothing is painted while the zoom goes on, and later only what is missing 
   expect(painted.slice(4)).toEqual(["3 80"])
 })
 
+test("a picture that takes long goes on in the next frame, and new work comes before it", () => {
+  const painted: number[] = []
+  let left = 3
+  const pictures = new Pictures<string>(String, (_, tick) => (tick === 1 && --left > 0 ? false : painted.push(tick)))
+  const idle = new Idle()
+  const show = (ticks: number[]) => {
+    for (const tick of ticks) pictures.at(tick)
+    idle.start(pictures.missing(ticks, 58), true)
+  }
+  show([1, 2])
+  nextFrame()
+  nextFrame()
+  expect(painted).toEqual([])
+  nextFrame()
+  expect(painted).toEqual([1, 2])
+  left = 3
+  pictures.outdate()
+  show([1, 2])
+  nextFrame()
+  show([2])
+  while (frames.size > 0) nextFrame()
+  expect(painted).toEqual([1, 2, 2])
+})
+
 test("a new picture looks like the nearest one that is painted", () => {
   const pictures = new Pictures<string>((tick, like) => `${tick} like ${like?.split(" ")[0]}`, () => {})
   expect(pictures.at(10)).toBe("10 like undefined")

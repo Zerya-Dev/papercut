@@ -24,20 +24,25 @@ export function oncePerFrame<T>(run: (last: T) => void) {
 const PAINT_MS = 6
 const REST_MS = 80
 
+/** A piece of work. It returns false when it needs another frame to go on. */
+export type Work = () => unknown
+
 /** Does work that can wait: a few pieces per frame, and none while new work keeps coming. */
 export class Idle {
   private frame = 0
   private timer: ReturnType<typeof setTimeout> | undefined
 
   /** Instead of what is left of the work before. */
-  start(work: (() => void)[], isUrgent: boolean) {
+  start(work: Work[], isUrgent: boolean) {
     cancelAnimationFrame(this.frame)
     clearTimeout(this.timer)
     if (work.length === 0) return
     const go = () => {
       const end = performance.now() + PAINT_MS
-      do work.shift()!()
-      while (work.length > 0 && performance.now() < end)
+      do {
+        if (work[0]!() === false) break
+        work.shift()
+      } while (work.length > 0 && performance.now() < end)
       if (work.length > 0) this.frame = requestAnimationFrame(go)
     }
     if (isUrgent) this.frame = requestAnimationFrame(go)
