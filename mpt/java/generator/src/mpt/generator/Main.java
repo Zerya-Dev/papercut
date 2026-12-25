@@ -80,6 +80,7 @@ public final class Main {
             case "time-square" -> timeSquare(params);
             case "vanilla:structures" -> structures(params);
             case "vanilla:traits" -> forEach(params, chunk -> new ChunkLayers(world(), chunk).traits());
+            case "vanilla:light" -> Lights.run(world(), params.getAsJsonArray("lines"), params.has("whole"));
             case "vanilla:ties" -> forEach(params, chunk -> Ties.around(world(), chunk));
             default -> throw new InvalidRequest("unsupported", "unknown method " + method);
         };
@@ -92,7 +93,7 @@ public final class Main {
         SharedConstants.tryDetectVersion();
         var version = SharedConstants.getCurrentVersion().id();
         return Map.of("protocol", PROTOCOL, "engine", "vanilla", "engineVersion", version, "minecraft", version,
-            "layers", Layer.names(), "structureSets", List.of("*"), "extensions", List.of("vanilla:structures", "vanilla:traits", "vanilla:ties"));
+            "layers", Layer.names(), "structureSets", List.of("*"), "extensions", List.of("vanilla:structures", "vanilla:traits", "vanilla:light", "vanilla:ties"));
     }
 
     private Object open(JsonObject params) throws Exception {

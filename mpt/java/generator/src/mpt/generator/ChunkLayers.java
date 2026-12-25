@@ -78,6 +78,7 @@ final class ChunkLayers {
                 case FLUID_UPDATES -> fluidUpdates();
                 case HEIGHTMAPS -> heightmaps();
                 case FEATURES -> finished().blocks();
+                case LIGHT -> finished().light();
                 case BLOCK_ENTITIES -> new Lines(finished().blockEntities());
                 case UPDATES -> new Lines(finished().updates());
             };
