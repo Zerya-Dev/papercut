@@ -1,5 +1,5 @@
 // What the suite cannot ask, because its driver stops the clock: Papercut as people start it, until Ctrl-C.
-import { deepStrictEqual, ok, rejects, strictEqual } from "node:assert"
+import { deepStrictEqual, rejects, strictEqual } from "node:assert"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { rmSync } from "node:fs"
