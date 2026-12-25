@@ -1,5 +1,5 @@
 import { type Context, test } from "mpt"
-import { linesOf, SavedWorld } from "mpt/saved"
+import { get, linesOf, SavedWorld } from "mpt/saved"
 
 /** These tests begin and end in the files, because a player does not see everything that a server has to keep. */
 const inFile = (world: SavedWorld, file: string, only: RegExp): Record<string, string> =>
@@ -76,5 +76,7 @@ test("player: a rider keeps the boat, the pig and what they have", { timeout: 60
   check("seen", player.entities().map(({ type }) => type).sort())
   await server.stop()
   const world = new SavedWorld(server.world)
+  // Vanilla writes them in any order.
+  world.change(playerFile(world), (data) => get(data, "active_effects", "list").sort((a, b) => get(a, "id", "text").localeCompare(get(b, "id", "text"))))
   check("in the player's file", inFile(world, playerFile(world), /^(RootVehicle|active_effects|EnderItems|Inventory|Xp(Level|P|Total)|respawn|abilities|Dimension)/))
 })
