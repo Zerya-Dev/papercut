@@ -124,6 +124,8 @@ export function describeOperation(operation: Operation, opened: Opened): string 
       return `The test gave ${operation.count} ${operation.item} to ${operation.player}, into ${operation.slot}`
     case "restart":
       return "The server restarted"
+    case "pack":
+      return `The test wrote the data pack ${operation.name}: ${Object.keys(operation.files).join(", ")}`
     case "act":
       return `${operation.player} ${describeAction(operation.action, operation.tick, opened)}`
     default:

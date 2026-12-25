@@ -4,7 +4,7 @@ import { blockName, contrast, parseBlock } from "./block.ts"
 import { judgeChecks } from "./checks.ts"
 import { AIR, byPosition, changesAt, effectTick, keyOf, stateAt, type Timeline, timeline } from "./world.ts"
 
-export type StepKind = "scene" | "join" | "leave" | "use" | "break" | "move" | "hold" | "command" | "spawn" | "give" | "restart" | "other" | "time" | "check" | "change" | "end"
+export type StepKind = "scene" | "join" | "leave" | "use" | "break" | "move" | "hold" | "command" | "spawn" | "give" | "restart" | "pack" | "other" | "time" | "check" | "change" | "end"
 
 export interface Step {
   id: string
@@ -204,7 +204,7 @@ function happening(before: string, after: string): string {
   return `${to.name} ${saying ?? changed.map(([name, value]) => `${name} ${from.props[name] ?? "none"} → ${value}`).join(", ")}`
 }
 
-const KNOWN: ReadonlySet<string> = new Set(["join", "leave", "use", "break", "move", "hold", "command", "spawn", "give", "restart"])
+const KNOWN: ReadonlySet<string> = new Set(["join", "leave", "use", "break", "move", "hold", "command", "spawn", "give", "restart", "pack"])
 
 /** A newer runner may write kinds that this viewer has never heard of. */
 function kindOf(operation: Operation): StepKind {
@@ -220,6 +220,7 @@ function titleOf(operation: Operation, views: ReadonlyMap<string, Timeline>): st
   if (operation.kind === "spawn") return `${operation.type} appears at ${operation.pos.join(" ")}`
   if (operation.kind === "give") return `${operation.player} gets ${operation.count} ${operation.item}`
   if (operation.kind === "restart") return "The server restarts"
+  if (operation.kind === "pack") return `The data pack ${operation.name} changes`
   if (operation.kind !== "act") return JSON.stringify(operation)
   const { player, action, tick } = operation
   const view = views.get(player)

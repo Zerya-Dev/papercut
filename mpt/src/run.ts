@@ -162,6 +162,12 @@ export interface Context<Name extends string = string> {
     call(callers: readonly Uint8Array[]): Promise<void>
     /** Lets go of the server, which then has to end by itself, and returns its exit code. The test cannot go on after it. */
     end(): Promise<string>
+    /**
+     * Writes a data pack into the folder of the world, in place of one with the same name. Files are named from the root of
+     * the pack, and what is not text becomes JSON. Without a `pack.mcmeta` it gets one that fits. The server reads the
+     * pack at `/reload` or at a restart.
+     */
+    addPack(name: string, files: Readonly<Record<string, unknown>>): Promise<void>
   }
   player: Player
   players: Record<Name, Player>
@@ -436,6 +442,14 @@ export class Run {
           return this.#do(`${callers.length} calls`, () => this.#session.call(callers, () => this.#step(1, call)))
         },
         end: () => this.#do("the end of the server", () => this.#session.end()),
+        addPack: (name, files) => {
+          const call = new Call()
+          return this.#do(`the pack ${name}`, async () => {
+            const texts = packFiles(files)
+            this.#session.addPack(name, texts)
+            this.#begin({ tick: this.#session.tick, kind: "pack", name, files: texts }, call)
+          })
+        },
       },
       player: players[this.#names[0]!]!,
       players,
@@ -901,12 +915,20 @@ function square(state: string, size: number, y: number): Record<string, string> 
   return Object.fromEntries(line.flatMap((x) => line.map((z) => [`${x} ${y} ${z}`, state])))
 }
 
-/** Four decimals are what the player reports, and subtracting must not add more. */
 function noteOnWires(test: string, [first, ...others]: string[]): string {
   const more = others.length ? ` and ${others.length} more` : ""
   return `${test}: the wire at ${first}${more} has an open side towards something that it connects to in a game. Name its sides, such as "east=side", or "east=none" if the test needs that`
 }
 
+/** The data pack format of the Minecraft version that the tests are for. */
+const PACK_FORMAT = 129
+
+function packFiles(files: Readonly<Record<string, unknown>>): Record<string, string> {
+  const usual = { "pack.mcmeta": { pack: { description: "", min_format: PACK_FORMAT, max_format: PACK_FORMAT } } }
+  return Object.fromEntries(Object.entries({ ...usual, ...files }).map(([path, content]) => [path, typeof content === "string" ? content : JSON.stringify(content)]))
+}
+
+/** Four decimals are what the player reports, and subtracting must not add more. */
 const relative = (place: Place): Place => subtract(place, ORIGIN).map((value) => Math.round(value * 10_000) / 10_000) as Place
 
 const shown = (entity: Entity): SeenEntity => ({ ...entity, pos: formatPos(relative(entity.pos)) })

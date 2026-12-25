@@ -127,6 +127,9 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   `scene.spawn("item", "3 1 0", '{Item:{id:"diamond",count:3},PickupDelay:0}')`.
 - Mobs ignore a creative player: `player.command("gamemode survival")`. A survival player in the air is kicked, so put a
   floor there first.
+- `server.addPack("mine", { "data/a/tags/block/b.json": { values: ["stone"] } })` writes a data pack into the world, and the
+  command `/reload` or `server.restart()` makes the server read it. A test with packs costs a server of its own, so put
+  many cases into one.
 - `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
 - A move over 10 blocks is refused by vanilla. The test then stops and says so. Use `player.command("tp ...")`.
   In a test about refused moves `player.tryMoveTo(place)` goes on from wherever the player is then.

@@ -1,5 +1,5 @@
 import { once } from "node:events"
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { connect, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -198,6 +198,19 @@ export class Session {
   async leaveNow(player: string): Promise<void> {
     await this.#players.rpc.request("leave", { player })
     this.#forget(player)
+  }
+
+  /** Replaces a data pack of the world. The server is not used for another test then, which would still have the pack. */
+  addPack(name: string, files: Readonly<Record<string, string>>): void {
+    const { datapacks } = this.#ports
+    if (!datapacks) throw new Failure("unsupported", `${this.hello.engine} does not say where the data packs of its world are ("datapacks" in mpt/docs/protocol.md)`)
+    this.worn = true
+    const folder = join(datapacks, name)
+    rmSync(folder, { recursive: true, force: true })
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(folder, path)), { recursive: true })
+      writeFileSync(join(folder, path), text)
+    }
   }
 
   /** Saves the world, starts the server again and leaves everybody outside. */

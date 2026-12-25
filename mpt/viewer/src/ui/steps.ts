@@ -17,6 +17,7 @@ const KINDS: Record<StepKind, string> = {
   spawn: "M8 3v10M3 8h10",
   give: "M2.5 6h11v7.5h-11zM8 6v7.5M8 6C4 6 5 2 8 6c3-4 4 0 0 0",
   restart: "M12.5 8A4.5 4.5 0 1 1 11 4.6M11.5 2v3h-3",
+  pack: "M2.5 12.5v-9h4l1.5 2h5.5v7z",
   other: "M8 5.5a2.5 2.5 0 1 0 .01 0z",
   join: "M8 3a2.2 2.2 0 1 0 .01 0zM3.5 13.5c0-5 9-5 9 0",
   leave: "M8 3a2.2 2.2 0 1 0 .01 0zM3.5 13.5c0-5 9-5 9 0",

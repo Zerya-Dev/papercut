@@ -1,5 +1,6 @@
 package mpt.driver;
 
+import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.IOException;
@@ -21,6 +22,7 @@ import net.minecraft.network.protocol.common.ClientboundCustomPayloadPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.Vec3;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,7 +75,10 @@ public final class Driver {
         recallSeed();
         Path ready = Path.of(System.getenv(READY_VARIABLE)).toAbsolutePath();
         Path partial = ready.resolveSibling(ready.getFileName() + ".partial");
-        Files.writeString(partial, "{\"game\":%d,\"driver\":%d}\n".formatted(gamePort(), channel.port()));
+        Files.writeString(partial, new Gson().toJson(Map.of(
+            "game", gamePort(),
+            "driver", channel.port(),
+            "datapacks", server.getWorldPath(LevelResource.DATAPACK_DIR).toAbsolutePath().normalize().toString())));
         Files.move(partial, ready, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
