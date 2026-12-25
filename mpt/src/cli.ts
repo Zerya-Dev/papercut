@@ -13,6 +13,7 @@ import { matrix } from "./matrix.ts"
 import { describeCause, describeRun, place, TextReporter } from "./reporter.ts"
 import { firstMessageDifference, resultOf } from "./result.ts"
 import { DEFAULT_TESTS } from "./paths.ts"
+import { EXTENSIONS } from "./schematic/load.ts"
 import type { WarmPool } from "./watch/pool.ts"
 import { workersFor } from "./workers.ts"
 
@@ -24,9 +25,20 @@ const HELP = `mpt: one test suite for every Minecraft server
       Record the expected results from vanilla, from n >= 5 fresh servers. Saves nothing if the runs differ.
       --draft writes what one run on one warm server shows. A draft is never a pass.
       --confirm makes a full recording of every test that has a draft.
+  mpt why <part of a name> [-e engine]
+      Say why a test fails: the first difference, what led to it, and what to do next. See mpt why --help.
+  mpt fuzz [-e engine]...   Look for differences between two engines with random scenes, see mpt fuzz --help.
   mpt explore <file> [-t name] [-e engine]...
       Run scenes without an expected result. With several engines, show where they differ from the first one.
+      A schematic file works too: then each of its levers, buttons and plates is tried in a scene of its own.
+  mpt schematic <file>      What a .schem, .litematic or structure .nbt holds, see mpt schematic --help.
+  mpt live <command>        Type a scene one operation at a time, see mpt live --help.
+  mpt codegen [name]        Play in the real game and get a test of what you did, see mpt codegen --help.
+  mpt replay <run file> [-e engine]...
+      Repeat the actions of a run on another engine, and show the first difference from it.
   mpt show <run file>       Print a run as text.
+  mpt watch [file...]       Rerun the affected tests after every save, see mpt watch --help.
+  mpt view [folder]         Open the viewer in a browser, on .mpt by default. It also shows a schematic file.
   mpt engines               List the engines.
   mpt driver [-e engine]... Check that the driver of a server keeps the promises of docs/protocol.md.
 
@@ -39,11 +51,22 @@ MPT_ENGINES=<file.json> adds engines: { "name": { "server": ["command", "{workdi
 
 const MINIMUM_RECORDINGS = 5
 
-const { values, positionals } = parse()
+/** Commands with options of their own. */
+const OWN: Record<string, ((args: string[]) => Promise<number | undefined>) | undefined> = {
+  live: async (args) => (await import("./live/client.ts")).live(args),
+  codegen: async (args) => (await import("./codegen/codegen.ts")).codegen(args),
+  watch: async (args) => (await import("./watch/client.ts")).watch(args),
+  schematic: async (args) => (await import("./schematic/client.ts")).schematic(args),
+  why: async (args) => (await import("./why/why.ts")).why(args),
+  fuzz: async (args) => (await import("./fuzz/fuzz.ts")).fuzz(args),
+}
+
+const own = OWN[process.argv[2] ?? ""]
+const { values, positionals } = own ? { values: {} as ReturnType<typeof parse>["values"], positionals: [] } : parse()
 const [command, ...targets] = positionals
 
 try {
-  process.exitCode = await main()
+  process.exitCode = own ? await own(process.argv.slice(3)) : await main()
 } catch (error) {
   console.error(`mpt: ${messageOf(error)}`)
   process.exitCode = 2
@@ -88,9 +111,15 @@ async function main(): Promise<number | undefined> {
       return report(await start("record", values.engine ?? ["vanilla"], count(values.runs, MINIMUM_RECORDINGS)))
     case "explore":
       return explore([...new Set(values.engine ?? ["papercut"])])
+    case "replay": {
+      const { replay } = await import("./live/replay.ts")
+      return replay(resolve(oneTarget("a run file")), values.engine ?? ["papercut"])
+    }
     case "show":
       console.log(describeRun(readRun(oneTarget("a run file"))))
       return 0
+    case "view":
+      return (await import("./open-viewer.ts")).view(targets[0])
     case "engines":
       for (const engine of loadEngines().values()) {
         const missing = lacking(engine)
@@ -120,7 +149,8 @@ function report(reporter: TextReporter): number {
 }
 
 async function explore(engines: string[]): Promise<number> {
-  const file = resolve(oneTarget("a scene file"))
+  const target = resolve(oneTarget("a scene file"))
+  const file = EXTENSIONS.test(target) ? (await import("./schematic/client.ts")).writeTrials(target) : target
   const reporter = await start("explore", engines, 1, file)
   const names = [...new Set(reporter.finished.map(({ name }) => name.replace(/ \[[^\]]*\]$/, "")))]
   if (engines.length === 1) {

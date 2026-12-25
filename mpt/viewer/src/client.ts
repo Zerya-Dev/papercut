@@ -1,0 +1,56 @@
+import type { About, AssetStatus, RunEntry, ServerEvent, Tests } from "../shared/api.ts"
+import type { Network, NetworkRequest } from "../shared/network.ts"
+import type { RunRequest } from "../shared/runner.ts"
+
+async function get(path: string, query: Record<string, string> = {}): Promise<Response> {
+  const response = await fetch(`${path}?${new URLSearchParams(query)}`)
+  if (!response.ok) throw new Error(await response.text())
+  return response
+}
+
+async function post(path: string, body: unknown): Promise<void> {
+  const response = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+  if (!response.ok) throw new Error(await response.text())
+}
+
+export const client = {
+  runs: async (): Promise<RunEntry[]> => (await get("/api/runs")).json(),
+  run: async (id: string): Promise<string> => (await get("/api/run", { id })).text(),
+  tests: async (): Promise<Tests> => (await get("/api/tests")).json(),
+  source: async (file: string): Promise<string> => (await get("/api/source", { file })).text(),
+  about: async (): Promise<About> => (await get("/api/about")).json(),
+  openInEditor: (file: string, line: number) => post("/api/open", { file, line }),
+  assets: async (version: string): Promise<AssetStatus> => (await get("/api/assets", { version })).json(),
+  assetPack: async (version: string): Promise<Uint8Array> => new Uint8Array(await (await get("/api/assets.zip", { version })).arrayBuffer()),
+  downloadAssets: (version: string) => post("/api/assets/download", { version }),
+  network: async (request: NetworkRequest): Promise<Network> => (await get("/api/network", { ...request })).json(),
+  packet: async (capture: string, n: number): Promise<unknown> => (await get("/api/packet", { capture, n: String(n) })).json(),
+  packetBytes: async (capture: string, n: number): Promise<string> => (await get("/api/packet-bytes", { capture, n: String(n) })).text(),
+  record: (request: NetworkRequest) => post("/api/record", request),
+  start: (request: RunRequest) => post("/api/job", request),
+  stop: () => post("/api/job/stop", {}),
+
+  /**
+   * The browser connects again by itself when the server comes back. A hidden page lets go of its connection, because a
+   * browser allows only six to one server, and the seventh open tab would wait forever.
+   */
+  listen(received: (event: ServerEvent) => void, connected: (yes: boolean) => void) {
+    let events: EventSource | undefined
+    const close = () => {
+      events?.close()
+      events = undefined
+    }
+    const follow = () => {
+      if (document.hidden) return close()
+      if (events) return
+      events = new EventSource("/api/events")
+      events.onopen = () => connected(true)
+      events.onerror = () => connected(false)
+      events.onmessage = ({ data }) => received(JSON.parse(data))
+    }
+    document.addEventListener("visibilitychange", follow)
+    addEventListener("pagehide", close)
+    addEventListener("pageshow", follow)
+    follow()
+  },
+}

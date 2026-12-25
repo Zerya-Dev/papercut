@@ -38,7 +38,7 @@ subject and folds the variants of a loop by the bracket, so:
   `redstone_wire[east=side,west=side]`. A run has a note about every wire with an open side beside something that it
   connects to. If the test needs that, write `east=none`.
 - Properties that you leave out have vanilla's default, which is `face=wall` for a lever and a button.
-- A wrong name or property stops the test as `setup-failed`.
+- A wrong name or property stops the test as `setup-failed`. `mpt live place` tells you before you write anything.
 
 ## A machine from the game
 
@@ -47,6 +47,8 @@ lowest corner comes to `at`. After that it is like `scene.place`, and both can b
 
 - It reads `.schem` (Sponge, versions 2 and 3), `.litematic`, and the `.nbt` of a structure block. An old `.schematic`
   with numbers has to be converted first, and the message says how.
+- `mpt schematic door.schem` shows what is in it and where its levers, buttons and plates are. With `--test my-door` it
+  writes a first test. `mpt explore door.schem -e vanilla -e papercut` tries every control on both servers.
 - Only blocks are loaded. Entities, the contents of containers and scheduled ticks are left out, and a note says so in
   every run. A comparator that read a full chest finds an empty one.
 - Blocks stay as they were saved, also those from an older Minecraft. A name that Minecraft does not know any more stops
@@ -152,18 +154,42 @@ test("noise harms only its sender", async ({ server, player, step, check }) => {
 
 | Step | Command |
 | --- | --- |
+| Try it on both servers | `mpt live start -e vanilla -e papercut`, then `mpt live place`, `use`, `step`, `look` |
+| Make a test of it | `mpt live save my-scene` |
+| Try a machine from the game | `mpt explore door.schem -e vanilla -e papercut`, or `mpt live load door.schem` |
+| Look at it | `mpt schematic door.schem`, or `mpt view door.schem` in a browser |
+| Make a test of it | `mpt schematic door.schem --test my-door` |
+| Play it in the real game instead | `mpt codegen my-scene --view`, then join, build, `!start`, use it, `!done` |
 | Run a file you wrote by hand | `mpt explore mpt/tests/my-scene.test.ts -e vanilla -e papercut` |
-| See a run tick by tick | `mpt show <run file>` |
+| Understand why a test fails | `mpt why "a part of its name"`, see below |
+| See a run tick by tick | `mpt show <run file>`, or `mpt view` in a browser |
 | Get a quick draft | `mpt record my-scene --draft`: one run on one warm server |
 | Record the result | `mpt record my-scene`, or `mpt record --confirm` for all drafts: five fresh servers |
 | Compare Papercut | `just mpt-test my-scene` |
+| Compare it again after every save | `just mpt-watch my-scene`, with `--view` also in a browser |
+| Let the machine look for differences | `mpt fuzz`, see `mpt fuzz --help` |
 
 `mpt` is `just mpt`. A matching draft is `unconfirmed`, never a pass, and git ignores drafts. `-t` is a part of the test
 name as **plain text**, not a pattern: `-t "pulse (sticky)"` needs no escaping.
+
+`mpt why` answers for one failing test in about 40 lines: the first difference with the step before it, what changed around
+it on both sides, what the server did to that block, and which other tests fail in the same way. It reads the last run and
+runs the test first if something has changed since, so it can be the first command after a red suite. The first difference
+is the first by tick and then by position, so when several blocks differ in that tick, look at all of them. For a test with
+`check` it knows only the wrong value, and names the command that compares the blocks with vanilla. `--json` gives data.
+
+To judge a whole part of Papercut, play a fixed list of small scenes and count the ones that differ. With `--known`,
+vanilla plays them only the first time:
+
+```sh
+just mpt fuzz --seed 1 --count 2500 --size 3,3,3 --actions 4 --all --known .mpt/known-pistons.jsonl \
+  --blocks piston,sticky_piston,redstone_wire,redstone_block,slime_block,obsidian,stone,glass,lever,observer,repeater
+```
 
 ## In a sandbox
 
 - The first run needs `registry.npmjs.org` for pnpm and `maven.fabricmc.net` for the vanilla driver, later ones need no
   network.
 - pnpm wants its store in a place it may write: `export pnpm_config_store_dir=$TMPDIR/pnpm-store`.
-- Two vanilla servers at once are enough for one machine.
+- If programs end together with the command that started them, run `mpt live start --foreground` as a background task.
+- Two vanilla servers at once are enough for one machine. `mpt fuzz` starts two unless you say `--pairs 1`.

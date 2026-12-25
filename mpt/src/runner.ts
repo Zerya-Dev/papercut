@@ -9,6 +9,7 @@ import { DEFAULT_TESTS } from "./paths.ts"
 import { collectTests, runTests } from "./start.ts"
 import { listenToSteps } from "./steps.ts"
 
+// These shapes are the ones that `mpt/viewer/shared/runner.ts` asks for.
 export interface TestRef {
   file: string
   name: string

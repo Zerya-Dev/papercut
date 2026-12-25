@@ -13,7 +13,15 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   `blood guide list` all topics.
 - `just mpt-test [file]` builds Papercut and compares it with what vanilla did. `just mpt explore <file> -e vanilla
   -e papercut` shows how a scene behaves on both, without an expected result. `just mpt --help` lists the rest.
-- Read `mpt/docs/writing.md` before you write a scene.
+- `just mpt why "<part of the name>"` says why a test fails, what Papercut did to that block, and what to run next.
+- While you develop, use `just mpt-watch`: about 3 s after a save it has built Papercut and compared all scenes that the
+  file concerns. In the background, `just mpt-watch --once-changed` waits for your next change and ends with its result.
+- `just mpt live start -e vanilla -e papercut` keeps both running, and then each `just mpt live <operation>` tries one
+  thing on both and says where they first differ. `just mpt live save <file>` makes a test of it.
+- `just mpt schematic <file>` shows what a `.schem`, `.litematic` or structure `.nbt` holds and makes a test of it.
+  `mpt explore`, `mpt live load` and `mpt view` take such a file too.
+- `just mpt codegen [name]` is for people: they join with the normal game and play, and get a test of it.
+- Read `mpt/docs/writing.md` before you write a scene. `just mpt fuzz` looks for differences from vanilla by itself.
 - `mpt/engines/papercut.unsupported.txt` lists the tests that need what Papercut does not have yet. Take a test off when it
   passes, and never add one to get a green run.
 - `just` lists the recipes. Run `just ci` once before you finish, `just net-check` too after edits in `pkg/net`, and
@@ -29,6 +37,8 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `papercut profile` shows where ticks spend their time, on a running server or on a recording. `--timeline FILE` writes
   every piece of work for Perfetto. It also counts what each part asks the heap for.
 - `papercut memory` shows what holds the memory of a running server, and what rises steadily, which needs two minutes.
+- A found bug becomes a test: `papercut export --tick FROM TO --area X Y Z X Y Z` writes a run file of MPT, which
+  `just mpt replay .papercut/run.json -e vanilla` plays on vanilla. `papercut inputs` and `changes` find the ticks.
 - After a crash: `papercut status --recording FILE`, then `inputs`, `changes` and `diff`. The recording of a server is in
   `.papercut/`, the one of an MPT run next to its `MPT_READY` file.
 - `just proxy` shows what a server really sends. Reach for it when a client misbehaves although the MPT events are equal,
