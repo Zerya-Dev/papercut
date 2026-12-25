@@ -1,0 +1,102 @@
+// The format that the Java library lz4-java writes: blocks with a header each, and an empty one at the end.
+namespace save
+
+const LZ4_MAGIC: str = "LZ4Block"
+const LZ4_HEADER: u64 = 21
+const LZ4_RAW: u8 = 0x10
+const LZ4_PACKED: u8 = 0x20
+const LZ4_SEED: u32 = 0x9747b28c
+/// The library drops the highest bits of the checksum.
+const LZ4_SUM: u32 = 0x0fffffff
+const LZ4_SHORTEST: u64 = 4
+
+fn unpack_lz4(file: [u8], most: u64) -> Vec<u8> fails { Unreadable } {
+    let magic: [u8] = LZ4_MAGIC
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < file.len() {
+        if file.len() - at < LZ4_HEADER || !std.bytes.eq(file[at..at + magic.len()], magic) { fail Unreadable { why: "it does not have the form of LZ4 blocks" } }
+        let method = file[at + 8] & 0xf0
+        let (packed, full, sum) = (little(file, at + 9).to_u64(), little(file, at + 13).to_u64(), little(file, at + 17))
+        at += LZ4_HEADER
+        if full == 0 { return out }
+        if packed > file.len() - at { fail Unreadable { why: "it is cut short" } }
+        if full > most - out.len() { fail Unreadable { why: "it is larger than $most bytes" } }
+        let from = out.len()
+        let block = file[at..at + packed]
+        match method {
+            LZ4_RAW => if packed == full { out.push_bytes(block) } else { fail Unreadable { why: "an LZ4 block has two lengths" } },
+            LZ4_PACKED => unpack_block(block, from + full, mut out)?,
+            _ => fail Unreadable { why: "an LZ4 block has an unknown form" },
+        }
+        if out.len() != from + full || xxh32(out[from..out.len()], LZ4_SEED) & LZ4_SUM != sum { fail Unreadable { why: "an LZ4 block has a wrong checksum" } }
+        at += packed
+    }
+    out
+}
+
+/// Copies may reach back into earlier blocks, though the library never writes that.
+fn unpack_block(block: [u8], end: u64, mut out: Vec<u8>) fails { Unreadable } {
+    let at: u64 = 0
+    while at < block.len() {
+        let token = block[at].to_u64()
+        at += 1
+        let literals = long_length(block, token >> 4, mut at)?
+        if literals > block.len() - at || literals > end - out.len() { fail Unreadable { why: "an LZ4 block is broken" } }
+        out.push_bytes(block[at..at + literals])
+        at += literals
+        if at == block.len() { return }
+        if block.len() - at < 2 { fail Unreadable { why: "an LZ4 block is broken" } }
+        let back = block[at].to_u64() | block[at + 1].to_u64() << 8
+        at += 2
+        let count = long_length(block, token & 15, mut at)? + LZ4_SHORTEST
+        if back == 0 || back > out.len() || count > end - out.len() { fail Unreadable { why: "an LZ4 block is broken" } }
+        for _ in 0..count { out.push(out[out.len() - back]) }
+    }
+}
+
+fn long_length(block: [u8], first: u64, mut at: u64) -> u64 fails { Unreadable } {
+    let length = first
+    if first < 15 { return length }
+    while at < block.len() {
+        let more = block[at].to_u64()
+        at += 1
+        length += more
+        if more < 255 { return length }
+    }
+    fail Unreadable { why: "an LZ4 block is broken" }
+}
+
+fn little(bytes: [u8], at: u64) -> u32 { std.bytes.load_u32_le(bytes, at) }
+
+const XXH_1: u32 = 0x9e3779b1
+const XXH_2: u32 = 0x85ebca77
+const XXH_3: u32 = 0xc2b2ae3d
+const XXH_4: u32 = 0x27d4eb2f
+const XXH_5: u32 = 0x165667b1
+
+@overflow(wrap)
+fn xxh32(bytes: [u8], seed: u32) -> u32 {
+    let at: u64 = 0
+    let sum = seed + XXH_5
+    if bytes.len() >= 16 {
+        let lanes: [u32; 4] = [seed + XXH_1 + XXH_2, seed + XXH_2, seed, seed - XXH_1]
+        while bytes.len() - at >= 16 {
+            for i in 0..4u64 { lanes[i] = (lanes[i] + little(bytes, at + i * 4) * XXH_2).rotate_left(13) * XXH_1 }
+            at += 16
+        }
+        sum = lanes[0].rotate_left(1) + lanes[1].rotate_left(7) + lanes[2].rotate_left(12) + lanes[3].rotate_left(18)
+    }
+    sum = sum + bytes.len().to_u32()
+    while bytes.len() - at >= 4 {
+        sum = (sum + little(bytes, at) * XXH_3).rotate_left(17) * XXH_4
+        at += 4
+    }
+    while at < bytes.len() {
+        sum = (sum + bytes[at].to_u32() * XXH_5).rotate_left(11) * XXH_1
+        at += 1
+    }
+    sum = (sum ^ sum >> 15) * XXH_2
+    sum = (sum ^ sum >> 13) * XXH_3
+    sum ^ sum >> 16
+}
