@@ -1,0 +1,169 @@
+# How to write a scene
+
+A test places blocks, lets players act, and steps ticks. Vanilla says what is right, so a test holds no expected values.
+
+```ts
+import { test } from "mpt"
+
+test("redstone lamp: turned on by a lever", async ({ scene, player, step }) => {
+  await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]", "1 0 0": "redstone_lamp" })
+  await player.use("0 1 0")
+  await step(5)
+})
+```
+
+All functions and options are in [`src/run.ts`](../src/run.ts) (`Context`, `Player`, `Options`).
+
+## The name
+
+`subject: what happens (variant)`, in Minecraft's own terms and at most 63 characters. The viewer groups tests by the
+subject and folds the variants of a loop by the bracket, so:
+
+- Take the subject from this list, spelled like this: `block`, `button`, `chest`, `comparator`, `door`, `entity`,
+  `fence gate`, `lever`, `note block`, `observer`, `piston`, `redstone block`, `redstone lamp`, `redstone torch`,
+  `redstone wire`, `repeater`, `trapdoor`, `water`, and for what is not one block: `bench`, `chunk`, `connection`,
+  `large room`, `machine`, `move`, `player`, `pose`, `push order`, `reset`, `schematic`, `tick order`, `update order`.
+  A block without a subject of its own goes under `block`. Add a subject only when several tests will share it.
+- A bracket at the end is only for what differs between variants of one test, which a loop usually makes:
+  `piston: 2-tick pulse (sticky)`, `lever: powers the lamp behind its block (ceiling)`. Other names have none.
+- Say what the scene does, not what vanilla answers: the result is in the `.expected` file.
+
+## The scene
+
+- Positions are `x y z` relative to a corner of the scene, and may be negative. The world around it is air: put `stone`
+  under what needs support.
+- `scene.place` causes no updates. A lamp beside a lit torch stays dark, and a wire without support stays, until something
+  changes next to it. Place the scene as it would look after the game settled, or let the first action start it.
+- For the same reason a bare `redstone_wire` is a dot that leads nowhere. Name its sides, such as
+  `redstone_wire[east=side,west=side]`. A run has a note about every wire with an open side beside something that it
+  connects to. If the test needs that, write `east=none`.
+- Properties that you leave out have vanilla's default, which is `face=wall` for a lever and a button.
+- A wrong name or property stops the test as `setup-failed`.
+
+## A machine from the game
+
+`await scene.load("machines/door.schem", { at: "0 0 0" })` adds the blocks of a file, by its path from the test file. Its
+lowest corner comes to `at`. After that it is like `scene.place`, and both can be used in one scene.
+
+- It reads `.schem` (Sponge, versions 2 and 3), `.litematic`, and the `.nbt` of a structure block. An old `.schematic`
+  with numbers has to be converted first, and the message says how.
+- Only blocks are loaded. Entities, the contents of containers and scheduled ticks are left out, and a note says so in
+  every run. A comparator that read a full chest finds an empty one.
+- Blocks stay as they were saved, also those from an older Minecraft. A name that Minecraft does not know any more stops
+  the test.
+- A scene goes from `-49 -128 -49` to `62 255 62`, because the player sees no further, and has at most 100000 blocks,
+  everything that is loaded and placed together.
+- A machine that is longer or flies away: see [A machine that flies](#a-machine-that-flies).
+- Only commit a machine that you built yourself or that its author lets you share. `just guard`
+  refuses every `.nbt`: save such a machine as `.schem` or `.litematic`.
+
+## A machine that flies
+
+- `test("machine: flyer crosses 200 blocks", { room: "large" }, async ...)` gives the scene room from `-161 -128 -161` to `174 255 174`. Only
+  such a test gets a server that sends and ticks that much, so ask for it only when the usual room is too small, and
+  keep these tests together in a file: every change between the two rooms starts another server. Servers without a driver
+  report `unsupported`.
+- To fly further, move the player along with `player.moveTo`, at most 9 blocks in one step. What the player sees goes
+  with them.
+- Everything must stay in sight. A block that changes at the edge of what the player sees, or a block that is left behind,
+  ends the test with an error: what happens there next would be missing from the result. So break the
+  ramp and stop the clocks at the start before the player leaves.
+
+## The player
+
+- `Tester` flies in creative mode at `-0.5 2 -0.5`, beside the corner of the scene, and looks south. Eyes are at
+  `y = 3.62`.
+- The reach is about 4 blocks in each direction from the corner. A click that is too far away does nothing and says
+  nothing. Go closer with `player.moveTo("4 2 -1")`.
+- `use(pos)` clicks the middle of the **top** face. Another side is `{ face: "north" }`: the held block is placed on that
+  side, so `use("0 0 0", { face: "east" })` places at `1 0 0`. `{ at: "0.5 1 0.1" }` is an exact point in the block, for
+  doors, slabs and trapdoors.
+- `hold(item)` takes item names: `redstone`, not `redstone_wire`.
+- Blocks that look at the player, such as pistons and observers, use yaw and pitch: `moveTo(place, { yaw, pitch })`.
+
+## Ticks
+
+- Tick 1 belongs to the scene. An action waits for the next `step`, so **the first result comes in tick 2**.
+- Without `step` after an action, nothing happened. Step far enough to see the end, for example the lamp going out.
+- A test compares every block change in every tick, as the player sees it. `check(name, value)` compares only the named
+  values instead, which is right when the rest is not the point.
+- A large machine changes ten thousand blocks and more. `check("after 20 ticks", player.digest())` keeps a hash of every
+  change up to now in the place of the changes. Do it every few ticks: the first check that differs says where to look,
+  and `mpt explore` on both servers shows the block.
+- A test must be able to fail. A scene in which nothing changes is refused when it is recorded.
+- Items that drop from blocks are off (`block_drops`), and so are mobs, weather and the daylight cycle.
+
+## Mobs, items, windows and other players
+
+```ts
+test("chest: keeps its items across a server restart", async ({ scene, player, server, step, check }) => {
+  await scene.place({ "0 0 0": "chest" })
+  await player.give("diamond", 3)
+  await step(1)
+  const chest = await player.open("0 0 0")
+  await chest.put("diamond", 2)
+  await chest.close()
+  await step(1)
+  await server.restart()
+  await player.join()
+  check("after", await player.open("0 0 0"))
+})
+```
+
+- These things count only when a test checks them: `player.entities()`, `player.entity(name)`, `player.inventory`,
+  `player.health`, `player.window()`, and `player.saw(kind)` for everything of one kind (`sound`, `effect`, `particles`,
+  `entity`, ...). A server or a test player that cannot give them makes the test `unsupported`, never a pass.
+- Entities and windows have names instead of numbers: `zombie`, `zombie#2`, `window`, or the name of a player.
+- `scene.spawn(type, pos, data)` takes the data of `/summon`. Without data a zombie is an adult that carries nothing.
+  `{NoAI:1b}` keeps a mob in its place, `scene.floor("stone", { size: 9 })` gives it something to stand on.
+- An item that is thrown flies in a random direction. Spawn it instead:
+  `scene.spawn("item", "3 1 0", '{Item:{id:"diamond",count:3},PickupDelay:0}')`.
+- Mobs ignore a creative player: `player.command("gamemode survival")`. A survival player in the air is kicked, so put a
+  floor there first.
+- `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
+- A move over 10 blocks is refused by vanilla. The test then stops and says so. Use `player.command("tp ...")`.
+  In a test about refused moves `player.tryMoveTo(place)` goes on from wherever the player is then.
+- **Random results** need `{ repeat: 20 }`. Each repetition checks numbers, and all values together are compared with the
+  recorded ones by distribution. A server with the right behaviour fails such a check once in a million, and a small
+  difference can stay hidden. [`protocol.md`](protocol.md) has the statistics.
+
+## The connection itself
+
+```ts
+test("noise harms only its sender", async ({ server, player, step, check }) => {
+  const [guest] = await server.visit(["Guest"])
+  // No packet has the id 16383.
+  await guest!.send([Uint8Array.of(0xff, 0x7f)])
+  await step(1)
+  check("still here", (await server.status()).pong)
+})
+```
+
+- `server.visit(names)` lets people in, all at the same moment, and sends them away after the test. `welcome()`,
+  `received()` and `blocks()` say what they were sent. How many ticks a visit takes is different every time, so such a
+  test compares only its checks, and what it builds should be at rest before.
+- `player.received()` works for the players of the test as well. Its `faults` should be empty.
+- `player.saw("acknowledged")` has, for each click, the blocks that the player knew when the server confirmed it.
+- `server.call(callers)` opens a connection for each entry, sends its bytes and hangs up. `server.end()` returns the exit
+  code of the server, and has to be the last thing in a test.
+- `test(name, { compression: 256 }, ...)` asks for a server that compresses packets.
+
+## From an idea to a result
+
+| Step | Command |
+| --- | --- |
+| Run a file you wrote by hand | `mpt explore mpt/tests/my-scene.test.ts -e vanilla -e papercut` |
+| See a run tick by tick | `mpt show <run file>` |
+| Get a quick draft | `mpt record my-scene --draft`: one run on one warm server |
+| Record the result | `mpt record my-scene`, or `mpt record --confirm` for all drafts: five fresh servers |
+| Compare Papercut | `just mpt-test my-scene` |
+
+`mpt` is `just mpt`. A matching draft is `unconfirmed`, never a pass, and git ignores drafts. `-t` is a part of the test
+name as **plain text**, not a pattern: `-t "pulse (sticky)"` needs no escaping.
+
+## In a sandbox
+
+- The first run needs `registry.npmjs.org` for pnpm and `maven.fabricmc.net` for the vanilla driver, later ones need no
+  network.
+- pnpm wants its store in a place it may write: `export pnpm_config_store_dir=$TMPDIR/pnpm-store`.
+- Two vanilla servers at once are enough for one machine.

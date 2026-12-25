@@ -11,8 +11,15 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 
 - `blood guide` prints the syntax and core rules, `blood guide std` the standard library signatures,
   `blood guide list` all topics.
-- `just` lists the recipes. Run `just ci` once before you finish. It leaves out MPT's own tests if they passed here with
-  the same files, `just mpt-check` always runs them. `just doctor` says what is missing.
+- `just mpt-test [file]` builds Papercut and compares it with what vanilla did. `just mpt explore <file> -e vanilla
+  -e papercut` shows how a scene behaves on both, without an expected result. `just mpt --help` lists the rest.
+- Read `mpt/docs/writing.md` before you write a scene.
+- `mpt/engines/papercut.unsupported.txt` lists the tests that need what Papercut does not have yet. Take a test off when it
+  passes, and never add one to get a green run.
+- `just` lists the recipes. Run `just ci` once before you finish, and `just net-check` too after edits in `pkg/net`. CI
+  on GitHub cannot compare with vanilla, so only your own run shows such a mistake. `just ci` leaves out MPT's own
+  tests if they passed here with the same files, `just mpt-check` always runs them. `just doctor` says what is
+  missing.
 
 ## Minecraft source and data
 

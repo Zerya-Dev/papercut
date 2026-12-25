@@ -48,14 +48,19 @@ lint:
 test:
     blood test
 
-# Everything to run before you finish. GitHub has no Minecraft data and stops before `driver-check`
+# Everything to run before you finish. GitHub has no Minecraft data and stops before `mpt-test`
 [group("start here")]
 ci: ci-parts
 
-# Run MPT: `just mpt --help`
+# Run MPT: `just mpt test redstone`, `just mpt --help`
 [group("compare with vanilla"), no-cd, positional-arguments]
 mpt *args: mpt-install
     @node "{{ justfile_directory() }}/mpt/src/cli.ts" "$@"
+
+# Compare Papercut with what vanilla did: `just mpt-test redstone`
+[group("compare with vanilla"), no-cd, positional-arguments]
+mpt-test *args: mpt-install
+    @node "{{ justfile_directory() }}/mpt/src/cli.ts" test "$@"
 
 # MPT itself: types, tests against fake servers
 [group("check one part")]
@@ -66,6 +71,12 @@ mpt-check *arguments: mpt-install
 [group("check one part")]
 driver-check *arguments: mpt-install
     @node mpt/src/cli.ts driver {{ arguments }}
+
+# Join Papercut with Mojang's packet classes, also with broken packets, and once with a clock
+[group("check one part")]
+net-check: extract mpt-install
+    @node mpt/src/cli.ts test joining chunks clicks broken-clients
+    @node mpt/engines/papercut.check.ts
 
 # How long loading, ticks, recording and replay take
 [group("look into it")]
@@ -134,7 +145,7 @@ mpt-check-parts *arguments:
     if [ -z "$(counted \( -type f -o -type d \) -cnewer "$started" | tr -d '\0')" ]; then echo "$inputs" >"$passed"; fi
 
 [private]
-ci-parts: check-all driver-check
+ci-parts: check-all mpt-test driver-check
 
 [parallel, private]
 check-all: papercut-check (mpt-check "--unless-passed")
