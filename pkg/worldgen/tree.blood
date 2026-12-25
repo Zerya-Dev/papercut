@@ -1,0 +1,328 @@
+namespace worldgen
+
+struct Tree {
+    trunk: Provider,
+    foliage: Provider,
+    ground: Provider,
+    base_height: i32,
+    more_height: i32,
+    even_more_height: i32,
+    shape: Trunk,
+    crown: Crown,
+    radius: IntSource,
+    offset: IntSource,
+    /// None or one.
+    roots: Vec<Roots>,
+    size: TreeSize,
+    decorators: Vec<TreeDecorator>,
+    ignores_vines: bool,
+    /// What gives way to leaves, to the trunk, and to the trunk or other logs.
+    leaf_open: u32,
+    open: u32,
+    free: u32,
+}
+
+/// How much room a tree needs around its trunk: `radii` below `limit`, between, and in the last `top` blocks.
+@derive(Copy)
+struct TreeSize { limit: i32, top: i32, radii: [i32; 3], least_height: Option<i32> }
+
+fn TreeSize.at(s: TreeSize, y: i32, height: i32) -> i32 {
+    if y < s.limit { s.radii[0] } else if s.top >= 0 && y >= height - s.top { s.radii[2] } else { s.radii[1] }
+}
+
+/// A place where leaves grow.
+@derive(Copy)
+struct Bud { at: Pos, change: i32, is_double: bool }
+
+/// The parts of a tree while it grows. Each place is in a list once.
+struct Growth { logs: Vec<Pos> = [], leaves: Vec<Pos> = [], roots: Vec<Pos> = [], decorations: Vec<Pos> = [], spread: Vec<Pos> = [], buds: Vec<Bud> = [] }
+
+const LOG: u8 = 1
+const LEAF: u8 = 2
+const ROOT: u8 = 4
+const DECORATION: u8 = 8
+const SPREAD: u8 = 16
+
+/// The parts of the current tree at this place.
+@inline
+fn Area.part(a: Area, p: Pos) -> u8 {
+    if a.parts.is_empty() || !a.has_height(p.y) || !a.has_column(p.x, p.z) { return 0 }
+    let (chunk, column) = a.column(p.x, p.z)
+    a.parts[chunk * 256 * a.height.to_u64() + a.row(column, p.y)]
+}
+
+/// Whether this part was new here.
+fn Area.add_part(mut a: Area, p: Pos, part: u8) -> bool {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) { return false }
+    if a.parts.is_empty() { a.parts = Vec.filled(9 * 256 * a.height.to_u64(), 0) }
+    let (chunk, column) = a.column(p.x, p.z)
+    let at = chunk * 256 * a.height.to_u64() + a.row(column, p.y)
+    let is_new = a.parts[at] & part == 0
+    a.parts[at] = a.parts[at] | part
+    is_new
+}
+
+fn Area.forget_parts(mut a: Area, g: Growth) {
+    a.forget(g.logs)
+    a.forget(g.leaves)
+    a.forget(g.roots)
+    a.forget(g.decorations)
+    a.forget(g.spread)
+}
+
+fn Area.forget(mut a: Area, places: Vec<Pos>) {
+    for p in places {
+        let (chunk, column) = a.column(p.x, p.z)
+        let at = chunk * 256 * a.height.to_u64() + a.row(column, p.y)
+        a.parts[at] = 0
+    }
+}
+
+/// Writes a part of a tree without marks for later.
+fn Decorator.grow(d: Decorator, mut a: Area, mut list: Vec<Pos>, part: u8, at: Pos, state: u16) {
+    let _ = a.set(d.facts, at, state)
+    if a.add_part(at, part) { list.push(at) }
+}
+
+fn Decorator.is_open(d: Decorator, mut a: Area, tree: Tree, at: Pos) -> bool { d.has(tree.open, a.at(at)) }
+
+fn Decorator.is_free(d: Decorator, mut a: Area, tree: Tree, at: Pos) -> bool { d.has(tree.free, a.at(at)) }
+
+/// Puts a log where there is room for it. `axis` turns it.
+fn Decorator.put_log(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, axis: str) -> bool {
+    if !d.is_open(mut a, tree, at) { return false }
+    let .Some(state) = d.provide(mut a, tree.trunk, at) else { return false }
+    d.grow(mut a, mut g.logs, LOG, at, if axis.is_empty() { state } else { d.states.with(state, "axis", axis) })
+    true
+}
+
+fn Decorator.put_ground(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos) {
+    if d.provide(mut a, tree.ground, at) is .Some(state) { d.grow(mut a, mut g.logs, LOG, at, state) }
+}
+
+fn Decorator.put_leaf(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos) -> bool {
+    let now = a.at(at)
+    if !d.has(tree.leaf_open, now) || d.states.distance[now.to_u64()] > 0 && d.states.is(now, "persistent", "true") { return false }
+    let .Some(state) = d.provide(mut a, tree.foliage, at) else { return false }
+    d.grow(mut a, mut g.leaves, LEAF, at, d.states.in_water(state, d.fact(now).has_water && d.fact(now).is_source))
+    true
+}
+
+fn Decorator.tree(d: Decorator, mut a: Area, tree: Tree, at: Pos) -> bool {
+    let g = Growth {}
+    let has_grown = d.grow_tree(mut a, tree, mut g, at)
+    if has_grown { d.settle(mut a, mut g) }
+    a.forget_parts(g)
+    has_grown
+}
+
+fn Decorator.grow_tree(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos) -> bool {
+    let height = tree.base_height + a.random.below(tree.more_height + 1)
+    height += a.random.below(tree.even_more_height + 1)
+    let leaf_height = tree.crown.height(mut a.random, height)
+    let radius = tree.radius.draw(mut a.random)
+    if tree.crown is .Pine { .. } { radius += a.random.below(std.num.max(height - leaf_height + 1, 1)) }
+    let start = at
+    if !tree.roots.is_empty() { start = at.up(tree.roots[0].trunk_offset.draw(mut a.random)) }
+    let (low, high) = (std.num.min(at.y, start.y), std.num.max(at.y, start.y) + height + 1)
+    if low < a.lowest + 1 || high > a.lowest + a.height { return false }
+    let room = d.room_for(mut a, tree, start, height)
+    if room < height && !(tree.size.least_height is .Some(least) && room >= least) { return false }
+    if !tree.roots.is_empty() && !d.put_roots(mut a, tree, tree.roots[0], mut g, at, start) { return false }
+    d.put_trunk(mut a, tree, mut g, start, room)
+    for i in 0..g.buds.len() {
+        let bud = g.buds[i]
+        d.put_crown(mut a, tree, mut g, bud, leaf_height, radius, height)
+    }
+    if g.logs.is_empty() && g.leaves.is_empty() { return false }
+    d.decorate_tree(mut a, tree.decorators, mut g)
+    true
+}
+
+/// How high the tree can grow at most.
+fn Decorator.room_for(d: Decorator, mut a: Area, tree: Tree, start: Pos, height: i32) -> i32 {
+    for y in 0..height + 2 {
+        let size = tree.size.at(y, height)
+        for x in 0 - size..size + 1 {
+            for z in 0 - size..size + 1 {
+                let place = start.plus(x, y, z)
+                if !d.is_free(mut a, tree, place) || !tree.ignores_vines && d.states.is_same_block(a.at(place), d.names.vine) { return y - 2 }
+            }
+        }
+    }
+    height
+}
+
+/// Roots that carry a trunk above the ground.
+struct Roots {
+    trunk_offset: IntSource,
+    state: Provider,
+    /// What can lie on the roots, with its chance.
+    cover: Vec<Provider>,
+    cover_chance: f32,
+    grows_through: u32,
+    muddy_in: u32,
+    muddy: Provider,
+    width: i32,
+    length: i32,
+    skew: f32,
+}
+
+fn Decorator.put_roots(d: Decorator, mut a: Area, tree: Tree, roots: Roots, mut g: Growth, from: Pos, start: Pos) -> bool {
+    for up in 0..start.y - from.y { if !d.is_rootable(mut a, roots, from.up(up)) { return false } }
+    let places: Vec<Pos> = [start.up(-1)]
+    for side in AROUND {
+        let first = places.len()
+        if !d.walk_root(mut a, roots, start.to(side), side, start, mut places, first, 0) { return false }
+        places.push(start.to(side))
+    }
+    for place in places {
+        let now = a.at(place)
+        let is_wet = d.fact(now).has_water
+        let is_muddy = d.has(roots.muddy_in, now)
+        if !is_muddy && !d.is_rootable(mut a, roots, place) { continue }
+        let root = d.provide(mut a, if is_muddy { roots.muddy } else { roots.state }, place)
+        if root is .Some(state) { d.grow(mut a, mut g.roots, ROOT, place, d.states.in_water(state, is_wet)) }
+        if is_muddy || roots.cover.is_empty() || a.random.float() >= roots.cover_chance { continue }
+        let above = place.up(1)
+        if d.facts_at(mut a, above).is_air && d.provide(mut a, roots.cover[0], above) is .Some(state) {
+            d.grow(mut a, mut g.roots, ROOT, above, d.states.in_water(state, false))
+        }
+    }
+    true
+}
+
+fn Decorator.is_rootable(d: Decorator, mut a: Area, roots: Roots, at: Pos) -> bool { d.has(roots.grows_through, a.at(at)) }
+
+/// Follows one root, whose places begin at `first`, down to the ground. False if it gets too long.
+fn Decorator.walk_root(d: Decorator, mut a: Area, roots: Roots, at: Pos, side: u64, start: Pos, mut places: Vec<Pos>, first: u64, depth: i32) -> bool {
+    if depth == roots.length || (places.len() - first).to_i32() > roots.length { return false }
+    let away = (at.x - start.x).abs() + (at.y - start.y).abs() + (at.z - start.z).abs()
+    let (below, beside) = (at.up(-1), at.to(side))
+    let room = roots.width - away
+    let is_skewed = room >= 0 && a.random.float() < roots.skew
+    let goes_out = room > 2 && !is_skewed && a.random.bool()
+    let next: Vec<Pos> = if goes_out { [beside] } else if is_skewed && room < 3 { [below, beside.up(-1)] } else { [below] }
+    for place in next {
+        if !d.is_rootable(mut a, roots, place) { continue }
+        places.push(place)
+        if !d.walk_root(mut a, roots, place, side, start, mut places, first, depth + 1) { return false }
+    }
+    true
+}
+
+struct FallenTree { trunk: Provider, length: IntSource, open: u32, stump_decorators: Vec<TreeDecorator>, log_decorators: Vec<TreeDecorator> }
+
+fn Decorator.put_fallen_log(d: Decorator, mut a: Area, tree: FallenTree, mut g: Growth, at: Pos, axis: str) {
+    let .Some(state) = d.provide(mut a, tree.trunk, at) else { return }
+    let _ = d.write(mut a, at, if axis.is_empty() { state } else { d.states.with(state, "axis", axis) })
+    d.mark_above(mut a, at)
+    if a.add_part(at, LOG) { g.logs.push(at) }
+}
+
+/// A stump with its trunk beside it.
+fn Decorator.fallen_tree(d: Decorator, mut a: Area, tree: FallenTree, at: Pos) -> bool {
+    let stump = Growth {}
+    d.put_fallen_log(mut a, tree, mut stump, at, "")
+    d.decorate_tree(mut a, tree.stump_decorators, mut stump)
+    a.forget_parts(stump)
+
+    let side = AROUND[a.random.below(4).to_u64()]
+    let length = tree.length.draw(mut a.random) - 2
+    let highest = at.steps(side, 2 + a.random.below(2)).up(1)
+    let start = first_below(highest, highest.y - 5, { place => d.has(tree.open, a.at(place)) && d.lies_on_ground(mut a, place) }) ?? highest.up(-6)
+    let places = [start.steps(side, i) for i in 0..length]
+    let is_held = [d.lies_on_ground(mut a, place) for place in places]
+    for i in 0..places.len() {
+        let hangs = i >= 2 && !is_held[i - 2] && !is_held[i - 1] && !is_held[i]
+        if hangs || !d.has(tree.open, a.at(places[i])) { return true }
+    }
+    let g = Growth {}
+    for place in places { d.put_fallen_log(mut a, tree, mut g, place, AXIS_NAMES[side / 2]) }
+    d.decorate_tree(mut a, tree.log_decorators, mut g)
+    a.forget_parts(g)
+    true
+}
+
+fn Decorator.lies_on_ground(d: Decorator, mut a: Area, at: Pos) -> bool { has_side(d.facts_at(mut a, at.up(-1)).sturdy, UP) }
+
+fn FeatureLoader.read_tree(mut l: FeatureLoader, json: Json) -> Tree needs { std.sys.Fs } fails { pack.BadPack } {
+    let (placer, crown) = (json.get("trunk_placer")?, json.get("foliage_placer")?)
+    let open = l.open_set(.None, json)?
+    let own_open = match placer.find("can_grow_through") { .None => open, .Some(given) => l.open_set(.Some(l.block_set(given)?), json)? }
+    let size = json.get("minimum_size")?
+    let limit = size.int_or("limit", 1)?
+    let least_height: Option<i32> = match size.find("min_clipped_height") { .None => .None, .Some(given) => .Some(given.int()?) }
+    let size_kind = size.get("type")?
+    let tree_size = match size_kind.id()? {
+        "minecraft:two_layers_feature_size" =>
+            TreeSize { limit, top: -1, radii: [size.int_or("lower_size", 0)?, size.int_or("upper_size", 1)?, 0], least_height },
+        "minecraft:three_layers_feature_size" => TreeSize {
+            limit, top: size.int_or("upper_limit", 1)?,
+            radii: [size.int_or("lower_size", 0)?, size.int_or("middle_size", 1)?, size.int_or("upper_size", 1)?], least_height,
+        },
+        other => fail size_kind.bad("we do not know the tree size $other"),
+    }
+    Tree {
+        trunk: l.provider(json.get("trunk_provider")?)?,
+        foliage: l.provider(json.get("foliage_provider")?)?,
+        ground: l.provider(json.get("below_trunk_provider")?)?,
+        base_height: placer.get("base_height")?.int()?,
+        more_height: placer.get("height_rand_a")?.int_between(0, 1000)?,
+        even_more_height: placer.get("height_rand_b")?.int_between(0, 1000)?,
+        shape: read_trunk(placer)?,
+        crown: read_crown(crown)?,
+        radius: IntSource.read(crown.get("radius")?)?,
+        offset: IntSource.read(crown.get("offset")?)?,
+        roots: match json.find("root_placer") { .None => [], .Some(given) => [l.read_roots(given)?] },
+        size: tree_size,
+        decorators: l.read_decorators(json.get("decorators")?)?,
+        ignores_vines: json.bool_or("ignore_vines", false)?,
+        leaf_open: open,
+        open: own_open,
+        free: l.free_set(own_open, json)?,
+    }
+}
+
+/// Air and what trees replace, and perhaps more.
+fn FeatureLoader.open_set(mut l: FeatureLoader, more: Option<u32>, json: Json) -> u32 fails { pack.BadPack } {
+    let tag = l.tag_set("minecraft:replaceable_by_trees", json)?
+    let name = "open to trees $more"
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    let members = [
+        l.facts[i].is_air || l.sets[tag.to_u64()][i] || more is .Some(other) && l.sets[other.to_u64()][i] for i in 0..l.facts.len()
+    ]
+    l.add_set(name, members)
+}
+
+fn FeatureLoader.free_set(mut l: FeatureLoader, open: u32, json: Json) -> u32 fails { pack.BadPack } {
+    let logs = l.tag_set("minecraft:logs", json)?
+    let name = "$open and logs"
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    let members = [l.sets[open.to_u64()][i] || l.sets[logs.to_u64()][i] for i in 0..l.facts.len()]
+    l.add_set(name, members)
+}
+
+fn FeatureLoader.read_roots(mut l: FeatureLoader, json: Json) -> Roots needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    if kind.id()? != "minecraft:mangrove_root_placer" { fail kind.bad("we do not know these roots") }
+    let growth = json.get("mangrove_root_placement")?
+    let through = l.block_set(growth.get("can_grow_through")?)?
+    let (cover, cover_chance): (Vec<Provider>, f32) = match json.find("above_root_placement") {
+        .None => ([], 0.0),
+        .Some(given) => ([l.provider(given.get("above_root_provider")?)?], given.get("above_root_placement_chance")?.float()?),
+    }
+    Roots {
+        trunk_offset: IntSource.read(json.get("trunk_offset_y")?)?, state: l.provider(json.get("root_provider")?)?, cover, cover_chance,
+        grows_through: l.open_set(.Some(through), json)?, muddy_in: l.block_set(growth.get("muddy_roots_in")?)?,
+        muddy: l.provider(growth.get("muddy_roots_provider")?)?, width: growth.get("max_root_width")?.int()?,
+        length: growth.get("max_root_length")?.int()?, skew: growth.get("random_skew_chance")?.float()?,
+    }
+}
+
+fn FeatureLoader.read_fallen_tree(mut l: FeatureLoader, json: Json) -> FallenTree needs { std.sys.Fs } fails { pack.BadPack } {
+    FallenTree {
+        trunk: l.provider(json.get("trunk_provider")?)?, length: IntSource.read(json.get("log_length")?)?, open: l.open_set(.None, json)?,
+        stump_decorators: l.read_decorators(json.get("stump_decorators")?)?, log_decorators: l.read_decorators(json.get("log_decorators")?)?,
+    }
+}

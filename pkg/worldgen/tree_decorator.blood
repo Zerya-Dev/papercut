@@ -1,0 +1,265 @@
+namespace worldgen
+
+/// What a tree gets once it has all logs and leaves.
+enum TreeDecorator {
+    LeafVine { chance: f32 },
+    TrunkVine,
+    Cocoa { chance: f32 },
+    Beehive { chance: f32 },
+    Ground { provider: Provider },
+    OnLeaves { chance: f32, apart: i32, apart_y: i32, provider: Provider, room: i32, sides: Vec<u64> },
+    OnLogs { chance: f32, provider: Provider, sides: Vec<u64> },
+    Litter { tries: i32, radius: i32, height: i32, provider: Provider },
+    CreakingHeart { chance: f32 },
+    PaleMoss { leaves: f32, trunk: f32, ground: f32, patch: u32 },
+    ShelfMushroom { chance: f32 },
+}
+
+fn read_directions(json: Json) -> Vec<u64> fails { pack.BadPack } {
+    let sides: Vec<u64> = []
+    for i in 0..json.count()? { sides.push(read_side(json.at(i)?)?) }
+    if sides.is_empty() { fail json.bad("the list is empty") }
+    sides
+}
+
+fn FeatureLoader.read_decorators(mut l: FeatureLoader, json: Json) -> Vec<TreeDecorator> needs { std.sys.Fs } fails { pack.BadPack } {
+    let list: Vec<TreeDecorator> = []
+    for i in 0..json.count()? { list.push(l.read_decorator(json.at(i)?)?) }
+    list
+}
+
+fn FeatureLoader.read_decorator(mut l: FeatureLoader, json: Json) -> TreeDecorator needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:leave_vine" => .LeafVine { chance: json.get("probability")?.float()? },
+        "minecraft:trunk_vine" => .TrunkVine,
+        "minecraft:cocoa" => .Cocoa { chance: json.get("probability")?.float()? },
+        "minecraft:beehive" => .Beehive { chance: json.get("probability")?.float()? },
+        "minecraft:alter_ground" => .Ground { provider: l.provider(json.get("provider")?)? },
+        "minecraft:attached_to_leaves" => .OnLeaves {
+            chance: json.get("probability")?.float()?, apart: json.get("exclusion_radius_xz")?.int()?, apart_y: json.get("exclusion_radius_y")?.int()?,
+            provider: l.provider(json.get("block_provider")?)?, room: json.get("required_empty_blocks")?.int()?, sides: read_directions(json.get("directions")?)?,
+        },
+        "minecraft:attached_to_logs" => .OnLogs {
+            chance: json.get("probability")?.float()?, provider: l.provider(json.get("block_provider")?)?, sides: read_directions(json.get("directions")?)?,
+        },
+        "minecraft:place_on_ground" => .Litter {
+            tries: json.int_or("tries", 128)?, radius: json.int_or("radius", 2)?, height: json.int_or("height", 1)?,
+            provider: l.provider(json.get("block_state_provider")?)?,
+        },
+        "minecraft:creaking_heart" => .CreakingHeart { chance: json.get("probability")?.float()? },
+        "minecraft:pale_moss" => .PaleMoss {
+            leaves: json.get("leaves_probability")?.float()?, trunk: json.get("trunk_probability")?.float()?,
+            ground: json.get("ground_probability")?.float()?, patch: l.feature_file("minecraft:pale_moss_patch", json)?,
+        },
+        "minecraft:shelf_mushroom" => .ShelfMushroom { chance: json.get("probability")?.float()? },
+        other => fail kind.bad("we do not know the tree decorator $other"),
+    }
+}
+
+/// The parts of a finished tree in the order in which vanilla goes over them.
+struct Finished { logs: Vec<Pos>, leaves: Vec<Pos>, base: Vec<Pos> }
+
+fn Decorator.decorate_tree(d: Decorator, mut a: Area, decorators: Vec<TreeDecorator>, mut g: Growth) {
+    if decorators.is_empty() { return }
+    let (logs, leaves, roots) = (hash_order(g.logs, true), hash_order(g.leaves, true), hash_order(g.roots, true))
+    let has_base_logs = !logs.is_empty() && (roots.is_empty() || logs[0].y == roots[0].y)
+    let base = [p for p in logs if has_base_logs && p.y == logs[0].y]
+    for p in roots { if p.y == roots[0].y { base.push(p) } }
+    let tree = Finished { logs, leaves, base }
+    for decorator in decorators { d.decorate_with_one(mut a, decorator, tree, mut g) }
+}
+
+fn Decorator.add_decoration(d: Decorator, mut a: Area, mut g: Growth, at: Pos, state: u16) {
+    d.grow(mut a, mut g.decorations, DECORATION, at, state)
+}
+
+const WEST_FIRST: [u64; 4] = [4, 5, 2, 3]
+
+fn Decorator.decorate_with_one(d: Decorator, mut a: Area, decorator: TreeDecorator, tree: Finished, mut g: Growth) {
+    match decorator {
+        .LeafVine { chance } => for leaf in tree.leaves {
+            for side in WEST_FIRST {
+                if a.random.float() >= chance { continue }
+                for down in 0..5i32 {
+                    let at = leaf.to(side).up(0 - down)
+                    if !d.is_air_at(mut a, at) { break }
+                    d.add_decoration(mut a, mut g, at, d.vine_on(opposite(side)))
+                }
+            }
+        },
+        .TrunkVine => for log in tree.logs {
+            for side in WEST_FIRST {
+                if a.random.below(3) > 0 && d.is_air_at(mut a, log.to(side)) { d.add_decoration(mut a, mut g, log.to(side), d.vine_on(opposite(side))) }
+            }
+        },
+        .Cocoa { chance } => {
+            if a.random.float() >= chance { return }
+            for log in tree.logs {
+                if log.y - tree.logs[0].y > 2 { continue }
+                for side in AROUND {
+                    if a.random.float() > 0.25 || !d.is_air_at(mut a, log.to(opposite(side))) { continue }
+                    let age = a.random.below(3)
+                    let state = d.states.with(d.states.with(d.names.cocoa, "age", "$age"), "facing", SIDE_NAMES[side])
+                    d.add_decoration(mut a, mut g, log.to(opposite(side)), state)
+                }
+            }
+        },
+        .Beehive { chance } => d.add_beehive(mut a, tree, mut g, chance),
+        .Ground { provider } => for place in tree.base {
+            for (x, z) in [(-1i32, -1i32), (2, -1), (-1, 2), (2, 2)] { d.alter_circle(mut a, mut g, provider, place.plus(x, 0, z)) }
+            for _ in 0..5u64 {
+                let drawn = a.random.below(64)
+                let (x, z) = (drawn % 8, drawn / 8)
+                if x == 0 || x == 7 || z == 0 || z == 7 { d.alter_circle(mut a, mut g, provider, place.plus(x - 3, 0, z - 3)) }
+            }
+        },
+        .OnLeaves { chance, apart, apart_y, provider, room, sides } => {
+            let leaves = tree.leaves.clone()
+            shuffle(mut leaves, mut a.random)
+            let done: Vec<Pos> = []
+            for leaf in leaves {
+                let side = sides[a.random.below(sides.len().to_i32()).to_u64()]
+                let at = leaf.to(side)
+                if std.slice.any(done, { p => (p.x - at.x).abs() <= apart && (p.y - at.y).abs() <= apart_y && (p.z - at.z).abs() <= apart }) { continue }
+                if a.random.float() >= chance { continue }
+                let is_free = true
+                for i in 1..room + 1 { if !d.is_air_at(mut a, leaf.steps(side, i)) { is_free = false } }
+                if !is_free { continue }
+                done.push(at)
+                if d.provide(mut a, provider, at) is .Some(state) { d.add_decoration(mut a, mut g, at, state) }
+            }
+        },
+        .OnLogs { chance, provider, sides } => {
+            let logs = tree.logs.clone()
+            shuffle(mut logs, mut a.random)
+            for log in logs {
+                let at = log.to(sides[a.random.below(sides.len().to_i32()).to_u64()])
+                if a.random.float() > chance || !d.is_air_at(mut a, at) { continue }
+                if d.provide(mut a, provider, at) is .Some(state) { d.add_decoration(mut a, mut g, at, state) }
+            }
+        },
+        .Litter { tries, radius, height, provider } => {
+            if tree.base.is_empty() { return }
+            let (low, high) = (tree.base[0], tree.base[0])
+            for p in tree.base {
+                low = Pos { x: std.num.min(low.x, p.x), y: low.y, z: std.num.min(low.z, p.z) }
+                high = Pos { x: std.num.max(high.x, p.x), y: high.y, z: std.num.max(high.z, p.z) }
+            }
+            for _ in 0..tries {
+                let x = low.x - radius + a.random.below(high.x - low.x + 2 * radius + 1)
+                let y = low.y - height + a.random.below(2 * height + 1)
+                let at = Pos { x, y, z: low.z - radius + a.random.below(high.z - low.z + 2 * radius + 1) }
+                let above = a.at(at.up(1))
+                if !d.fact(above).is_air && !d.states.is_same_block(above, d.names.vine) { continue }
+                if !d.facts_at(mut a, at).is_opaque || a.height_of(MOTION_BLOCKING_NO_LEAVES, at.x, at.z) > at.y + 1 { continue }
+                if d.provide(mut a, provider, at.up(1)) is .Some(state) { d.add_decoration(mut a, mut g, at.up(1), state) }
+            }
+        },
+        .CreakingHeart { chance } => {
+            if tree.logs.is_empty() || a.random.float() >= chance { return }
+            let logs = tree.logs.clone()
+            shuffle(mut logs, mut a.random)
+            for log in logs {
+                let is_inside = true
+                for side in 0..6u64 { if !d.has(d.names.logs, a.at(log.to(side))) { is_inside = false } }
+                if !is_inside { continue }
+                let state = d.states.with(d.states.with(d.names.creaking_heart, "creaking_heart_state", "dormant"), "natural", "true")
+                d.add_decoration(mut a, mut g, log, state)
+                return
+            }
+        },
+        .PaleMoss { leaves, trunk, ground, patch } => {
+            let logs = tree.logs.clone()
+            shuffle(mut logs, mut a.random)
+            if logs.is_empty() { return }
+            let lowest = [log for log in logs if log.y == tree.logs[0].y][0]
+            if a.random.float() < ground { let _ = d.run(mut a, patch, lowest.up(1)) }
+            for log in tree.logs { if a.random.float() < trunk { d.hang_moss(mut a, mut g, log.up(-1)) } }
+            for leaf in tree.leaves { if a.random.float() < leaves { d.hang_moss(mut a, mut g, leaf.up(-1)) } }
+        },
+        .ShelfMushroom { chance } => d.add_shelf_mushrooms(mut a, tree, mut g, chance),
+    }
+}
+
+fn Decorator.hang_moss(d: Decorator, mut a: Area, mut g: Growth, from: Pos) {
+    if !d.is_air_at(mut a, from) { return }
+    let last: i32 = 0
+    while d.is_air_at(mut a, from.up(0 - last - 1)) && a.random.float() >= 0.5 { last += 1 }
+    for down in 0..last + 1 {
+        d.add_decoration(mut a, mut g, from.up(0 - down), d.states.with(d.names.hanging_moss, "tip", if down == last { "true" } else { "false" }))
+    }
+}
+
+fn Decorator.alter_circle(d: Decorator, mut a: Area, mut g: Growth, provider: Provider, at: Pos) {
+    for x in -2i32..3 {
+        for z in -2i32..3 {
+            if x.abs() == 2 && z.abs() == 2 { continue }
+            for down in -2i32..4 {
+                let place = at.plus(x, 0 - down, z)
+                if d.provide(mut a, provider, place) is .Some(state) {
+                    d.add_decoration(mut a, mut g, place, state)
+                    break
+                }
+                if down > 0 && !d.is_air_at(mut a, place) { break }
+            }
+        }
+    }
+}
+
+fn Decorator.add_beehive(d: Decorator, mut a: Area, tree: Finished, mut g: Growth, chance: f32) {
+    if tree.logs.is_empty() || a.random.float() >= chance { return }
+    let (first, last) = (tree.logs[0].y, tree.logs[tree.logs.len() - 1].y)
+    let y = if tree.leaves.is_empty() { std.num.min(first + 1 + a.random.below(3), last) } else { std.num.max(tree.leaves[0].y - 1, first + 1) }
+    let places: Vec<Pos> = []
+    for log in tree.logs { if log.y == y { for side in [EAST, SOUTH, WEST] { places.push(log.to(side)) } } }
+    shuffle(mut places, mut a.random)
+    for at in places {
+        if !d.is_air_at(mut a, at) || !d.is_air_at(mut a, at.to(SOUTH)) { continue }
+        d.add_decoration(mut a, mut g, at, d.states.with(d.names.bee_nest, "facing", "south"))
+        for _ in 0..2 + a.random.below(2) { let _ = a.random.below(599) }
+        return
+    }
+}
+
+fn Decorator.is_shelf_mushroom(d: Decorator, mut a: Area, at: Pos) -> bool { d.states.is_same_block(a.at(at), d.names.shelf_mushroom) }
+
+fn Decorator.takes_shelf_mushroom(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let own = d.facts_at(mut a, at)
+    if !own.is_replaceable || own.has_water { return false }
+    for side in AROUND { if d.facts_at(mut a, at.to(side)).has_water { return false } }
+    true
+}
+
+fn Decorator.add_shelf_mushroom(d: Decorator, mut a: Area, mut g: Growth, at: Pos, side: u64) {
+    let age = a.random.below(2)
+    d.add_decoration(mut a, mut g, at, d.states.with(d.states.with(d.names.shelf_mushroom, "age", "$age"), "facing", SIDE_NAMES[side]))
+}
+
+fn Decorator.add_shelf_mushrooms(d: Decorator, mut a: Area, tree: Finished, mut g: Growth, chance: f32) {
+    if a.random.float() >= chance || tree.logs.is_empty() { return }
+    let (first, last) = (tree.logs[0], tree.logs[tree.logs.len() - 1])
+    if first.y != last.y {
+        let side = draw_side(mut a.random)
+        for log in tree.logs {
+            if log.y < first.y + 1 || log.y > first.y + 4 { continue }
+            for own in [side, clockwise(side)] {
+                let at = log.to(own)
+                if a.random.float() > 0.25 || !d.takes_shelf_mushroom(mut a, at) || d.is_shelf_mushroom(mut a, at.up(-1)) { continue }
+                d.add_shelf_mushroom(mut a, mut g, at, own)
+                break
+            }
+        }
+        return
+    }
+    let sides = if first.x != last.x { [NORTH, SOUTH] } else { [EAST, WEST] }
+    for log in tree.logs {
+        for side in sides {
+            let at = log.to(side)
+            if a.random.float() > 0.25 || !d.takes_shelf_mushroom(mut a, at) { continue }
+            let has_neighbour = false
+            for around in AROUND { if d.is_shelf_mushroom(mut a, at.to(around)) || d.is_shelf_mushroom(mut a, log.to(around)) { has_neighbour = true } }
+            if !has_neighbour { d.add_shelf_mushroom(mut a, mut g, at, side) }
+        }
+    }
+}

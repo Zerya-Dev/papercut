@@ -1,0 +1,301 @@
+namespace worldgen
+
+/// How the logs of a tree lie.
+enum Trunk {
+    Straight { width: IntSource },
+    Forking,
+    Giant,
+    MegaJungle,
+    DarkOak,
+    Fancy,
+    Bending { leaves_from: i32, length: IntSource },
+    Cherry { branches: IntSource, length: IntSource, from: (i32, i32), to: IntSource },
+    Poplar { above_branches: IntSource, branches: IntSource },
+    Branching { steps: IntSource, chance: f32, length: IntSource },
+}
+
+fn read_trunk(json: Json) -> Trunk fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:straight_trunk_placer" => .Straight { width: read_int_or(json, "trunk_width", 1)? },
+        "minecraft:forking_trunk_placer" => .Forking,
+        "minecraft:giant_trunk_placer" => .Giant,
+        "minecraft:mega_jungle_trunk_placer" => .MegaJungle,
+        "minecraft:dark_oak_trunk_placer" => .DarkOak,
+        "minecraft:fancy_trunk_placer" => .Fancy,
+        "minecraft:bending_trunk_placer" =>
+            .Bending { leaves_from: json.int_or("min_height_for_leaves", 1)?, length: IntSource.read(json.get("bend_length")?)? },
+        "minecraft:cherry_trunk_placer" => .Cherry {
+            branches: IntSource.read(json.get("branch_count")?)?, length: IntSource.read(json.get("branch_horizontal_length")?)?,
+            from: read_range(json.get("branch_start_offset_from_top")?)?, to: IntSource.read(json.get("branch_end_offset_from_top")?)?,
+        },
+        "minecraft:poplar_trunk_placer" =>
+            .Poplar { above_branches: IntSource.read(json.get("trunk_height_above_branches")?)?, branches: IntSource.read(json.get("branch_amount")?)? },
+        "minecraft:upwards_branching_trunk_placer" => .Branching {
+            steps: IntSource.read(json.get("extra_branch_steps")?)?, chance: json.get("place_branch_per_log_probability")?.float()?,
+            length: IntSource.read(json.get("extra_branch_length")?)?,
+        },
+        other => fail kind.bad("we do not know the trunk $other"),
+    }
+}
+
+/// The four columns of a thick trunk.
+const THICK: [(i32, i32); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)]
+
+fn Growth.add_bud(mut g: Growth, at: Pos, change: i32, is_double: bool) { g.buds.push(Bud { at, change, is_double }) }
+
+fn Decorator.put_trunk(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32) {
+    match tree.shape {
+        .Straight { width } => {
+            let size = width.draw(mut a.random)
+            let (from, to) = (0 - (size - 1) / 2, size / 2)
+            for z in from..to + 1 { for x in from..to + 1 { d.put_ground(mut a, tree, mut g, start.plus(x, -1, z)) } }
+            for y in 0..height {
+                for z in from..to + 1 { for x in from..to + 1 { let _ = d.put_log(mut a, tree, mut g, start.plus(x, y, z), "") } }
+            }
+            g.add_bud(start.plus(from, height, from), 0, size == 2)
+        },
+        .Forking => d.forking_trunk(mut a, tree, mut g, start, height),
+        .Giant => d.giant_trunk(mut a, tree, mut g, start, height),
+        .MegaJungle => {
+            d.giant_trunk(mut a, tree, mut g, start, height)
+            let y = height - 2 - a.random.below(4)
+            while y > height / 2 {
+                let angle = a.random.float() * TWO_PI
+                let away = (d.sines.cos(angle), d.sines.sin(angle))
+                for i in 0..5i32 { let _ = d.put_log(mut a, tree, mut g, jungle_branch(start.up(y - 3), away, i), "") }
+                g.add_bud(jungle_branch(start.up(y - 2), away, 4), -2, false)
+                y -= 2 + a.random.below(4)
+            }
+        },
+        .DarkOak => d.dark_oak_trunk(mut a, tree, mut g, start, height),
+        .Fancy => d.fancy_trunk(mut a, tree, mut g, start, height),
+        .Bending { leaves_from, length } => {
+            let side = draw_side(mut a.random)
+            d.put_ground(mut a, tree, mut g, start.up(-1))
+            let out: i32 = 0
+            for y in 0..height {
+                let waits = a.random.below(2)
+                if y == height - 2 { out = 1 - waits } else if y == height - 1 { out += 1 }
+                let place = start.steps(side, out).up(y)
+                let _ = d.put_log(mut a, tree, mut g, place, "")
+                if y >= leaves_from { g.add_bud(place, 0, false) }
+            }
+            for i in 0..length.draw(mut a.random) + 1 {
+                let place = start.steps(side, out + i).up(height)
+                let _ = d.put_log(mut a, tree, mut g, place, "")
+                g.add_bud(place, 0, false)
+            }
+        },
+        .Cherry { branches, length, from, to } => d.cherry_trunk(mut a, tree, mut g, start, height, branches, length, from, to),
+        .Poplar { above_branches, branches } => {
+            d.put_ground(mut a, tree, mut g, start.up(-1))
+            let top = height - above_branches.draw(mut a.random)
+            for y in 0..height {
+                let _ = d.put_log(mut a, tree, mut g, start.up(y), "")
+                let sides: Vec<u64> = [0, 1, 2, 3, 4, 5]
+                shuffle(mut sides, mut a.random)
+                if y != top - 1 { continue }
+                let beside = [side for side in sides if side >= NORTH]
+                for i in 0..std.num.min(branches.draw(mut a.random), 4) {
+                    let side = beside[i.to_u64()]
+                    let _ = d.put_log(mut a, tree, mut g, start.up(y).to(side), AXIS_NAMES[side / 2])
+                }
+            }
+            g.add_bud(start.up(top), 0, false)
+        },
+        .Branching { steps, chance, length } => {
+            for y in 0..height {
+                if d.put_log(mut a, tree, mut g, start.up(y), "") && y < height - 1 && a.random.float() < chance {
+                    d.upward_branch(mut a, tree, mut g, start, height, y, steps, length)
+                }
+            }
+            if height > 0 { g.add_bud(start.up(height), 0, false) }
+        },
+    }
+}
+
+/// A place on a branch that rises one block for each two outwards. `away` is its direction, from the middle of the thick trunk.
+fn jungle_branch(from: Pos, away: (f32, f32), i: i32) -> Pos {
+    from.plus((1.5 + away.0 * i.to_f32()).to_i32(), i / 2, (1.5 + away.1 * i.to_f32()).to_i32())
+}
+
+/// A trunk that moves one block to the side with each block up, from the height `bend` on and at most `most` times.
+@derive(Copy)
+struct Lean { side: u64, bend: i32, most: i32 }
+
+fn Lean.place(lean: Lean, start: Pos, y: i32) -> Pos {
+    let moves = std.num.max(0, std.num.min(lean.most, y - std.num.max(lean.bend, 0) + 1))
+    start.steps(lean.side, moves).up(y)
+}
+
+/// Logs from one height up to below another. Gives the place above the highest one that was put, in the last column.
+fn Decorator.leaning_logs(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, lean: Lean, low: i32, high: i32) -> Option<Pos> {
+    let top: Option<i32> = .None
+    for y in low..high { if d.put_log(mut a, tree, mut g, lean.place(start, y), "") { top = .Some(y + 1) } }
+    match top {
+        .Some(y) => .Some(lean.place(start, high - 1).up(y - high + 1)),
+        .None => .None,
+    }
+}
+
+fn Decorator.forking_trunk(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32) {
+    d.put_ground(mut a, tree, mut g, start.up(-1))
+    let side = draw_side(mut a.random)
+    let bend = height - a.random.below(4) - 1
+    let lean = Lean { side, bend, most: 3 - a.random.below(3) }
+    if d.leaning_logs(mut a, tree, mut g, start, lean, 0, height) is .Some(top) { g.add_bud(top, 1, false) }
+    let other = draw_side(mut a.random)
+    if other == side { return }
+    let from = bend - a.random.below(2) - 1
+    let to = std.num.min(height, from + 1 + a.random.below(3))
+    let low = std.num.max(1, from)
+    let branch = Lean { side: other, bend: low, most: height }
+    if d.leaning_logs(mut a, tree, mut g, start, branch, low, to) is .Some(top) { g.add_bud(top, 0, false) }
+}
+
+fn Decorator.put_log_if_free(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos) {
+    if d.is_free(mut a, tree, at) { let _ = d.put_log(mut a, tree, mut g, at, "") }
+}
+
+fn Decorator.giant_trunk(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32) {
+    for (x, z) in THICK { d.put_ground(mut a, tree, mut g, start.plus(x, -1, z)) }
+    for y in 0..height {
+        d.put_log_if_free(mut a, tree, mut g, start.up(y))
+        if y == height - 1 { break }
+        for (x, z) in [(1i32, 0i32), (1, 1), (0, 1)] { d.put_log_if_free(mut a, tree, mut g, start.plus(x, y, z)) }
+    }
+    g.add_bud(start.up(height), 0, true)
+}
+
+fn Decorator.dark_oak_trunk(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32) {
+    for (x, z) in THICK { d.put_ground(mut a, tree, mut g, start.plus(x, -1, z)) }
+    let side = draw_side(mut a.random)
+    let bend = height - a.random.below(4)
+    let lean = Lean { side, bend, most: 2 - a.random.below(3) }
+    for y in 0..height {
+        let place = lean.place(start, y)
+        let now = a.at(place)
+        if !d.fact(now).is_air && !d.has(d.names.leaves, now) { continue }
+        for (x, z) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)] { let _ = d.put_log(mut a, tree, mut g, place.plus(x, 0, z), "") }
+    }
+    g.add_bud(lean.place(start, height - 1), 0, true)
+    for x in -1i32..3 {
+        for z in -1i32..3 {
+            if x >= 0 && x <= 1 && z >= 0 && z <= 1 || a.random.below(3) > 0 { continue }
+            for down in 0..a.random.below(3) + 2 { let _ = d.put_log(mut a, tree, mut g, start.plus(x, height - 2 - down, z), "") }
+            g.add_bud(start.plus(x, height - 1, z), 0, false)
+        }
+    }
+}
+
+/// The place number `i` on the way from `from` to `to`.
+fn line_place(from: Pos, to: Pos, i: i32, count: i32) -> Pos {
+    if count == 0 { return from }
+    from.plus(line_step(to.x - from.x, i, count), line_step(to.y - from.y, i, count), line_step(to.z - from.z, i, count))
+}
+
+fn line_step(distance: i32, i: i32, count: i32) -> i32 { std.f32.floor(0.5 + i.to_f32() * (distance.to_f32() / count.to_f32())).to_i32() }
+
+fn line_length(from: Pos, to: Pos) -> i32 {
+    std.num.max((to.x - from.x).abs(), std.num.max((to.y - from.y).abs(), (to.z - from.z).abs()))
+}
+
+fn Decorator.is_line_free(d: Decorator, mut a: Area, tree: Tree, from: Pos, to: Pos) -> bool {
+    let count = line_length(from, to)
+    for i in 0..count + 1 { if !d.is_free(mut a, tree, line_place(from, to, i, count)) { return false } }
+    true
+}
+
+fn Decorator.draw_line(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, from: Pos, to: Pos) {
+    let count = line_length(from, to)
+    for i in 0..count + 1 {
+        let place = line_place(from, to, i, count)
+        let (x, z) = ((place.x - from.x).abs(), (place.z - from.z).abs())
+        let _ = d.put_log(mut a, tree, mut g, place, if x == 0 && z == 0 { "y" } else if x >= z { "x" } else { "z" })
+    }
+}
+
+/// A large oak: a trunk with a branch to each ball of leaves.
+fn Decorator.fancy_trunk(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, room: i32) {
+    let height = room + 2
+    let trunk = std.f64.floor(height.to_f64() * 0.618).to_i32()
+    d.put_ground(mut a, tree, mut g, start.up(-1))
+    let lowest_end = std.f32.ceil(height.to_f32() * 0.3).to_i32()
+    let ends = [draw_fancy_end(mut a.random, start, height, height - down) for down in 5..height - lowest_end + 1]
+
+    let branches: Vec<(Pos, Pos)> = [(start.up(trunk), start.up(height - 5))]
+    for end in ends {
+        let (dx, dz) = ((start.x - end.x).to_f64(), (start.z - end.z).to_f64())
+        let wanted = end.y.to_f64() - std.f64.sqrt(dx * dx + dz * dz) * 0.381
+        let base = start.at_height(std.num.min(start.y + trunk, wanted.to_i32()))
+        if (base.y - start.y).to_f64() < height.to_f64() * 0.2 { continue }
+        if d.is_line_free(mut a, tree, end, end.up(5)) && d.is_line_free(mut a, tree, base, end) { branches.push((base, end)) }
+    }
+    d.draw_line(mut a, tree, mut g, start, start.up(trunk))
+    for (base, end) in branches { if base != end { d.draw_line(mut a, tree, mut g, base, end) } }
+    for (_base, end) in branches { g.add_bud(end, 0, false) }
+}
+
+/// Where the branch of one height ends: anywhere around, and widest in the middle of the tree.
+fn draw_fancy_end(mut random: StageRandom, start: Pos, height: i32, y: i32) -> Pos {
+    let radius = height.to_f32() / 2.0
+    let off = radius - y.to_f32()
+    let far = (std.f32.sqrt(radius * radius - off * off) * 0.5).to_f64() * (random.float().to_f64() + 0.328)
+    let (sin, cos) = sine_cosine((random.float() * 2.0).to_f64() * std.f64.PI)
+    start.plus(floor_int(far * sin + 0.5), y - 1, floor_int(far * cos + 0.5))
+}
+
+fn Decorator.cherry_trunk(
+    d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32, branches: IntSource, length: IntSource, from: (i32, i32), to: IntSource,
+) {
+    d.put_ground(mut a, tree, mut g, start.up(-1))
+    let (low, high) = from
+    let first = std.num.max(0, height - 1 + low + draw_below(mut a.random, high - low + 1))
+    let second = std.num.max(0, height - 1 + low + draw_below(mut a.random, high - low))
+    if second >= first { second += 1 }
+    let count = branches.draw(mut a.random)
+    let trunk = if count == 3 { height } else if count == 2 { std.num.max(first, second) + 1 } else { first + 1 }
+    for y in 0..trunk { let _ = d.put_log(mut a, tree, mut g, start.up(y), "") }
+    if count == 3 { g.add_bud(start.up(trunk), 0, false) }
+    let side = draw_side(mut a.random)
+    d.cherry_branch(mut a, tree, mut g, start, height, side, first, first < trunk - 1, length, to)
+    if count >= 2 { d.cherry_branch(mut a, tree, mut g, start, height, opposite(side), second, second < trunk - 1, length, to) }
+}
+
+fn Decorator.cherry_branch(
+    d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32, side: u64, from: i32, is_below_top: bool, length: IntSource, to: IntSource,
+) {
+    let end = height - 1 + to.draw(mut a.random)
+    let is_long = is_below_top || end < from
+    let far = length.draw(mut a.random) + if is_long { 1 } else { 0 }
+    let goal = start.steps(side, far).up(end)
+    let axis = AXIS_NAMES[side / 2]
+    let first: i32 = if is_long { 2 } else { 1 }
+    for i in 1..first + 1 { let _ = d.put_log(mut a, tree, mut g, start.steps(side, i).up(from), axis) }
+    let up: i32 = if end > from { 1 } else { -1 }
+    let (rise, aside) = ((end - from).abs(), far - first)
+    while rise + aside > 0 {
+        let climbs = a.random.float() < rise.to_f32() / (rise + aside).to_f32()
+        if climbs { rise -= 1 } else { aside -= 1 }
+        let _ = d.put_log(mut a, tree, mut g, goal.steps(opposite(side), aside).up(0 - up * rise), if climbs { "" } else { axis })
+    }
+    g.add_bud(goal.up(1), 0, false)
+}
+
+fn Decorator.upward_branch(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, start: Pos, height: i32, from: i32, steps: IntSource, length: IntSource) {
+    let side = draw_side(mut a.random)
+    let long = length.draw(mut a.random)
+    let first = std.num.max(0, long - length.draw(mut a.random) - 1)
+    let (low, high) = (std.num.max(1, first), std.num.min(height, first + steps.draw(mut a.random)))
+    let top = first
+    for y in low..high {
+        let at = start.steps(side, y - low + 1).up(from + y)
+        top = if d.put_log(mut a, tree, mut g, at, "") { y + 1 } else { y }
+        g.add_bud(at, 0, false)
+    }
+    if top <= 1 { return }
+    let end = start.steps(side, std.num.max(0, high - low)).up(from + top)
+    g.add_bud(end, 0, false)
+    g.add_bud(end.up(-2), 0, false)
+}

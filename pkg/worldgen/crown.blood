@@ -1,0 +1,256 @@
+namespace worldgen
+
+/// How the leaves of a tree lie around the places that its trunk gives.
+enum Crown {
+    Blob { height: i32 },
+    Bush { height: i32 },
+    Fancy { height: i32 },
+    Acacia,
+    DarkOak,
+    Jungle { height: i32 },
+    MegaPine { height: IntSource },
+    Pine { height: IntSource },
+    Spruce { trunk: IntSource },
+    Scattered { height: IntSource, tries: i32 },
+    Cherry { height: IntSource, wide_hole: f32, corner_hole: f32, hanging: f32, hanging_longer: f32 },
+    Poplar { height: IntSource, side_hole: f32 },
+}
+
+fn read_crown(json: Json) -> Crown fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:blob_foliage_placer" => .Blob { height: json.get("height")?.int()? },
+        "minecraft:bush_foliage_placer" => .Bush { height: json.get("height")?.int()? },
+        "minecraft:fancy_foliage_placer" => .Fancy { height: json.get("height")?.int()? },
+        "minecraft:acacia_foliage_placer" => .Acacia,
+        "minecraft:dark_oak_foliage_placer" => .DarkOak,
+        "minecraft:jungle_foliage_placer" => .Jungle { height: json.get("height")?.int()? },
+        "minecraft:mega_pine_foliage_placer" => .MegaPine { height: IntSource.read(json.get("crown_height")?)? },
+        "minecraft:pine_foliage_placer" => .Pine { height: IntSource.read(json.get("height")?)? },
+        "minecraft:spruce_foliage_placer" => .Spruce { trunk: IntSource.read(json.get("trunk_height")?)? },
+        "minecraft:random_spread_foliage_placer" =>
+            .Scattered { height: IntSource.read(json.get("foliage_height")?)?, tries: json.get("leaf_placement_attempts")?.int()? },
+        "minecraft:cherry_foliage_placer" => .Cherry {
+            height: IntSource.read(json.get("height")?)?, wide_hole: json.get("wide_bottom_layer_hole_chance")?.float()?,
+            corner_hole: json.get("corner_hole_chance")?.float()?, hanging: json.get("hanging_leaves_chance")?.float()?,
+            hanging_longer: json.get("hanging_leaves_extension_chance")?.float()?,
+        },
+        "minecraft:poplar_foliage_placer" =>
+            .Poplar { height: IntSource.read(json.get("height")?)?, side_hole: json.get("side_hole_chance")?.float()? },
+        other => fail kind.bad("we do not know the foliage $other"),
+    }
+}
+
+fn Crown.height(crown: Crown, mut random: StageRandom, tree_height: i32) -> i32 {
+    match crown {
+        .Blob { height } | .Bush { height } | .Fancy { height } | .Jungle { height } => height,
+        .Acacia => 0,
+        .DarkOak => 4,
+        .MegaPine { height } | .Pine { height } | .Scattered { height, .. } | .Cherry { height, .. } | .Poplar { height, .. } => height.draw(mut random),
+        .Spruce { trunk } => std.num.max(4, tree_height - trunk.draw(mut random)),
+    }
+}
+
+/// Whether a place of a layer stays empty. Some draw a number for it.
+fn Crown.skips(crown: Crown, mut random: StageRandom, x: i32, z: i32, dy: i32, radius: i32, is_double: bool) -> bool {
+    let ax = if is_double { std.num.min(x.abs(), (x - 1).abs()) } else { x.abs() }
+    let az = if is_double { std.num.min(z.abs(), (z - 1).abs()) } else { z.abs() }
+    let is_corner = ax == radius && az == radius
+    match crown {
+        .Blob { .. } => is_corner && (random.below(2) == 0 || dy == 0),
+        .Bush { .. } => is_corner && random.below(2) == 0,
+        .Fancy { .. } => {
+            let (fx, fz) = (ax.to_f32() + 0.5, az.to_f32() + 0.5)
+            fx * fx + fz * fz > (radius * radius).to_f32()
+        },
+        .Acacia => if dy == 0 { std.num.min(ax, az) > 0 && std.num.max(ax, az) > 1 } else { is_corner && radius > 0 },
+        .DarkOak => {
+            if dy == 1 { return radius - ax + (radius - az) < 2 }
+            if is_double { dy == 0 && is_at_end(x, radius) && is_at_end(z, radius) } else { dy == -1 && is_corner }
+        },
+        .Jungle { .. } | .MegaPine { .. } => ax + az >= 7 || ax * ax + az * az > radius * radius,
+        .Pine { .. } | .Spruce { .. } => is_corner && radius > 0,
+        .Cherry { wide_hole, corner_hole, .. } => {
+            if dy == -1 && (ax == radius || az == radius) && random.float() < wide_hole { return true }
+            if radius > 2 { return is_corner || ax + az > 2 * radius - 2 && random.float() < corner_hole }
+            is_corner && random.float() < corner_hole
+        },
+        .Scattered { .. } | .Poplar { .. } => false,
+    }
+}
+
+/// Whether a line of a double layer, from `-radius` to `radius + 1`, is the first one or one of the last two.
+fn is_at_end(line: i32, radius: i32) -> bool { line == 0 - radius || line >= radius }
+
+fn Decorator.put_layer(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, radius: i32, dy: i32, is_double: bool) {
+    let more: i32 = if is_double { 1 } else { 0 }
+    for x in 0 - radius..radius + more + 1 {
+        for z in 0 - radius..radius + more + 1 {
+            if !tree.crown.skips(mut a.random, x, z, dy, radius, is_double) { let _ = d.put_leaf(mut a, tree, mut g, at.plus(x, dy, z)) }
+        }
+    }
+}
+
+fn Decorator.put_crown(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, bud: Bud, height: i32, radius: i32, tree_height: i32) {
+    let offset = tree.offset.draw(mut a.random)
+    let Bud { at, change, is_double } = bud
+    let wide = radius + change
+    match tree.crown {
+        .Blob { .. } => for down in 0..height + 1 {
+            let dy = offset - down
+            d.put_layer(mut a, tree, mut g, at, std.num.max(wide - 1 - dy / 2, 0), dy, is_double)
+        },
+        .Bush { .. } => for down in 0..height + 1 { d.put_layer(mut a, tree, mut g, at, wide - 1 - (offset - down), offset - down, is_double) },
+        .Fancy { .. } => for down in 0..height + 1 {
+            d.put_layer(mut a, tree, mut g, at, radius + if down != 0 && down != height { 1 } else { 0 }, offset - down, is_double)
+        },
+        .Acacia => {
+            let top = at.up(offset)
+            d.put_layer(mut a, tree, mut g, top, wide, -1 - height, is_double)
+            d.put_layer(mut a, tree, mut g, top, radius - 1, 0 - height, is_double)
+            d.put_layer(mut a, tree, mut g, top, wide - 1, 0, is_double)
+        },
+        .DarkOak => {
+            let top = at.up(offset)
+            d.put_layer(mut a, tree, mut g, top, radius + 2, -1, is_double)
+            d.put_layer(mut a, tree, mut g, top, radius + if is_double { 3 } else { 1 }, 0, is_double)
+            if !is_double { return }
+            d.put_layer(mut a, tree, mut g, top, radius + 2, 1, is_double)
+            if a.random.bool() { d.put_layer(mut a, tree, mut g, top, radius, 2, is_double) }
+        },
+        .Jungle { .. } => {
+            let layers = if is_double { height } else { 1 + a.random.below(2) }
+            for down in 0..layers + 1 { d.put_layer(mut a, tree, mut g, at, wide + 1 - (offset - down), offset - down, is_double) }
+        },
+        .MegaPine { .. } => {
+            for up in 0..height + 1 {
+                let down = height - offset - up
+                let own = mega_pine_radius(wide, height, down)
+                let under = if up == 0 { 0 } else { mega_pine_radius(wide, height, down + 1) }
+                let is_wider = down > 0 && own == under && (at.y - down) % 2 == 0
+                d.put_layer(mut a, tree, mut g, at.up(0 - down), if is_wider { own + 1 } else { own }, 0, is_double)
+            }
+        },
+        .Pine { .. } => d.put_layers(mut a, tree, mut g, at.up(offset), pine_radii(wide, height), is_double),
+        .Spruce { .. } => {
+            let radii = spruce_radii(a.random.below(2), wide, offset + height + 1)
+            d.put_layers(mut a, tree, mut g, at.up(offset), radii, is_double)
+        },
+        .Scattered { tries, .. } => for _ in 0..tries {
+            let x = draw_spread(mut a.random, radius)
+            let y = draw_spread(mut a.random, height)
+            let place = at.plus(x, y, draw_spread(mut a.random, radius))
+            let _ = d.put_leaf(mut a, tree, mut g, place)
+        },
+        .Cherry { hanging, hanging_longer, .. } => {
+            let top = at.up(offset)
+            let own = wide - 1
+            d.put_layer(mut a, tree, mut g, top, own - 2, height - 3, is_double)
+            d.put_layer(mut a, tree, mut g, top, own - 1, height - 4, is_double)
+            for down in 0..height - 4 { d.put_layer(mut a, tree, mut g, top, own, height - 5 - down, is_double) }
+            for (size, dy) in [(own, -1i32), (own - 1, -2)] {
+                d.put_layer(mut a, tree, mut g, top, size, dy, is_double)
+                d.hang_leaves(mut a, tree, mut g, top, size, dy, is_double, (hanging, hanging_longer))
+            }
+        },
+        .Poplar { side_hole, .. } => d.poplar_crown(mut a, tree, mut g, at.up(offset), wide - 1, height, side_hole),
+    }
+    let _ = tree_height
+}
+
+/// Layers from the top down, for crowns that do not ask which layer it is.
+fn Decorator.put_layers(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, top: Pos, radii: Vec<i32>, is_double: bool) {
+    for i in 0..radii.len() { d.put_layer(mut a, tree, mut g, top.up(0 - i.to_i32()), radii[i], 0, is_double) }
+}
+
+fn mega_pine_radius(wide: i32, height: i32, down: i32) -> i32 { wide + std.f32.floor(down.to_f32() / height.to_f32() * 3.5).to_i32() }
+
+/// Wider with each layer, and the last one is drawn in.
+fn pine_radii(wide: i32, height: i32) -> Vec<i32> {
+    let radii: Vec<i32> = [std.num.max(0, std.num.min(down, wide)) for down in 0..height + 1]
+    let count = radii.len()
+    if count > 1 && radii[count - 2] > 0 { radii[count - 1] = radii[count - 2] - 1 }
+    radii
+}
+
+/// Skirts, each one wider than the one above it. The second begins with a single block, the first with one or without.
+fn spruce_radii(first: i32, wide: i32, count: i32) -> Vec<i32> {
+    let radii: Vec<i32> = [radius for radius in first..2i32]
+    let skirt: i32 = 2
+    while radii.len().to_i32() < count {
+        let low: i32 = if skirt == 2 { 0 } else { 1 }
+        for radius in low..=std.num.max(low, std.num.min(skirt, wide)) { radii.push(radius) }
+        skirt += 1
+    }
+    [radii[i] for i in 0..std.num.max(count, 0).to_u64()]
+}
+
+/// Lets leaves hang down from the rim of a layer.
+fn Decorator.hang_leaves(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, radius: i32, dy: i32, is_double: bool, chances: (f32, f32)) {
+    let centre = at.up(-1)
+    for (x, z) in rim_of_layer(radius, is_double) {
+        let place = at.plus(x, dy - 1, z)
+        if a.part(place.up(1)) & LEAF != 0 && d.hang_leaf(mut a, tree, mut g, place, centre, chances.0) {
+            let _ = d.hang_leaf(mut a, tree, mut g, place.up(-1), centre, chances.1)
+        }
+    }
+}
+
+/// Once around the edge: the east side to the north, the south side to the east, the west side to the south, the north side
+/// to the west. A double layer has one more line in the east and in the south.
+fn rim_of_layer(radius: i32, is_double: bool) -> Vec<(i32, i32)> {
+    let low = 0 - radius
+    let high = if is_double { radius + 1 } else { radius }
+    let rim: Vec<(i32, i32)> = []
+    for i in 0..high - low { rim.push((high, radius - i)) }
+    for x in low..high { rim.push((x, high)) }
+    for z in low..high { rim.push((low, z)) }
+    for i in 0..high - low { rim.push((radius - i, low)) }
+    rim
+}
+
+fn Decorator.hang_leaf(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, centre: Pos, chance: f32) -> bool {
+    if (at.x - centre.x).abs() + (at.y - centre.y).abs() + (at.z - centre.z).abs() >= 7 || a.random.float() > chance { return false }
+    d.put_leaf(mut a, tree, mut g, at)
+}
+
+fn Decorator.poplar_crown(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, wide: i32, height: i32, side_hole: f32) {
+    let flip = a.random.bool()
+    let layer = PoplarLayer { height, side_hole, flip }
+    d.poplar_layer(mut a, tree, mut g, at, layer, wide - 2, height - 1)
+    d.poplar_layer(mut a, tree, mut g, at, layer, wide - 1, height - 2)
+    d.poplar_layer(mut a, tree, mut g, at, layer, wide - 1, height - 3)
+    for down in 0..height - 4 { d.poplar_layer(mut a, tree, mut g, at, layer, wide, height - 4 - down) }
+    let arm = wide - 4
+    for x in 0 - arm..arm + 1 {
+        let across = if x == 0 { arm } else { 0 }
+        for z in 0 - across..across + 1 {
+            let place = at.plus(x, height - 4, z)
+            let now = a.at(place)
+            if d.provide(mut a, tree.foliage, place) != .Some(now) { continue }
+            if d.provide(mut a, tree.trunk, place) is .Some(log) {
+                d.grow(mut a, mut g.leaves, LEAF, place, d.states.with(log, "axis", if z == 0 { "x" } else { "z" }))
+            }
+        }
+    }
+    d.poplar_layer(mut a, tree, mut g, at, layer, wide - 1, 0)
+    d.poplar_layer(mut a, tree, mut g, at, layer, std.num.max(1, std.num.min(2, wide - 2)), -1)
+}
+
+@derive(Copy)
+struct PoplarLayer { height: i32, side_hole: f32, flip: bool }
+
+/// Two opposite corners are cut less than the others.
+fn PoplarLayer.is_full_corner(layer: PoplarLayer, x: i32, z: i32) -> bool { x != 0 && z != 0 && ((x > 0) == (z > 0)) == layer.flip }
+
+fn Decorator.poplar_layer(d: Decorator, mut a: Area, tree: Tree, mut g: Growth, at: Pos, layer: PoplarLayer, radius: i32, dy: i32) {
+    let is_partial = dy == layer.height - 1 || dy == layer.height - 2
+    let reach = if is_partial { radius - 1 } else { radius }
+    for x in 0 - reach..reach + 1 {
+        for z in 0 - reach..reach + 1 {
+            let hole: i32 = if a.random.float() <= layer.side_hole { 1 } else { 0 }
+            let own = if layer.is_full_corner(x, z) { radius + 1 } else { reach }
+            if x.abs() + z.abs() <= own - hole { let _ = d.put_leaf(mut a, tree, mut g, at.plus(x, dy, z)) }
+        }
+    }
+}
