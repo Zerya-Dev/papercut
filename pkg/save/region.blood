@@ -1,0 +1,225 @@
+// Region files: 32 x 32 chunks in one file, in sectors, with a table of their places at its beginning.
+namespace save
+
+const SECTOR: u64 = 4096
+const HEAD_SECTORS: u64 = 2
+const REGION_CHUNKS: u64 = 1024
+/// The table has one byte for the number of sectors.
+const MOST_SECTORS: u64 = 255
+/// Of the length and the form in front of the data.
+const RECORD_HEAD: u64 = 5
+/// Added to the form when the data lies in a file of its own.
+const ELSEWHERE: u8 = 128
+const MOST_UNPACKED: u64 = 268435456
+const READ_TRIES: u64 = 4
+
+/// Why something in a file of the world cannot be used.
+@derive(Eq, Show)
+pub struct Unreadable {
+    pub why: str,
+    /// It is whole, and vanilla would update it.
+    pub is_of_other_version: bool = false,
+}
+
+/// How a record is packed, with its number in the file.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Form { Gzip, Zlib, Bare, Lz4 }
+
+fn Form.number(form: Form) -> u8 { match form { .Gzip => 1, .Zlib => 2, .Bare => 3, .Lz4 => 4 } }
+
+fn Form.of(number: u8) -> Option<Form> {
+    match number { 1 => .Some(.Gzip), 2 => .Some(.Zlib), 3 => .Some(.Bare), 4 => .Some(.Lz4), _ => .None }
+}
+
+/// A chunk in a region file. Nothing stands for a chunk that is to be removed.
+@derive(Eq, Show, bind.Pack)
+struct Put { pos: world.ChunkPos, form: Form, data: Option<Vec<u8>>, seconds: u32 }
+
+fn region_path(folder: str, pos: world.ChunkPos) -> str { "$folder/r.${pos.x >> 5}.${pos.z >> 5}.mca" }
+
+fn large_path(folder: str, pos: world.ChunkPos) -> str { "$folder/c.${pos.x}.${pos.z}.mcc" }
+
+fn place_in_region(pos: world.ChunkPos) -> u64 { ((pos.x & 31) + (pos.z & 31) * 32).to_u64() }
+
+fn sectors_for(bytes: u64) -> u64 { (bytes + SECTOR - 1) / SECTOR }
+
+/// As it is packed in the file, or nothing if the file has no such chunk. Another thread may write the file meanwhile.
+fn read_record(folder: str, pos: world.ChunkPos) -> Option<(Form, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let path = region_path(folder, pos)
+    if !std.sys.Fs.exists(path)? { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let entry = read_entry(fd, pos)?
+    for _ in 0..READ_TRIES {
+        if entry == 0 {
+            if has_cut_table(fd)? { fail Unreadable { why: "the table of its file is cut short" } }
+            return .None
+        }
+        let result: Result<(Form, Vec<u8>), Unreadable> = try { .Ok(read_sectors(fd, folder, pos, entry)?) } catch {
+            Unreadable { why, is_of_other_version } => .Err(Unreadable { why, is_of_other_version }),
+            _ => ?
+        }
+        // The writer never touches sectors while the table names them, so an entry that stayed vouches for what was read.
+        let now = read_entry(fd, pos)?
+        if now == entry {
+            match move result { .Ok(record) => return .Some(record), .Err(bad) => fail bad }
+        }
+        entry = now
+    }
+    fail Unreadable { why: "it changes all the time" }
+}
+
+fn read_entry(fd: std.os.Fd, pos: world.ChunkPos) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if read_fully(fd, place_in_region(pos) * 4, 4, mut bytes)? < 4 { return 0 }
+    std.bytes.load_u32_be(bytes.view_of(), 0)
+}
+
+/// A new file of a server that stopped can be short, but then it says nothing yet.
+fn has_cut_table(fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.size(fd)? >= HEAD_SECTORS * SECTOR { return false }
+    let head = std.bytes.Bytes.new()
+    let _ = read_fully(fd, 0, HEAD_SECTORS * SECTOR, mut head)?
+    std.slice.any(head.view_of(), { byte => byte != 0 })
+}
+
+/// Returns how many bytes there were before the end of the file.
+fn read_fully(fd: std.os.Fd, at: u64, count: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < count {
+        let more = std.sys.Fs.read_at(fd, at + done, count - done, mut into)?
+        if more == 0 { break }
+        done += more
+    }
+    done
+}
+
+fn read_sectors(fd: std.os.Fd, folder: str, pos: world.ChunkPos, entry: u32) -> (Form, Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Unreadable }
+{
+    let (first, count) = ((entry >> 8).to_u64(), (entry & 255).to_u64())
+    if first < HEAD_SECTORS || count == 0 { fail Unreadable { why: "the table of the file has a wrong place for it" } }
+    let bytes = std.bytes.Bytes.new()
+    let got = read_fully(fd, first * SECTOR, count * SECTOR, mut bytes)?
+    if got < RECORD_HEAD { fail Unreadable { why: "it lies behind the end of the file" } }
+    let length = std.bytes.load_u32_be(bytes.view_of(), 0).to_u64()
+    if length == 0 { fail Unreadable { why: "it is empty" } }
+    let number = bytes.view_of()[4]
+    let is_elsewhere = number & ELSEWHERE != 0
+    let form = Form.of(number & ~ELSEWHERE) ?? { fail Unreadable { why: "it is packed in the unknown way $number" } }
+    if is_elsewhere {
+        let path = large_path(folder, pos)
+        if !std.sys.Fs.exists(path)? { fail Unreadable { why: "its file $path is missing" } }
+        return (form, std.sys.Fs.read(path)?)
+    }
+    if length - 1 > got - RECORD_HEAD { fail Unreadable { why: "it is cut short" } }
+    (form, bytes.view_range(RECORD_HEAD, RECORD_HEAD + length - 1).to_vec())
+}
+
+fn unpack_record(form: Form, data: [u8]) -> Vec<u8> fails { Unreadable } {
+    match form {
+        .Bare => data.to_vec(),
+        .Lz4 => unpack_lz4(data, MOST_UNPACKED)?,
+        .Gzip | .Zlib => try { nbt.unpack(data, MOST_UNPACKED)? } catch { nbt.BadNbt { why, .. } => fail Unreadable { why } },
+    }
+}
+
+/// The table of a region file and who has its sectors.
+struct Table { entries: Vec<u32>, seconds: Vec<u32>, taken: Vec<bool>, beyond: Vec<(u64, u64)> = [] }
+
+fn Table.read(fd: std.os.Fd) -> Table needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = read_fully(fd, 0, HEAD_SECTORS * SECTOR, mut head)?
+    while head.len() < HEAD_SECTORS * SECTOR { head.push_byte(0) }
+    let table = Table {
+        entries: Vec.from_fn(REGION_CHUNKS, { i => std.bytes.load_u32_be(head.view_of(), i * 4) }),
+        seconds: Vec.from_fn(REGION_CHUNKS, { i => std.bytes.load_u32_be(head.view_of(), SECTOR + i * 4) }),
+        taken: Vec.filled(std.num.max(sectors_for(std.sys.Fs.size(fd)?), HEAD_SECTORS), false),
+    }
+    for i in 0..HEAD_SECTORS { table.taken[i] = true }
+    for i in 0..REGION_CHUNKS { table.take(table.entries[i]) }
+    table
+}
+
+fn Table.take(mut t: Table, entry: u32) {
+    let (first, end) = ((entry >> 8).to_u64(), (entry >> 8).to_u64() + (entry & 255).to_u64())
+    for i in first..std.num.min(end, t.taken.len()) { t.taken[i] = true }
+    // A broken entry must not come to mean the chunk that somebody writes there later.
+    if end > t.taken.len() { t.beyond.push((first, end)) }
+}
+
+/// The first gap that is large enough, and takes it.
+fn Table.find_room(mut t: Table, count: u64) -> u64 {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < from + count {
+        if at < t.taken.len() && t.taken[at] { from = at + 1 }
+        for (first, end) in t.beyond { if at >= first && at < end { from = at + 1 } }
+        at += 1
+    }
+    while t.taken.len() < from + count { t.taken.push(false) }
+    for i in from..from + count { t.taken[i] = true }
+    from
+}
+
+/// Puts chunks of one region into its file. At any moment the file has either the old or the new form of each, also when
+/// the machine stops.
+fn write_region(folder: str, puts: [Put]) needs { std.sys.Fs } fails { std.sys.IoError } requires puts.len() > 0 {
+    let path = region_path(folder, puts[0].pos)
+    let is_new = !std.sys.Fs.exists(path)?
+    if is_new && std.slice.all(puts, { put => put.data.is_none() }) { return }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let table = Table.read(fd)?
+    let outdated: Vec<world.ChunkPos> = []
+    for put in puts {
+        let i = place_in_region(put.pos)
+        table.seconds[i] = put.seconds
+        let was_large = is_large(fd, table.entries[i])?
+        let .Some(data) = put.data else {
+            table.entries[i] = 0
+            if was_large { outdated.push(put.pos) }
+            continue
+        }
+        let sectors = sectors_for(data.len() + RECORD_HEAD)
+        let record: Vec<u8> = []
+        if sectors > MOST_SECTORS {
+            replace_file(large_path(folder, put.pos), data)?
+            sectors = 1
+            record.push_u32_be(1)
+            record.push(put.form.number() | ELSEWHERE)
+        } else {
+            if was_large { outdated.push(put.pos) }
+            record.push_u32_be((data.len() + 1).to_u32())
+            record.push(put.form.number())
+            record.push_bytes(data)
+        }
+        while record.len() < sectors * SECTOR { record.push(0) }
+        let first = table.find_room(sectors)
+        write_fully(fd, first * SECTOR, record)?
+        table.entries[i] = first.to_u32() << 8 | sectors.to_u32()
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    let head: Vec<u8> = []
+    for entry in table.entries { head.push_u32_be(entry) }
+    for seconds in table.seconds { head.push_u32_be(seconds) }
+    write_fully(fd, 0, head)?
+    std.sys.Fs.sync(fd, .Stable)?
+    if is_new { sync_folder(folder)? }
+    for pos in outdated {
+        if std.sys.Fs.exists(large_path(folder, pos))? { std.sys.Fs.remove(large_path(folder, pos))? }
+    }
+}
+
+fn is_large(fd: std.os.Fd, entry: u32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = (entry >> 8).to_u64()
+    if first < HEAD_SECTORS { return false }
+    let head = std.bytes.Bytes.new()
+    if read_fully(fd, first * SECTOR, RECORD_HEAD, mut head)? < RECORD_HEAD { return false }
+    head.view_of()[4] & ELSEWHERE != 0
+}
+
+fn write_fully(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len()])? }
+}
