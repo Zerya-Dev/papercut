@@ -7,7 +7,7 @@ import { Failure } from "../failure.ts"
 import { bench } from "./bench.ts"
 import { chooseChunks } from "./choose.ts"
 import { describeDifference, describeLines, differenceIn } from "./compare.ts"
-import { Generator, isDecorated, isText, type Layer, LAYERS, type PlacedFeature } from "./generator.ts"
+import { Generator, isAround, isDecorated, isText, type Layer, LAYERS, type PlacedFeature } from "./generator.ts"
 import { live, show } from "./live.ts"
 import { readResults, type Results, shorten, writeResults } from "./results.ts"
 import { save } from "./save.ts"
@@ -285,7 +285,7 @@ export function again({ dimension, preset, seed, packs, structures }: World, chu
 /** The terrain says whether a structure or a feature is to blame. The density can depend on the order of two structures. */
 function recordedLayers({ decorated, structures }: RecordedWorld): Layer[] {
   if (structures) return ["starts", "references", "terrain", "features", "updates"]
-  return LAYERS.filter((layer) => (decorated ? layer === "features" || layer === "updates" : !isText(layer) && !isDecorated(layer)))
+  return LAYERS.filter((layer) => (decorated ? isAround(layer) || layer === "updates" : !isText(layer) && !isDecorated(layer)))
 }
 
 async function record({ worlds, folder }: Recorded, { threads }: Options, choose: boolean): Promise<number> {

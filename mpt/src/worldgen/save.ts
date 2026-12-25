@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join, relative } from "node:path"
 import { Failure } from "../failure.ts"
-import type { Generator, Layer, LayerValues, Value } from "./generator.ts"
+import { type Generator, isAround, type Layer, type LayerValues, type Value } from "./generator.ts"
 import type { Changes, SavedLayer, SavedPlacing, SavedTerrain } from "./saved.ts"
 import { firstWrong } from "./worldgen.ts"
 import type { Chunk, World } from "./worlds.ts"
@@ -71,7 +71,7 @@ async function placingOf(chunk: Chunk, right: Generator, tested: Generator, fini
 }
 
 async function boxOf(side: Generator, [x, z]: Chunk, layer: Layer, names: Names): Promise<Box> {
-  if (layer === "features") return join3x3([await side.look([x, z], layer)], layer, names)
+  if (isAround(layer)) return join3x3([await side.look([x, z], layer)], layer, names)
   const parts: LayerValues[] = []
   for (let index = 0; index < SIDE * SIDE; index++) parts.push(await side.look([x - 1 + Math.floor(index / SIDE), z - 1 + (index % SIDE)], layer))
   return join3x3(parts, layer, names)
