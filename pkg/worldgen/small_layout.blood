@@ -1,0 +1,358 @@
+namespace worldgen
+
+/// A template that stands in the world as a part of a structure.
+struct TemplatePart {
+    /// The number of an outline.
+    template: u32,
+    stance: Stance,
+    role: PartRole,
+}
+
+/// What happens to a template besides that it is written.
+@derive(Copy)
+enum PartRole {
+    /// `entrance` is the block of the template whose ground decides about the height.
+    Igloo { entrance: Pos, is_top: bool },
+    Shipwreck { is_beached: bool },
+    OceanRuin { integrity: f32, is_warm: bool },
+    Fossil,
+    /// `setup` counts through those of all portals of the dimension.
+    Portal { setup: u32, has_pocket: bool, is_cold: bool },
+    /// The air of an open part stays out of the world.
+    City { is_open: bool },
+}
+
+fn PartRole.name(role: PartRole) -> str {
+    match role { .Igloo { .. } => "iglu", .Shipwreck { .. } => "shipwreck", .OceanRuin { .. } => "orp", .Fossil => "nefos", .Portal { .. } => "rupo", .City { .. } => "ecp" }.clone()
+}
+
+/// How small structures are laid out. All numbers are those of outlines.
+enum SmallLayout {
+    Igloo { top: u32, middle: u32, bottom: u32 },
+    Shipwreck { is_beached: bool, ships: Vec<u32> },
+    OceanRuin { ruins: OceanRuins },
+    Fossil { height: HeightSource, fossils: Vec<u32> },
+    Portal { portals: Portals },
+    /// By the numbers of `CityPart`.
+    City { parts: Vec<u32> },
+}
+
+struct Portals {
+    setups: Vec<PortalSetup>,
+    /// The sum of all weights.
+    total: f32,
+    /// The number of the first setup, see `PartRole`.
+    first: u32,
+    large: Vec<u32>,
+    small: Vec<u32>,
+}
+
+@derive(Copy)
+struct PortalSetup {
+    ground: PortalGround,
+    pocket_chance: f32,
+    mossiness: f32,
+    is_overgrown: bool,
+    has_vines: bool,
+    can_be_cold: bool,
+    is_blackstone: bool,
+    weight: f32,
+}
+
+@derive(Copy, Eq)
+enum PortalGround { Nether, Mountain, Underground, Buried, Land, OceanFloor }
+
+struct OceanRuins {
+    is_warm: bool,
+    large_chance: f32,
+    cluster_chance: f32,
+    /// Warm ones have one layer, cold ones have bricks, cracks and moss at the same place.
+    small: Vec<Vec<u32>>,
+    large: Vec<Vec<u32>>,
+}
+
+const SHIPS: [str; 20] = [
+    "with_mast", "upsidedown_full", "upsidedown_fronthalf", "upsidedown_backhalf", "sideways_full", "sideways_fronthalf", "sideways_backhalf",
+    "rightsideup_full", "rightsideup_fronthalf", "rightsideup_backhalf", "with_mast_degraded", "upsidedown_full_degraded",
+    "upsidedown_fronthalf_degraded", "upsidedown_backhalf_degraded", "sideways_full_degraded", "sideways_fronthalf_degraded",
+    "sideways_backhalf_degraded", "rightsideup_full_degraded", "rightsideup_fronthalf_degraded", "rightsideup_backhalf_degraded",
+]
+const BEACHED_SHIPS: [str; 11] = [
+    "with_mast", "sideways_full", "sideways_fronthalf", "sideways_backhalf", "rightsideup_full", "rightsideup_fronthalf", "rightsideup_backhalf",
+    "with_mast_degraded", "rightsideup_full_degraded", "rightsideup_fronthalf_degraded", "rightsideup_backhalf_degraded",
+]
+
+/// The outlines of all its parts.
+fn SmallLayout.outlines(layout: SmallLayout) -> Vec<u32> {
+    match layout {
+        .Igloo { top, middle, bottom } => [top, middle, bottom],
+        .Shipwreck { ships, .. } => ships.clone(),
+        .OceanRuin { ruins } => {
+            let all: Vec<u32> = []
+            for layers in ruins.small { for part in layers { all.push(part) } }
+            for layers in ruins.large { for part in layers { all.push(part) } }
+            all
+        },
+        .Fossil { fossils, .. } => fossils.clone(),
+        .City { parts } => parts.clone(),
+        .Portal { portals } => {
+            let all = portals.small.clone()
+            for part in portals.large { all.push(part) }
+            all
+        },
+    }
+}
+
+fn PoolLoader.outlines_of(mut l: PoolLoader, names: Vec<str>) -> Vec<u32> needs { std.sys.Fs } {
+    let numbers: Vec<u32> = []
+    for name in names { numbers.push(l.outline("minecraft:$name")) }
+    numbers
+}
+
+fn PoolLoader.read_igloo(mut l: PoolLoader) -> SmallLayout needs { std.sys.Fs } {
+    let parts = l.outlines_of(["igloo/top", "igloo/middle", "igloo/bottom"])
+    .Igloo { top: parts[0], middle: parts[1], bottom: parts[2] }
+}
+
+fn PoolLoader.read_shipwreck(mut l: PoolLoader, json: Json) -> SmallLayout needs { std.sys.Fs } fails { pack.BadPack } {
+    let is_beached = if json.find("is_beached") is .Some(given) { given.bool()? } else { false }
+    let names: Vec<str> = []
+    if is_beached { for name in BEACHED_SHIPS { names.push("shipwreck/$name") } } else { for name in SHIPS { names.push("shipwreck/$name") } }
+    .Shipwreck { is_beached, ships: l.outlines_of(names) }
+}
+
+fn PoolLoader.read_ocean_ruin(mut l: PoolLoader, json: Json) -> SmallLayout needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("biome_temp")?
+    let is_warm = match kind.text()? { "warm" => true, "cold" => false, other => fail kind.bad("we do not know the temperature $other") }
+    let ruins = OceanRuins {
+        is_warm, small: [], large: [],
+        large_chance: json.get("large_probability")?.float_between(0.0, 1.0)?, cluster_chance: json.get("cluster_probability")?.float_between(0.0, 1.0)?,
+    }
+    if is_warm {
+        for i in 1..9i32 { ruins.small.push(l.outlines_of(["underwater_ruin/warm_$i"])) }
+        for i in 4..8i32 { ruins.large.push(l.outlines_of(["underwater_ruin/big_warm_$i"])) }
+    } else {
+        for i in 1..9i32 { ruins.small.push(l.outlines_of(["underwater_ruin/brick_$i", "underwater_ruin/cracked_$i", "underwater_ruin/mossy_$i"])) }
+        for i in [1i32, 2, 3, 8] {
+            ruins.large.push(l.outlines_of(["underwater_ruin/big_brick_$i", "underwater_ruin/big_cracked_$i", "underwater_ruin/big_mossy_$i"]))
+        }
+    }
+    .OceanRuin { ruins }
+}
+
+fn PoolLoader.read_fossil(mut l: PoolLoader, json: Json, heights: Heights) -> SmallLayout needs { std.sys.Fs } fails { pack.BadPack } {
+    .Fossil { height: HeightSource.read(json.get("height")?, heights)?, fossils: l.outlines_of(["nether_fossils/fossil_$i" for i in 1..15i32]) }
+}
+
+fn PoolLoader.read_portal(mut l: PoolLoader, json: Json) -> SmallLayout needs { std.sys.Fs } fails { pack.BadPack } {
+    let list = json.get("setups")?
+    let portals = Portals {
+        setups: [], total: 0.0, first: l.portal_setups, large: l.outlines_of(["ruined_portal/giant_portal_$i" for i in 1..4i32]),
+        small: l.outlines_of(["ruined_portal/portal_$i" for i in 1..11i32]),
+    }
+    for i in 0..list.count()? {
+        let own = list.at(i)?
+        let placement = own.get("placement")?
+        let ground: PortalGround = match placement.text()? {
+            "in_nether" => .Nether,
+            "in_mountain" => .Mountain,
+            "underground" => .Underground,
+            "partly_buried" => .Buried,
+            "on_land_surface" => .Land,
+            "on_ocean_floor" => .OceanFloor,
+            other => fail placement.bad("we do not know the placement $other"),
+        }
+        let setup = PortalSetup {
+            ground, pocket_chance: own.get("air_pocket_probability")?.float_between(0.0, 1.0)?, mossiness: own.get("mossiness")?.float_between(0.0, 1.0)?,
+            is_overgrown: own.get("overgrown")?.bool()?, has_vines: own.get("vines")?.bool()?, can_be_cold: own.get("can_be_cold")?.bool()?,
+            is_blackstone: own.get("replace_with_blackstone")?.bool()?, weight: own.get("weight")?.float()?,
+        }
+        if setup.weight < 0.0 { fail own.bad("its weight is below 0") }
+        portals.total += setup.weight
+        portals.setups.push(setup)
+    }
+    if portals.total <= 0.0 { fail list.bad("nothing has a weight") }
+    l.portal_setups += portals.setups.len().to_u32()
+    .Portal { portals }
+}
+
+/// The height at which parts wait until the ground is there.
+const WAITING_HEIGHT: i32 = 90
+
+fn Worker.lay_out_small(mut w: Worker, g: Generator, structure: u32, layout: SmallLayout, chunk: (i32, i32), mut random: StageRandom) -> Option<Vec<Piece>> {
+    let (x, z) = (chunk.0 * 16, chunk.1 * 16)
+    match layout {
+        .Fossil { height, fossils } => return w.lay_out_fossil(g, structure, height, fossils, (x, z), mut random),
+        .Portal { portals } => return w.lay_out_portal(g, structure, portals, (x, z), mut random),
+        .City { parts } => return w.lay_out_city(g, structure, parts, (x, z), mut random),
+        _ => {},
+    }
+    let from_floor = match layout { .Igloo { .. } => false, .Shipwreck { is_beached, .. } => !is_beached, _ => true }
+    if !w.is_allowed_in_column(g, structure, x + 8, z + 8) { return .None }
+    let y = w.highest(g, x + 8, z + 8, from_floor)
+    if !w.is_allowed(g, structure, (x + 8, y, z + 8)) { return .None }
+    let start = Stance { at: Pos { x, y: WAITING_HEIGHT, z }, turns: random.below(4), draws: false }
+    let pieces: Vec<Piece> = []
+    match layout {
+        .Igloo { top, middle, bottom } => {
+            if random.double() < 0.5 {
+                let depth = random.below(8) + 4
+                pieces.push(g.igloo_piece(start, bottom, (3, 7), Pos { x: 0, y: -3, z: -2 }, depth * 3, false))
+                for i in 0..depth - 1 { pieces.push(g.igloo_piece(start, middle, (1, 1), Pos { x: 2, y: -3, z: 4 }, i * 3, false)) }
+            }
+            pieces.push(g.igloo_piece(start, top, (3, 5), Pos { x: 0, y: 0, z: 0 }, 0, true))
+        },
+        .Shipwreck { is_beached, ships } => {
+            let template = ships[random.below(ships.len().to_i32()).to_u64()]
+            pieces.push(g.template_piece(TemplatePart { template, stance: Stance { pivot_x: 4, pivot_z: 15, ..start }, role: .Shipwreck { is_beached } }))
+        },
+        .OceanRuin { ruins } => {
+            let is_large = random.float() <= ruins.large_chance
+            g.add_ruin(mut pieces, ruins, start, is_large, mut random)
+            if is_large && random.float() <= ruins.cluster_chance { g.add_cluster(mut pieces, ruins, start, mut random) }
+        },
+        _ => {},
+    }
+    .Some(pieces)
+}
+
+fn Generator.igloo_piece(g: Generator, start: Stance, template: u32, pivot: (i32, i32), offset: Pos, depth: i32, is_top: bool) -> Piece {
+    let stance = Stance { at: start.at.plus(offset.x, offset.y - depth, offset.z), pivot_x: pivot.0, pivot_z: pivot.1, takes_water: false, ..start }
+    g.template_piece(TemplatePart { template, stance, role: .Igloo { entrance: Pos { x: 3 - offset.x, y: 0, z: 0 - offset.z }, is_top } })
+}
+
+fn Worker.lay_out_fossil(
+    mut w: Worker, g: Generator, structure: u32, height: HeightSource, fossils: Vec<u32>, corner: (i32, i32), mut random: StageRandom,
+) -> Option<Vec<Piece>> {
+    let x = corner.0 + random.below(16)
+    let z = corner.1 + random.below(16)
+    let highest = height.draw(mut random)
+    let column: Vec<u8> = []
+    w.read_column(g, x, z, mut column)
+    let y = g.dimension.heights.ground_below(column, highest) ?? return .None
+    if !w.is_allowed(g, structure, (x, y, z)) { return .None }
+    let turns = random.below(4)
+    let template = fossils[random.below(fossils.len().to_i32()).to_u64()]
+    .Some([g.template_piece(TemplatePart { template, stance: Stance { at: Pos { x, y, z }, turns, draws: false }, role: .Fossil })])
+}
+
+/// The first ground with air above it, below a height but still above the sea.
+fn Heights.ground_below(heights: Heights, column: Vec<u8>, height: i32) -> Option<i32> {
+    for depth in 1..height - heights.sea_level {
+        let y = height - depth
+        if heights.in_column(column, y) == SOLID && heights.in_column(column, y + 1) == AIR { return .Some(y) }
+    }
+    .None
+}
+
+/// How far above the lowest block a portal stays.
+const PORTAL_ROOM: i32 = 15
+
+fn Worker.lay_out_portal(
+    mut w: Worker, g: Generator, structure: u32, portals: Portals, corner: (i32, i32), mut random: StageRandom,
+) -> Option<Vec<Piece>> {
+    let number = portals.pick(mut random)
+    let setup = portals.setups[number]
+    let has_pocket = if setup.pocket_chance == 0.0 { false } else if setup.pocket_chance == 1.0 { true } else { random.float() < setup.pocket_chance }
+    let is_large = random.float() < 0.05
+    let templates = if is_large { portals.large } else { portals.small }
+    let template = templates[random.below(templates.len().to_i32()).to_u64()]
+    let turns = random.below(4)
+    let mirror: Mirror = if random.float() < 0.5 { .None } else { .FrontBack }
+    let size = g.dimension.structures.outlines[template.to_u64()].size
+    let stance = Stance { at: Pos { x: corner.0, y: 0, z: corner.1 }, turns, mirror, pivot_x: size.0 / 2, pivot_z: size.2 / 2, draws: false }
+    let bounds = stance.bounds(Pos { x: size.0, y: size.1, z: size.2 })
+    let middle = bounds.middle()
+    let tall = bounds.high.y - bounds.low.y + 1
+    let on_floor = setup.ground == .OceanFloor
+    let ground = w.highest(g, middle.x, middle.z, on_floor)
+    let lowest = g.dimension.heights.lowest + PORTAL_ROOM
+    let y = match setup.ground {
+        .Nether => if has_pocket { 32 + random.below(69) } else if random.float() < 0.5 { 27 + random.below(3) } else { 29 + random.below(72) },
+        .Mountain => draw_between(mut random, std.num.min(70, ground - tall), ground - tall),
+        .Underground => draw_between(mut random, std.num.min(lowest, ground - tall), ground - tall),
+        .Buried => ground - tall + 2 + random.below(7),
+        .Land | .OceanFloor => ground,
+    }
+    let corners: [Vec<u8>; 4] = [[], [], [], []]
+    let places = [(bounds.low.x, bounds.low.z), (bounds.high.x, bounds.low.z), (bounds.low.x, bounds.high.z), (bounds.high.x, bounds.high.z)]
+    for i in 0..4u64 { w.read_column(g, places[i].0, places[i].1, mut corners[i]) }
+    while y > lowest {
+        let held = 0i32
+        for column in corners {
+            let substance = g.dimension.heights.in_column(column, y)
+            if if on_floor { substance == SOLID } else { substance != AIR } { held += 1 }
+        }
+        if held >= 3 { break }
+        y -= 1
+    }
+    stance.at.y = y
+    if !w.is_allowed(g, structure, (corner.0, y, corner.1)) { return .None }
+    let is_cold = setup.can_be_cold && is_snowy(g.temperature(w.cell[0], corner.0, y, corner.1))
+    .Some([g.template_piece(TemplatePart { template, stance, role: .Portal { setup: portals.first + number.to_u32(), has_pocket, is_cold } })])
+}
+
+fn Portals.pick(p: Portals, mut random: StageRandom) -> u64 {
+    if p.setups.len() == 1 { return 0 }
+    let left = random.float()
+    for i in 0..p.setups.len() {
+        left -= p.setups[i].weight / p.total
+        if left < 0.0 { return i }
+    }
+    0
+}
+
+/// What the density puts at a height of a column. There is only air above it.
+fn Heights.in_column(h: Heights, column: Vec<u8>, y: i32) -> u8 {
+    if y < h.lowest || y > h.highest { AIR } else { column[(y - h.lowest).to_u64()] }
+}
+
+fn Generator.template_piece(g: Generator, move part: TemplatePart) -> Piece {
+    let size = g.dimension.structures.outlines[part.template.to_u64()].size
+    let bounds = part.stance.bounds(Pos { x: size.0, y: size.1, z: size.2 })
+    Piece { box: Box { low: (bounds.low.x, bounds.low.y, bounds.low.z), high: (bounds.high.x, bounds.high.y, bounds.high.z) }, kind: .Template { part } }
+}
+
+/// The upper one of the two in the middle where a side is even.
+fn TreeBox.middle(b: TreeBox) -> Pos {
+    Pos { x: b.low.x + (b.high.x - b.low.x + 1) / 2, y: b.low.y + (b.high.y - b.low.y + 1) / 2, z: b.low.z + (b.high.z - b.low.z + 1) / 2 }
+}
+
+/// The box around a template of this size.
+fn Stance.bounds(s: Stance, size: Pos) -> TreeBox {
+    let first = s.place(Pos { x: 0, y: 0, z: 0 })
+    TreeBox { low: first, high: first }.with(s.place(size.plus(-1, -1, -1)))
+}
+
+const LAYER_INTEGRITY: [f32; 3] = [0.0, 0.7, 0.5]
+
+fn Generator.add_ruin(g: Generator, mut pieces: Vec<Piece>, ruins: OceanRuins, stance: Stance, is_large: bool, mut random: StageRandom) {
+    let choices = if is_large { ruins.large } else { ruins.small }
+    let layers = choices[random.below(choices.len().to_i32()).to_u64()]
+    for i in 0..layers.len() {
+        let integrity: f32 = if i > 0 { LAYER_INTEGRITY[i] } else if is_large { 0.9 } else { 0.8 }
+        pieces.push(g.template_piece(TemplatePart { template: layers[i], stance, role: .OceanRuin { integrity, is_warm: ruins.is_warm } }))
+    }
+}
+
+/// Where small ruins can stand around a large one, from the corner of its ground: the first x and z and how many there are.
+const RUIN_PLACES: [(i32, i32, i32, i32); 8] = [
+    (-15, 8, 17, 7), (-15, 8, 1, 7), (-15, 8, -12, 5), (1, 7, 17, 7), (1, 7, -12, 3), (17, 7, 19, 6), (17, 7, 1, 7), (17, 7, -12, 5),
+]
+
+fn Generator.add_cluster(g: Generator, mut pieces: Vec<Piece>, ruins: OceanRuins, start: Stance, mut random: StageRandom) {
+    let ground = start.bounds(Pos { x: 16, y: 1, z: 16 })
+    let places: Vec<Pos> = []
+    for (x, wide, z, long) in RUIN_PLACES {
+        let across = random.below(wide)
+        places.push(ground.low.plus(x + across, 0, z + random.below(long)))
+    }
+    for _ in 0..random.below(5) + 4 {
+        let number = random.below(places.len().to_i32()).to_u64()
+        let stance = Stance { at: places[number], turns: random.below(4), ..start }
+        let _ = places.remove(number) ?? start.at
+        let own = stance.bounds(Pos { x: 6, y: 1, z: 7 })
+        let is_apart = own.high.x < ground.low.x || own.low.x > ground.high.x || own.high.z < ground.low.z || own.low.z > ground.high.z
+        if is_apart { g.add_ruin(mut pieces, ruins, stance, false, mut random) }
+    }
+}

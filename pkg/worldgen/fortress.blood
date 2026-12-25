@@ -1,0 +1,237 @@
+namespace worldgen
+
+/// A part of a fortress of the Nether.
+@derive(Copy)
+struct FortPart {
+    kind: FortKind,
+    /// The direction away from the entrance: 0 north, 1 east, 2 south, 3 west.
+    facing: i32,
+    depth: i32,
+}
+
+@derive(Copy)
+enum FortKind {
+    Bridge,
+    /// A fortress also begins with one.
+    BridgeCrossing,
+    Room,
+    StairsRoom,
+    /// Here blazes come out of a spawner.
+    Terrace,
+    Entrance,
+    Corridor,
+    CorridorCrossing,
+    RightTurn { has_chest: bool },
+    LeftTurn { has_chest: bool },
+    CorridorStairs,
+    Balcony,
+    WartRoom,
+    /// A bridge that breaks off. The seed says where.
+    Ruin { seed: i32 },
+}
+
+/// How a kind of part is chosen and where its box lies from the block in front of the entrance.
+@derive(Copy)
+struct FortShape {
+    weight: i32,
+    /// 0 means without a limit.
+    most: i32,
+    can_repeat: bool,
+    side: i32,
+    down: i32,
+    wide: i32,
+    tall: i32,
+    deep: i32,
+}
+
+/// First the kinds under the open sky, then those inside.
+const FORT_SHAPES: [FortShape; 13] = [
+    FortShape { weight: 30, most: 0, can_repeat: true, side: -1, down: -3, wide: 5, tall: 10, deep: 19 },
+    FortShape { weight: 10, most: 4, can_repeat: false, side: -8, down: -3, wide: 19, tall: 10, deep: 19 },
+    FortShape { weight: 10, most: 4, can_repeat: false, side: -2, down: 0, wide: 7, tall: 9, deep: 7 },
+    FortShape { weight: 10, most: 3, can_repeat: false, side: -2, down: 0, wide: 7, tall: 11, deep: 7 },
+    FortShape { weight: 5, most: 2, can_repeat: false, side: -2, down: 0, wide: 7, tall: 8, deep: 9 },
+    FortShape { weight: 5, most: 1, can_repeat: false, side: -5, down: -3, wide: 13, tall: 14, deep: 13 },
+    FortShape { weight: 25, most: 0, can_repeat: true, side: -1, down: 0, wide: 5, tall: 7, deep: 5 },
+    FortShape { weight: 15, most: 5, can_repeat: false, side: -1, down: 0, wide: 5, tall: 7, deep: 5 },
+    FortShape { weight: 5, most: 10, can_repeat: false, side: -1, down: 0, wide: 5, tall: 7, deep: 5 },
+    FortShape { weight: 5, most: 10, can_repeat: false, side: -1, down: 0, wide: 5, tall: 7, deep: 5 },
+    FortShape { weight: 10, most: 3, can_repeat: true, side: -1, down: -7, wide: 5, tall: 14, deep: 10 },
+    FortShape { weight: 7, most: 2, can_repeat: false, side: -3, down: 0, wide: 9, tall: 7, deep: 9 },
+    FortShape { weight: 5, most: 2, can_repeat: false, side: -5, down: -3, wide: 13, tall: 14, deep: 13 },
+]
+const FIRST_INSIDE: u64 = 6
+
+const MOST_FORT_DEPTH: i32 = 30
+const FORT_REACH: i32 = 112
+const FORT_START: i32 = 64
+const LOWEST_FORT: i32 = 10
+const FORT_TRIES: u8 = 5
+/// A finished fortress lies between these two heights.
+const FORT_HEIGHTS: (i32, i32) = (48, 70)
+
+struct FortPlan {
+    pieces: Vec<Piece>,
+    random: StageRandom,
+    /// The kinds that can still be chosen, under the open sky and inside.
+    open: Vec<u64>,
+    inside: Vec<u64>,
+    counts: [i32; 13] = [0; 13],
+    last: Option<u64> = .None,
+    /// Parts whose ways are not made yet.
+    waiting: Vec<u64> = [],
+}
+
+/// A way out of a part: the side, how far along it and how far up, and whether it leads inside.
+@derive(Copy)
+struct FortWay { side: i32, along: i32, up: i32, is_inside: bool }
+
+fn FortPart.name(part: FortPart) -> str {
+    match part.kind {
+        .Bridge => "nebs",
+        .BridgeCrossing => "nebcr",
+        .Room => "nerc",
+        .StairsRoom => "nesr",
+        .Terrace => "nemt",
+        .Entrance => "nece",
+        .Corridor => "nesc",
+        .CorridorCrossing => "nescsc",
+        .RightTurn { .. } => "nescrt",
+        .LeftTurn { .. } => "nesclt",
+        .CorridorStairs => "neccs",
+        .Balcony => "nectb",
+        .WartRoom => "necsr",
+        .Ruin { .. } => "nebef",
+    }.clone()
+}
+
+fn Worker.lay_out_fortress(mut w: Worker, g: Generator, structure: u32, chunk: (i32, i32), random: StageRandom) -> Option<Vec<Piece>> {
+    if !w.is_allowed(g, structure, (chunk.0 * 16, FORT_START, chunk.1 * 16)) { return .None }
+    let plan = FortPlan {
+        pieces: [], random, open: [kind for kind in 0..FIRST_INSIDE], inside: [kind for kind in FIRST_INSIDE..FORT_SHAPES.len()],
+    }
+    plan.build(chunk)
+    let box = box_around(plan.pieces)
+    let room = FORT_HEIGHTS.1 - FORT_HEIGHTS.0 + 1 - (box.high.1 - box.low.1 + 1)
+    let bottom = FORT_HEIGHTS.0 + if room > 1 { plan.random.below(room) } else { 0 }
+    .Some([piece.raised(bottom - box.low.1) for piece in plan.pieces])
+}
+
+fn FortPlan.build(mut plan: FortPlan, chunk: (i32, i32)) {
+    let facing = plan.random.below(4)
+    let (x, z) = (chunk.0 * 16 + 2, chunk.1 * 16 + 2)
+    let box = Box { low: (x, FORT_START, z), high: (x + 18, FORT_START + 9, z + 18) }
+    plan.pieces.push(Piece { box, kind: .Fort { part: FortPart { kind: .BridgeCrossing, facing, depth: 0 } } })
+    plan.follow(0)
+    while !plan.waiting.is_empty() {
+        let next = plan.random.below(plan.waiting.len().to_i32()).to_u64()
+        plan.follow(plan.waiting.remove(next) ?? 0)
+    }
+}
+
+/// Makes all ways that lead out of a part.
+fn FortPlan.follow(mut plan: FortPlan, number: u64) {
+    let .Fort { part } = plan.pieces[number].kind else { return }
+    let part = part
+    let ahead = part.facing
+    let (left, right) = if ahead % 2 == 1 { (0i32, 2i32) } else { (3i32, 1i32) }
+    let ways: Vec<FortWay> = match part.kind {
+        .BridgeCrossing => [
+            FortWay { side: ahead, along: 8, up: 3, is_inside: false }, FortWay { side: left, along: 8, up: 3, is_inside: false },
+            FortWay { side: right, along: 8, up: 3, is_inside: false },
+        ],
+        .Bridge => [FortWay { side: ahead, along: 1, up: 3, is_inside: false }],
+        .Room => [
+            FortWay { side: ahead, along: 2, up: 0, is_inside: false }, FortWay { side: left, along: 2, up: 0, is_inside: false },
+            FortWay { side: right, along: 2, up: 0, is_inside: false },
+        ],
+        .StairsRoom => [FortWay { side: right, along: 2, up: 6, is_inside: false }],
+        .Entrance => [FortWay { side: ahead, along: 5, up: 3, is_inside: true }],
+        .Corridor | .CorridorStairs => [FortWay { side: ahead, along: 1, up: 0, is_inside: true }],
+        .CorridorCrossing => [
+            FortWay { side: ahead, along: 1, up: 0, is_inside: true }, FortWay { side: left, along: 1, up: 0, is_inside: true },
+            FortWay { side: right, along: 1, up: 0, is_inside: true },
+        ],
+        .RightTurn { .. } => [FortWay { side: right, along: 1, up: 0, is_inside: true }],
+        .LeftTurn { .. } => [FortWay { side: left, along: 1, up: 0, is_inside: true }],
+        .WartRoom => [FortWay { side: ahead, along: 5, up: 3, is_inside: true }, FortWay { side: ahead, along: 5, up: 11, is_inside: true }],
+        .Balcony => {
+            let along = if ahead == 0 || ahead == 3 { 5i32 } else { 1 }
+            // The draw for the second way comes after the first way is made.
+            for side in [left, right] {
+                let is_inside = plan.random.below(8) > 0
+                plan.lead(number, FortWay { side, along, up: 0, is_inside })
+            }
+            []
+        },
+        .Terrace | .Ruin { .. } => [],
+    }
+    for way in ways { plan.lead(number, way) }
+}
+
+/// Makes one way out of a part.
+fn FortPlan.lead(mut plan: FortPlan, number: u64, way: FortWay) {
+    let (box, first) = (plan.pieces[number].box, plan.pieces[0].box.low)
+    let .Fort { part } = plan.pieces[number].kind else { return }
+    let depth = part.depth + 1
+    let at = beside(box, way.side, way.along, box.low.1 + way.up)
+    let is_near = (at.0 - first.0).abs() <= FORT_REACH && (at.2 - first.2).abs() <= FORT_REACH
+    let has_limited = if way.is_inside { has_limited_kind(plan.inside) } else { has_limited_kind(plan.open) }
+    if is_near && depth <= MOST_FORT_DEPTH && has_limited { for _ in 0..FORT_TRIES { if plan.choose(at, way, depth) { return } } }
+    let end = box_ahead(at, way.side, (-1, 3), (-3, 6), 8)
+    if !plan.is_free(end) { return }
+    let seed = plan.random.int()
+    // Too far away the part is drawn, but not built.
+    if is_near { plan.add(end, FortPart { kind: .Ruin { seed }, facing: way.side, depth }) }
+}
+
+fn has_limited_kind(kinds: Vec<u64>) -> bool { std.slice.any(kinds, { kind => FORT_SHAPES[kind].most > 0 }) }
+
+fn FortPlan.choose(mut plan: FortPlan, at: (i32, i32, i32), way: FortWay, depth: i32) -> bool {
+    let kinds = if way.is_inside { plan.inside.clone() } else { plan.open.clone() }
+    let total: i32 = 0
+    for kind in kinds { total += FORT_SHAPES[kind].weight }
+    let rest = plan.random.below(total)
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let shape = FORT_SHAPES[kind]
+        rest -= shape.weight
+        if rest >= 0 { continue }
+        if !shape.can_repeat && plan.last == .Some(kind) { return false }
+        let box = box_ahead(at, way.side, (shape.side, shape.side + shape.wide - 1), (shape.down, shape.down + shape.tall - 1), shape.deep)
+        if !plan.is_free(box) { continue }
+        let part = plan.part_of(kind)
+        plan.add(box, FortPart { kind: part, facing: way.side, depth })
+        plan.counts[kind] = plan.counts[kind] + 1
+        plan.last = .Some(kind)
+        if plan.counts[kind] == shape.most { if way.is_inside { let _ = plan.inside.remove(i) ?? 0 } else { let _ = plan.open.remove(i) ?? 0 } }
+        return true
+    }
+    false
+}
+
+/// What a kind draws once it has its place.
+fn FortPlan.part_of(mut plan: FortPlan, kind: u64) -> FortKind {
+    match kind {
+        0 => .Bridge,
+        1 => .BridgeCrossing,
+        2 => .Room,
+        3 => .StairsRoom,
+        4 => .Terrace,
+        5 => .Entrance,
+        FIRST_INSIDE => .Corridor,
+        7 => .CorridorCrossing,
+        8 => .RightTurn { has_chest: plan.random.below(3) == 0 },
+        9 => .LeftTurn { has_chest: plan.random.below(3) == 0 },
+        10 => .CorridorStairs,
+        11 => .Balcony,
+        _ => .WartRoom,
+    }
+}
+
+fn FortPlan.is_free(plan: FortPlan, box: Box) -> bool { box.low.1 > LOWEST_FORT && !std.slice.any(plan.pieces, { piece => piece.box.touches(box) }) }
+
+fn FortPlan.add(mut plan: FortPlan, box: Box, part: FortPart) {
+    plan.waiting.push(plan.pieces.len())
+    plan.pieces.push(Piece { box, kind: .Fort { part } })
+}

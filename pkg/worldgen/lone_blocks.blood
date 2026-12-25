@@ -1,0 +1,113 @@
+namespace worldgen
+
+/// States of the single buildings, see `Decorator.known`.
+const LONE_STATES: [str; 1] = ["sand"]
+
+struct LoneBlocks {
+    /// Air, water and lava, which let a treasure be seen.
+    open: u32,
+    /// Treasures lie on it.
+    stony: u32,
+    hut: HutBlocks,
+    pyramid: PyramidBlocks,
+    temple: TempleBlocks,
+}
+
+fn FeatureLoader.lone_blocks(mut l: FeatureLoader, json: Json) -> LoneBlocks fails { pack.BadPack } {
+    let air = l.fact_set("any air", { fact => fact.is_air })
+    LoneBlocks {
+        open: l.blocks_or(["water", "lava"], [air], json)?,
+        stony: l.blocks_or(["sandstone", "stone", "andesite", "granite", "diorite"], [], json)?,
+        hut: l.hut_blocks(), pyramid: l.pyramid_blocks(), temple: l.temple_blocks(),
+    }
+}
+
+/// A state that a building to the north has, for all directions.
+fn FeatureLoader.kept_state(mut l: FeatureLoader, text: str) -> u16 {
+    let state = l.state_of_text("minecraft:$text")
+    l.remember(state)
+    state
+}
+
+/// Stairs by the side that they face.
+fn FeatureLoader.kept_stairs(mut l: FeatureLoader, name: str) -> [u16; 4] {
+    let stairs: [u16; 4] = [0; 4]
+    for side in 0..4u64 { stairs[side] = l.kept_state("$name[facing=${FACING_NAMES[side]}]") }
+    stairs
+}
+
+fn Decorator.build_lone(d: Decorator, mut a: Area, area: Box, start: StructureStart, box: Box, part: LonePart) {
+    if part.kind == .Treasure { return d.bury_treasure(mut a, box) }
+    let y = a.lone_height(area, start, box, part.kind)
+    let raised = Box { low: (box.low.0, y, box.low.2), high: (box.high.0, y + box.high.1 - box.low.1, box.high.2) }
+    let p = Pen { area, box: raised, facing: .Some(part.facing), kept: d.structures.sets.nothing }
+    match part.kind {
+        .Hut => d.build_hut(mut a, p),
+        .Pyramid => d.build_pyramid(mut a, p),
+        .Temple => d.build_temple(mut a, p),
+        .Treasure => {},
+    }
+}
+
+/// Asks a rule what the building has at each place, from one layer to another. Nothing means that the old block stays.
+fn Decorator.draw_by_rule(d: Decorator, mut a: Area, p: Pen, lowest: i32, highest: i32, rule: (i32, i32, i32) -> Option<u16>) {
+    let (wide, deep) = p.floor_size()
+    for x in 0..wide {
+        for z in 0..deep {
+            if !p.has(p.place(x, 0, z)) { continue }
+            for y in lowest..=highest { if rule(x, y, z) is .Some(state) { d.draw(mut a, p, x, y, z, state) } }
+        }
+    }
+}
+
+/// How far a piece goes across and away from its entrance.
+fn Pen.floor_size(p: Pen) -> (i32, i32) {
+    let (along_x, along_z) = (p.box.high.0 - p.box.low.0 + 1, p.box.high.2 - p.box.low.2 + 1)
+    if p.facing is .Some(1 | 3) { (along_z, along_x) } else { (along_x, along_z) }
+}
+
+/// The lowest block of a building. The first chunk that builds it decides.
+fn Area.lone_height(mut a: Area, area: Box, start: StructureStart, box: Box, kind: LoneKind) -> i32 {
+    let sink = if kind == .Pyramid { a.random.below(3) } else { 0 }
+    if a.settled(start) is .Some(known) { return known }
+    let y = if kind == .Pyramid { a.lowest_ground(box, MOTION_BLOCKING_NO_LEAVES) - sink } else { a.mean_ground(area, box, MOTION_BLOCKING_NO_LEAVES) }
+    // As in vanilla, a height below 0 looks as if it was still unknown.
+    if y >= 0 { a.settle(start, y) }
+    y
+}
+
+/// The ground under the part of a box that lies in the chunk.
+fn Area.mean_ground(mut a: Area, area: Box, box: Box, map: u64) -> i32 {
+    let (sum, count) = (0i32, 0i32)
+    for x in std.num.max(box.low.0, area.low.0)..=std.num.min(box.high.0, area.high.0) {
+        for z in std.num.max(box.low.2, area.low.2)..=std.num.min(box.high.2, area.high.2) {
+            sum += a.height_of(map, x, z)
+            count += 1
+        }
+    }
+    if count == 0 { 0 } else { sum / count }
+}
+
+fn Area.lowest_ground(mut a: Area, box: Box, map: u64) -> i32 {
+    let lowest = a.lowest + a.height
+    for x in box.low.0..=box.high.0 { for z in box.low.2..=box.high.2 { lowest = std.num.min(lowest, a.height_of(map, x, z)) } }
+    lowest
+}
+
+fn Decorator.bury_treasure(d: Decorator, mut a: Area, box: Box) {
+    let blocks = d.structures.lone
+    let at = Pos { x: box.low.0, y: a.height_of(OCEAN_FLOOR_WG, box.low.0, box.low.2), z: box.low.2 }
+    while at.y > a.lowest && !d.has(blocks.stony, a.at(at.up(-1))) { at = at.up(-1) }
+    if at.y <= a.lowest { return }
+    let (stone, own) = (a.at(at.up(-1)), a.at(at))
+    let soft = if d.has(blocks.open, own) { d.known("sand") } else { own }
+    for side in 0..6u64 {
+        let beside = at.to(side)
+        if !d.has(blocks.open, a.at(beside)) { continue }
+        let is_deep = side != UP && d.has(blocks.open, a.at(beside.up(-1)))
+        let _ = d.write(mut a, beside, if is_deep { stone } else { soft })
+    }
+    let side = d.chest_side(mut a, at)
+    let _ = d.write(mut a, at, d.states.with(d.names.chest, "facing", SIDE_NAMES[side]))
+    d.fill_container(mut a, at)
+}

@@ -1,0 +1,251 @@
+namespace worldgen
+
+/// The blocks of one kind of mineshaft.
+@derive(Copy)
+struct ShaftWood { planks: u16, log: u16, fence: u16, west_fence: u16, east_fence: u16, kept: u32 }
+
+struct ShaftBlocks {
+    normal: ShaftWood,
+    mesa: ShaftWood,
+    air: u16,
+    cobweb: u16,
+    chain: u16,
+    spawner: u16,
+    south_torch: u16,
+    north_torch: u16,
+    rail: u16,
+    rail_across: u16,
+    liquids: u32,
+    /// Biomes where no part is built.
+    blocking: Vec<bool>,
+}
+
+fn FeatureLoader.shaft_blocks(mut l: FeatureLoader, json: Json) -> ShaftBlocks fails { pack.BadPack } {
+    let (torch, rail) = (l.default_state("wall_torch", json)?, l.default_state("rail", json)?)
+    let blocking = Vec.filled(l.biomes.ids.len(), false)
+    if l.biome_tags.get("minecraft:mineshaft_blocking") is .Some(members) { for member in members { blocking[member.to_u64()] = true } }
+    let blocks = ShaftBlocks {
+        normal: l.shaft_wood("oak", json)?, mesa: l.shaft_wood("dark_oak", json)?,
+        air: l.default_state("cave_air", json)?, cobweb: l.default_state("cobweb", json)?, chain: l.default_state("iron_chain", json)?,
+        spawner: l.default_state("spawner", json)?,
+        south_torch: l.states.with(torch, "facing", "south"), north_torch: l.states.with(torch, "facing", "north"),
+        rail: l.states.with(rail, "shape", "north_south"), rail_across: l.states.with(rail, "shape", "east_west"),
+        liquids: l.blocks_or(["water", "lava"], [], json)?, blocking,
+    }
+    for state in [
+        blocks.south_torch, blocks.north_torch, blocks.rail, blocks.rail_across,
+        blocks.normal.west_fence, blocks.normal.east_fence, blocks.mesa.west_fence, blocks.mesa.east_fence,
+        blocks.normal.planks, blocks.mesa.planks, blocks.air, blocks.cobweb,
+    ] { l.remember(state) }
+    blocks
+}
+
+fn FeatureLoader.shaft_wood(mut l: FeatureLoader, wood: str, json: Json) -> ShaftWood fails { pack.BadPack } {
+    let fence = l.default_state("${wood}_fence", json)?
+    ShaftWood {
+        planks: l.default_state("${wood}_planks", json)?, log: l.default_state("${wood}_log", json)?, fence,
+        west_fence: l.states.with(fence, "west", "true"), east_fence: l.states.with(fence, "east", "true"),
+        kept: l.blocks_or(["${wood}_planks", "${wood}_log", "${wood}_fence", "iron_chain"], [], json)?,
+    }
+}
+
+/// Builds the part of a mineshaft that lies in the chunk. True if it has placed its spawner.
+fn Decorator.build_shaft(d: Decorator, mut a: Area, area: Box, box: Box, part: ShaftPart) -> bool {
+    if d.is_shaft_blocked(mut a, area, box) { return false }
+    let wood = if part.is_mesa { d.structures.shafts.mesa } else { d.structures.shafts.normal }
+    let pen = Pen { area, box, facing: .None, kept: wood.kept }
+    let turned = Pen { facing: .Some(part.facing), ..pen }
+    match part.kind {
+        .Room { entrances } => d.build_shaft_room(mut a, pen, entrances),
+        .Crossing { is_high } => d.build_shaft_crossing(mut a, pen, wood, is_high),
+        .Stairs => for z in 0..9i32 {
+            let bottom = if z > 6 { 0 } else { std.num.clamp(6 - z, 1, 5) }
+            d.fill(mut a, turned, (0, bottom, z), (2, std.num.clamp(9 - z, 2, 7), z), d.structures.shafts.air)
+        },
+        .Corridor { count, has_rails, has_spiders } => return d.build_shaft_corridor(mut a, turned, wood, count, has_rails, has_spiders, part.has_spawner),
+    }
+    false
+}
+
+/// Whether the biome forbids a part, or a fluid touches it within the chunk.
+fn Decorator.is_shaft_blocked(d: Decorator, mut a: Area, area: Box, box: Box) -> bool {
+    let around = box.grown(1)
+    let low = (std.num.max(around.low.0, area.low.0), std.num.max(around.low.1, area.low.1), std.num.max(around.low.2, area.low.2))
+    let high = (std.num.min(around.high.0, area.high.0), std.num.min(around.high.1, area.high.1), std.num.min(around.high.2, area.high.2))
+    let blocks = d.structures.shafts
+    let biome = a.biome(Pos { x: (low.0 + high.0) / 2, y: (low.1 + high.1) / 2, z: (low.2 + high.2) / 2 })
+    if blocks.blocking[biome.to_u64()] { return true }
+    for x in low.0..=high.0 {
+        for z in low.2..=high.2 {
+            let is_side = x == low.0 || x == high.0 || z == low.2 || z == high.2
+            let y = low.1
+            while y <= high.1 {
+                if d.has(blocks.liquids, a.at(Pos { x, y, z })) { return true }
+                y = if is_side || y == high.1 { y + 1 } else { high.1 }
+            }
+        }
+    }
+    false
+}
+
+/// A room under a dome. Each entrance keeps its own three rows.
+fn Decorator.build_shaft_room(d: Decorator, mut a: Area, pen: Pen, entrances: Vec<Box>) {
+    let (low, high, air) = (pen.box.low, pen.box.high, d.structures.shafts.air)
+    let (width, length) = ((high.0 - low.0 + 1).to_f32(), (high.2 - low.2 + 1).to_f32())
+    let (middle_x, middle_z) = (low.0.to_f32() + width / 2.0, low.2.to_f32() + length / 2.0)
+    let wall = low.1 + 3
+    let rise = (high.1 - wall).to_f32()
+    for x in low.0..=high.0 {
+        let dx = (x.to_f32() - middle_x) / (width * 0.5)
+        for z in low.2..=high.2 {
+            let dz = (z.to_f32() - middle_z) / (length * 0.5)
+            let top = std.num.min(wall, high.1)
+            while top < high.1 {
+                let dy = (top - wall).to_f32() / rise
+                // The order of this sum decides about the rim.
+                if dx * dx + dy * dy + dz * dz > 1.05 { break }
+                top += 1
+            }
+            d.fill(mut a, pen, (x, low.1 + 1, z), (x, top, z), air)
+        }
+    }
+    for entrance in entrances { d.fill(mut a, pen, (entrance.low.0, entrance.high.1 - 2, entrance.low.2), entrance.high, air) }
+}
+
+/// Open in the shape of a plus. A high one has two storeys, which are only connected in the middle.
+fn Decorator.build_shaft_crossing(d: Decorator, mut a: Area, pen: Pen, wood: ShaftWood, is_high: bool) {
+    let (low, high) = (pen.box.low, pen.box.high)
+    let (middle_x, middle_z) = ((low.0 + high.0) / 2, (low.2 + high.2) / 2)
+    for x in low.0..=high.0 {
+        for z in low.2..=high.2 {
+            let (from_x, from_z) = ((x - middle_x).abs(), (z - middle_z).abs())
+            let is_post = from_x == 1 && from_z == 1 && !d.fact(d.look(mut a, pen, x, high.1 + 1, z)).is_air
+            let state = if is_post { wood.planks } else { d.structures.shafts.air }
+            for y in low.1..=high.1 {
+                let is_between = is_high && y == low.1 + 3
+                if from_x <= 1 && from_z <= 1 || from_x + from_z < 4 && !is_between { d.draw(mut a, pen, x, y, z, state) }
+            }
+            d.lay_shaft_floor(mut a, pen, wood, x, low.1 - 1, z)
+        }
+    }
+}
+
+fn Decorator.lay_shaft_floor(d: Decorator, mut a: Area, pen: Pen, wood: ShaftWood, x: i32, y: i32, z: i32) {
+    if !pen.is_below_ground(mut a, x, y, z) { return }
+    let at = pen.place(x, y, z)
+    if !has_side(d.facts_at(mut a, at).sturdy, UP) { let _ = d.write(mut a, at, wood.planks) }
+}
+
+/// True if the spawner was placed.
+fn Decorator.build_shaft_corridor(d: Decorator, mut a: Area, pen: Pen, wood: ShaftWood, count: i32, has_rails: bool, has_spiders: bool, has_spawner: bool) -> bool {
+    let blocks = d.structures.shafts
+    let last = 5 * count - 1
+    let is_spawner_placed = has_spawner
+    d.fill(mut a, pen, (0, 0, 0), (2, 1, last), blocks.air)
+    d.fill_some(mut a, pen, (0, 2, 0), (2, 2, last), 0.8, false, blocks.air)
+    if has_spiders { d.fill_some(mut a, pen, (0, 0, 0), (2, 1, last), 0.6, true, blocks.cobweb) }
+    for i in 0..count {
+        let z = 2 + 5 * i
+        d.support_shaft(mut a, pen, wood, z)
+        for (x, along, share) in [(0i32, -1i32, 0.1f32), (2, -1, 0.1), (0, 1, 0.1), (2, 1, 0.1), (0, -2, 0.05), (2, -2, 0.05), (0, 2, 0.05), (2, 2, 0.05)] {
+            d.hang_cobweb(mut a, pen, x, z + along, share)
+        }
+        if a.random.below(100) == 0 { d.put_chest_cart(mut a, pen, 2, z - 1) }
+        if a.random.below(100) == 0 { d.put_chest_cart(mut a, pen, 0, z + 1) }
+        if has_spiders && !is_spawner_placed {
+            let along = z - 1 + a.random.below(3)
+            let at = pen.place(1, 0, along)
+            if pen.has(at) && pen.is_below_ground(mut a, 1, 0, along) {
+                is_spawner_placed = true
+                let _ = d.write(mut a, at, blocks.spawner)
+            }
+        }
+    }
+    // Only now, because a cart looks at the block below it.
+    for z in 0..=last {
+        for x in 0..3i32 { d.lay_shaft_floor(mut a, pen, wood, x, -1, z) }
+        if !has_rails || !d.fact(d.look(mut a, pen, 1, -1, z)).is_opaque { continue }
+        let share: f32 = if pen.is_below_ground(mut a, 1, 0, z) { 0.7 } else { 0.9 }
+        d.draw_some(mut a, pen, 1, 0, z, share, blocks.rail)
+    }
+    for frame in 0..count { if frame == 0 || frame == count - 1 { d.carry_shaft(mut a, pen, wood, 2 + 5 * frame) } }
+    is_spawner_placed && !has_spawner
+}
+
+const TORCH_SHARE: f32 = 0.05
+
+fn Decorator.support_shaft(d: Decorator, mut a: Area, pen: Pen, wood: ShaftWood, z: i32) {
+    for x in 0..3i32 { if d.fact(d.look(mut a, pen, x, 3, z)).is_air { return } }
+    let is_broken = a.random.below(4) == 0
+    let torches = if is_broken { (false, false) } else { (a.random.float() < TORCH_SHARE, a.random.float() < TORCH_SHARE) }
+    for (x, fence) in [(0i32, wood.west_fence), (2, wood.east_fence)] {
+        d.fill(mut a, pen, (x, 0, z), (x, 1, z), fence)
+        d.draw(mut a, pen, x, 2, z, wood.planks)
+    }
+    if !is_broken { d.draw(mut a, pen, 1, 2, z, wood.planks) }
+    if torches.0 { d.draw(mut a, pen, 1, 2, z - 1, d.structures.shafts.south_torch) }
+    if torches.1 { d.draw(mut a, pen, 1, 2, z + 1, d.structures.shafts.north_torch) }
+}
+
+/// Cobwebs only hang where at least two sides hold them.
+fn Decorator.hang_cobweb(d: Decorator, mut a: Area, pen: Pen, x: i32, z: i32, share: f32) {
+    if !pen.is_below_ground(mut a, x, 2, z) || a.random.float() >= share { return }
+    let (at, holding) = (pen.place(x, 2, z), 0u64)
+    for side in 0..6u64 { if pen.has(at.to(side)) && has_side(d.facts_at(mut a, at.to(side)).sturdy, opposite(side)) { holding += 1 } }
+    if holding >= 2 { d.draw(mut a, pen, x, 2, z, d.structures.shafts.cobweb) }
+}
+
+/// A rail with a chest minecart. TODO: the cart itself, once a chunk can hold entities.
+fn Decorator.put_chest_cart(d: Decorator, mut a: Area, pen: Pen, x: i32, z: i32) {
+    let at = pen.place(x, 0, z)
+    if !pen.has(at) || !d.facts_at(mut a, at).is_air || d.facts_at(mut a, at.to(DOWN)).is_air { return }
+    let rail = if a.random.bool() { d.structures.shafts.rail } else { d.structures.shafts.rail_across }
+    d.draw(mut a, pen, x, 0, z, rail)
+    let _ = a.random.long()
+}
+
+/// Holds a corridor over open space: logs down to the ground, or chains up to a ceiling, whatever is nearer.
+fn Decorator.carry_shaft(d: Decorator, mut a: Area, pen: Pen, wood: ShaftWood, z: i32) {
+    for x in [0i32, 2] {
+        if d.look(mut a, pen, x, -1, z) != wood.planks { continue }
+        d.carry_shaft_at(mut a, pen.place(x, -1, z), wood)
+    }
+}
+
+const LONGEST_PILLAR: i32 = 20
+const LONGEST_CHAIN: i32 = 50
+
+fn Decorator.carry_shaft_at(d: Decorator, mut a: Area, from: Pos, wood: ShaftWood) {
+    let depth = d.room_below(mut a, from)
+    let nearer = if depth is .Some(blocks) { std.num.min(blocks - 1, LONGEST_CHAIN) } else { LONGEST_CHAIN }
+    if d.room_above(mut a, from, nearer) is .Some(height) {
+        let _ = d.write(mut a, from.up(1), wood.fence)
+        for up in 2..=height { let _ = d.write(mut a, from.up(up), d.structures.shafts.chain) }
+    } else if depth is .Some(blocks) { for down in 1..=blocks { let _ = d.write(mut a, from.up(0 - down), wood.log) } }
+}
+
+/// How many logs fit below a place, if there is ground for them.
+fn Decorator.room_below(d: Decorator, mut a: Area, from: Pos) -> Option<i32> {
+    for room in 0..=LONGEST_PILLAR {
+        let at = from.up(0 - room - 1)
+        if room > 0 && at.y <= a.lowest { break }
+        let own = d.fact(a.at(at))
+        if has_side(own.sturdy, UP) && !d.has(d.structures.sets.open, a.at(at)) { return .Some(room) }
+        if own.has_lava || !d.has(d.structures.sets.open, a.at(at)) { break }
+    }
+    .None
+}
+
+/// How many blocks of chain fit above a place, if a ceiling can hold them.
+fn Decorator.room_above(d: Decorator, mut a: Area, from: Pos, longest: i32) -> Option<i32> {
+    let sets = d.structures.sets
+    for room in 0..=longest {
+        let at = from.up(room + 1)
+        if at.y >= a.lowest + a.height { break }
+        let state = a.at(at)
+        if d.has(sets.open, state) { continue }
+        let holds = has_side(d.fact(state).sturdy_centre, DOWN) && !d.has(sets.unstable, state) && !d.has(sets.falling, state)
+        return if holds { .Some(room) } else { .None }
+    }
+    .None
+}

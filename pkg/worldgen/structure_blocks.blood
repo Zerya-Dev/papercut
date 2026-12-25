@@ -1,0 +1,137 @@
+namespace worldgen
+
+/// How the blocks of an element of a pool come into the world.
+enum PoolPart {
+    Nothing,
+    /// The numbers of the processors stand in the order in which they run.
+    Template { template: u32, processors: Vec<u32>, takes_water: Option<bool> },
+    Feature { placed: u32 },
+    List { parts: Vec<PoolPart> },
+}
+
+/// What placing structures needs, besides their layouts.
+struct StructureBlocks {
+    /// For each structure its number among those of its step. The source of its blocks depends on it.
+    places: Vec<u32>,
+    /// For each structure whether water runs into its blocks.
+    takes_water: Vec<bool>,
+    /// By the numbers of elements as in `Pools`.
+    elements: Vec<PoolPart>,
+    /// Lets a part follow the ground.
+    on_ground: u32,
+    sets: PieceSets,
+    shafts: ShaftBlocks,
+    /// States that structures without templates are built from, by their text.
+    known: Map<str, u16>,
+    lone: LoneBlocks,
+    forts: FortBlocks,
+    monuments: MonumentBlocks,
+    small: SmallBlocks,
+}
+
+/// Processors that are the same for all elements.
+@derive(Copy)
+struct PoolProcessors { no_markers: u32, no_markers_and_air: u32, joints: u32 }
+
+fn FeatureLoader.structure_blocks(mut l: FeatureLoader, structures: Structures) -> StructureBlocks needs { std.sys.Fs } fails { pack.BadPack } {
+    let text = std.json.Doc.parse("{}") ?? fail pack.BadPack { place: "", why: "" }
+    let nowhere = Json { node: text.root(), place: "structures" }
+    let (marker, air) = (l.block_set_of("structure_block", nowhere)?, l.block_set_of("air", nowhere)?)
+    let own = PoolProcessors {
+        no_markers: l.add_processors([.Ignore { set: marker }]),
+        no_markers_and_air: l.add_processors([.Ignore { set: l.union("structure block and air", [marker, air]) }]),
+        joints: l.add_processors([.Jigsaw]),
+    }
+    let blocks = StructureBlocks { places: [], takes_water: [], elements: [], on_ground: l.add_processors([.Gravity { kind: WORLD_SURFACE_WG, offset: -1 }]), sets: l.piece_sets(nowhere)?, shafts: l.shaft_blocks(nowhere)?, known: l.known_states(), lone: l.lone_blocks(nowhere)?, forts: l.fort_blocks(nowhere)?, monuments: l.monument_blocks(nowhere)?, small: l.small_blocks(structures, own, nowhere)? }
+    let counts: [u32; 11] = [0; 11]
+    for structure in structures.list {
+        blocks.places.push(counts[structure.step.to_u64()])
+        counts[structure.step.to_u64()] += 1
+        let file = l.packs.read(STRUCTURE_FOLDER, structure.id)?
+        let doc = file.json()?
+        let json = Json.of(file, doc)
+        blocks.takes_water.push(if json.find("liquid_settings") is .Some(given) { given.text()? != "ignore_waterlogging" } else { true })
+    }
+    for pool in structures.pools.pools {
+        if !pool.exists || pool.id == EMPTY_POOL { continue }
+        let file = l.packs.read(POOL_FOLDER, pool.id)?
+        let doc = file.json()?
+        let list = Json.of(file, doc).get("elements")?
+        if blocks.elements.len() != pool.first.to_u64() { fail list.bad("its elements do not follow those of the pool before") }
+        for i in 0..list.count()? { blocks.elements.push(l.pool_part(list.at(i)?.get("element")?, own)?) }
+    }
+    blocks
+}
+
+fn FeatureLoader.pool_part(mut l: FeatureLoader, json: Json, own: PoolProcessors) -> PoolPart needs { std.sys.Fs } fails { pack.BadPack } {
+    let kind = json.get("element_type")?
+    match kind.id()? {
+        "minecraft:empty_pool_element" => .Nothing,
+        "minecraft:feature_pool_element" => .Feature { placed: l.placed_feature(json.get("feature")?)? },
+        "minecraft:list_pool_element" => {
+            let list = json.get("elements")?
+            let parts: Vec<PoolPart> = []
+            for i in 0..list.count()? { parts.push(l.pool_part(list.at(i)?, own)?) }
+            .List { parts }
+        },
+        "minecraft:single_pool_element" | "minecraft:legacy_single_pool_element" => {
+            let given = l.processors(json.get("processors")?)? ?? return .Nothing
+            let processors: Vec<u32> = if kind.id()? == "minecraft:single_pool_element" { [own.no_markers, own.joints, given] } else { [own.joints, given, own.no_markers_and_air] }
+            let takes_water: Option<bool> = match json.find("override_liquid_settings") { .None => .None, .Some(water) => .Some(water.text()? != "ignore_waterlogging") }
+            .Template { template: l.template_number(json.get("location")?.id()?), processors, takes_water }
+        },
+        other => fail kind.bad("we do not know the element $other"),
+    }
+}
+
+/// Puts all starts of a structure that touch the middle chunk into it. They share one source.
+fn Decorator.place_structure(d: Decorator, mut a: Area, chunk_seed: i64, step: u64, structure: u32) {
+    a.random.seed_feature(chunk_seed, d.structures.places[structure.to_u64()].to_i32(), step.to_i32())
+    let starts = std.mem.take(mut a.chunks[4].starts)
+    for start in starts { if start.structure == structure { d.place_start(mut a, start) } }
+    a.chunks[4].starts = move starts
+}
+
+fn Decorator.place_start(d: Decorator, mut a: Area, start: StructureStart) {
+    let (x, z) = (a.west + 16, a.north + 16)
+    let area = Box { low: (x, a.lowest + 1, z), high: (x + 15, a.lowest + a.height - 1, z + 15) }
+    let limits = TreeBox { low: Pos { x, y: area.low.1, z }, high: Pos { x: x + 15, y: area.high.1, z: z + 15 } }
+    let middle = Pos { x: start.middle.0, y: start.middle.1, z: start.middle.2 }
+    for piece in start.pieces {
+        if !piece.box.touches(area) { continue }
+        match piece.kind {
+            .Template { part } => d.place_part(mut a, start, piece, part, limits),
+            .Jigsaw { part } => {
+                let stance = Stance {
+                    at: Pos { x: part.at.0, y: part.at.1, z: part.at.2 }, middle: .Some(middle), turns: part.turns, limits: .Some(limits), draws: false, is_final: true,
+                    takes_water: d.structures.takes_water[start.structure.to_u64()],
+                }
+                let _ = d.place_element(mut a, d.structures.elements[part.element.to_u64()], stance, part.is_rigid)
+            },
+            .Hold { part } => d.build_hold(mut a, area, piece.box, part),
+            .Lone { part } => d.build_lone(mut a, area, start, piece.box, part),
+            .Fort { part } => d.build_fort(mut a, area, piece.box, part),
+            .Monument { part } => d.build_monument(mut a, area, piece.box, part),
+            .Shaft { part } => {
+                let has_spawner = d.build_shaft(mut a, area, piece.box, part) || part.has_spawner
+                if has_spawner { a.keep_piece(start, piece.box, Piece { box: piece.box, kind: .Shaft { part: ShaftPart { has_spawner, ..part.clone() } } }) }
+            },
+        }
+    }
+}
+
+fn Decorator.place_element(d: Decorator, mut a: Area, element: PoolPart, stance: Stance, is_rigid: bool) -> bool {
+    match element {
+        .Nothing => true,
+        .Template { template, processors, takes_water } => {
+            let lists = processors.clone()
+            if !is_rigid { lists.push(d.structures.on_ground) }
+            d.put_template(mut a, d.templates[template.to_u64()], lists, Stance { takes_water: takes_water ?? stance.takes_water, ..stance })
+        },
+        .Feature { placed } => {
+            a.outer = placed
+            d.place(mut a, placed, stance.at)
+        },
+        .List { parts } => std.slice.all(parts, { part => d.place_element(mut a, part, stance, is_rigid) }),
+    }
+}

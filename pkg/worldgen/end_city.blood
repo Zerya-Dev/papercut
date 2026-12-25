@@ -1,0 +1,219 @@
+namespace worldgen
+
+/// The parts of end cities, by the places of their names in `CITY_PARTS`.
+@derive(Copy)
+enum CityPart {
+    BaseFloor, SecondFloor, SecondFloorWithTower, ThirdFloor, ThirdFloorWithTower, SecondRoof, ThirdRoof, BaseRoof,
+    TowerBase, TowerPiece, TowerTop, FatTowerBase, FatTowerMiddle, FatTowerTop, BridgeEnd, BridgePiece, GentleStairs, SteepStairs, Ship,
+}
+
+const CITY_PARTS: [str; 19] = [
+    "base_floor", "second_floor_2", "second_floor_1", "third_floor_2", "third_floor_1", "second_roof", "third_roof", "base_roof",
+    "tower_base", "tower_piece", "tower_top", "fat_tower_base", "fat_tower_middle", "fat_tower_top", "bridge_end", "bridge_piece",
+    "bridge_gentle_stairs", "bridge_steep_stairs", "ship",
+]
+
+/// Whether the air of a part stays out of the world.
+fn CityPart.is_open(part: CityPart) -> bool {
+    match part { .SecondFloor | .SecondFloorWithTower | .ThirdFloor | .ThirdFloorWithTower | .SecondRoof => true, _ => false }
+}
+
+/// How much higher a bridge goes on behind a part.
+fn CityPart.rise(part: CityPart) -> i32 { match part { .GentleStairs | .SteepStairs => 4, _ => 0 } }
+
+fn CityPart.number(part: CityPart) -> u64 {
+    match part {
+        .BaseFloor => 0,
+        .SecondFloor => 1,
+        .SecondFloorWithTower => 2,
+        .ThirdFloor => 3,
+        .ThirdFloorWithTower => 4,
+        .SecondRoof => 5,
+        .ThirdRoof => 6,
+        .BaseRoof => 7,
+        .TowerBase => 8,
+        .TowerPiece => 9,
+        .TowerTop => 10,
+        .FatTowerBase => 11,
+        .FatTowerMiddle => 12,
+        .FatTowerTop => 13,
+        .BridgeEnd => 14,
+        .BridgePiece => 15,
+        .GentleStairs => 16,
+        .SteepStairs => 17,
+        .Ship => 18,
+    }
+}
+
+const LOWEST_CITY: i32 = 60
+const MOST_CITY_DEPTH: i32 = 8
+/// Where a storey of a thin and of a wide tower can have bridges: the turn and the offset of each, in the order of their draws.
+const STOREY_EXITS: [(i32, (i32, i32, i32)); 4] = [(0, (1, -1, 0)), (1, (6, -1, 1)), (3, (0, -1, 5)), (2, (5, -1, 6))]
+const WIDE_STOREY_EXITS: [(i32, (i32, i32, i32)); 4] = [(0, (4, -1, 0)), (1, (12, -1, 4)), (3, (0, -1, 8)), (2, (8, -1, 12))]
+
+/// A part of a city that is not finished. Parts of one group share a mark, by which a group tells the part that it stands
+/// on from those that are in its way.
+struct CityPiece { box: Box, stance: Stance, part: CityPart, mark: i32 }
+
+/// Groups of parts that are built or left out as a whole.
+@derive(Copy)
+enum CityGroup { House { offset: (i32, i32, i32) }, Tower, Bridge, FatTower }
+
+struct CityPlan {
+    random: StageRandom,
+    /// The sizes of all parts.
+    sizes: Vec<Pos>,
+    has_ship: bool = false,
+}
+
+fn PoolLoader.read_city(mut l: PoolLoader) -> SmallLayout needs { std.sys.Fs } { .City { parts: l.outlines_of(["end_city/$name" for name in CITY_PARTS]) } }
+
+fn Worker.lay_out_city(mut w: Worker, g: Generator, structure: u32, parts: Vec<u32>, corner: (i32, i32), mut random: StageRandom) -> Option<Vec<Piece>> {
+    let (x, z) = (corner.0 + 7, corner.1 + 7)
+    if !w.is_allowed_in_column(g, structure, x, z) { return .None }
+    let turns = random.below(4)
+    let (far_x, far_z) = (if turns == 1 || turns == 2 { x - 5 } else { x + 5 }, if turns >= 2 { z - 5 } else { z + 5 })
+    let y = w.highest(g, x, z, false)
+    for (at_x, at_z) in [(x, far_z), (far_x, z), (far_x, far_z)] { y = std.num.min(y, w.highest(g, at_x, at_z, false)) }
+    if y < LOWEST_CITY || !w.is_allowed(g, structure, (x, y, z)) { return .None }
+
+    let sizes: Vec<Pos> = []
+    for part in parts {
+        let size = g.dimension.structures.outlines[part.to_u64()].size
+        sizes.push(Pos { x: size.0, y: size.1, z: size.2 })
+    }
+    let plan = CityPlan { random, sizes }
+    let city: Vec<CityPiece> = []
+    plan.add(mut city, .BaseFloor, Stance { at: Pos { x, y, z }, turns, draws: false }, 0)
+    plan.stack(mut city, [(.SecondFloorWithTower, 0), (.ThirdFloorWithTower, 4), (.ThirdRoof, 8)])
+    let _ = plan.grow(mut city, 3, .Tower, 1)
+    .Some([Piece {
+        box: piece.box, kind: .Template { part: TemplatePart { template: parts[piece.part.number()], stance: piece.stance, role: .City { is_open: piece.part.is_open() } } },
+    } for piece in city])
+}
+
+fn CityPlan.add(plan: CityPlan, mut pieces: Vec<CityPiece>, part: CityPart, stance: Stance, mark: i32) {
+    let bounds = stance.bounds(plan.sizes[part.number()])
+    let box = Box { low: (bounds.low.x, bounds.low.y, bounds.low.z), high: (bounds.high.x, bounds.high.y, bounds.high.z) }
+    pieces.push(CityPiece { box, stance, part, mark })
+}
+
+/// Adds a part at an offset from another one, turned further by `turn`.
+fn CityPlan.attach(plan: CityPlan, mut pieces: Vec<CityPiece>, on: u64, part: CityPart, offset: (i32, i32, i32), turn: i32) {
+    let stance = beside_part(pieces[on].stance, offset, turn)
+    plan.add(mut pieces, part, stance, 0)
+}
+
+fn beside_part(on: Stance, offset: (i32, i32, i32), turn: i32) -> Stance {
+    Stance { at: on.place(Pos { x: offset.0, y: offset.1, z: offset.2 }), turns: (on.turns + turn) % 4, ..on }
+}
+
+/// Puts storeys on the last part, each one at a height above the one before.
+fn CityPlan.stack(plan: CityPlan, mut pieces: Vec<CityPiece>, storeys: Vec<(CityPart, i32)>) {
+    for (part, height) in storeys {
+        let last = pieces.len() - 1
+        plan.attach(mut pieces, last, part, (-1, height, -1), 0)
+    }
+}
+
+/// Adds a group that stands on a part of `city`, unless anything else is in its way.
+fn CityPlan.grow(mut plan: CityPlan, mut city: Vec<CityPiece>, on: u64, group: CityGroup, depth: i32) -> bool {
+    if depth > MOST_CITY_DEPTH { return false }
+    let own: Vec<CityPiece> = []
+    let stance = city[on].stance
+    let is_built = match group {
+        .House { offset } => plan.build_house(mut own, stance, offset, depth),
+        .Tower => plan.build_tower(mut own, stance, depth),
+        .Bridge => plan.build_bridge(mut own, stance, depth),
+        .FatTower => plan.build_fat_tower(mut own, stance, depth),
+    }
+    if !is_built { return false }
+    let mark = plan.random.int()
+    if std.slice.any(own, { piece => is_in_way(city, piece.box, city[on].mark) }) { return false }
+    for piece in own { city.push(CityPiece { mark, ..piece }) }
+    true
+}
+
+/// Whether the first part that touches a box belongs to another group than the one with this mark.
+fn is_in_way(city: Vec<CityPiece>, box: Box, mark: i32) -> bool {
+    let first = city.find { other => other.box.touches(box) }
+    if first is .Some(first) { first.mark != mark } else { false }
+}
+
+fn CityPlan.build_house(mut plan: CityPlan, mut own: Vec<CityPiece>, on: Stance, offset: (i32, i32, i32), depth: i32) -> bool {
+    plan.add(mut own, .BaseFloor, beside_part(on, offset, 0), 0)
+    let floors = plan.random.below(3)
+    plan.stack(mut own, match floors {
+        0 => [(.BaseRoof, 4)],
+        1 => [(.SecondFloor, 0), (.SecondRoof, 8)],
+        _ => [(.SecondFloor, 0), (.ThirdFloor, 4), (.ThirdRoof, 8)],
+    })
+    if floors > 0 {
+        let last = own.len() - 1
+        let _ = plan.grow(mut own, last, .Tower, depth + 1)
+    }
+    true
+}
+
+fn CityPlan.build_tower(mut plan: CityPlan, mut own: Vec<CityPiece>, on: Stance, depth: i32) -> bool {
+    let foot = (3 + plan.random.below(2), -3i32, 3 + plan.random.below(2))
+    // Which storeys could have bridges. The top one never does.
+    let exits: Vec<bool> = [plan.random.below(3) == 0]
+    let height = 1 + plan.random.below(3)
+    for _ in 1..height { exits.push(plan.random.bool()) }
+
+    plan.add(mut own, .TowerBase, beside_part(on, foot, 0), 0)
+    for storey in 0..height.to_u64() + 1 { plan.attach(mut own, storey, .TowerPiece, (0, if storey == 0 { 7 } else { 4 }, 0), 0) }
+    let highest: Option<u64> = .None
+    for i in 0..exits.len() { if exits[i] { highest = .Some(i + 1) } }
+
+    let last = own.len() - 1
+    if highest is .Some(from) { plan.build_bridges(mut own, from, STOREY_EXITS, depth) } else if depth != 7 { return plan.grow(mut own, last, .FatTower, depth + 1) }
+    plan.attach(mut own, last, .TowerTop, (-1, 4, -1), 0)
+    true
+}
+
+/// Lets bridges begin at some of the four sides of a part.
+fn CityPlan.build_bridges(mut plan: CityPlan, mut own: Vec<CityPiece>, from: u64, places: [(i32, (i32, i32, i32)); 4], depth: i32) {
+    for (turn, offset) in places {
+        if !plan.random.bool() { continue }
+        plan.attach(mut own, from, .BridgeEnd, offset, turn)
+        let end = own.len() - 1
+        let _ = plan.grow(mut own, end, .Bridge, depth + 1)
+    }
+}
+
+fn CityPlan.build_bridge(mut plan: CityPlan, mut own: Vec<CityPiece>, on: Stance, depth: i32) -> bool {
+    let count = plan.random.below(4) + 1
+    plan.add(mut own, .BridgePiece, beside_part(on, (0, 0, -4), 0), -1)
+    for _ in 0..count {
+        let (next, away): (CityPart, i32) = if plan.random.bool() { (.BridgePiece, -4) } else if plan.random.bool() { (.SteepStairs, -4) } else { (.GentleStairs, -8) }
+        let last = own.len() - 1
+        plan.attach(mut own, last, next, (0, own[last].part.rise(), away), 0)
+    }
+    let last = own.len() - 1
+    let rise = own[last].part.rise()
+    if !plan.has_ship && plan.random.below(10 - depth) == 0 {
+        let across = -8 + plan.random.below(8)
+        plan.attach(mut own, last, .Ship, (across, rise, -70 + plan.random.below(10)), 0)
+        // There is no second try, even if this bridge is left out later.
+        plan.has_ship = true
+    } else if !plan.grow(mut own, last, .House { offset: (-3, rise + 1, -11) }, depth + 1) { return false }
+    let end = beside_part(own[last].stance, (4, rise, 0), 2)
+    plan.add(mut own, .BridgeEnd, end, -1)
+    true
+}
+
+fn CityPlan.build_fat_tower(mut plan: CityPlan, mut own: Vec<CityPiece>, on: Stance, depth: i32) -> bool {
+    plan.add(mut own, .FatTowerBase, beside_part(on, (-3, 4, -3), 0), 0)
+    plan.attach(mut own, 0, .FatTowerMiddle, (0, 4, 0), 0)
+    let last: u64 = 1
+    for _ in 0..2u8 {
+        if plan.random.below(3) == 0 { break }
+        plan.attach(mut own, last, .FatTowerMiddle, (0, 8, 0), 0)
+        last = own.len() - 1
+        plan.build_bridges(mut own, last, WIDE_STOREY_EXITS, depth)
+    }
+    plan.attach(mut own, last, .FatTowerTop, (-2, 8, -2), 0)
+    true
+}

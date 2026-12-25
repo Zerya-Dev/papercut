@@ -1,0 +1,215 @@
+namespace worldgen
+
+/// A part of a mineshaft.
+struct ShaftPart {
+    kind: ShaftKind,
+    /// The direction away from the entrance: 0 north, 1 east, 2 south, 3 west.
+    facing: i32,
+    depth: i32,
+    is_mesa: bool,
+    /// A corridor with spiders has at most one spawner, over all of its chunks.
+    has_spawner: bool = false,
+}
+
+enum ShaftKind {
+    /// The entrances are the parts of its walls that lead to other parts.
+    Room { entrances: Vec<Box> },
+    Corridor { count: i32, has_rails: bool, has_spiders: bool },
+    Crossing { is_high: bool },
+    Stairs,
+}
+
+const FACING_NAMES: [str; 4] = ["north", "east", "south", "west"]
+
+fn ShaftPart.name(part: ShaftPart) -> str {
+    match part.kind { .Room { .. } => "msroom", .Corridor { .. } => "mscorridor", .Crossing { .. } => "mscrossing", .Stairs => "msstairs" }.clone()
+}
+
+/// Rooms and crossings are the same from all sides.
+fn ShaftPart.facing_name(part: ShaftPart) -> str {
+    match part.kind { .Room { .. } | .Crossing { .. } => "-", _ => FACING_NAMES[part.facing.to_u64()].clone() }
+}
+
+const MOST_SHAFT_DEPTH: i32 = 8
+const SHAFT_REACH: i32 = 80
+const SHAFT_HEIGHT: i32 = 50
+
+struct ShaftPlan { pieces: Vec<Piece>, random: StageRandom, is_mesa: bool }
+
+fn read_shaft(json: Json) -> StructureKind fails { pack.BadPack } {
+    let kind = json.get("mineshaft_type")?
+    match kind.text()? {
+        "normal" => .Shaft { is_mesa: false },
+        "mesa" => .Shaft { is_mesa: true },
+        other => fail kind.bad("we do not know the mineshaft $other"),
+    }
+}
+
+fn Worker.lay_out_shaft(mut w: Worker, g: Generator, structure: u32, is_mesa: bool, chunk: (i32, i32), random: StageRandom) -> Option<Vec<Piece>> {
+    let plan = ShaftPlan { pieces: [], random, is_mesa }
+    let _ = plan.random.double()
+    let (x, z) = (chunk.0 * 16 + 2, chunk.1 * 16 + 2)
+    let high = (x + 7 + plan.random.below(6), SHAFT_HEIGHT + 4 + plan.random.below(6), z + 7 + plan.random.below(6))
+    plan.dig_room(Box { low: (x, SHAFT_HEIGHT, z), high })
+    let up = w.shaft_rise(g, mut plan)
+    if !w.is_allowed(g, structure, (chunk.0 * 16 + 8, SHAFT_HEIGHT + up, chunk.1 * 16)) { return .None }
+    .Some([piece.raised(up) for piece in plan.pieces])
+}
+
+/// How far the whole mineshaft moves up.
+fn Worker.shaft_rise(mut w: Worker, g: Generator, mut plan: ShaftPlan) -> i32 {
+    let (box, sea_level) = (box_around(plan.pieces), g.dimension.heights.sea_level)
+    if plan.is_mesa {
+        let middle = (middle_of(box.low.0, box.high.0), middle_of(box.low.1, box.high.1), middle_of(box.low.2, box.high.2))
+        let surface = w.free_height(g, middle.0, middle.2, false)
+        let wanted = if surface <= sea_level { sea_level } else { sea_level + plan.random.below(surface - sea_level + 1) }
+        return wanted - middle.1
+    }
+    let (limit, top) = (sea_level - 10, box.high.1 - box.low.1 + 1 + g.dimension.heights.lowest + 1)
+    if top < limit { top += plan.random.below(limit - top) }
+    top - box.high.1
+}
+
+fn middle_of(low: i32, high: i32) -> i32 { low + (high - low + 1) / 2 }
+
+fn box_around(pieces: Vec<Piece>) -> Box {
+    let box = pieces[0].box
+    for piece in pieces { box = box.with(piece.box) }
+    box
+}
+
+fn Piece.raised(piece: Piece, up: i32) -> Piece {
+    let moved = piece.clone()
+    moved.box = piece.box.moved((0, up, 0))
+    if moved.kind is .Shaft { part } {
+        if part.kind is .Room { entrances } {
+            let part = part.clone()
+            part.kind = .Room { entrances: [entrance.moved((0, up, 0)) for entrance in entrances] }
+            moved.kind = .Shaft { part }
+        }
+    }
+    moved
+}
+
+fn ShaftPlan.dig_room(mut plan: ShaftPlan, room: Box) {
+    plan.add(room, .Room { entrances: [] }, 0, 0)
+    let entrances: Vec<Box> = []
+    let rise = std.num.max(1, room.high.1 - room.low.1 + 1 - 4)
+    for facing in [0i32, 2, 3, 1] {
+        let is_along_x = facing % 2 == 0
+        let length = if is_along_x { room.high.0 - room.low.0 + 1 } else { room.high.2 - room.low.2 + 1 }
+        let along: i32 = 0
+        while along < length {
+            along += plan.random.below(length)
+            if along + 3 > length { break }
+            let y = room.low.1 + plan.random.below(rise) + 1
+            let foot = beside(room, facing, along, y)
+            if plan.dig(foot, facing, 0) is .Some(box) { entrances.push(entrance_of(room, box, facing)) }
+            along += 4
+        }
+    }
+    plan.pieces[0].kind = .Shaft { part: ShaftPart { kind: .Room { entrances }, facing: 0, depth: 0, is_mesa: plan.is_mesa } }
+}
+
+/// The two outer layers of a room where another part begins.
+fn entrance_of(room: Box, box: Box, facing: i32) -> Box {
+    let (low, high) = (box.low, box.high)
+    match facing {
+        0 => Box { low: (low.0, low.1, room.low.2), high: (high.0, high.1, room.low.2 + 1) },
+        1 => Box { low: (room.high.0 - 1, low.1, low.2), high: (room.high.0, high.1, high.2) },
+        2 => Box { low: (low.0, low.1, room.high.2 - 1), high: (high.0, high.1, room.high.2) },
+        _ => Box { low: (room.low.0, low.1, low.2), high: (room.low.0 + 1, high.1, high.2) },
+    }
+}
+
+/// The block just outside of a side, `along` it from its lowest corner.
+fn beside(box: Box, side: i32, along: i32, y: i32) -> (i32, i32, i32) {
+    match side {
+        0 => (box.low.0 + along, y, box.low.2 - 1),
+        1 => (box.high.0 + 1, y, box.low.2 + along),
+        2 => (box.low.0 + along, y, box.high.2 + 1),
+        _ => (box.low.0 - 1, y, box.low.2 + along),
+    }
+}
+
+/// A box in front of a foot: `across` goes to +x or +z, `ahead` is how many blocks it is long.
+fn box_ahead(foot: (i32, i32, i32), facing: i32, across: (i32, i32), up: (i32, i32), ahead: i32) -> Box {
+    let (x, y, z) = foot
+    let (low, high) = (y + up.0, y + up.1)
+    match facing {
+        0 => Box { low: (x + across.0, low, z - ahead + 1), high: (x + across.1, high, z) },
+        1 => Box { low: (x, low, z + across.0), high: (x + ahead - 1, high, z + across.1) },
+        2 => Box { low: (x + across.0, low, z), high: (x + across.1, high, z + ahead - 1) },
+        _ => Box { low: (x - ahead + 1, low, z + across.0), high: (x, high, z + across.1) },
+    }
+}
+
+fn ShaftPlan.is_free(plan: ShaftPlan, box: Box) -> bool { !std.slice.any(plan.pieces, { piece => piece.box.touches(box) }) }
+
+fn ShaftPlan.add(mut plan: ShaftPlan, box: Box, move kind: ShaftKind, facing: i32, depth: i32) {
+    plan.pieces.push(Piece { box, kind: .Shaft { part: ShaftPart { kind, facing, depth, is_mesa: plan.is_mesa } } })
+}
+
+/// Adds a part and at once all that follow from it.
+fn ShaftPlan.dig(mut plan: ShaftPlan, foot: (i32, i32, i32), facing: i32, depth: i32) -> Option<Box> {
+    let first = plan.pieces[0].box.low
+    if depth > MOST_SHAFT_DEPTH || (foot.0 - first.0).abs() > SHAFT_REACH || (foot.2 - first.2).abs() > SHAFT_REACH { return .None }
+    let choice = plan.random.below(100)
+    if choice >= 80 { plan.dig_crossing(foot, facing, depth + 1) } else if choice >= 70 { plan.dig_stairs(foot, facing, depth + 1) } else { plan.dig_corridor(foot, facing, depth + 1) }
+}
+
+fn ShaftPlan.dig_crossing(mut plan: ShaftPlan, foot: (i32, i32, i32), facing: i32, depth: i32) -> Option<Box> {
+    let is_high = plan.random.below(4) == 0
+    let box = box_ahead(foot, facing, (-1, 3), (0, if is_high { 6 } else { 2 }), 5)
+    if !plan.is_free(box) { return .None }
+    plan.add(box, .Crossing { is_high }, facing, depth)
+    let sides: [i32; 3] = match facing {
+        0 => [0, 3, 1],
+        1 => [0, 2, 1],
+        2 => [2, 3, 1],
+        _ => [0, 2, 3],
+    }
+    for side in sides { let _ = plan.dig(beside(box, side, 1, box.low.1), side, depth) }
+    if is_high { for side in [0i32, 3, 1, 2] { if plan.random.bool() { let _ = plan.dig(beside(box, side, 1, box.low.1 + 4), side, depth) } } }
+    .Some(box)
+}
+
+fn ShaftPlan.dig_stairs(mut plan: ShaftPlan, foot: (i32, i32, i32), facing: i32, depth: i32) -> Option<Box> {
+    let box = box_ahead(foot, facing, (0, 2), (-5, 2), 9)
+    if !plan.is_free(box) { return .None }
+    plan.add(box, .Stairs, facing, depth)
+    let _ = plan.dig(beside(box, facing, 0, box.low.1), facing, depth)
+    .Some(box)
+}
+
+fn ShaftPlan.dig_corridor(mut plan: ShaftPlan, foot: (i32, i32, i32), facing: i32, depth: i32) -> Option<Box> {
+    let count = plan.random.below(3) + 2
+    while count > 0 && !plan.is_free(box_ahead(foot, facing, (0, 2), (0, 2), 5 * count)) { count -= 1 }
+    if count == 0 { return .None }
+    let box = box_ahead(foot, facing, (0, 2), (0, 2), 5 * count)
+    let has_rails = plan.random.below(3) == 0
+    let has_spiders = !has_rails && plan.random.below(23) == 0
+    plan.add(box, .Corridor { count, has_rails, has_spiders }, facing, depth)
+
+    let is_along_x = facing % 2 == 1
+    let end = plan.random.below(4)
+    let y = box.low.1 - 1 + plan.random.below(3)
+    if end < 2 {
+        let _ = plan.dig(beside(box, facing, 0, y), facing, depth)
+    } else {
+        // North or west for 2, else south or east, at the far end of the corridor.
+        let side = if is_along_x { if end == 2 { 0 } else { 2 } } else { if end == 2 { 3 } else { 1 } }
+        let along = if facing == 1 || facing == 2 { 5 * count - 4 } else { 0 }
+        let _ = plan.dig(beside(box, side, along, y), side, depth)
+    }
+    if depth < MOST_SHAFT_DEPTH {
+        for opening in 0..count - 1 {
+            let choice = plan.random.below(5)
+            if choice < 2 {
+                let side = if is_along_x { choice * 2 } else { 3 - choice * 2 }
+                let _ = plan.dig(beside(box, side, 3 + 5 * opening, box.low.1), side, depth + 1)
+            }
+        }
+    }
+    .Some(box)
+}

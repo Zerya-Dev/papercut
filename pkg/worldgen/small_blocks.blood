@@ -1,0 +1,221 @@
+namespace worldgen
+
+/// The height of a structure that was only known once the ground was there. The chunks around keep it.
+@derive(Copy)
+struct Settled { structure: u32, start: (i32, i32), y: i32 }
+
+/// What placing small structures needs. All lists are numbers of processors in the order in which they run.
+struct SmallBlocks {
+    /// For each outline of `Structures` its template, if a small structure uses it.
+    templates: Vec<u32>,
+    igloo: Vec<u32>,
+    no_air: Vec<u32>,
+    /// By the integrity in tenths.
+    rotting: [u32; 10],
+    warm_ruin: u32,
+    cold_ruin: u32,
+    portals: Vec<PortalBlocks>,
+    ladder: u32,
+    open_to_ruins: u32,
+    kept_by_racks: u32,
+    netherrack: u16,
+    leaves: u16,
+    ghast: u16,
+}
+
+/// One setup of a portal.
+struct PortalBlocks {
+    setup: PortalSetup,
+    /// Without and with a pocket of air, then the same for cold places.
+    processors: [Vec<u32>; 4],
+}
+
+fn FeatureLoader.small_blocks(mut l: FeatureLoader, structures: Structures, own: PoolProcessors, json: Json) -> SmallBlocks needs { std.sys.Fs } fails { pack.BadPack } {
+    let blocks = SmallBlocks {
+        templates: Vec.filled(structures.outlines.len(), std.u32.MAX), igloo: [own.no_markers], no_air: [own.no_markers_and_air], rotting: [0; 10],
+        warm_ruin: l.hidden_treasure("sand", "suspicious_sand", json)?, cold_ruin: l.hidden_treasure("gravel", "suspicious_gravel", json)?,
+        portals: [], ladder: l.block_set_of("ladder", json)?, open_to_ruins: 0, kept_by_racks: 0,
+        netherrack: l.default_state("netherrack", json)?, leaves: l.states.with(l.default_state("jungle_leaves", json)?, "persistent", "true"),
+        ghast: l.default_state("dried_ghast", json)?,
+    }
+    l.remember_set(l.block_set_of("dried_ghast", json)?)
+    let ice = l.tag_set("minecraft:ice", json)?
+    let water = l.fact_set("holds water", { fact => fact.has_water })
+    let air = l.fact_set("any air", { fact => fact.is_air })
+    blocks.open_to_ruins = l.union("open to ruins", [air, water, ice])
+    let kept = l.tag_set("minecraft:features_cannot_replace", json)?
+    blocks.kept_by_racks = l.union("kept by racks", [l.block_set_of("air", json)?, l.block_set_of("obsidian", json)?, kept])
+    for tenths in [5u64, 7, 8, 9] { blocks.rotting[tenths] = l.add_processors([.Rot { integrity: (tenths.to_f64() / 10.0).to_f32(), set: .None }]) }
+    for structure in structures.list {
+        if !structure.is_here { continue }
+        let .Small { layout } = structure.kind else { continue }
+        for outline in layout.outlines() { blocks.templates[outline.to_u64()] = l.template_number(structures.outlines[outline.to_u64()].id) }
+        let .Portal { portals } = layout else { continue }
+        for setup in portals.setups {
+            let processors: [Vec<u32>; 4] = [[], [], [], []]
+            for way in 0..4u64 {
+                let list: Vec<Processor> = [l.portal_rules(setup, way >= 2, json)?, .Age { mossiness: setup.mossiness, names: l.age_names(json)? }, .Protected { set: kept }, .KeepsLava]
+                if setup.is_blackstone { list.push(l.blackstone(json)?) }
+                processors[way] = [if way % 2 == 1 { own.no_markers } else { own.no_markers_and_air }, l.add_processors(move list)]
+            }
+            blocks.portals.push(PortalBlocks { setup, processors })
+        }
+    }
+    blocks
+}
+
+fn FeatureLoader.hidden_treasure(mut l: FeatureLoader, from: str, to: str, json: Json) -> u32 fails { pack.BadPack } {
+    let anything = RuleTest { set: l.everything() }
+    let rule = TemplateRule { input: RuleTest { set: l.block_set_of(from, json)? }, place: anything, position: .Always, output: l.default_state(to, json)? }
+    l.remember(rule.output)
+    l.add_processors([.Capped { delegate: [.Rules { rules: [rule] }], limit: 5 }])
+}
+
+fn FeatureLoader.portal_rules(mut l: FeatureLoader, setup: PortalSetup, is_cold: bool, json: Json) -> Processor fails { pack.BadPack } {
+    let anything = RuleTest { set: l.everything() }
+    let (gold, lava, rack) = (l.block_set_of("gold_block", json)?, l.block_set_of("lava", json)?, l.block_set_of("netherrack", json)?)
+    let (magma, netherrack) = (l.default_state("magma_block", json)?, l.default_state("netherrack", json)?)
+    l.remember(magma)
+    l.remember(netherrack)
+    l.remember(0)
+    let changes: Vec<(RuleTest, u16)> = [(RuleTest { set: gold, share: .Some(0.3) }, 0)]
+    if setup.ground == .OceanFloor {
+        changes.push((RuleTest { set: lava }, magma))
+    } else if is_cold { changes.push((RuleTest { set: lava }, netherrack)) } else { changes.push((RuleTest { set: lava, share: .Some(0.2) }, magma)) }
+    if !is_cold { changes.push((RuleTest { set: rack, share: .Some(0.07) }, magma)) }
+    .Rules { rules: [TemplateRule { input, place: anything, position: .Always, output } for (input, output) in changes] }
+}
+
+/// Puts one part of a small structure into the middle chunk.
+fn Decorator.place_part(d: Decorator, mut a: Area, start: StructureStart, piece: Piece, part: TemplatePart, limits: TreeBox) {
+    let template = d.templates[d.structures.small.templates[part.template.to_u64()].to_u64()]
+    let middle = Pos { x: start.middle.0, y: start.middle.1, z: start.middle.2 }
+    let stance = Stance { limits: .Some(limits), middle: .Some(middle), ..part.stance }
+    match part.role {
+        .Igloo { entrance, is_top } => {
+            let door = stance.place(entrance)
+            stance.at.y += a.height_of(WORLD_SURFACE_WG, door.x, door.z) - WAITING_HEIGHT - 1
+            d.put_part(mut a, template, d.structures.small.igloo, stance)
+            let hatch = stance.place(Pos { x: 3, y: 0, z: 5 })
+            if !is_top || !limits.has(hatch) { return }
+            let below = a.at(hatch.up(-1))
+            if !d.fact(below).is_air && !d.has(d.structures.small.ladder, below) { let _ = d.write(mut a, hatch, d.names.snow_block) }
+        },
+        .Shipwreck { is_beached } => {
+            stance.at.y = d.ship_height(mut a, start, stance.at, template.size, is_beached)
+            d.put_part(mut a, template, d.structures.small.no_air, stance)
+        },
+        .OceanRuin { integrity, is_warm } => {
+            stance.at.y = d.ruin_height(mut a, stance, template.size)
+            let lists: Vec<u32> = [d.structures.small.rotting[(integrity * 10.0 + 0.5).to_u64()], d.structures.small.no_air[0], if is_warm { d.structures.small.warm_ruin } else { d.structures.small.cold_ruin }]
+            d.put_part(mut a, template, lists, stance)
+        },
+        // Each chunk that a fossil touches writes all of it.
+        .Fossil => {
+            let bounds = TreeBox { low: Pos { x: piece.box.low.0, y: piece.box.low.1, z: piece.box.low.2 }, high: Pos { x: piece.box.high.0, y: piece.box.high.1, z: piece.box.high.2 } }
+            stance.limits = .Some(limits.with(bounds.low).with(bounds.high))
+            d.put_part(mut a, template, d.structures.small.no_air, stance)
+            d.put_ghast(mut a, bounds)
+        },
+        .City { is_open } => d.put_part(mut a, template, if is_open { d.structures.small.no_air } else { d.structures.small.igloo }, stance),
+        .Portal { setup, has_pocket, is_cold } => {
+            let bounds = stance.bounds(template.size)
+            let middle = bounds.middle()
+            if !limits.has(Pos { x: middle.x, y: limits.low.y, z: middle.z }) { return }
+            stance.limits = .Some(limits.with(bounds.low).with(bounds.high))
+            let portal = d.structures.small.portals[setup.to_u64()]
+            d.put_part(mut a, template, portal.processors[(if is_cold { 2u64 } else { 0 }) + if has_pocket { 1u64 } else { 0 }], stance)
+            d.spread_portal(mut a, portal.setup, is_cold, bounds)
+        },
+    }
+}
+
+/// A template with the things that its markers stand for.
+fn Decorator.put_part(d: Decorator, mut a: Area, template: Template, lists: Vec<u32>, stance: Stance) {
+    let _ = d.put_template(mut a, template, lists, stance)
+    for (at, name) in template.markers {
+        let place = stance.place(at)
+        if !stance.allows(place) { continue }
+        match name {
+            "chest" => {
+                if stance.takes_water {
+                    let chest = if d.facts_at(mut a, place).has_water { d.states.in_water(d.names.chest, true) } else { d.names.chest }
+                    let _ = d.write(mut a, place, chest)
+                    d.fill_container(mut a, place)
+                } else {
+                    let _ = d.write(mut a, place, d.names.air)
+                    d.fill_container(mut a, place.up(-1))
+                }
+            },
+            "map_chest" | "treasure_chest" | "supply_chest" => d.fill_container(mut a, place.up(-1)),
+            // TODO: the drowned itself, once there are entities.
+            "drowned" => { let _ = d.write(mut a, place, if place.y > d.sea_level { d.names.air } else { d.names.water }) },
+            // TODO: the shulkers and the frame with the elytra, once there are entities.
+            _ => if name.starts_with("Chest") { d.fill_container(mut a, place.up(-1)) },
+        }
+    }
+    for (at, state) in template.joints {
+        let place = stance.place(at)
+        if stance.allows(place) { let _ = d.write(mut a, place, state) }
+    }
+}
+
+/// TODO: what lies in it, once chunks keep block entities. The draw for it already has to happen.
+fn Decorator.fill_container(d: Decorator, mut a: Area, at: Pos) { if d.has(d.names.containers, a.at(at)) { let _ = a.random.long() } }
+
+/// The height of a structure, if a chunk has decided about it.
+fn Area.settled(a: Area, start: StructureStart) -> Option<i32> {
+    let own = a.chunks[4].settled.find { settled => settled.structure == start.structure && settled.start == start.chunk }
+    match own { .Some(settled) => .Some(settled.y), .None => .None }
+}
+
+/// Tells the chunks around about the height of a structure.
+fn Area.settle(mut a: Area, start: StructureStart, y: i32) {
+    for chunk in 0..9u64 {
+        let list = a.chunks[chunk].settled
+        if !std.slice.any(list, { settled => settled.structure == start.structure && settled.start == start.chunk }) {
+            a.chunks[chunk].settled.push(Settled { structure: start.structure, start: start.chunk, y })
+        }
+    }
+}
+
+/// The first chunk that places a ship decides about its height, and the others follow.
+fn Decorator.ship_height(d: Decorator, mut a: Area, start: StructureStart, at: Pos, size: Pos, is_beached: bool) -> i32 {
+    let y = match a.settled(start) {
+        .Some(known) => known,
+        .None => {
+            let box = Box { low: (at.x, at.y, at.z), high: (at.x + size.x - 1, at.y + size.y - 1, at.z + size.z - 1) }
+            if is_beached { a.lowest_ground(box, WORLD_SURFACE_WG) - size.y / 2 - a.random.below(3) } else { a.mean_ground(box, box, OCEAN_FLOOR_WG) }
+        },
+    }
+    // A ship can be three chunks long, so the one in the middle passes the height on.
+    a.settle(start, y)
+    y
+}
+
+/// Ruins sink into holes, but only if most of the ground is that deep.
+fn Decorator.ruin_height(d: Decorator, mut a: Area, stance: Stance, size: Pos) -> i32 {
+    let top = a.height_of(OCEAN_FLOOR_WG, stance.at.x, stance.at.z)
+    let bounds = stance.bounds(size)
+    let (lowest, deep) = (a.lowest + a.height, 0i32)
+    for x in bounds.low.x..=bounds.high.x {
+        for z in bounds.low.z..=bounds.high.z {
+            let y = top - 1
+            while y > a.lowest + 1 && d.has(d.structures.small.open_to_ruins, a.at(Pos { x, y, z })) { y -= 1 }
+            lowest = std.num.min(lowest, y)
+            if y < top - 3 { deep += 1 }
+        }
+    }
+    let wide = stance.way(Pos { x: size.x - 1, y: 0, z: size.z - 1 }).x.abs()
+    if deep > std.num.max(0, wide - 2) { lowest + 1 } else { top }
+}
+
+fn Decorator.put_ghast(d: Decorator, mut a: Area, bounds: TreeBox) {
+    let (middle, source) = (bounds.middle(), rng.Random.legacy(a.world_seed))
+    let random = StageRandom.new(source.places().at(middle.x, middle.y, middle.z))
+    if random.float() >= 0.5 { return }
+    let x = bounds.low.x + random.below(bounds.high.x - bounds.low.x + 1)
+    let z = bounds.low.z + random.below(bounds.high.z - bounds.low.z + 1)
+    let place = Pos { x, y: bounds.low.y, z }
+    if d.facts_at(mut a, place).is_air { let _ = d.write(mut a, place, d.variants.of(d.structures.small.ghast, .None, random.below(4))) }
+}

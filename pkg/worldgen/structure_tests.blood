@@ -109,10 +109,73 @@ priv fn text_of_place(at: (i32, i32, i32)) -> str { "${at.0},${at.1},${at.2}" }
 
 priv fn projection_name(is_rigid: bool) -> str { if is_rigid { "rigid" } else { "terrain_matching" } }
 
+priv fn flag(is_on: bool) -> str { if is_on { "1b" } else { "0b" } }
+
+priv fn ShaftPart.text(part: ShaftPart, box: Box) -> str {
+    let facing = if part.facing_name() == "-" { "null" } else { part.facing_name() }
+    let start = "${part.name()} $facing ${part.depth} ${text_of_place(box.low)},${text_of_place(box.high)}"
+    let shaft = "MST=${if part.is_mesa { "1" } else { "0" }}"
+    match part.kind {
+        .Room { entrances } => "$start Entrances=[${std.text.join(["[I;${text_of_place(entrance.low)},${text_of_place(entrance.high)}]" for entrance in entrances], ",")}] $shaft",
+        .Corridor { count, has_rails, has_spiders } => "$start $shaft Num=$count hps=0b hr=${flag(has_rails)} sc=${flag(has_spiders)}",
+        .Crossing { is_high } => "$start D=${(part.facing + 2) % 4}b $shaft tf=${flag(is_high)}",
+        .Stairs => "$start $shaft",
+    }
+}
+
+priv fn LonePart.text(part: LonePart, box: Box) -> str {
+    let start = "${part.name()} ${if part.kind == .Treasure { "null" } else { part.facing_name() }} 0 ${text_of_place(box.low)},${text_of_place(box.high)}"
+    match part.kind {
+        .Treasure => start,
+        .Hut => "$start Cat=0b Depth=9 HPos=-1 Height=7 Width=7 Witch=0b",
+        .Pyramid => "$start Depth=21 HPos=-1 Height=15 Width=21 ${std.text.join(["hasPlacedChest$i=0b" for i in 0..4u8], " ")}",
+        .Temple => "$start Depth=15 HPos=-1 Height=10 Width=12 placedHiddenChest=0b placedMainChest=0b placedTrap1=0b placedTrap2=0b",
+    }
+}
+
+priv fn HoldPart.text(part: HoldPart, box: Box) -> str {
+    let start = "${part.name()} ${FACING_NAMES[part.facing.to_u64()]} ${part.depth} ${text_of_place(box.low)},${text_of_place(box.high)}"
+    let door = "EntryDoor=\"${match part.door { .Open => "OPENING", .Wooden => "WOOD_DOOR", .Grate => "GRATES", .Iron => "IRON_DOOR" }}\""
+    match part.kind {
+        .Start => "$start $door Source=1b",
+        .Winding => "$start $door Source=0b",
+        .Straight { has_left, has_right } => "$start $door Left=${flag(has_left)} Right=${flag(has_right)}",
+        .FiveWays { left_low, left_high, right_low, right_high } => "$start $door leftHigh=${flag(left_high)} leftLow=${flag(left_low)} rightHigh=${flag(right_high)} rightLow=${flag(right_low)}",
+        .Chest => "$start Chest=0b $door",
+        .Room { content } => "$start $door Type=$content",
+        .Library { is_tall } => "$start $door Tall=${flag(is_tall)}",
+        .Portal => "$start $door Mob=0b",
+        .End { length } => "$start $door Steps=$length",
+        .Prison | .LeftTurn | .RightTurn | .Stairs => "$start $door",
+    }
+}
+
+priv fn FortPart.text(part: FortPart, box: Box) -> str {
+    let start = "${part.name()} ${FACING_NAMES[part.facing.to_u64()]} ${part.depth} ${text_of_place(box.low)},${text_of_place(box.high)}"
+    match part.kind {
+        .RightTurn { has_chest } | .LeftTurn { has_chest } => "$start Chest=${flag(has_chest)}",
+        .Terrace => "$start Mob=0b",
+        .Ruin { seed } => "$start Seed=$seed",
+        _ => start,
+    }
+}
+
 /// A line as in the recordings.
-priv fn Piece.text(piece: Piece, pools: Pools) -> str {
-    let .Jigsaw { part } = piece.kind else { return "" }
-    let element = pools.elements[part.element.to_u64()]
+priv fn Piece.text(piece: Piece, structures: Structures) -> str {
+    let part = match piece.kind {
+        .Jigsaw { part } => part,
+        .Shaft { part } => return part.text(piece.box),
+        .Hold { part } => return part.text(piece.box),
+        .Lone { part } => return part.text(piece.box),
+        .Fort { part } => return part.text(piece.box),
+        .Monument { part } => return "omb ${FACING_NAMES[part.facing.to_u64()]} 0 ${text_of_place(piece.box.low)},${text_of_place(piece.box.high)}",
+        .Template { part } => {
+            let (at, name) = (part.stance.at, structures.outlines[part.template.to_u64()].id.clone())
+            if part.role is .City { .. } { name = name[19..].clone() }
+            return "${part.role.name()} $name ${at.x},${at.y},${at.z} ${TURN_NAMES[part.stance.turns.to_u64()]} ${MIRROR_NAMES[part.stance.mirror.number()]} ${text_of_place(piece.box.low)},${text_of_place(piece.box.high)}"
+        },
+    }
+    let element = structures.pools.elements[part.element.to_u64()]
     let line = "pool ${element.name} ${text_of_place(part.at)} ${TURN_NAMES[part.turns.to_u64()]} ${part.ground} ${projection_name(part.is_rigid)} ${text_of_place(piece.box.low)},${text_of_place(piece.box.high)}"
     for i in 0..part.junctions.len() {
         let Junction { at, rise, is_rigid } = part.junctions[i]
@@ -123,7 +186,7 @@ priv fn Piece.text(piece: Piece, pools: Pools) -> str {
 
 @tag("minecraft")
 @tag("slow")
-test "the layout of jigsaw structures as in vanilla" {
+test "the layout of structures as in vanilla" {
     provide { std.sys.Host } {
         let packs = vanilla()?
         let blocks = Blocks.read(BLOCK_REPORT)?
@@ -131,6 +194,8 @@ test "the layout of jigsaw structures as in vanilla" {
         let wrong: Vec<str> = []
         for line in std.sys.Fs.read_text(RECORDED_LAYOUTS)?.lines() {
             let words = [word.clone() for word in line.split(" ")]
+            // TODO: nothing lays out mansions yet.
+            if words[2] == "mansion" { continue }
             if world != "${words[0]} ${words[1]}" {
                 world = "${words[0]} ${words[1]}"
                 generators = [Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${words[0]}")?, std.num.parse_i64(words[1])?)]
@@ -148,7 +213,7 @@ test "the layout of jigsaw structures as in vanilla" {
             let text = ""
             let pieces: Vec<Piece> = []
             if w.try_start(generators[0], number.to_u32(), x, z) is .Some(start) { pieces = start.pieces.clone() }
-            for piece in pieces { text = "$text${piece.text(generators[0].dimension.structures.pools)}\n" }
+            for piece in pieces { text = "$text${piece.text(generators[0].dimension.structures)}\n" }
             if "${pieces.len()} ${hex_of(std.hash.fnv1a(std.bytes.of_str(text)))}" != "${words[6]} ${words[7]}" {
                 wrong.push("$line, here ${pieces.len()}")
             }
@@ -156,6 +221,15 @@ test "the layout of jigsaw structures as in vanilla" {
             count += 1
         }
         assert wrong.is_empty()
-        assert count == 105
+        assert count == 492
     }
+}
+
+test "starts of one structure come in the order of a hash set" {
+    assert order_of_starts([(200733, -1407622), (200733, -1407620), (200737, -1407622)]) == [1, 0, 2]
+    let many = [(i % 17 - 8, i / 17 - 8) for i in 0..289i32]
+    let order = order_of_starts(many)
+    assert many[order[0].to_u64()] == (0, 0)
+    order.sort()
+    assert order == [i.to_u32() for i in 0..289u64]
 }

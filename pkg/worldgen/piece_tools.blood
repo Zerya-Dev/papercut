@@ -1,0 +1,158 @@
+namespace worldgen
+
+/// Writes the blocks of a piece that has coordinates of its own: x across, y up from its lowest block, and z away from the
+/// entrance. All states are given as they are in a piece to the north.
+@derive(Copy)
+struct Pen {
+    /// The columns of the chunk that is being decorated. Nothing is read or written outside.
+    area: Box,
+    box: Box,
+    /// 0 north, 1 east, 2 south, 3 west, or nothing for a piece that uses the coordinates of the world.
+    facing: Option<i32>,
+    /// The number of a set of blocks that must stay.
+    kept: u32,
+}
+
+/// Sets that all structures made of rules need.
+@derive(Copy)
+struct PieceSets {
+    /// Air, fluids and a few plants.
+    open: u32,
+    /// They adapt to their neighbours once the chunk is ready.
+    adapting: u32,
+    /// Whatever falls without a ground.
+    falling: u32,
+    unstable: u32,
+    nothing: u32,
+}
+
+fn FeatureLoader.piece_sets(mut l: FeatureLoader, json: Json) -> PieceSets fails { pack.BadPack } {
+    let woods = ["oak", "spruce", "dark_oak", "pale_oak", "acacia", "birch", "jungle"]
+    let adapting = ["${wood}_fence" for wood in woods]
+    for name in ["nether_brick_fence", "torch", "wall_torch", "ladder", "iron_bars"] { adapting.push(name.clone()) }
+    PieceSets {
+        open: l.blocks_or(["air", "cave_air", "void_air", "water", "lava", "glow_lichen", "seagrass", "tall_seagrass"], [], json)?,
+        adapting: l.blocks_or(adapting, [], json)?,
+        falling: l.blocks_or(
+            ["sand", "red_sand", "gravel", "suspicious_sand", "suspicious_gravel", "anvil", "chipped_anvil", "damaged_anvil", "dragon_egg"],
+            [l.named_set("_concrete_powder")], json,
+        )?,
+        unstable: l.tag_set("minecraft:unstable_bottom_center", json)?,
+        nothing: l.fact_set("nothing", { _ => false }),
+    }
+}
+
+fn FeatureLoader.known_states(mut l: FeatureLoader) -> Map<str, u16> {
+    let texts = [text.clone() for text in HOLD_STATES]
+    for text in LONE_STATES { texts.push(text.clone()) }
+    let known: Map<str, u16> = Map.new()
+    for text in texts {
+        if known.contains(text) { continue }
+        let state = l.state_of_text("minecraft:$text")
+        l.remember(state)
+        known.insert(text.clone(), state)
+    }
+    known
+}
+
+fn Decorator.known(d: Decorator, text: str) -> u16 { d.structures.known.get_cloned(text) ?? 0 }
+
+fn Pen.place(p: Pen, x: i32, y: i32, z: i32) -> Pos {
+    let (low, high) = (p.box.low, p.box.high)
+    let up = low.1 + y
+    match p.facing {
+        .None => Pos { x, y, z },
+        .Some(0) => Pos { x: low.0 + x, y: up, z: high.2 - z },
+        .Some(1) => Pos { x: low.0 + z, y: up, z: low.2 + x },
+        .Some(2) => Pos { x: low.0 + x, y: up, z: low.2 + z },
+        .Some(_) => Pos { x: high.0 - z, y: up, z: low.2 + x },
+    }
+}
+
+fn Pen.has(p: Pen, at: Pos) -> bool { p.area.has((at.x, at.y, at.z)) }
+
+fn Decorator.turned(d: Decorator, p: Pen, state: u16) -> u16 {
+    match p.facing {
+        .None | .Some(0) => state,
+        .Some(1) => d.variants.of(state, .None, 1),
+        .Some(2) => d.variants.of(state, .LeftRight, 0),
+        .Some(_) => d.variants.of(state, .LeftRight, 1),
+    }
+}
+
+/// The state at a place of the piece, air outside of the chunk.
+fn Decorator.look(d: Decorator, mut a: Area, p: Pen, x: i32, y: i32, z: i32) -> u16 {
+    let at = p.place(x, y, z)
+    if p.has(at) { a.at(at) } else { 0 }
+}
+
+/// Writes one block of the piece, unless a block that must stay is there.
+fn Decorator.draw(d: Decorator, mut a: Area, p: Pen, x: i32, y: i32, z: i32, state: u16) {
+    let at = p.place(x, y, z)
+    if !p.has(at) || d.has(p.kept, a.at(at)) { return }
+    d.build(mut a, at, d.turned(p, state))
+}
+
+/// Writes a block, which flows or adapts to its neighbours later.
+fn Decorator.build(d: Decorator, mut a: Area, at: Pos, state: u16) {
+    let _ = d.write(mut a, at, state)
+    let own = d.fact(state)
+    if own.has_water || own.has_lava { a.wake(at, 0, true) }
+    if d.has(d.structures.sets.adapting, state) { a.mark(at) }
+}
+
+fn Decorator.fill(d: Decorator, mut a: Area, p: Pen, low: (i32, i32, i32), high: (i32, i32, i32), state: u16) {
+    for y in low.1..=high.1 { for x in low.0..=high.0 { for z in low.2..=high.2 { d.draw(mut a, p, x, y, z, state) } } }
+}
+
+/// Writes a state down to the ground.
+fn Decorator.draw_foot(d: Decorator, mut a: Area, p: Pen, x: i32, y: i32, z: i32, state: u16) {
+    let at = p.place(x, y, z)
+    if !p.has(at) { return }
+    while at.y > a.lowest + 1 && d.has(d.structures.sets.open, a.at(at)) {
+        let _ = d.write(mut a, at, state)
+        at = at.up(-1)
+    }
+}
+
+/// A chest that turns away from the wall behind it.
+fn Decorator.put_chest(d: Decorator, mut a: Area, p: Pen, x: i32, y: i32, z: i32) {
+    let at = p.place(x, y, z)
+    if !p.has(at) || d.states.is_same_block(a.at(at), d.names.chest) { return }
+    let side = d.chest_side(mut a, at)
+    let _ = d.write(mut a, at, d.states.with(d.names.chest, "facing", SIDE_NAMES[side]))
+    d.fill_container(mut a, at)
+}
+
+/// Writes about a `share` of the blocks. Each place takes a number, also those outside of the chunk.
+fn Decorator.fill_some(d: Decorator, mut a: Area, p: Pen, low: (i32, i32, i32), high: (i32, i32, i32), share: f32, is_below_ground: bool, state: u16) {
+    for y in low.1..=high.1 {
+        for x in low.0..=high.0 {
+            for z in low.2..=high.2 {
+                if a.random.float() > share || is_below_ground && !p.is_below_ground(mut a, x, y, z) { continue }
+                d.draw(mut a, p, x, y, z, state)
+            }
+        }
+    }
+}
+
+fn Decorator.draw_some(d: Decorator, mut a: Area, p: Pen, x: i32, y: i32, z: i32, share: f32, state: u16) {
+    if a.random.float() < share { d.draw(mut a, p, x, y, z, state) }
+}
+
+fn Pen.is_below_ground(p: Pen, mut a: Area, x: i32, y: i32, z: i32) -> bool {
+    let above = p.place(x, y + 1, z)
+    p.has(above) && above.y < a.height_of(OCEAN_FLOOR_WG, above.x, above.z)
+}
+
+/// Replaces a piece in all chunks around that know it, because later chunks continue with what an earlier one has done.
+fn Area.keep_piece(mut a: Area, start: StructureStart, old: Box, piece: Piece) {
+    for chunk in 0..a.chunks.len() {
+        for i in 0..a.chunks[chunk].starts.len() {
+            if a.chunks[chunk].starts[i].structure != start.structure || a.chunks[chunk].starts[i].chunk != start.chunk { continue }
+            for k in 0..a.chunks[chunk].starts[i].pieces.len() {
+                if a.chunks[chunk].starts[i].pieces[k].box == old { a.chunks[chunk].starts[i].pieces[k] = piece.clone() }
+            }
+        }
+    }
+}
