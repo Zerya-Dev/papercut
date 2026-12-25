@@ -1,0 +1,169 @@
+namespace world
+
+const LOADED_IN_TICK: u64 = 16
+
+/// Until so many chunks lie ready, or nothing more is ordered.
+fn Loader.wait_for(l: Loader, count: u64) {
+    while l.state.with({ mut s => !s.wanted.is_empty() && s.done.len() < count }) { let _ = l.news.recv() ?? { break } }
+}
+
+test "threads give the same world as one chunk after the other" {
+    let expected = provide { Journal.Off, ChunkSource.Hills } {
+        let e = streamed()?
+        e.hashes()
+    }
+    provide { Journal.Off, ChunkSource.Hills, std.tasks.PoolTasks } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        let loader = Loader.new()
+        defer Loader.release(move loader)
+        scope {
+            let workers = fork { std.tasks.par_for([0u8, 1, 2, 3], { _ => loader.run() }) }
+            defer std.tasks.Task.join_ok(move workers)
+            defer loader.stop()
+            for i in 0..2u8 {
+                loader.order(e.take_orders())
+                loader.wait()
+                e.bring(loader.take(1000000))?
+                let inputs: Vec<Input> = if i == 0 { [joining(WALKER)] } else { [] }
+                e.tick(inputs)?
+            }
+        }
+        assert e.hashes() == expected
+    }
+}
+
+@tag("slow")
+test "a player who jumps in every tick does not starve the threads for the others" {
+    provide { Journal.Off, ChunkSource.Hills, std.tasks.PoolTasks } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 10, simulation: 10 })?
+        let loader = Loader.new()
+        defer Loader.release(move loader)
+        scope {
+            let workers = fork { std.tasks.par_for([0u8, 1, 2, 3], { _ => loader.run() }) }
+            defer std.tasks.Task.join_ok(move workers)
+            defer loader.stop()
+            let most: u64 = 0
+            let ordered: u64 = 0
+            let arrived: Option<u64> = .None
+            for i in 0..300u64 {
+                e.bring(loader.take())?
+                let inputs: Vec<Input> = if i == 0 { [joining(CLICKER)] } else { [.Command { player: CLICKER, text: "tp ${i * 1000} 200 0" }] }
+                if i == 100 { inputs.push(joining(WALKER)) }
+                e.tick(inputs)?
+                let _ = e.take_outputs()
+                let orders = e.take_orders()
+                ordered += orders.wanted.len()
+                loader.order(orders)
+                most = std.num.max(most, loader.state.with({ mut s => s.done.len() + s.wanted.len() }))
+                let has_all = i > 100 && std.slice.all(square(ChunkPos { x: 0, z: 0 }, 10, .None), { pos => e.world.chunks.is_ready(pos) })
+                if has_all && arrived.is_none() { arrived = .Some(i) }
+                loader.wait_for(LOADED_IN_TICK)
+            }
+            assert most <= 2 * 25 * 25
+            // The first view of both, and a jump in every 20 ticks after four at once.
+            assert ordered <= (2 + 4 + 300 / 20) * 25 * 25
+            assert arrived is .Some(tick) && tick < 200
+        }
+    }
+}
+
+/// What threads would do: works on so many chunks.
+fn LoaderState.work(mut s: LoaderState, count: u64) needs { ChunkSource } {
+    for _ in 0..count {
+        let .Some((seed, pos)) = s.next() else { return }
+        s.finish(Delivery.new(seed, ChunkSource.chunk(seed, pos)))
+    }
+}
+
+test "a player who jumps all the time takes nothing from the others" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 8, simulation: 4 })?
+        let s = LoaderState {}
+        let around: u64 = 21 * 21
+        let ordered: u64 = 0
+        for tick in 0..300u64 {
+            e.bring(s.take(MAX_ARRIVALS))?
+            let inputs: Vec<Input> = if tick == 0 { [joining(CLICKER)] } else { [.Command { player: CLICKER, text: "tp @s ${tick * 1000} 200 0" }] }
+            if tick == 100 { inputs.push(joining(WALKER)) }
+            e.tick(inputs)?
+            let _ = e.take_outputs()
+            let orders = e.take_orders()
+            ordered += orders.wanted.len()
+            s.order(orders)
+            s.work(30)
+            assert s.done.len() + s.wanted.len() <= 2 * around
+            if tick >= 140 { assert e.world.chunks.is_ready(ChunkPos { x: 8, z: -8 }) }
+        }
+        assert ordered < 25 * around
+        e.tick([.Leave { player: CLICKER }, .Leave { player: WALKER }])?
+        for _ in 0..10u8 { e.tick([])? }
+        s.order(e.take_orders())
+        assert s.viewers.is_empty() && s.wanted.is_empty() && s.done.is_empty()
+    }
+}
+
+/// Steps that are shorter than the distance in which chunks are loaded.
+test "a player who takes many steps gets no more chunks than one who jumps" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 10, simulation: 4 })?
+        let around: u64 = 25 * 25
+        let ordered: u64 = 0
+        for tick in 0..100u64 {
+            let inputs: Vec<Input> = if tick == 0 { [joining(CLICKER)] } else { [.Command { player: CLICKER, text: "tp @s ${tick * 190} 200 0" }] }
+            e.tick(inputs)?
+            let _ = e.take_outputs()
+            ordered += e.take_orders().wanted.len()
+        }
+        assert ordered <= (1 + 4 + 100 / 20 + 1) * around
+    }
+}
+
+test "the view never waits for anybody who flies" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, Distances { view: 5, simulation: 4 })?
+        e.tick([joining(WALKER)])?
+        for step in 0..400u64 {
+            // Along both axes, more than three times as fast as with rockets.
+            e.put_player(WALKER, step.to_f64() * 6.0, step.to_f64() * 6.0)
+            e.tick([])?
+            let _ = e.take_outputs()
+            let _ = e.take_orders()
+            assert e.world.players[0].anchor == .Some(e.world.players[0].chunk())
+        }
+    }
+}
+
+test "chunks that are finished in excess are shared between the players" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        e.tick([joining(CLICKER), joining(WALKER), .Command { player: CLICKER, text: "tp @s 5000 200 0" }])?
+        let s = LoaderState {}
+        s.order(e.take_orders())
+        s.work(20)
+        assert [pos for (pos, _) in s.done.entries() if pos.x > 100].len() == 10
+        s.work(1000)
+        let taken = s.take(10)
+        assert taken.len() == 10
+        assert [d.chunk.pos for d in taken if d.chunk.pos.x > 100].len() == 5
+        assert std.slice.any(taken, { d => d.chunk.pos == ChunkPos { x: 0, z: 0 } })
+        e.tick([.Leave { player: CLICKER }])?
+        s.order(e.take_orders())
+        assert !s.done.is_empty() && [pos for (pos, _) in s.done.entries() if pos.x > 100].is_empty()
+    }
+}
+
+test "a new world gets nothing that was made for the old one" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(Blocks.sample()?, 5, NEAR)?
+        e.tick([joining(WALKER)])?
+        let s = LoaderState {}
+        s.order(e.take_orders())
+        s.work(10)
+        e.reset(6)?
+        s.order(e.take_orders())
+        assert s.done.is_empty()
+        s.work(1000)
+        e.bring(s.take(1000))?
+        assert e.first_wrong_chunk() == .None
+    }
+}
