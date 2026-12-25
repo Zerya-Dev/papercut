@@ -16,7 +16,7 @@ just run
 just ci
 ```
 
-`just setup` fetches Minecraft's source and data into `.mc` for reference (needs Java 25 and Python 3).
+`just setup` fetches Minecraft's source and data into `.mc` for reference (needs Java 25).
 
 ## License
 
