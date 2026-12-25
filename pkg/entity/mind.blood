@@ -367,7 +367,7 @@ fn Scene.follow_path<T: Terrain>(s: Scene<T>, mut m: Mind, body: Body, t: Thinke
     let .Some(path) = std.mem.take(mut m.path) else { return }
     if !path.is_done() {
         if body.on_ground || t.water > 0.0 || t.lava > 0.0 {
-            s.walk_on(mut m, mut path, body, t)
+            if !s.walk_on(mut m, mut path, body, t) { return }
         } else {
             let c = path.nodes[path.next]
             let here = body.at.cell()
@@ -383,27 +383,28 @@ fn Scene.follow_path<T: Terrain>(s: Scene<T>, mut m: Mind, body: Body, t: Thinke
     m.path = .Some(move path)
 }
 
-/// Goes on to the next cell where the mob is near enough, and gives the path up when it does not get on.
-fn Scene.walk_on<T: Terrain>(s: Scene<T>, mut m: Mind, mut path: Path, body: Body, t: Thinker) {
+/// Goes on to the next cell where the mob is near enough. False when it does not get on and gives up.
+fn Scene.walk_on<T: Terrain>(s: Scene<T>, mut m: Mind, mut path: Path, body: Body, t: Thinker) -> bool {
     let at = walking_spot(body)
     let c = path.nodes[path.next]
     let middle = c.floor_middle()
     let width = body.half * 2.0
     let reach = if width > 0.75 { (width.to_f32() / 2.0).to_f64() } else { (0.75f32 - width.to_f32() / 2.0).to_f64() }
     let is_near = (body.at.x - middle.x).abs() < reach && (body.at.z - middle.z).abs() < reach && (body.at.y - middle.y).abs() < 1.0
-    if is_near || s.cuts_corner(path, at, t) { path.next += 1 }
+    if is_near || s.cuts_corner(path, at, t) {
+        path.next += 1
+        m.pace.checked = s.tick
+        m.pace.checked_at = at
+    }
     if s.tick - m.pace.checked > STUCK_TICKS {
         let v = if m.speed >= 1.0 { m.speed } else { m.speed * m.speed }
         let least = (v * 100.0 * 0.25).to_f64()
         let is_stuck = at.minus(m.pace.checked_at).square() < least * least
         m.pace.checked = s.tick
         m.pace.checked_at = at
-        if is_stuck {
-            path.next = path.nodes.len()
-            return
-        }
+        if is_stuck { return false }
     }
-    if path.is_done() { return }
+    if path.is_done() { return true }
     let cell = path.nodes[path.next]
     if cell != m.pace.leg.cell {
         let since = m.pace.leg.since + s.tick - m.pace.seen
@@ -415,8 +416,9 @@ fn Scene.walk_on<T: Terrain>(s: Scene<T>, mut m: Mind, mut path: Path, body: Bod
     m.pace.seen = s.tick
     if m.pace.leg.last_tick is .Some(last) && s.tick > last {
         m.pace.leg = Leg { cell, since: s.tick }
-        path.next = path.nodes.len()
+        return false
     }
+    true
 }
 
 /// Whether the next cell but one is already the better way.
@@ -449,10 +451,10 @@ fn Scene.go_to<T: Terrain>(
         m.pace.searched = s.tick
         let is_same = if m.path is .Some(old) { old.nodes == path.nodes } else { false }
         if !is_same { m.path = .Some(move path) }
+        m.pace.checked = s.tick
+        m.pace.checked_at = walking_spot(body)
     }
     m.path_factor = factor
-    m.pace.checked = s.tick
-    m.pace.checked_at = walking_spot(body)
 }
 
 /// A new path to the same target, because a block on the way changed. At most once in 20 ticks.
@@ -482,7 +484,7 @@ fn Scene.walker<T: Terrain>(s: Scene<T>, body: Body, t: Thinker) -> Walker {
         while s.facts_at(c).water > 0 { c = c.plus(0, 1, 0) }
         c = c.plus(0, -1, 0)
     } else if body.on_ground {
-        c = Cell { y: whole(body.at.y + 0.5), ..c }
+        c = s.held_cell(body, Cell { y: whole(body.at.y + 0.5), ..c }, t.kind.costs)
     } else {
         let (lowest, _) = s.heights()
         c = Cell { y: whole(body.at.y + 1.0), ..c }
@@ -490,6 +492,22 @@ fn Scene.walker<T: Terrain>(s: Scene<T>, body: Body, t: Thinker) -> Walker {
     }
     let on_rail = s.facts_at(c).step == .Rail || s.facts_at(c.plus(0, -1, 0)).step == .Rail
     Walker { half: body.half, height: body.height, costs: t.kind.costs, start: c, at: body.at, on_rail }
+}
+
+/// Where the way of a mob begins whose middle is in this cell. Over an edge or beside a post a corner of the body decides.
+fn Scene.held_cell<T: Terrain>(s: Scene<T>, body: Body, middle: Cell, costs: [f32; 23]) -> Cell {
+    if s.can_begin(middle, costs) { return middle }
+    let box = body.box()
+    for x in [box.low.x, box.high.x] { for z in [box.low.z, box.high.z] {
+        let corner = Cell { x: whole(x), y: middle.y, z: whole(z) }
+        if s.can_begin(corner, costs) { return corner }
+    } }
+    middle
+}
+
+fn Scene.can_begin<T: Terrain>(s: Scene<T>, c: Cell, costs: [f32; 23]) -> bool {
+    let step = s.step_at(c)
+    step != .Open && costs[step.index()] >= 0.0
 }
 
 /// The cell where one stands who wants to go to this one: on the ground below it, or on top of the blocks.
