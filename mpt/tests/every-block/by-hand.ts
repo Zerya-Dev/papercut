@@ -77,6 +77,18 @@ export function wayPoint(index: number, { rows, inRow }: { rows: number; inRow: 
 
 const LOOK: Look = { yaw: 120, pitch: 40 }
 
+const EYES = 1.62
+
+/** Where a player at `feet` has to look to see `point`. */
+export function lookAt(feet: Pos, point: Pos): Look {
+  const [dx, dy, dz] = [point[0] - feet[0], point[1] - feet[1] - EYES, point[2] - feet[2]]
+  const degrees = (radians: number) => Math.round((radians * 180) / Math.PI * 1000) / 1000
+  return { yaw: degrees(Math.atan2(-dx, dz)), pitch: degrees(-Math.atan2(dy, Math.hypot(dx, dz))) }
+}
+
+/** The cell that the player stands on at the start. */
+const UNDER_START = "-1 1 -1"
+
 type Click = [pos: Pos, options: { face: "up" | "down" | "north" | "south" | "west" | "east"; at: string }]
 
 /**
@@ -86,23 +98,30 @@ type Click = [pos: Pos, options: { face: "up" | "down" | "north" | "south" | "we
 export async function clickCells<Entry>(
   { scene, player, step }: Doing,
   entries: readonly Entry[],
-  { room = 3, above = 2.6, look = LOOK, sneaks = false, blocks, hold, click, self }: {
+  { room = 3, above = 2.6, look = LOOK, sneaks = false, risesFirst = false, blocks, hold, click, self }: {
     room?: 3 | 4
     /** How high the feet are over the cells. From 2.6 the corners of a room of 4 can be clicked, but not the blocks below them. */
     above?: number
     look?: Look
     sneaks?: boolean
+    /** For blocks two high: leaves the cell free that the player starts in, and flies straight up from there. */
+    risesFirst?: boolean
     blocks: (entry: Entry, pos: Pos) => Blocks
     hold: (entry: Entry) => string
     click: (entry: Entry, pos: Pos) => Click
     self: (entry: Entry) => string
   },
 ): Promise<string[]> {
-  const cells = entries.map((entry, index) => {
+  const cellAt = (index: number) => {
     const { row, along, layer } = wayPoint(Math.floor(index / 9), { rows: 7, inRow: room === 3 ? 7 : 5 })
     const middle: Pos = [row * 9 - 28, layer * 6 + 1, along * room * 3 - 28]
     const inside = index % 9
-    return { entry, pos: plus(middle, [((inside % 3) - 1) * 3, 0, (Math.floor(inside / 3) - 1) * room]), stop: plus(middle, [0.5, above, 0.5]) }
+    return { pos: plus(middle, [((inside % 3) - 1) * 3, 0, (Math.floor(inside / 3) - 1) * room]), stop: plus(middle, [0.5, above, 0.5]) }
+  }
+  let next = 0
+  const cells = entries.map((entry) => {
+    if (risesFirst && at(cellAt(next).pos) === UNDER_START) next++
+    return { entry, ...cellAt(next++) }
   })
   const placed: Blocks = Object.assign({}, ...cells.map(({ entry, pos }) => blocks(entry, pos)))
   await scene.place(placed)
@@ -110,6 +129,11 @@ export async function clickCells<Entry>(
   const describe = describer(player, placed)
   const became: string[] = []
   let from = START
+  if (risesFirst) {
+    from = [START[0], 1 + above, START[2]]
+    await flyTo({ player, step }, START, from, look)
+    await step()
+  }
   for (const group of Map.groupBy(cells, ({ stop }) => at(stop)).values()) {
     const { stop } = group[0]!
     await flyTo({ player, step }, from, stop, look)
