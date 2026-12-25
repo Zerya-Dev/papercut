@@ -4,8 +4,6 @@ namespace papercut
 
 const MINECRAFT: str = "26.4.1"
 const FACTS: str = ".papercut/minecraft"
-const REPORT: str = ".mc/generated/reports/blocks.json"
-const RULES: str = "pkg/world/data/vanilla.json"
 const DEFAULT_PORT: u64 = 25565
 const VERSION: str = "0.1.0"
 
@@ -14,7 +12,7 @@ const FLOOR_Y: i32 = 65
 /// The floor reaches this far from the middle in every direction.
 const FLOOR_SIZE: i32 = 80
 
-const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
+const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--world FOLDER] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
 /// Turns compression off.
 const UNCOMPRESSED: i64 = -1
 
@@ -32,11 +30,12 @@ pub fn main() -> u8 needs {
             } else if args.is_empty() || args[0].starts_with("--") {
                 play(settings_from(args)?)?
             } else {
-                return tool.run(args, tool.Setup { report: REPORT, rules: RULES, items: "$FACTS/placing_items.json", version: VERSION, minecraft: MINECRAFT })
+                return tool.run(args, tool.Setup { home: ".", version: VERSION, minecraft: MINECRAFT })
             }
             0
         } catch {
-            Refused { message } | world.LoadError { message } | net.DataError { what: message } => complain(message),
+            Refused { message } | net.DataError { what: message } => complain(message),
+            pack.BadPack { place, why } => complain(pack.BadPack { place, why }.text()),
             std.sys.IoError { path, kind } => complain("$path: $kind"),
         }
     }
@@ -49,6 +48,8 @@ fn complain(message: str) -> u8 needs { std.sys.Stdio } {
 
 struct Settings {
     port: u16,
+    /// The folder of the world, with its `datapacks`.
+    world: str,
     /// Where the server announces that tools may control it. Nobody may, unless the owner asks for it.
     control: Option<str>,
     /// Packets of at least this many bytes are compressed.
@@ -56,13 +57,14 @@ struct Settings {
 }
 
 fn settings_from(args: [str]) -> Settings fails { Refused } {
-    let settings = Settings { port: DEFAULT_PORT.to_u16(), control: .None, compression: .Some(net.COMPRESSION_THRESHOLD) }
+    let settings = Settings { port: DEFAULT_PORT.to_u16(), world: "world", control: .None, compression: .Some(net.COMPRESSION_THRESHOLD) }
     let i: u64 = 0
     while i < args.len() {
         let has_value = i + 1 < args.len() && !args[i + 1].starts_with("--")
         let value = if has_value { args[i + 1].clone() } else { "" }
         match args[i] {
             "--port" => settings.port = std.num.parse_u16(value) ?? { fail Refused { message: SERVER_USAGE } },
+            "--world" => settings.world = if has_value { value } else { fail Refused { message: SERVER_USAGE } },
             "--control" => settings.control = .Some(if has_value { value } else { driver.CONTROL_FILE }),
             "--compression" => settings.compression = compression_from(value) ?? { fail Refused { message: SERVER_USAGE } },
             _ => fail Refused { message: SERVER_USAGE },
@@ -86,17 +88,26 @@ fn serve_players(network: net.Network, data: net.GameData)
     try { network.run(data)? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("network: $path $kind") }
 }
 
+fn load_game(packs: pack.Packs, compression: Option<u64>, move notes: Vec<str>) -> (world.Blocks, net.GameData)
+    needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, net.DataError }
+{
+    let blocks = world.Blocks.load(packs, mut notes)?
+    let data = net.GameData.load(".mc", FACTS, packs, blocks, mut notes)?
+    if compression is .Some(threshold) { data.compress(threshold)? }
+    for note in notes { std.sys.Stdio.eprintln(note) }
+    (blocks, data)
+}
+
 /// Runs only the ticks that the MPT driver asks for, until its connection closes.
 fn drive(ready: str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
-    fails { Refused, std.sys.IoError, world.LoadError, net.DataError }
+    fails { Refused, std.sys.IoError, pack.BadPack, net.DataError }
 {
-    let data = net.GameData.load(".mc", FACTS)?
     // Off unless MPT asks for it, because packets are then easier to look at.
-    if std.sys.Env.var("MPT_COMPRESSION") is .Some(value) {
-        if compression_from(value)? is .Some(threshold) { data.compress(threshold)? }
-    }
-    let blocks = world.Blocks.load(REPORT, RULES)?
+    let compression: Option<u64> = if std.sys.Env.var("MPT_COMPRESSION") is .Some(value) { compression_from(value)? } else { .None }
+    let notes: Vec<str> = []
+    let packs = pack.Packs.open_builtin(".", mut notes)?
+    let (blocks, data) = load_game(packs, compression, notes)?
     // Nothing here may depend on real time, so nobody is kicked for silence and all chunks come at once.
     let options = net.Options { kick_silent: false, chunks_per_tick: 4096, follow_pace: false }
     let network = net.Network.open(std.sys.SocketAddr.localhost(0), options)?
@@ -120,11 +131,14 @@ fn play(settings: Settings)
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
         driver.ProcessMemory,
     }
-    fails { std.sys.IoError, world.LoadError, net.DataError }
+    fails { std.sys.IoError, pack.BadPack, net.DataError }
 {
-    let data = net.GameData.load(".mc", FACTS)?
-    if settings.compression is .Some(threshold) { data.compress(threshold)? }
-    let blocks = world.Blocks.load(REPORT, RULES)?
+    let notes: Vec<str> = []
+    std.sys.Fs.make_dir_all("${settings.world}/datapacks")?
+    let packs = pack.Packs.open_world(".", settings.world, mut notes)?
+    let ids = packs.ids()
+    for i in pack.BUILTIN..ids.len() { notes.push("Data pack ${ids[i]}") }
+    let (blocks, data) = load_game(packs, settings.compression, notes)?
     let live = driver.Live.new()?
     let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), net.Options {})?
     defer net.Network.close(move network)
@@ -151,6 +165,7 @@ fn play(settings: Settings)
                 live.allow_control(driver.LiveOptions {
                     announce: announce.clone(),
                     recording: .Some(std.sys.Fs.resolve(recording_path)?),
+                    world: .Some(std.sys.Fs.resolve(settings.world)?),
                     engine_version: VERSION,
                     minecraft: MINECRAFT,
                 })?
@@ -171,8 +186,8 @@ fn play(settings: Settings)
     std.sys.Stdio.eprintln("Stopped")
 }
 
-fn floor(blocks: world.Blocks) -> Vec<(world.BlockPos, world.BlockState)> fails { world.LoadError } {
-    let state = try { blocks.parse(FLOOR)? } catch { world.BadState { message } => fail world.LoadError { message } }
+fn floor(blocks: world.Blocks) -> Vec<(world.BlockPos, world.BlockState)> fails { pack.BadPack } {
+    let state = try { blocks.parse(FLOOR)? } catch { world.BadState { message } => fail pack.BadPack { place: "", why: message } }
     let placed: Vec<(world.BlockPos, world.BlockState)> = []
     for x in -FLOOR_SIZE..FLOOR_SIZE {
         for z in -FLOOR_SIZE..FLOOR_SIZE { placed.push((world.BlockPos { x, y: FLOOR_Y, z }, state)) }

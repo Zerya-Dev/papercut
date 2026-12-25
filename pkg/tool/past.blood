@@ -6,6 +6,8 @@ struct Past {
     bytes: Vec<u8>,
     replay: world.Replay,
     contents: Contents,
+    /// What the server started with, all in memory.
+    packs: pack.Packs,
     /// Set when the server goes on without recording.
     end: Option<RecordingEnd>,
     is_warned: bool = false,
@@ -68,12 +70,14 @@ fn broken(at: u64, message: str) -> Trouble { Trouble { message: "cannot read th
 fn Call.open_past(call: Call, setup: Setup) -> Past
     needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
 {
-    if call.recording is .Some(path) { return open_recording(path, setup)? }
-    let status = call.find_server()?.wait_for_recording()?
+    if call.recording is .Some(path) { return open_recording(path, call.world, setup)? }
+    let server = call.find_server()?
+    let folder = if call.world.is_some() { call.world.clone() } else { server.world.clone() }
+    let status = server.wait_for_recording()?
     let path = status.recording ?? { fail Trouble { message: "the running server does not record" } }
-    let .Some(why) = status.recording_ended else { return open_recording(path, setup)? }
+    let .Some(why) = status.recording_ended else { return open_recording(path, folder, setup)? }
     if status.recording_bytes == 0 { fail Trouble { message: "the server could not record anything, $why" } }
-    let past = open_recording(path, setup)?
+    let past = open_recording(path, folder, setup)?
     let runs = past.contents.runs.len()
     let end = RecordingEnd { tick: if runs == 0 { 0 } else { past.contents.runs[runs - 1].ticks }, server_tick: status.tick, why }
     std.sys.Stdio.eprintln("warning: the recording ended at tick ${end.tick}, ${end.why}; the server is at tick ${end.server_tick}")
@@ -107,23 +111,35 @@ fn json_answer(end: Option<RecordingEnd>, json: str) -> str {
     if end is .Some(end) { "{\"recordingEnd\":${std.json.encode(end)},\"answer\":$json}\n" } else { "$json\n" }
 }
 
-fn open_recording(path: str, setup: Setup) -> Past needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
-    read_past(path, std.sys.Fs.read(path)?, load_blocks(setup)?)?
+/// `folder` is the world of the recording, if somebody knows it.
+fn open_recording(path: str, folder: Option<str>, setup: Setup) -> Past needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    read_past(path, std.sys.Fs.read(path)?, load_packs(folder, setup)?)?
 }
 
-fn load_blocks(setup: Setup) -> world.Blocks needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
-    try { world.Blocks.load(setup.report, setup.rules)? } catch {
-        world.LoadError { message } => fail Trouble { message }
-        _ => ?
+fn load_packs(folder: Option<str>, setup: Setup) -> pack.Packs needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let notes: Vec<str> = []
+    try {
+        let packs = match folder {
+            .Some(path) => pack.Packs.open_world(setup.home, path, mut notes)?,
+            .None => pack.Packs.open_builtin(setup.home, mut notes)?,
+        }
+        packs.keep(world.REGISTRIES)?
+    } catch {
+        pack.BadPack { place, why } => fail Trouble { message: pack.BadPack { place, why }.text() },
+        _ => ?,
     }
 }
 
-fn read_past(path: str, move bytes: Vec<u8>, move blocks: world.Blocks) -> Past fails { Trouble } {
+fn read_past(path: str, move bytes: Vec<u8>, move packs: pack.Packs) -> Past fails { Trouble } {
+    let notes: Vec<str> = []
+    let blocks = provide { std.sys.MemFs } {
+        try { world.Blocks.load(packs, mut notes)? } catch { bad => fail Trouble { message: bad.text() } }
+    }
     let replay = try { world.Replay.new(move blocks, bytes)? } catch {
         world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" }
     }
     let contents = read_contents(bytes)?
-    Past { path: path.clone(), bytes, replay, contents, end: .None }
+    Past { path: path.clone(), bytes, replay, contents, packs, end: .None }
 }
 
 fn Past.next(mut past: Past) -> Option<world.Replayed> fails { Trouble } {
@@ -324,9 +340,9 @@ fn Call.compare(call: Call, setup: Setup) -> (str, u8)
     needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError }
 {
     call.expect_words(1, 2, "diff FILE [FILE]")?
-    let first = open_recording(call.words[0], setup)?
+    let first = open_recording(call.words[0], call.world, setup)?
     let found = if call.words.len() == 2 {
-        let second = open_recording(call.words[1], setup)?
+        let second = open_recording(call.words[1], call.world, setup)?
         compare_recordings(mut first, mut second)?
     } else {
         first.compare_with_code()?

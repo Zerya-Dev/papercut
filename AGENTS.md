@@ -6,6 +6,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server. `pkg/tool`: the commands.
   `pkg/dev`: what the justfile runs for you while you develop, not a part of the server.
 - `pkg/pack`: finds data packs and says which of their files count. It knows nothing about blocks.
+- `packs/papercut`: our own data pack, which says what each block does, see [docs/data-packs.md](docs/data-packs.md).
 - `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
   `mpt/docs/protocol.md` and `mpt/src/protocol.ts`.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).

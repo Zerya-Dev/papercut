@@ -81,7 +81,8 @@ The extractor stops if one of them, or the rule for `closed_faces` or `sturdy_fu
 ## `block_shape/<name>.json`
 
 Blocks with the same shapes share a file. A shape is a list of boxes `[x1,y1,z1,x2,y2,z2]` in sixteenths of a block.
-`[]` is empty. A box may reach out of the block. All fields are facts:
+`[]` is empty, and 64 boxes are the most. A box may reach out of the block. All packs together can have 65,536
+different shapes. All fields are facts:
 
 | fact | default | meaning |
 | --- | --- | --- |
@@ -108,3 +109,47 @@ Only for items that place a block.
 | `places` | | the block |
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |
+
+## `block_family/<name>.json`
+
+What the blocks do. The code has a list of behaviours, and a family gives one of them to blocks, with its numbers.
+Our own families are in `packs/papercut/`.
+
+| field | default | meaning |
+| --- | --- | --- |
+| `behavior` | | see `behavior_named` in `pkg/world/families.blood` |
+| `blocks` | `[]` | names, or patterns with one `*` like `*_door` |
+| `delay` | 0 | ticks until a button goes off, a lamp goes dark, a repeater passes on |
+| `needs_power` | false | a hand does not open it |
+| `sticky` | false | the piston takes its block back |
+| `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
+
+A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
+longest pattern that fits. Two that are equally good are a mistake. A block without a family is there with its facts, but
+nobody can place it.
+
+## Several packs
+
+From the lowest: vanilla's pack, `packs/papercut`, and then the folders and zip files in `datapacks/` of the world, sorted
+by name (`just run --world FOLDER`, `world` if left out). For Mojang's own files the highest pack wins, as in
+Minecraft. For the four kinds above each **field** comes from the highest pack that has it, so this file is enough to let
+glowstone shine less:
+
+```json
+{ "light_emission": 7 }
+```
+
+A block that Minecraft does not have needs `looks_like` and has no `first_state`. For now it only comes into the world by
+`/setblock`, because clients have no item for it:
+
+```json
+{ "family": "papercut:plain", "looks_like": "minecraft:diamond_block", "light_emission": 15 }
+```
+
+Vanilla's pack is thousands of files, so the first start writes what every start reads into `.papercut/vanilla.ready`. It
+belongs to one extract and is written again after the next one. Other packs are always read as they are.
+
+Commands about a recording need the packs of its world: `papercut diff FILE --world FOLDER`. A running server names its own.
+
+A mistake stops the loading, with the pack, the file and the field:
+`file/mine: data/minecraft/papercut/block/glowstone.json: light_emission: its value is wrong`.

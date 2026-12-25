@@ -27,11 +27,7 @@ the rest and put it in `.papercut/minecraft/`. This folder is a data pack:
 - `data/minecraft/<other folders>`: links to Mojang's files in the cache. Never write or delete through them
 - `pack.mcmeta`
 
-The server also reads these files beside the pack:
-
-- `block_states.json`: per state id if it is air or holds a fluid, its light, its closed faces and its sounds
-- `placing_items.json`: the block that each item places
-- `synced_registries.json`: the registries that clients get, in order
+The server also reads `synced_registries.json` beside the pack: the registries that clients get, in order.
 
 `stamp` holds the version, the hash of `pkg/extractor` and the hash of each file. When one of them does not match, the
 next build extracts again.

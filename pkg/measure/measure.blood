@@ -4,14 +4,19 @@ const ROUNDS: u64 = 7
 const HOUR: u64 = 72000
 
 /// Prints how long loading, ticking, recording and replaying take: `blood run --release measure.main`. With
-/// `record FOLDER` it writes the loads of `just bench` instead, and `idle TICKS` is the load that needs no recording.
+/// `record FOLDER` it writes the loads of `just bench` instead, `idle TICKS` is the load that needs no recording, and
+/// `pack FOLDER` reads a whole pack.
 pub fn main()
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
-    fails { world.LoadError, world.BadState, world.BadRecording, std.sys.IoError }
+    fails { pack.BadPack, net.DataError, world.BadState, world.BadRecording, std.sys.IoError }
 {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "record" {
         record_loads(args[1])?
+        return
+    }
+    if args.len() == 2 && args[0] == "pack" {
+        measure_pack(args[1])?
         return
     }
     if args.len() == 2 && args[0] == "idle" {
@@ -26,6 +31,8 @@ pub fn main()
         let _ = blocks.len().black_box()
     }
     show("load the block tables", samples, 1, "ms", 1000000)?
+    std.sys.Stdio.write_out("the block tables hold ${load()?.room.used / 1024} KB\n")?
+    measure_start()?
     let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/papercut-measure.rec"
     for name in ["idle", "lever and lamp", "15 wires", "15 repeaters"] {
         let ticks: u64 = 20000
@@ -47,8 +54,22 @@ pub fn main()
     std.sys.Fs.remove(path)?
 }
 
+/// Everything that a server reads before its first tick.
+fn measure_start() needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, net.DataError, std.sys.IoError } {
+    let samples: Vec<u64> = []
+    for _ in 0..ROUNDS {
+        let start = std.perf.now_ns()
+        let notes: Vec<str> = []
+        let packs = pack.Packs.open_builtin(".", mut notes)?
+        let blocks = world.Blocks.load(packs, mut notes)?
+        let _ = net.GameData.load(".mc", ".papercut/minecraft", packs, blocks, mut notes)?
+        samples.push(std.perf.now_ns() - start)
+    }
+    show("load everything for a start", samples, 1, "ms", 1000000)?
+}
+
 /// Each load takes about a quarter of a second to repeat, long enough to hide the start of a process.
-fn record_loads(folder: str) needs { std.sys.Fs } fails { world.LoadError, world.BadState, std.sys.IoError } {
+fn record_loads(folder: str) needs { std.sys.Fs } fails { pack.BadPack, world.BadState, std.sys.IoError } {
     for (name, scene, ticks) in [("wires", "15 wires", 10000u64), ("repeaters", "15 repeaters", 150000), ("idle", "idle", 1000000)] {
         let file = std.sys.Fs.open("$folder/$name.rec", .Truncate)?
         provide { world.Journal.File(move file) } { let _ = run_rounds(scene, ticks, 1)? }
@@ -58,7 +79,7 @@ fn record_loads(folder: str) needs { std.sys.Fs } fails { world.LoadError, world
 
 /// An hour of a small server: 20 players who move in every tick next to a lever, a lamp and 15 repeaters.
 fn measure_hour(path: str)
-    needs { std.sys.Fs, std.sys.Stdio } fails { world.LoadError, world.BadState, world.BadRecording, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, world.BadState, world.BadRecording, std.sys.IoError }
 {
     record_players(path, HOUR)?
     let samples: Vec<u64> = []
@@ -75,7 +96,7 @@ fn measure_hour(path: str)
     show("jump to its last tick", samples, 1, "ms", 1000000)?
 }
 
-fn record_players(path: str, ticks: u64) needs { std.sys.Fs } fails { world.LoadError, world.BadState, std.sys.IoError } {
+fn record_players(path: str, ticks: u64) needs { std.sys.Fs } fails { pack.BadPack, world.BadState, std.sys.IoError } {
     let file = std.sys.Fs.open(path, .Truncate)?
     provide { world.Journal.File(move file) } {
         let e = world.Engine.new(load()?, 0)?
@@ -105,21 +126,22 @@ fn record_players(path: str, ticks: u64) needs { std.sys.Fs } fails { world.Load
 
 fn assert_same(same: bool) requires same {}
 
-fn load() -> world.Blocks needs { std.sys.Fs } fails { world.LoadError, std.sys.IoError } {
-    world.Blocks.load(".mc/generated/reports/blocks.json", "pkg/world/data/vanilla.json")?
+fn load() -> world.Blocks needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?
 }
 
 fn at(x: i32, y: i32, z: i32) -> world.BlockPos { world.BlockPos { x, y, z } }
 
 fn run(name: str, ticks: u64) -> Vec<u64>
-    needs { std.sys.Fs, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+    needs { std.sys.Fs, world.Journal } fails { pack.BadPack, world.BadState, std.sys.IoError }
 {
     run_rounds(name, ticks, ROUNDS)?
 }
 
 /// As a normal server records.
 fn run_behind(name: str, path: str, ticks: u64) -> Vec<u64>
-    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { world.LoadError, world.BadState, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, world.BadState, std.sys.IoError }
 {
     let file = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move file)
@@ -136,7 +158,7 @@ fn run_behind(name: str, path: str, ticks: u64) -> Vec<u64>
 }
 
 fn run_rounds(name: str, ticks: u64, rounds: u64) -> Vec<u64>
-    needs { std.sys.Fs, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+    needs { std.sys.Fs, world.Journal } fails { pack.BadPack, world.BadState, std.sys.IoError }
 {
     let e = world.Engine.new(load()?, 0)?
     let player = world.PlayerId { raw: 1 }
@@ -159,7 +181,7 @@ fn run_rounds(name: str, ticks: u64, rounds: u64) -> Vec<u64>
 
 /// One player who does nothing. The last line has to be the same for two versions that `just bench` compares.
 fn tick_idle(ticks: u64)
-    needs { std.sys.Fs, std.sys.Stdio, world.Journal } fails { world.LoadError, world.BadState, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, world.Journal } fails { pack.BadPack, world.BadState, std.sys.IoError }
 {
     let e = world.Engine.new(load()?, 0)?
     place_scene(mut e, "idle")?

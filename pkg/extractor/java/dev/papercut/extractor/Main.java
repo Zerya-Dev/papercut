@@ -2,8 +2,6 @@ package dev.papercut.extractor;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
-import dev.papercut.extractor.extractors.BlockStates;
-import dev.papercut.extractor.extractors.PlacingItems;
 import dev.papercut.extractor.extractors.SyncedRegistries;
 import dev.papercut.extractor.pack.BlockFacts;
 import dev.papercut.extractor.pack.BlockItems;
@@ -24,8 +22,7 @@ import net.minecraft.tags.TagLoader;
 
 /** Writes a data pack and one JSON file per extractor into the folder it is given. */
 public final class Main {
-    private static final List<Extractor> EXTRACTORS =
-        List.of(new BlockStates(), new PlacingItems(), new SyncedRegistries());
+    private static final List<Extractor> EXTRACTORS = List.of(new SyncedRegistries());
 
     public static void main(String[] args) throws IOException {
         SharedConstants.tryDetectVersion();

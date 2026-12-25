@@ -1,0 +1,191 @@
+namespace world
+
+const FAMILIES: str = "papercut/block_family"
+
+/// Blocks that do the same, with the numbers that their behaviour needs.
+struct Family { sheet: Sheet, behavior: Behavior, blocks: Vec<str> }
+
+fn read_families(packs: pack.Packs) -> Vec<Family> needs { std.sys.Fs } fails { pack.BadPack } {
+    let families: Vec<Family> = []
+    for id in packs.list(FAMILIES) {
+        let sheet = Sheet.read(packs, FAMILIES, id)?
+        let behavior = behavior_named(sheet.text("behavior", "")?) ?? fail sheet.bad("behavior", "no behavior has this name")
+        let blocks = [pack.full_id(name) for name in sheet.texts("blocks")?]
+        families.push(Family { sheet, behavior, blocks })
+    }
+    families
+}
+
+fn behavior_named(name: str) -> Option<Behavior> {
+    .Some(match name {
+        "air" => .Air,
+        "plain" => .Plain,
+        "power_source" => .PowerSource,
+        "lever" => .Lever,
+        "button" => .Button,
+        "redstone_lamp" => .Lamp,
+        "redstone_wire" => .Wire,
+        "redstone_torch" => .Torch,
+        "redstone_wall_torch" => .WallTorch,
+        "repeater" => .Repeater,
+        "comparator" => .Comparator,
+        "observer" => .Observer,
+        "trapdoor" => .Trapdoor,
+        "fence_gate" => .Gate,
+        "door" => .Door,
+        "note_block" => .NoteBlock,
+        "piston" => .Piston,
+        "piston_head" => .PistonHead,
+        "moving_piston" => .MovingPiston,
+        _ => { return .None }
+    })
+}
+
+/// Which family each block belongs to. A block's own file decides first, then a family that names the block, and then the
+/// one with the longest pattern that fits, like `minecraft:*_slab`.
+fn match_families(families: [Family], sheets: [Sheet], numbers: Map<str, u32>) -> Vec<Option<u64>> fails { pack.BadPack } {
+    let chosen: Vec<Option<u64>> = Vec.filled(sheets.len(), .None)
+    let by_pattern: Vec<Option<u64>> = Vec.filled(sheets.len(), .None)
+    let longest: Vec<u64> = Vec.filled(sheets.len(), 0u64)
+    for f in 0..families.len() {
+        let sheet = families[f].sheet
+        for name in families[f].blocks {
+            if name.contains("*") {
+                let star = name.find("*") ?? 0
+                let is_used = false
+                for i in 0..sheets.len() {
+                    if !fits_pattern(sheets[i].id, name, star) { continue }
+                    is_used = true
+                    if name.len() < longest[i] { continue }
+                    if name.len() == longest[i] { fail in_two(sheet, families[by_pattern[i] ?? f], sheets[i].id) }
+                    by_pattern[i] = .Some(f)
+                    longest[i] = name.len()
+                }
+                if !is_used { fail sheet.bad("blocks", "no block has a name like $name") }
+            } else {
+                let i = (numbers.get_cloned_str(name) ?? fail sheet.bad("blocks", "there is no block $name")).to_u64()
+                if chosen[i] is .Some(other) { fail in_two(sheet, families[other], name) }
+                chosen[i] = .Some(f)
+            }
+        }
+    }
+    for i in 0..sheets.len() {
+        let own = sheets[i].text("family", "")?
+        if !own.is_empty() {
+            let id = pack.full_id(own)
+            chosen[i] = .Some(families.find_index({ f => f.sheet.id == id }) ?? fail sheets[i].bad("family", "there is no family $id"))
+        } else if chosen[i].is_none() {
+            chosen[i] = by_pattern[i]
+        }
+    }
+    chosen
+}
+
+fn fits_pattern(id: str, pattern: str, star: u64) -> bool {
+    id.len() + 1 >= pattern.len() && id.starts_with(pattern[..star]) && id.ends_with(pattern[star + 1..])
+}
+
+fn in_two(sheet: Sheet, other: Family, block: str) -> pack.BadPack {
+    sheet.bad("blocks", "$block is also in the family ${other.sheet.id}")
+}
+
+fn read_kind(block: Block, number: u16, family: Family) -> Kind fails { pack.BadPack } {
+    let sheet = family.sheet
+    let kind = Kind {
+        behavior: family.behavior,
+        block: number,
+        first: block.first,
+        default: BlockState { id: block.default },
+        delay: (sheet.count("delay")? ?? 0).to_u32(),
+        needs_power: sheet.bool("needs_power", false)?,
+        sticky: sheet.bool("sticky", false)?,
+        glue: match sheet.text("glue", "")? {
+            "" => .None,
+            "slime" => .Slime,
+            "honey" => .Honey,
+            _ => fail sheet.bad("glue", "it is neither slime nor honey"),
+        },
+    }
+    for name in needed_properties(family.behavior) {
+        if block.properties.find_index({ p => p.name == name }).is_none() {
+            fail sheet.bad("behavior", "it needs the property $name, which ${block.name} does not have")
+        }
+    }
+    for named in block.properties { kind.learn(named, sheet, block.name)? }
+    kind
+}
+
+fn needed_properties(behavior: Behavior) -> Vec<str> {
+    let names: [str] = match behavior {
+        .Unsupported | .Air | .Plain | .PowerSource => { return [] }
+        .Lever | .Button => ["face", "facing", "powered"],
+        .Lamp | .Torch => ["lit"],
+        .WallTorch => ["facing", "lit"],
+        .Repeater => ["delay", "facing", "locked", "powered"],
+        .Comparator => ["facing", "mode", "powered"],
+        .Observer => ["facing", "powered"],
+        .Trapdoor => ["facing", "half", "open", "powered"],
+        .Gate => ["facing", "open", "powered"],
+        .Door => ["facing", "half", "hinge", "open", "powered"],
+        .NoteBlock => ["instrument", "note", "powered"],
+        .Piston => ["extended", "facing"],
+        .PistonHead | .MovingPiston => ["facing", "type"],
+        .Wire => ["east", "north", "power", "south", "west"],
+    }
+    [name.clone() for name in names]
+}
+
+/// Takes over a property whose name and values mean something to a behaviour.
+fn Kind.learn(mut kind: Kind, named: NamedProperty, sheet: Sheet, block: str) fails { pack.BadPack } {
+    let words: [str] = match named.name {
+        "facing" | "north" | "south" | "west" | "east" => if named.name == "facing" { FACES } else { SIDES },
+        "face" => MOUNTS,
+        "mode" => MODES,
+        "half" => HALVES,
+        "hinge" => HINGES,
+        "type" => HEAD_TYPES,
+        "delay" | "power" | "note" => NUMBERS,
+        "powered" | "lit" | "locked" | "open" | "extended" => BOOLS,
+        "instrument" => named.values,
+        _ => { return }
+    }
+    let is_needed = needed_properties(kind.behavior).contains(named.name)
+    if !is_needed { return }
+    let property = named.meaning(words) ?? {
+        fail sheet.bad("behavior", "it does not know all values of the property ${named.name} of $block")
+    }
+    match named.name {
+        "facing" => kind.facing = property,
+        "north" => kind.sides[0] = property,
+        "south" => kind.sides[1] = property,
+        "west" => kind.sides[2] = property,
+        "east" => kind.sides[3] = property,
+        "face" => kind.mount = property,
+        "mode" => kind.mode = property,
+        "half" => kind.half = property,
+        "hinge" => kind.hinge = property,
+        "type" => kind.head_type = property,
+        "delay" => kind.steps = property,
+        "power" => kind.power = property,
+        "note" => kind.note = property,
+        "powered" => kind.powered = property,
+        "lit" => kind.lit = property,
+        "locked" => kind.locked = property,
+        "open" => kind.open = property,
+        "extended" => kind.extended = property,
+        "instrument" => kind.instrument = property,
+        _ => {}
+    }
+}
+
+/// Each value becomes its place in `words`. Nothing if one is not there.
+fn NamedProperty.meaning(named: NamedProperty, words: [str]) -> Option<Property> {
+    if words.len() > MAX_VALUES || named.values.len() > MAX_VALUES { return .None }
+    let property = Property { stride: named.stride, count: named.values.len().to_u16() }
+    for i in 0..named.values.len() {
+        let code = position(words, named.values[i]) ?? { return .None }
+        property.codes[i] = code.to_u8()
+        property.indexes[code] = i.to_u8()
+    }
+    .Some(property)
+}

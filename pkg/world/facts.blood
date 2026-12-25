@@ -1,0 +1,245 @@
+namespace world
+
+const IS_AIR: u16 = 1
+const IS_CONDUCTOR: u16 = 2
+const IS_LEGACY_SOLID: u16 = 4
+const IS_REPLACEABLE: u16 = 8
+const TICKS_RANDOMLY: u16 = 16
+const GIVES_SIGNAL: u16 = 32
+const IS_OPAQUE: u16 = 64
+const LETS_WALK: u16 = 128
+const LETS_SWIM: u16 = 256
+const LETS_FLY: u16 = 512
+const SHAPES_LIGHT: u16 = 1024
+
+/// What happens to a block that a piston runs into.
+@derive(Copy, Eq, Show)
+pub enum PushResult { Moves, OnlyPushed, Breaks, Stays }
+
+@derive(Copy, Eq, Show)
+pub enum Fluid { None, Water, FlowingWater, Lava, FlowingLava }
+
+/// What is true for one state of a block, whatever the block does. The numbers of shapes belong to `Blocks.shapes`.
+@derive(Copy)
+pub struct Facts {
+    priv flags: u16 = 0,
+    pub collision: u16 = EMPTY_SHAPE,
+    pub outline: u16 = EMPTY_SHAPE,
+    /// What hides neighbours and stops light.
+    priv occlusion: u16 = EMPTY_SHAPE,
+    /// One bit for each side, by the number of its face: sides that hold something everywhere, in the middle, and at the rim.
+    priv full: u8 = 0,
+    priv center: u8 = 0,
+    priv rigid: u8 = 0,
+    /// Sides that let no light through although the block itself does.
+    pub closed: u8 = 0,
+    pub emission: u8 = 0,
+    pub dampening: u8 = 0,
+    pub fluid: Fluid = .None,
+    pub fluid_level: u8 = 0,
+    pub push: PushResult = .Moves,
+    /// What a note block next to it plays, as a code of `Kind.instrument`.
+    priv instrument: u8 = 0,
+    /// A number in `Blocks.sound_sets`.
+    pub sound_set: u8 = 0,
+}
+
+/// What a block is made of, the same in all its states.
+@derive(Copy)
+pub struct Matter {
+    /// Below 0 for what no player can break.
+    pub hardness: f32,
+    pub blast_resistance: f32,
+    pub friction: f32,
+    pub speed_factor: f32,
+    pub jump_factor: f32,
+    pub fall_factor: f32,
+    pub bounce: f32,
+}
+
+@derive(Copy, Eq)
+pub enum Way { Land, Water, Air }
+
+fn Facts.is(facts: Facts, flag: u16) -> bool { facts.flags & flag != 0 }
+
+pub fn Facts.is_air(facts: Facts) -> bool { facts.is(IS_AIR) }
+pub fn Facts.is_replaceable(facts: Facts) -> bool { facts.is(IS_REPLACEABLE) }
+pub fn Facts.is_legacy_solid(facts: Facts) -> bool { facts.is(IS_LEGACY_SOLID) }
+pub fn Facts.is_conductor(facts: Facts) -> bool { facts.is(IS_CONDUCTOR) }
+/// Hides everything behind it and lets no light through.
+pub fn Facts.is_opaque(facts: Facts) -> bool { facts.is(IS_OPAQUE) }
+/// Whether light looks at its shape side by side, see `Blocks.light_parts`.
+pub fn Facts.shapes_light(facts: Facts) -> bool { facts.is(SHAPES_LIGHT) }
+/// Whether mobs look for a way through it.
+pub fn Facts.is_open_to(facts: Facts, way: Way) -> bool {
+    facts.is(match way { .Land => LETS_WALK, .Water => LETS_SWIM, .Air => LETS_FLY })
+}
+pub fn Facts.ticks_randomly(facts: Facts) -> bool { facts.is(TICKS_RANDOMLY) }
+
+/// What the file of a shape says about each state of a block.
+struct ShapeFacts {
+    outline: Vec<u16>,
+    collision: Vec<u16>,
+    occlusion: Vec<u16>,
+    full: Vec<u8>,
+    center: Vec<u8>,
+    rigid: Vec<u8>,
+}
+
+fn read_shape(sheet: Sheet, block: Block, mut shapes: Shapes) -> ShapeFacts fails { pack.BadPack } {
+    let outline = shapes.fact(sheet, block, "outline")? ?? Vec.filled(block.count.to_u64(), CUBE_SHAPE)
+    let collision = shapes.fact(sheet, block, "collision")? ?? outline.clone()
+    let support = shapes.fact(sheet, block, "support")? ?? collision.clone()
+    let occlusion = shapes.fact(sheet, block, "occlusion")? ?? outline.clone()
+    let full = sheet.fact(block, "sturdy_full", read_sides)? ?? [shapes.full_sides(shape) for shape in support]
+    let center = sheet.fact(block, "sturdy_center", read_sides)? ?? full.clone()
+    let rigid = sheet.fact(block, "sturdy_rigid", read_sides)? ?? full.clone()
+    ShapeFacts { outline, collision, occlusion, full, center, rigid }
+}
+
+/// A list of sides as bits, or nothing for anything else.
+fn read_sides(value: std.json.Value) -> Option<u8> {
+    let sides: u8 = 0
+    for name in text_list(value) ?? { return .None } {
+        sides |= 1u8 << (position(FACES, name) ?? { return .None }).to_u8()
+    }
+    .Some(sides)
+}
+
+fn read_bool(value: std.json.Value) -> Option<bool> { value.as_bool() }
+
+/// A level from 0 to 15.
+fn read_level(value: std.json.Value) -> Option<u8> {
+    let level = value.as_u64() ?? { return .None }
+    if level > 15 { .None } else { .Some(level.to_u8()) }
+}
+
+fn read_fluid(value: std.json.Value) -> Option<Fluid> {
+    match value.as_str() ?? { return .None } {
+        "" => .Some(.None),
+        "minecraft:water" => .Some(.Water),
+        "minecraft:flowing_water" => .Some(.FlowingWater),
+        "minecraft:lava" => .Some(.Lava),
+        "minecraft:flowing_lava" => .Some(.FlowingLava),
+        _ => .None,
+    }
+}
+
+fn read_push(value: std.json.Value) -> Option<PushResult> {
+    match value.as_str() ?? { return .None } {
+        "push_pull" => .Some(.Moves),
+        "push" => .Some(.OnlyPushed),
+        "popped" => .Some(.Breaks),
+        "immoveable" => .Some(.Stays),
+        _ => .None,
+    }
+}
+
+/// `instruments` are the names that a note block knows.
+fn read_facts(sheet: Sheet, block: Block, shape: ShapeFacts, shapes: Shapes, instruments: [str], mut sound_sets: Vec<str>) -> Vec<Facts>
+    fails { pack.BadPack }
+{
+    let count = block.count.to_u64()
+    let is_cube = [s == CUBE_SHAPE for s in shape.collision]
+    let occludes = sheet.fact(block, "occludes", read_bool)? ?? Vec.filled(count, true)
+    let uses_shape = sheet.fact(block, "light_uses_shape", read_bool)? ?? Vec.filled(count, false)
+    let skylight = sheet.fact(block, "skylight_passes", read_bool)? ?? Vec.filled(count, false)
+    let opaque = [occludes[i] && shape.occlusion[i] == CUBE_SHAPE for i in 0..count]
+    let dampening = sheet.fact(block, "light_dampening", read_level)? ?? [
+        if opaque[i] { 15u8 } else if skylight[i] { 0u8 } else { 1u8 } for i in 0..count
+    ]
+    let closed = sheet.fact(block, "closed_faces", read_sides)? ?? [
+        if occludes[i] && uses_shape[i] { shapes.full_sides(shape.occlusion[i]) } else { 0u8 } for i in 0..count
+    ]
+    let emission = sheet.fact(block, "light_emission", read_level)?
+    let fluid = sheet.fact(block, "fluid", read_fluid)?
+    let level = sheet.fact(block, "fluid_level", read_level)?
+    let falls = sheet.fact(block, "fluid_falling", read_bool)?
+    let push = sheet.fact(block, "push", read_push)?
+    let instrument = sheet.fact(block, "instrument", { n => read_instrument(n, instruments) })?
+    let sound_set = sheet.fact(block, "sound_set", { n => read_name(n, mut sound_sets) })? ?? {
+        Vec.filled(count, number_of("", mut sound_sets) ?? fail sheet.bad("sound_set", "there are too many"))
+    }
+    let flags: Vec<u16> = Vec.filled(count, 0u16)
+    let is_open = [!cube for cube in is_cube]
+    let is_water = [value_at(fluid, i, .None) is .Water | .FlowingWater for i in 0..count]
+    add_flag(mut flags, [occludes[i] && uses_shape[i] for i in 0..count], SHAPES_LIGHT)
+    add_flag(mut flags, opaque, IS_OPAQUE)
+    add_flag(mut flags, sheet.fact(block, "path_land", read_bool)? ?? is_open.clone(), LETS_WALK)
+    add_flag(mut flags, sheet.fact(block, "path_air", read_bool)? ?? is_open, LETS_FLY)
+    add_flag(mut flags, sheet.fact(block, "path_water", read_bool)? ?? is_water, LETS_SWIM)
+    add_flag(mut flags, sheet.fact(block, "conductor", read_bool)? ?? is_cube.clone(), IS_CONDUCTOR)
+    add_flag(mut flags, sheet.fact(block, "legacy_solid", read_bool)? ?? is_cube, IS_LEGACY_SOLID)
+    for (field, flag) in [("air", IS_AIR), ("random_ticks", TICKS_RANDOMLY), ("gives_signal", GIVES_SIGNAL)] {
+        if sheet.fact(block, field, read_bool)? is .Some(is_set) { add_flag(mut flags, is_set, flag) }
+    }
+    // What breaks may do so with a block entity, but nothing unbreakable gives way to a piston.
+    let never_moves = sheet.number("hardness", 0.0)? < 0.0
+    let stays = never_moves || !sheet.text("block_entity", "")?.is_empty()
+    [
+        Facts {
+            flags: flags[i],
+            collision: shape.collision[i],
+            outline: shape.outline[i],
+            occlusion: if occludes[i] { shape.occlusion[i] } else { EMPTY_SHAPE },
+            full: shape.full[i],
+            center: shape.center[i],
+            rigid: shape.rigid[i],
+            closed: closed[i],
+            emission: value_at(emission, i, 0),
+            dampening: dampening[i],
+            fluid: match value_at(fluid, i, .None) {
+                .Water => if value_at(level, i, 8) == 8 && !value_at(falls, i, false) { .Water } else { .FlowingWater },
+                .Lava => if value_at(level, i, 8) == 8 && !value_at(falls, i, false) { .Lava } else { .FlowingLava },
+                other => other,
+            },
+            fluid_level: value_at(level, i, 8),
+            push: match value_at(push, i, .Moves) {
+                .Breaks => if never_moves { .Stays } else { .Breaks },
+                other => if stays { .Stays } else { other },
+            },
+            instrument: value_at(instrument, i, 0),
+            sound_set: sound_set[i],
+        }
+        for i in 0..count
+    ]
+}
+
+fn read_matter(sheet: Sheet) -> Matter fails { pack.BadPack } {
+    Matter {
+        hardness: sheet.number("hardness", 0.0)?.to_f32(),
+        blast_resistance: sheet.number("blast_resistance", 0.0)?.to_f32(),
+        friction: sheet.number("friction", 0.6)?.to_f32(),
+        speed_factor: sheet.number("speed_factor", 1.0)?.to_f32(),
+        jump_factor: sheet.number("jump_factor", 1.0)?.to_f32(),
+        fall_factor: sheet.number("fall_factor", 1.0)?.to_f32(),
+        bounce: sheet.number("bounce", 0.0)?.to_f32(),
+    }
+}
+
+fn value_at<T: Copy>(values: Option<Vec<T>>, i: u64, default: T) -> T {
+    if values is .Some(all) { all[i] } else { default }
+}
+
+fn add_flag(mut flags: Vec<u16>, is_set: Vec<bool>, flag: u16) {
+    for i in 0..flags.len() { if is_set[i] { flags[i] |= flag } }
+}
+
+fn read_name(value: std.json.Value, mut names: Vec<str>) -> Option<u8> {
+    number_of(value.as_str() ?? { return .None }, mut names)
+}
+
+/// The place of the name in the list, which grows by new ones.
+fn number_of(name: str, mut names: Vec<str>) -> Option<u8> {
+    if position(names, name) is .Some(at) { return .Some(at.to_u8()) }
+    if names.len() == 256 { return .None }
+    names.push(name.clone())
+    .Some((names.len() - 1).to_u8())
+}
+
+fn read_instrument(value: std.json.Value, instruments: [str]) -> Option<u8> {
+    let name = value.as_str() ?? { return .None }
+    // Without a note block in the packs nobody asks.
+    if instruments.is_empty() { return .Some(0) }
+    .Some((position(instruments, name) ?? { return .None }).to_u8())
+}

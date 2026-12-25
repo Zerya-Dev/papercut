@@ -27,26 +27,119 @@ test "a wrong state says what is wrong" {
     }
 }
 
-fn air_report() -> str { r#"{"minecraft:air":{"states":[{"default":true,"id":0}]}}"# }
+/// What is wrong with the sample pack below these files.
+fn fault_of(changes: [(str, str)]) -> str {
+    try {
+        let _ = Blocks.sample_with(changes)?
+        "loaded"
+    } catch { bad => bad.text() }
+}
 
-test "loading refuses rules and reports that do not fit" {
+test "faults in packs are named with their file" {
     let cases = [
-        (air_report(), r#"[{"behavior":"air","blocks":["air"]},{"behavior":"fly","blocks":[]}]"#, "unknown behavior fly"),
-        (air_report(), r#"[{"behavior":"air","blocks":["stone"]}]"#, "the block report has no block stone"),
-        (air_report(), r#"[{"behavior":"lever","blocks":["air"]}]"#, "air has no property face"),
-        (air_report(), "[]", "state 0 must have the behavior air"),
-        (r#"{"minecraft:air":{"states":[{"id":1}]}}"#, "[]", "state ids have a gap or overlap before air"),
-        (
-            r#"{"minecraft:a":{"properties":{"p":["x","y"]},"states":[{"id":0,"properties":{"p":"y"}}]}}"#,
-            "[]",
-            "a: state 0 is not where its properties put it",
-        ),
+        ("block_family/x", r#"{"behavior":"fly"}"#, "behavior: no behavior has this name"),
+        ("block_family/x", r#"{"behavior":"plain","blocks":["cheese"]}"#, "blocks: there is no block minecraft:cheese"),
+        ("block_family/x", r#"{"behavior":"plain","blocks":["*_wood"]}"#, "blocks: no block has a name like minecraft:*_wood"),
+        ("block_family/x", r#"{"behavior":"plain","blocks":["stone"]}"#, "blocks: minecraft:stone is also in the family minecraft:plain"),
+        ("block_family/plain", r#"{"behavior":"lever"}"#, "behavior: it needs the property face, which stone does not have"),
+        ("block/stone", r#"{"family":"cube"}"#, "family: there is no family minecraft:cube"),
+        ("block/stone", r#"{"shape":"none"}"#, "shape: no pack has the papercut/block_shape minecraft:none"),
+        ("block/stone", r#"{"conductor":1}"#, "conductor: its value is wrong"),
+        ("block/stone", r#"{"instrument":"tuba"}"#, "instrument: its value is wrong"),
+        ("block/comparator", r#"{"first_state":9999}"#, "first_state: the block before ends at state 1637"),
+        ("block/stone", r#"{"hardness":"high"}"#, "hardness: it is no number"),
+        ("block/redstone_lamp", r#"{"light_emission":{"lit=true":15}}"#, "light_emission: no variant fits redstone_lamp[lit=false]"),
+        ("block/redstone_lamp", r#"{"light_emission":{"lit=on":15}}"#, "light_emission: redstone_lamp: lit cannot be on"),
+        ("block/redstone_lamp", r#"{"light_emission":{"lit=true":16}}"#, "light_emission: the value of 'lit=true' is wrong"),
+        ("block/redstone_lamp", r#"{"default_state":{}}"#, "default_state: it has no lit"),
+        ("block/redstone_lamp", r#"{"properties":{"lit":["a","a"]}}"#, "properties: lit has a value twice"),
+        ("block_shape/repeater", r#"{"outline":[[0,0,0,16,2]]}"#, "outline: its value is wrong"),
+        ("block/marble", "{}", "looks_like: it is missing, and Minecraft does not know this block"),
+        ("block/marble", r#"{"looks_like":"marble"}"#, "looks_like: its value is wrong"),
+        ("item/redstone_torch", r#"{"wall":"torch"}"#, "wall: there is no block torch"),
     ]
-    for (source, rules, expected) in cases {
-        let message = try {
-            let _ = Blocks.from_json(source, rules)?
-            "loaded"
-        } catch { LoadError { message } => message }
-        assert message == expected
+    for (name, content, expected) in cases {
+        assert fault_of([(name.clone(), content.clone())]) == "changes: data/minecraft/papercut/$name.json: $expected"
     }
+    let boxes = std.text.join(["[0,0,0,16,16,16]" for _ in 0..MOST_BOXES + 1], ",")
+    assert fault_of([("block_shape/repeater", "{\"support\":[$boxes]}")])
+        == "changes: data/minecraft/papercut/block_shape/repeater.json: support: a shape has at most 64 boxes, this one has 65"
+    assert fault_of([("block/stone", "{")]).starts_with("changes: data/minecraft/papercut/block/stone.json: ")
+}
+
+test "there is an end to the numbers for shapes" {
+    let packs = sample_packs([])?
+    provide { std.sys.MemFs } {
+        let block = read_block(Sheet.read(packs, BLOCKS, "minecraft:repeater")?, 0)?
+        let shapes = Shapes.new()
+        shapes.boxes = Vec.filled(MOST_SHAPES, [])
+        let fault = try {
+            let _ = read_shape(Sheet.read(packs, SHAPES, "minecraft:repeater")?, block, mut shapes)?
+            "read"
+        } catch { bad => bad.why }
+        assert fault == "outline: with it there are more than 65536 different shapes"
+    }
+}
+
+test "a pack changes one fact and leaves the others" {
+    let blocks = Blocks.sample_with([("block/stone", r#"{"conductor":false,"light_emission":7}"#)])?
+    let stone = blocks.parse("stone")?
+    assert blocks.kind(stone).behavior == .Plain
+    assert blocks.facts(stone).emission == 7
+    assert !blocks.facts(stone).is_conductor()
+    assert blocks.facts(stone).is_opaque()
+    assert blocks.facts(stone).dampening == 15
+    assert blocks.fingerprint != Blocks.sample()?.fingerprint
+}
+
+test "a pack adds a block that looks like others to clients" {
+    let blocks = Blocks.sample_with([
+        ("block/marble", r#"{"family":"plain","shape":"cube","properties":{"cut":["yes","no"]},"default_state":{"cut":"no"},"looks_like":{"cut=yes":"glass","cut=no":"minecraft:stone"}}"#),
+        ("block/stone", r#"{"looks_like":"redstone_lamp[lit=true]"}"#),
+    ])?
+    let marble = blocks.parse("marble")?
+    assert blocks.client_states == Blocks.sample()?.len()
+    assert marble.id.to_u64() == blocks.client_states + 1
+    assert blocks.format(marble) == "marble[cut=no]"
+    assert blocks.kind(marble).behavior == .Plain
+    assert blocks.shown_as(marble) == blocks.parse("stone")?
+    assert blocks.shown_as(blocks.parse("marble[cut=yes]")?) == blocks.parse("glass")?
+    assert blocks.shown_as(blocks.parse("stone")?) == blocks.parse("redstone_lamp[lit=true]")?
+    assert blocks.shown_as(blocks.parse("lever")?) == blocks.parse("lever")?
+}
+
+test "a block's own file decides its family before lists, and lists before patterns" {
+    let blocks = Blocks.sample_with([
+        ("block_family/lever", r#"{"behavior":"plain","blocks":["g*s"]}"#),
+        ("block/lever", r#"{"family":"plain"}"#),
+        ("block_family/pattern", r#"{"behavior":"power_source","blocks":["*_block"]}"#),
+        ("block_family/redstone_block", r#"{"blocks":[]}"#),
+    ])?
+    assert blocks.kind(blocks.parse("lever")?).behavior == .Plain
+    assert blocks.kind(blocks.parse("redstone_block")?).behavior == .PowerSource
+    assert blocks.kind(blocks.parse("note_block")?).behavior == .NoteBlock
+    assert blocks.kind(blocks.parse("piston")?).behavior == .Unsupported
+}
+
+test "facts belong to the states that their variants name" {
+    let blocks = Blocks.sample_with([
+        ("block/redstone_lamp", r#"{"light_emission":{"lit=true":15,"lit=false":0}}"#),
+        ("block/oak_door", r#"{"light_emission":{"open=false,hinge=left":1,"open=false,hinge=right":2,"open=true,hinge=left":3,"open=true,hinge=right":4}}"#),
+    ])?
+    assert blocks.facts(blocks.parse("redstone_lamp[lit=true]")?).emission == 15
+    assert blocks.facts(blocks.parse("redstone_lamp[lit=false]")?).emission == 0
+    assert blocks.facts(blocks.parse("oak_door[open=true,hinge=left,facing=east]")?).emission == 3
+    assert blocks.facts(blocks.parse("oak_door[open=false,hinge=right,powered=true]")?).emission == 2
+}
+
+test "sides are full where the boxes together cover them" {
+    let shapes = Shapes.new()
+    let lower: [f64; 6] = [0.0, 0.0, 0.0, 16.0, 8.0, 16.0]
+    let back: [f64; 6] = [0.0, 8.0, 0.0, 16.0, 16.0, 8.0]
+    let stairs = shapes.add([box_of(lower), box_of(back)])
+    assert shapes.full_sides(stairs) == side_bit(.Down) | side_bit(.North)
+    assert shapes.full_sides(EMPTY_SHAPE) == 0
+    assert shapes.full_sides(CUBE_SHAPE) == ALL_SIDES
+    assert shapes.full_sides(shapes.add([box_of([-4.0, 0.0, 0.0, 20.0, 16.0, 16.0])])) == ALL_SIDES
+    assert shapes.add([box_of(lower), box_of(back)]) == stairs
 }
