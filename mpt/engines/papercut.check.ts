@@ -15,8 +15,8 @@ const PLAYERS = ["Alice", "Bob", "Carol", "Dave"]
 const VIEW = 8
 /** A circle of this radius with the corners that vanilla adds. */
 const CHUNKS_IN_VIEW = 329
-const FLOOR = { y: 65, from: -80, to: 79 }
-const ABOVE = FLOOR.y + 1
+const FLOOR_Y = 65
+const ABOVE = FLOOR_Y + 1
 const PATIENCE = 20_000
 
 interface Block {
@@ -26,7 +26,7 @@ interface Block {
 
 const engine = findEngine("papercut")
 await prepare(engine)
-const server = spawn(resolve(engine.cwd, engine.server[0]!), ["--port", "0"], { cwd: engine.cwd, stdio: ["ignore", "ignore", "pipe"] })
+const server = spawn(resolve(engine.cwd, engine.server[0]!), ["--port", "0", "--dimension", "flat"], { cwd: engine.cwd, stdio: ["ignore", "ignore", "pipe"] })
 const exited = once(server, "exit") as Promise<[number | null, string | null]>
 process.on("exit", () => server.kill("SIGKILL"))
 const log: string[] = []
@@ -92,16 +92,14 @@ async function sees(player: string, center: [number, number]): Promise<void> {
     return chunks === CHUNKS_IN_VIEW && at.join() === center.join()
   })
   deepStrictEqual((await received(player)).faults, [])
-  const floor = (await blocksOf(player)).filter(({ pos: [, y] }) => y === FLOOR.y)
-  ok(floor.length > 0, `${player} sees no floor`)
-  ok(floor.every(({ pos: [x, , z], state }) => state === "stone" && Math.min(x, z) >= FLOOR.from && Math.max(x, z) <= FLOOR.to))
-  if (center.join() === "0,0") strictEqual(floor.length, (FLOOR.to - FLOOR.from + 1) ** 2)
+  const floor = (await blocksOf(player)).filter(({ pos: [, y], state }) => y === FLOOR_Y && state === "stone")
+  strictEqual(floor.length, CHUNKS_IN_VIEW * 256, `${player} sees no whole floor`)
 }
 
 async function clicksAreSeen(): Promise<void> {
   for (const [index, player] of PLAYERS.entries()) {
     await act(player, { kind: "hold", item: "oak_planks", count: 1 })
-    await act(player, { kind: "use", pos: [index, FLOOR.y, 2], face: "up" })
+    await act(player, { kind: "use", pos: [index, FLOOR_Y, 2], face: "up" })
   }
   for (const player of PLAYERS) {
     await until(`${player} seeing every placed block`, async () =>

@@ -9,12 +9,19 @@ const VERSION: str = "0.1.0"
 /// Which players may use which commands, as in vanilla.
 const OPS: str = "ops.json"
 
+/// Instead of a dimension: one layer of stone, for whoever wants to build.
+const FLAT: str = "flat"
+const OVERWORLD: str = "overworld"
+const OTHER_DIMENSIONS: [str; 2] = ["the_nether", "the_end"]
 const FLOOR: str = "stone"
 const FLOOR_Y: i32 = 65
-/// The floor reaches this far from the middle in every direction.
-const FLOOR_SIZE: i32 = 80
+/// Threads that make chunks leave some of the others to the tick and the network.
+const OTHER_THREADS: u64 = 4
+/// All threads share so many. With one for each of them, hundreds of MB lie there that were freed.
+const HEAPS: i32 = 4
+const FARTHEST_VIEW: i32 = 32
 
-const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--world FOLDER] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
+const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--world FOLDER] [--dimension overworld|the_nether|the_end|flat] [--seed NUMBER] [--view CHUNKS] [--simulation CHUNKS] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
 /// Turns compression off.
 const UNCOMPRESSED: i64 = -1
 
@@ -25,6 +32,7 @@ pub fn main() -> u8 needs {
     std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
 } {
     provide { std.tasks.PoolTasks, driver.ProcessCalls, driver.ProcessMemory.System } {
+        driver.ProcessCalls.share_heaps(HEAPS)
         try {
             let args = std.os.args()
             if std.sys.Env.var("MPT_READY") is .Some(ready) {
@@ -56,6 +64,10 @@ struct Settings {
     control: Option<str>,
     /// Packets of at least this many bytes are compressed.
     compression: Option<u64>,
+    dimension: str = OVERWORLD,
+    /// Chosen by chance when there is none.
+    seed: Option<i64> = .None,
+    distances: world.Distances = world.Distances { view: 10, simulation: 10 },
 }
 
 fn settings_from(args: [str]) -> Settings fails { Refused } {
@@ -69,6 +81,13 @@ fn settings_from(args: [str]) -> Settings fails { Refused } {
             "--world" => settings.world = if has_value { value } else { fail Refused { message: SERVER_USAGE } },
             "--control" => settings.control = .Some(if has_value { value } else { driver.CONTROL_FILE }),
             "--compression" => settings.compression = compression_from(value) ?? { fail Refused { message: SERVER_USAGE } },
+            "--dimension" => {
+                if value != FLAT && value != OVERWORLD && !std.slice.any(OTHER_DIMENSIONS, { d => d == value }) { fail Refused { message: SERVER_USAGE } }
+                settings.dimension = value
+            }
+            "--seed" => settings.seed = .Some(std.num.parse_i64(value) ?? { fail Refused { message: "a seed is a whole number" } }),
+            "--view" => settings.distances.view = distance_from(value)?,
+            "--simulation" => settings.distances.simulation = distance_from(value)?,
             _ => fail Refused { message: SERVER_USAGE },
         }
         i += if has_value { 2 } else { 1 }
@@ -82,6 +101,12 @@ fn compression_from(value: str) -> Option<u64> fails { Refused } {
         fail Refused { message: "compression takes a number from $UNCOMPRESSED to ${net.MAX_COMPRESSION_THRESHOLD}" }
     }
     if threshold == UNCOMPRESSED { .None } else { .Some(threshold.to_u64()) }
+}
+
+fn distance_from(value: str) -> i32 fails { Refused } {
+    let distance = std.num.parse_i32(value) ?? { fail Refused { message: SERVER_USAGE } }
+    if distance < 2 || distance > FARTHEST_VIEW { fail Refused { message: "a distance is from 2 to $FARTHEST_VIEW chunks" } }
+    distance
 }
 
 fn serve_players(network: net.Network)
@@ -98,7 +123,7 @@ fn drive(ready: str)
     // Off unless MPT asks for it, because packets are then easier to look at.
     let compression: Option<u64> = if std.sys.Env.var("MPT_COMPRESSION") is .Some(value) { compression_from(value)? } else { .None }
     let folder = "$ready.world"
-    let (game, marks) = load_world(folder, compression)?
+    let (game, marks, _) = load_world(folder, compression)?
     let Game { blocks, data, notes, .. } = game
     for note in notes { std.sys.Stdio.eprintln(note) }
     // Nothing here may depend on real time, so nobody is kicked for silence and all chunks come at once.
@@ -121,7 +146,7 @@ fn drive(ready: str)
     }
 }
 
-fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks)
+fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks, pack.Packs)
     needs { std.sys.Fs } fails { std.sys.IoError, pack.BadPack, net.DataError }
 {
     let notes: Vec<str> = []
@@ -130,7 +155,7 @@ fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks)
     let ids = packs.ids()
     for i in pack.BUILTIN..ids.len() { notes.push("Data pack ${ids[i]}") }
     let (game, kept) = Game.load(packs, compression, world.Numbering {}, notes)?
-    (game, kept.marks())
+    (game, kept.marks(), move packs)
 }
 
 /// Runs 20 ticks per second until Ctrl-C.
@@ -141,15 +166,29 @@ fn play(settings: Settings)
     }
     fails { std.sys.IoError, pack.BadPack, net.DataError }
 {
-    let (game, marks) = load_world(settings.world, settings.compression)?
+    let (game, marks, packs) = load_world(settings.world, settings.compression)?
     let Game { blocks, data, notes, .. } = game
+    let is_flat = settings.dimension == FLAT
+    let seed = settings.seed ?? world.mix2(std.sys.Clock.wall().ns.to_u64(), 0).to_i64()
+    let kind: world.SourceKind = if is_flat {
+        .Flat { heights: world.OVERWORLD, layers: flat_layers(blocks)?, biome: data.plains.to_u16() }
+    } else { terrain.kind_of(packs, "minecraft:${settings.dimension}")? }
+    let source = std.sync.Shared.new(terrain.Source.open(kind, seed, blocks, packs, mut notes)?)
+    defer terrain.release(move source)
     for note in notes { std.sys.Stdio.eprintln(note) }
+    let spawn = if is_flat { world.SPAWN } else { find_dry_spawn(source, blocks, seed)? }
+    let origin = Origin { source: source.with { s => s.kind.clone() }, biomes: data.biomes.clone() }
     let exchange = Exchange.new()
     defer Exchange.release(move exchange)
     let reloads = Reloads {}
     let live = driver.Live.new()?
-    let rights = net.Rights { ops: read_ops()? }
-    let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), net.Options { rights })?
+    let options = net.Options {
+        rights: net.Rights { ops: read_ops()? }, view: settings.distances.view, simulation: settings.distances.simulation,
+        dimension: net.Dimension {
+            name: if is_flat { OVERWORLD } else { settings.dimension.clone() }, sea_level: source.with { s => s.sea_level }, is_flat, spawn,
+        },
+    }
+    let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), options)?
     defer net.Network.close(move network)
     std.sys.Fs.make_dir_all(".papercut")?
     let recording_path = ".papercut/${std.sys.Clock.wall().ns / 1000000}.rec"
@@ -157,7 +196,9 @@ fn play(settings: Settings)
     defer std.sys.Fs.close_quiet(move recording)
     let recorder = world.Recorder.new(world.RECORDER_LIMIT)
     defer world.Recorder.release(move recorder)
-    provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.Nothing } {
+    let loader = world.Loader.new()
+    defer world.Loader.release(move loader)
+    provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.Opened(source) } {
         scope {
             // Opened before other threads start, so that they inherit it and leave the signals to this one.
             let interrupts = std.sys.Signals.open([.Int, .Term])?
@@ -168,9 +209,10 @@ fn play(settings: Settings)
             defer std.sys.SignalWatcher.close(move interrupts) ?? ()
             if std.sys.Signals.poll_fd(interrupts) is .Some(signal) { live.stop_on(signal)? }
             defer live.close()
-            let engine = world.Engine.new(move blocks, 0)?
-            engine.start_game(0)?
-            engine.place(floor(engine.blocks)?)?
+            let engine = world.Engine.streamed(move blocks, seed, settings.distances, spawn)?
+            let makers = fork { make_chunks(loader) }
+            defer std.tasks.Task.join_ok(move makers)
+            defer loader.stop()
             if settings.control is .Some(announce) {
                 live.allow_control(driver.LiveOptions {
                     announce: announce.clone(),
@@ -181,18 +223,21 @@ fn play(settings: Settings)
                 })?
                 std.sys.Stdio.eprintln("Every program on this machine can control this server, see papercut help")
             }
+            std.sys.Stdio.eprintln("Dimension: ${settings.dimension}, seed $seed")
             std.sys.Stdio.eprintln("Papercut for Minecraft $MINECRAFT is on 127.0.0.1:${network.port}, recording to $recording_path")
             network.load(data, false)
             let io = fork { serve_players(network) }
             defer std.tasks.Task.join_ok(move io)
             defer network.stop()
-            let reader = fork { read_when_asked(settings, exchange, marks) }
+            let reader = fork { read_when_asked(settings, exchange, marks, origin) }
             defer std.tasks.Task.join_ok(move reader)
             defer exchange.asked.close()
             while live.wait_for_tick(mut engine)? {
                 reloads.follow(exchange, mut engine, network)?
                 let .Some(inputs) = live.take_inputs(mut engine)? else { continue }
+                engine.bring(loader.take())?
                 engine.tick(inputs)?
+                loader.order(engine.take_orders())
                 if !live.deliver(mut engine) { break }
             }
             engine.flush()?
@@ -210,11 +255,25 @@ fn read_ops() -> Option<Vec<net.Op>> needs { std.sys.Fs, std.sys.Stdio } fails {
     .Some(net.read_ops(std.sys.Fs.read(OPS)?)?)
 }
 
-fn floor(blocks: world.Blocks) -> Vec<(world.BlockPos, world.BlockState)> fails { pack.BadPack } {
-    let state = try { blocks.parse(FLOOR)? } catch { world.BadState { message } => fail pack.BadPack { place: "", why: message } }
-    let placed: Vec<(world.BlockPos, world.BlockState)> = []
-    for x in -FLOOR_SIZE..FLOOR_SIZE {
-        for z in -FLOOR_SIZE..FLOOR_SIZE { placed.push((world.BlockPos { x, y: FLOOR_Y, z }, state)) }
-    }
-    placed
+/// Starts the threads that all others use later. They have to leave the signals to the one that opens them in `play`.
+fn find_dry_spawn(source: std.sync.Shared<terrain.Source>, blocks: world.Blocks, seed: i64) -> world.BlockPos
+    needs { std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let interrupts = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.SignalWatcher.close(move interrupts) ?? ()
+    provide { world.ChunkSource.Opened(source) } { world.find_spawn(blocks, seed) }
+}
+
+fn flat_layers(blocks: world.Blocks) -> Vec<u16> fails { pack.BadPack } {
+    let floor = try { blocks.parse(FLOOR)? } catch { world.BadState { message } => fail pack.BadPack { place: "", why: message } }
+    let layers = Vec.filled((FLOOR_Y - world.OVERWORLD.min_y()).to_u64(), world.BlockState.AIR.id)
+    layers.push(floor.id)
+    layers
+}
+
+/// Until the loader stops.
+fn make_chunks(loader: world.Loader) needs { world.ChunkSource, std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    let makers = if threads > OTHER_THREADS { threads - OTHER_THREADS } else { 1 }
+    std.tasks.par_for(Vec.from_fn(makers, { i => i }), { _ => loader.run() })
 }
