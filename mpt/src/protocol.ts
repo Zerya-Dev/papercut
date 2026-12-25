@@ -87,7 +87,8 @@ export type Action =
   | { kind: "break"; pos: Pos }
   /** Into the slot 0 of the hotbar, or this one, which is then the selected one. */
   | { kind: "hold"; item: string; count: number; slot?: number }
-  | { kind: "command"; text: string }
+  /** `mayBeUnknown` is for the runner: the test goes on when the server does not know the command. */
+  | { kind: "command"; text: string; mayBeUnknown?: true }
   // A test player may answer `unsupported` to the ones below.
   | { kind: "attack" | "interact"; entity: string }
   | { kind: "click"; window: string; slot: string; button: number; input: ClickInput }

@@ -63,7 +63,8 @@ export interface Player {
   break(pos: string): Promise<void>
   /** Puts items into a slot of the hotbar, 0 by default, and selects it. */
   hold(item: string, count?: number, options?: { slot?: number }): Promise<void>
-  command(text: string): Promise<void>
+  /** The test is unsupported if the server does not know it, but not with `mayBeUnknown`. */
+  command(text: string, options?: { mayBeUnknown?: true }): Promise<void>
   /** Any action of the protocol, for those without a method of their own. */
   act(action: Action): Promise<void>
   /** The test ends when the server puts the player back. */
@@ -281,6 +282,8 @@ async function runOnce(
 /** How long a stopped test may take to finish its current operation before its server has to go. */
 const STOP_GRACE = 500
 
+const UNKNOWN_COMMAND = "Unknown or incomplete command. See below for error"
+
 const LOCATED_AT_ONCE = 100
 
 /** Somebody does not want the result any more. */
@@ -302,6 +305,8 @@ export class Run {
   readonly #given = new Set<string>()
   /** Players whose last move may be refused. */
   readonly #tries = new Set<string>()
+  /** Who sent a command in this step that the server need not know. */
+  readonly #guesses = new Set<string>()
   readonly #calls = new Map<{ source?: Source }, Call>()
   readonly #digests = new Map<string, Digest>()
   #ready = false
@@ -521,7 +526,7 @@ export class Run {
       break: async (pos) => act({ kind: "break", pos: parsePos(pos) }),
       hold: async (item, count = 1, { slot } = {}) =>
         act({ kind: "hold", item: item.replace(/^minecraft:/, ""), count, ...(slot !== undefined && { slot }) }),
-      command: async (text) => act({ kind: "command", text: text.replace(/^\//, "") }),
+      command: async (text, options) => act({ kind: "command", text: text.replace(/^\//, ""), ...options }),
       moveTo: async (place, look) => act({ kind: "move", to: parsePlace(place), ...look }),
       tryMoveTo: async (place, look) => act({ kind: "move", to: parsePlace(place), ...look, mayBeRefused: true }),
       act: async (action) => act(action),
@@ -793,6 +798,7 @@ export class Run {
       if (action.mayBeRefused) this.#tries.add(player)
       else this.#tries.delete(player)
     }
+    if (action.kind === "command" && action.mayBeUnknown) this.#guesses.add(player)
     await this.#session.act(player, toWorld(action))
   }
 
@@ -853,6 +859,14 @@ export class Run {
     return this.#session.block(player, formatPos(add(pos, ORIGIN)))
   }
 
+  /** Without the command the test would go on in a world that it did not ask for, and fail for a reason that says nothing. */
+  #requireKnownCommands(events: Seen[string]): void {
+    const index = events.findIndex((event) => event.kind === "message" && event.text === UNKNOWN_COMMAND)
+    if (index < 0) return
+    const command = events.slice(index + 1).find((event) => event.kind === "message")?.text.replace("<--[HERE]", "")
+    throw new Failure("unsupported", `${this.#session.hello.engine} does not know the command "/${command ?? ""}"`)
+  }
+
   #record(seen: Seen, ticks: number): void {
     this.#given.clear()
     for (const player of this.#present) {
@@ -871,6 +885,7 @@ export class Run {
           actual: `moved back to ${formatPos(pos)}, the server refused the move`,
         })
       }
+      if (!this.#guesses.delete(player)) this.#requireKnownCommands(seen[player]!)
       const gone = seen[player]!.find((event) => event.kind === "disconnect")
       if (gone) throw new Stopped({ tick: gone.tick, where: player, expected: "connected", actual: `disconnected: ${gone.reason}` })
     }

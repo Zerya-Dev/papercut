@@ -274,6 +274,20 @@ test("a kicked player stops the run", async () => {
   expect(session.broken).toBe(true)
 })
 
+test("a command that the engine does not know is unsupported", async () => {
+  const report = await outcomeOf(await start("commandless"), async ({ player, step }) => {
+    await player.command("gamerule random_tick_speed 1000")
+    await step()
+  })
+  expect(report).toMatchObject({ outcome: "unsupported", reason: expect.stringContaining('the command "/gamerule random_tick_speed 1000"') })
+  const guess = await outcomeOf(await start("commandless"), async ({ player, step, check }) => {
+    await player.command("hello", { mayBeUnknown: true })
+    await step()
+    check("answer", player.messages().at(-1))
+  })
+  expect(guess).toMatchObject({ outcome: undefined, file: { checks: [{ value: "hello<--[HERE]" }] } })
+})
+
 test("an engine without exact steps is unsupported", async () => {
   expect((await outcomeOf(await start("unsupported"), press)).outcome).toBe("unsupported")
 })

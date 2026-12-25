@@ -17,7 +17,7 @@ const ALLOW_JUMPS = "gamerule minecraft:player_movement_check false"
 
 /** Tries the commands on an empty world. */
 export async function probe({ player, step }: Context): Promise<Abilities> {
-  for (const command of ["fill 0 200 0 0 200 0 minecraft:stone", ALLOW_JUMPS, "tick freeze"]) await player.command(command)
+  for (const command of ["fill 0 200 0 0 200 0 minecraft:stone", ALLOW_JUMPS, "tick freeze"]) await player.command(command, { mayBeUnknown: true })
   await step(1)
   const answers = player.messages()
   const answered = (pattern: RegExp) => answers.some((answer) => pattern.test(answer))
