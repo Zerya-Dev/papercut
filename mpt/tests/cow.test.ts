@@ -170,3 +170,76 @@ test("cow: panics after a hit", async (context) => {
   await context.player.attack("cow")
   await everyTick(context, 80)
 })
+
+test("cow: is too slow for its long way", async (context) => {
+  const { scene, player, server, step, check } = context
+  await meadow(context)
+  await player.moveTo("-0.5 11 -0.5")
+  await scene.spawn("cow", "-0.5 1 -0.5", CANNOT_WALK.replace("0.0", "0.05"), { seed: "5" })
+  for (let part = 0; part < 24; part++) {
+    await step(100)
+    const [cow] = await server.entities("cow")
+    check("the cow", cow && { ...inside(cow), path: cow.path })
+  }
+})
+
+test("cow: walks against open trapdoors", async (context) => {
+  await meadow(context)
+  const ring = [["east", "3 1 -5..3"], ["west", "-5 1 -5..3"], ["south", "-4..2 1 3"], ["north", "-4..2 1 -5"]] as const
+  for (const [facing, area] of ring) await context.scene.place(filled(`oak_trapdoor[open=true,facing=${facing}]`, area))
+  await context.player.moveTo("-0.5 11 -0.5")
+  await context.scene.spawn("cow", "-0.5 1 -0.5", "{}", { seed: "2" })
+  await context.step(240)
+  await everyTick(context, 150)
+})
+
+for (const [name, block, at, data] of [
+  ["a cow over the edge of a hole", "air", "2.2 1 2.2", "{}"], ["a calf beside a fence post", "oak_fence", "2.5 1 2.9", "{Age:-24000}"],
+] as const) {
+  test(`cow: starts where nobody can stand (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 19, y: -4 })
+    await scene.floor("stone", { size: 19 })
+    await scene.place(block === "air" ? { "2 0 2": "air" } : { "2 1 2": block })
+    await player.moveTo(block === "air" ? "5.5 1 5.5" : "2.5 1 -4.5")
+    await player.hold("wheat")
+    const cow = await scene.spawn("cow", at, data, { seed: "1" })
+    await step(70)
+    check("the way", player.saw("entity").filter((probe) => probe.entity === cow))
+  })
+}
+
+test("cow: does not find out of a large fire", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 19 })
+  await scene.place({ ...filled("soul_soil", "1..3 0 1..3"), ...filled("soul_fire", "1..3 1 1..3") })
+  await player.moveTo("-4.5 1 2.5")
+  const cow = await scene.spawn("cow", "2.5 1 2.5", "{}", { seed: "1" })
+  await step(75)
+  check("the cow", about(player, cow))
+})
+
+test("cow: walks off a field of magma blocks", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 19 })
+  await scene.place(filled("magma_block", "0..4 0 0..4"))
+  await player.moveTo("-4.5 1 2.5")
+  await player.hold("wheat")
+  const cow = await scene.spawn("cow", "2.5 1 2.5", '{active_effects:[{id:"minecraft:fire_resistance",duration:-1}]}', { seed: "1" })
+  await step(60)
+  check("the way", about(player, cow))
+})
+
+/** With this seed a cow looks at a player at once, if it sees one. */
+const LOOKS = "38"
+
+for (const [name, block, cow, player] of [
+  ["diagonal, a block beside it in x", "3 2 2", "2.5 1 2.5", "5.5 1 5.5"], ["diagonal, a block beside it in z", "2 2 3", "2.5 1 2.5", "5.5 1 5.5"],
+  ["along an edge, a block in the west", "2 2 3", "3 1 2.5", "3 1 5.5"], ["along an edge, a block in the east", "3 2 3", "3 1 2.5", "3 1 5.5"],
+] as const) {
+  test(`cow: sees a player past a block (${name})`, async ({ scene, player: tester, step, check }) => {
+    await scene.floor("stone", { size: 15 })
+    await scene.place({ [block]: "stone" })
+    await tester.moveTo(player)
+    const name = await scene.spawn("cow", cow, CANNOT_WALK, { seed: LOOKS })
+    await step(10)
+    check("the head", tester.saw("entity").filter((probe) => probe.entity === name))
+  })
+}
