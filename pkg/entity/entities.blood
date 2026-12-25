@@ -18,6 +18,10 @@ pub struct Entities {
     pub lives: Vec<Life> = [],
     pub minds: Vec<Mind> = [],
     pub events: Vec<Event> = [],
+    /// The seeds of all who come follow from it, and from their numbers.
+    pub salt: u64 = 0,
+    /// Seeds that somebody chose for mobs who are not born yet, by their numbers, to compare them with vanilla.
+    pub chosen_seeds: Vec<(i32, i64)> = [],
     /// Blocks that got another shape since the last tick.
     priv changed: Vec<Cell> = [],
     /// How the players were pushed in this tick, by their places in `Scene.people`.
@@ -43,6 +47,10 @@ pub struct Birth {
     pub health: Option<f32> = .None,
     pub has_ai: bool = true,
     pub is_silent: bool = false,
+    pub growth: i32 = 0,
+    pub love: i32 = 0,
+    /// It has a mother here, and nobody chose where it looks.
+    pub is_born: bool = false,
     /// Values that differ from those of its kind.
     pub values: Vec<(Attribute, f64)> = [],
 }
@@ -80,25 +88,35 @@ pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
     let random = Random.new(birth.seed)
     let uuid = as_uuid(random.long(), random.long())
     // Vanilla draws a yaw here, and then the data that the mob is made from sets another one.
-    let _ = random.float()
+    let angle = random.float() * 360.0
+    let head = if birth.is_born { angle } else { birth.yaw }
     if birth.first_draw is .Some(seed) { random = Random.new(seed) }
     let values = kind.base
     for (attribute, value) in birth.values { values[attribute.index()] = value }
     let most = values[Attribute.MaxHealth.index()].to_f32()
     let health = std.num.min(birth.health ?? most, most)
+    let (half, height) = kind.size(birth.growth < 0)
     e.bodies.push(Body {
-        at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, half: kind.half, height: kind.height,
+        at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, half, height,
         step: values[Attribute.StepHeight.index()],
     })
-    e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, uuid, values, random })
-    e.minds.push(Mind { head: birth.yaw, body: birth.yaw })
+    e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, uuid, values, random, growth: birth.growth, love: birth.love })
+    e.minds.push(Mind { head, body: birth.yaw })
     e.sections.add((e.lives.len() - 1).to_u32(), birth.at)
     e.sections.widen(kind.half, kind.height)
     e.events.push(.Appeared { birth: Newborn {
-        id, kind: birth.kind, uuid, at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, health, has_ai: birth.has_ai,
-        is_silent: birth.is_silent, values: [(v.0.index().to_u8(), v.1) for v in birth.values],
+        id, kind: birth.kind, uuid, at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, head, health, has_ai: birth.has_ai,
+        is_young: birth.growth < 0, is_silent: birth.is_silent, values: [(v.0.index().to_u8(), v.1) for v in birth.values],
     } })
     id
+}
+
+/// What everything about the mob with this number follows from.
+pub fn Entities.seed_of(e: Entities, id: i32) -> i64 {
+    for (known, seed) in e.chosen_seeds { if known == id { return seed } }
+    let d = Digest { sum: e.salt }
+    d.add(id.to_u64())
+    d.sum.to_i64()
 }
 
 /// A random UUID, marked as such.
@@ -158,9 +176,19 @@ pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
         let at = e.bodies[i].at
         if e.lives[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
         let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
-        s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, mut e.finder, mut e.solids, mut e.events)
+        let company = e.company(s.rules, i)
+        s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, company, mut e.finder, mut e.solids, mut e.events)
+        if e.minds[i].labour is .Some(labour) {
+            e.minds[i].labour = .None
+            e.give_birth(s.rules, i, labour, s.has_loot)
+        }
         if e.bodies[i].at != at { e.sections.moved(i.to_u32(), at, e.bodies[i].at) }
         e.push_others(s.everybody(), kind, i)
+        if e.lives[i].growth != 0 || e.lives[i].love != 0 || e.lives[i].munching != 0 {
+            let before = e.bodies[i].at
+            s.grow(mut e.lives[i], mut e.bodies[i], kind, mut e.solids, mut e.events)
+            if e.bodies[i].at != before { e.sections.moved(i.to_u32(), before, e.bodies[i].at) }
+        }
         e.minds[i].turn_body(e.bodies[i], at)
         if e.lives[i].is_out {
             e.has_gone = true
@@ -171,11 +199,12 @@ pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
 }
 
 fn Scene.let_act<T: Terrain>(
-    s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, mut finder: Finder, mut solids: Vec<Box>, mut events: Vec<Event>,
+    s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, company: Company, mut finder: Finder, mut solids: Vec<Box>,
+    mut events: Vec<Event>,
 ) {
     s.count_idle(mut l, body)
     l.age += 1
-    let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, kind.eye_height) }
+    let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, l.eye_height(kind)) }
     let is_wet = around.water > 0.0
     if is_wet && !l.is_wet && l.age > 1 { l.splash(body, mut events) }
     l.is_wet = is_wet
@@ -195,7 +224,7 @@ fn Scene.let_act<T: Terrain>(
         m.forward = 0.0
         m.jumps = false
     } else if l.has_ai {
-        s.think(mut m, mut l, mut body, Thinker { kind, id: l.id, water: around.water, lava: around.lava }, mut finder)
+        s.think(mut m, mut l, mut body, Thinker { kind, company, eye_height: l.eye_height(kind), id: l.id, water: around.water, lava: around.lava }, mut finder)
     }
     s.jump(mut l, mut body, m.jumps, around)
     if l.has_ai { s.travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut events) }
@@ -373,6 +402,10 @@ fn Life.digest(l: Life, mut d: Digest) {
     d.add_two(l.hurt_time, l.cooldown)
     d.add_two(l.death_time, l.air)
     d.add_two(l.idle, l.silence)
+    if l.growth != 0 || l.love != 0 || l.munching != 0 {
+        d.add_two(l.growth, l.love)
+        d.add(l.munching.to_u64())
+    }
     d.add_two(l.fear, l.grudge)
     d.add(l.jump_pause.to_u64() << 32 | l.last_damage.to_bits().to_u64())
     d.add(l.random.state() << 3 | flag(l.has_ai, 0) | flag(l.is_silent, 1) | flag(l.random.has_spare, 2))
