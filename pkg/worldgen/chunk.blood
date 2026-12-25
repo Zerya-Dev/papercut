@@ -1,0 +1,271 @@
+namespace worldgen
+
+/// A block or fluid that wants a turn soon after the chunk comes to life. `at` is a place in `Chunk.blocks`, and `state` was
+/// there when it asked. If the place holds another kind of block by then, nothing
+/// happens.
+@derive(Copy, Eq, Show)
+pub struct Wakeup { pub at: u32, pub state: u16, pub delay: u16, pub is_fluid: bool }
+
+/// The blocks of one chunk, without the memory of the worker that made them.
+pub struct Chunk {
+    pub x: i32,
+    pub z: i32,
+    pub room: Room,
+    /// Block states with y fastest, then z, then x, for the whole height of the dimension.
+    pub blocks: Vec<u16>,
+    /// The highest matching block of each column, x first, in the order of `Worker.heightmaps`.
+    pub heightmaps: Vec<[i32; 4]>,
+    /// Places in `blocks` that have to adapt to their neighbours, or flow, as soon as the chunk lives.
+    pub updates: Vec<u32>,
+    /// The same kind of block can be in it more than once for a place. Only the first one counts.
+    pub wakeups: Vec<Wakeup> = [],
+    /// `WORLD_SURFACE` and `OCEAN_FLOOR` as they were before decoration.
+    bare: Vec<[i32; 2]>,
+    /// The biomes that occur here, and for each block one of them.
+    palette: Vec<u16>,
+    biomes: Vec<u8>,
+    /// The structures that touch this chunk, each with the pieces that do.
+    starts: Vec<StructureStart> = [],
+}
+
+const MOST_BIOMES: u64 = 256
+
+/// Copies what the worker holds after `generate(g, x, z)`.
+pub fn Worker.take_chunk(w: Worker, g: Generator, x: i32, z: i32) -> Chunk {
+    let palette: Vec<u16> = []
+    let biomes: Vec<u8> = Vec.with_capacity(w.biomes.len())
+    let (last, number) = (0u16, 0u64)
+    for biome in w.biomes {
+        if palette.is_empty() || biome != last {
+            last = biome
+            number = palette.find_index({ known => known == biome }) ?? palette.len()
+            if number == palette.len() && number < MOST_BIOMES { palette.push(biome) }
+        }
+        biomes.push(std.num.min(number, MOST_BIOMES - 1).to_u8())
+    }
+    Chunk {
+        x, z, room: g.dimension.room, blocks: w.blocks.clone(), heightmaps: w.heightmaps.clone(), updates: w.updates.clone(),
+        bare: [[column[0], column[1]] for column in w.heightmaps], palette, biomes,
+        starts: w.starts_here(x, z),
+    }
+}
+
+fn Worker.starts_here(w: Worker, x: i32, z: i32) -> Vec<StructureStart> {
+    let columns = Box { low: (x * 16, std.i32.MIN, z * 16), high: (x * 16 + 15, std.i32.MAX, z * 16 + 15) }
+    let found: Vec<StructureStart> = []
+    if w.starts.chunk != .Some((x, z)) { return found }
+    for number in w.starts.touching {
+        let start = w.starts.starts[number.to_u64()]
+        let pieces: Vec<Piece> = []
+        for piece in start.pieces { if piece.box.touches(columns) { pieces.push(piece.clone()) } }
+        found.push(StructureStart { structure: start.structure, chunk: start.chunk, box: start.box, pieces })
+    }
+    found
+}
+
+/// Like `Worker.copy_section`.
+pub fn Chunk.copy_section(c: Chunk, section: u64, mut blocks: Vec<u16>, mut biomes: Vec<u16>) {
+    let height = c.room.height.to_u64()
+    blocks.clear()
+    biomes.clear()
+    for y in section * 16..section * 16 + 16 {
+        for z in 0..16u64 {
+            for x in 0..16u64 {
+                let at = (x * 16 + z) * height + y
+                blocks.push(c.blocks[at])
+                biomes.push(c.palette[c.biomes[at].to_u64()])
+            }
+        }
+    }
+}
+
+/// The 3 x 3 chunks around the one that is being decorated, and what its features share.
+pub struct Area {
+    /// By x, then by z.
+    pub chunks: Vec<Chunk>,
+    /// The lowest block of all chunks.
+    west: i32,
+    north: i32,
+    lowest: i32,
+    height: i32,
+    /// For each chunk the highest y of `OCEAN_FLOOR_WG`.
+    highest_floor: [i32; 9],
+    random: StageRandom,
+    /// For the few draws that vanilla takes from the world and not from the feature.
+    world_random: rng.Random,
+    world_seed: i64 = 0,
+    /// The noise of geodes, once there was one.
+    geode_noise: Vec<Noise> = [],
+    /// What the current tree has put where, one byte for each block. Empty until there is a tree.
+    parts: Vec<u8> = [],
+    /// The placed feature of the biome that is running.
+    outer: u32 = 0,
+    /// Reads and writes outside of the chunks. A read gives air, and a write is left out as in vanilla.
+    pub lost_reads: u64 = 0,
+    pub lost_writes: u64 = 0,
+}
+
+const SIDE: i32 = 48
+
+/// Takes 9 chunks, by x and then by z.
+pub fn Area.new(move chunks: Vec<Chunk>) -> Area requires chunks.len() == 9 {
+    let (west, north, room) = (chunks[0].x * 16, chunks[0].z * 16, chunks[0].room)
+    let highest_floor: [i32; 9] = [std.i32.MIN; 9]
+    for i in 0..9u64 { for column in chunks[i].bare { highest_floor[i] = std.num.max(highest_floor[i], column[1]) } }
+    Area {
+        chunks, west, north, lowest: room.lowest, height: room.height, highest_floor, random: StageRandom.new(rng.Random.xoroshiro(0)),
+        world_random: rng.Random.xoroshiro(0),
+    }
+}
+
+/// Gives the chunks back in the same order.
+pub fn Area.into_chunks(move a: Area) -> Vec<Chunk> {
+    let Area { chunks, .. } = move a
+    chunks
+}
+
+/// Whether 0 <= value < limit. The differences below may wrap around: that only happens far outside.
+@inline(always)
+fn is_below(value: i32, limit: i32) -> bool { value >= 0 && value < limit }
+
+@inline(always)
+fn Area.has_column(a: Area, x: i32, z: i32) -> bool { is_below(x.wrapping_sub(a.west), SIDE) && is_below(z.wrapping_sub(a.north), SIDE) }
+
+@inline(always)
+fn Area.has_height(a: Area, y: i32) -> bool { is_below(y.wrapping_sub(a.lowest), a.height) }
+
+/// The chunk of a column and the number of the column there.
+@inline(always)
+fn Area.column(a: Area, x: i32, z: i32) -> (u64, u64) {
+    let (dx, dz) = (x.wrapping_sub(a.west).to_u64(), z.wrapping_sub(a.north).to_u64())
+    ((dx >> 4) * 3 + (dz >> 4), (dx & 15) * 16 + (dz & 15))
+}
+
+@inline(always)
+fn Area.row(a: Area, column: u64, y: i32) -> u64 {
+    column.wrapping_mul(a.height.to_u64()).wrapping_add(y.wrapping_sub(a.lowest).to_u64())
+}
+
+/// The state of a block. Air outside of the world.
+@inline(always)
+fn Area.at(mut a: Area, p: Pos) -> u16 {
+    if !a.has_height(p.y) { return 0 }
+    if !a.has_column(p.x, p.z) {
+        a.lost_reads += 1
+        return 0
+    }
+    let (chunk, column) = a.column(p.x, p.z)
+    a.chunks[chunk].blocks[a.row(column, p.y)]
+}
+
+/// The kinds of heights in the order of `Worker.heightmaps`, then the two from before decoration.
+const HEIGHT_NAMES: [str; 6] = ["WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "WORLD_SURFACE_WG", "OCEAN_FLOOR_WG"]
+const WORLD_SURFACE: u64 = 0
+const OCEAN_FLOOR: u64 = 1
+const MOTION_BLOCKING: u64 = 2
+const MOTION_BLOCKING_NO_LEAVES: u64 = 3
+const WORLD_SURFACE_WG: u64 = 4
+const OCEAN_FLOOR_WG: u64 = 5
+
+/// The first y above the highest matching block.
+fn Area.height_of(mut a: Area, kind: u64, x: i32, z: i32) -> i32 {
+    if !a.has_column(x, z) {
+        a.lost_reads += 1
+        return a.lowest
+    }
+    let (chunk, column) = a.column(x, z)
+    1 + if kind < 4 { a.chunks[chunk].heightmaps[column][kind] } else { a.chunks[chunk].bare[column][kind - 4] }
+}
+
+fn Area.biome(mut a: Area, p: Pos) -> u16 {
+    if !a.has_column(p.x, p.z) {
+        a.lost_reads += 1
+        return 0
+    }
+    let (chunk, column) = a.column(p.x, p.z)
+    let y = std.num.max(a.lowest, std.num.min(a.lowest + a.height - 1, p.y))
+    a.chunks[chunk].palette[a.chunks[chunk].biomes[a.row(column, y)].to_u64()]
+}
+
+fn BlockFacts.matches(f: BlockFacts, kind: u64) -> bool {
+    match kind {
+        0 => !f.is_air,
+        1 => f.blocks_motion,
+        2 => f.blocks_motion || f.has_water || f.has_lava,
+        _ => f.blocks_motion_below_leaves || f.has_water || f.has_lava,
+    }
+}
+
+/// Sets a block without looking at anything else. False outside of the chunks.
+@inline
+fn Area.put(mut a: Area, p: Pos, state: u16) -> bool {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) {
+        a.lost_writes += 1
+        return false
+    }
+    let (chunk, column) = a.column(p.x, p.z)
+    let row = a.row(column, p.y)
+    a.chunks[chunk].blocks[row] = state
+    true
+}
+
+/// Sets a block, and the heights follow.
+fn Area.set(mut a: Area, facts: Vec<BlockFacts>, p: Pos, state: u16) -> bool {
+    if state == 0 && a.keeps_cave_air(facts, p) { return true }
+    if !a.put(p, state) { return false }
+    let (chunk, column) = a.column(p.x, p.z)
+    let own = facts[state.to_u64()]
+    for kind in 0..4u64 {
+        let highest = a.chunks[chunk].heightmaps[column][kind]
+        if p.y < highest { continue }
+        if own.matches(kind) {
+            a.chunks[chunk].heightmaps[column][kind] = p.y
+        } else if p.y == highest {
+            let y = p.y - 1
+            while y >= a.lowest && !facts[a.chunks[chunk].blocks[a.row(column, y)].to_u64()].matches(kind) { y -= 1 }
+            a.chunks[chunk].heightmaps[column][kind] = y
+        }
+    }
+    true
+}
+
+/// Plain air does not replace cave air where all 16 x 16 x 16 blocks around are some kind of air.
+fn Area.keeps_cave_air(a: Area, facts: Vec<BlockFacts>, p: Pos) -> bool {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) { return false }
+    let (chunk, own) = a.column(p.x, p.z)
+    let now = a.chunks[chunk].blocks[a.row(own, p.y)]
+    if now == 0 || !facts[now.to_u64()].is_air { return false }
+    let bottom = a.lowest + (p.y - a.lowest) / 16 * 16
+    for column in 0..256u64 {
+        for y in bottom..bottom + 16 { if !facts[a.chunks[chunk].blocks[a.row(column, y)].to_u64()].is_air { return false } }
+    }
+    true
+}
+
+fn Area.mark(mut a: Area, p: Pos) {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) { return }
+    let (chunk, column) = a.column(p.x, p.z)
+    let row = a.row(column, p.y).to_u32()
+    a.chunks[chunk].updates.push(row)
+}
+
+/// Whether the block here has already asked for a turn.
+fn Area.is_waking(a: Area, p: Pos) -> bool {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) { return false }
+    let (chunk, column) = a.column(p.x, p.z)
+    let at = a.row(column, p.y).to_u32()
+    std.slice.any(a.chunks[chunk].wakeups, { w => w.at == at && !w.is_fluid })
+}
+
+fn Area.wake(mut a: Area, p: Pos, delay: u16, is_fluid: bool) {
+    if !a.has_column(p.x, p.z) { return }
+    let state = a.at(p)
+    a.wake_as(state, p, delay, is_fluid)
+}
+
+/// The same for a block that is about to stand here.
+fn Area.wake_as(mut a: Area, state: u16, p: Pos, delay: u16, is_fluid: bool) {
+    if !a.has_height(p.y) || !a.has_column(p.x, p.z) { return }
+    let (chunk, column) = a.column(p.x, p.z)
+    a.chunks[chunk].wakeups.push(Wakeup { at: a.row(column, p.y).to_u32(), state, delay, is_fluid })
+}

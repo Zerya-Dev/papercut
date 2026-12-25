@@ -1,0 +1,194 @@
+namespace worldgen
+
+/// A slot with this many places becomes a tree, and one with so few of them a list again.
+const CROWDED: u64 = 9
+const SPARSE: u64 = 6
+const SMALLEST_TREE_TABLE: u64 = 64
+const NO_NODE: u32 = 4294967295
+
+fn slot_hash(p: Pos) -> u32 {
+    let hash = (p.y.wrapping_add(p.z.wrapping_mul(31))).wrapping_mul(31).wrapping_add(p.x).to_u32()
+    hash ^ (hash >> 16)
+}
+
+/// The order in which Java goes over a set of different places that were added in this order. Trees sort them by height as
+/// well.
+fn hash_order(places: Vec<Pos>, by_height: bool) -> Vec<Pos> {
+    let hashes = [slot_hash(p) for p in places]
+    let order = if has_crowded_slot(hashes) { crowded_order(hashes) } else { plain_order(hashes) }
+    let ordered = [places[i.to_u64()] for i in order]
+    if !by_height { return ordered }
+    let keys = [(ordered[i].y.to_i64() << 32) | i.to_i64() for i in 0..ordered.len()]
+    keys.sort_by { a, b => compare(a, b) }
+    [ordered[(key & 0xffffffff).to_u64()] for key in keys]
+}
+
+/// Whether a slot was crowded at any size that the table had.
+fn has_crowded_slot(hashes: Vec<u32>) -> bool {
+    let size: u64 = 16
+    loop {
+        let counts: Vec<u8> = Vec.filled(size, 0)
+        for i in 0..std.num.min(hashes.len(), size / 4 * 3 + 1) {
+            let slot = hashes[i].to_u64() & (size - 1)
+            counts[slot] = counts[slot] + 1
+            if counts[slot].to_u64() >= CROWDED { return true }
+        }
+        if hashes.len() <= size / 4 * 3 { return false }
+        size *= 2
+        continue()
+    }
+}
+
+fn plain_order(hashes: Vec<u32>) -> Vec<u32> {
+    let size: u32 = 16
+    while hashes.len() * 4 > size.to_u64() * 3 { size *= 2 }
+    let keys = [((hashes[i] & (size - 1)).to_i64() << 32) | i.to_i64() for i in 0..hashes.len()]
+    keys.sort_by { a, b => compare(a, b) }
+    [(key & 0xffffffff).to_u32() for key in keys]
+}
+
+/// A place in the red-black tree of its slot.
+@derive(Copy)
+struct SlotNode { hash: i32, above: u32 = NO_NODE, left: u32 = NO_NODE, right: u32 = NO_NODE, is_red: bool = false }
+
+/// One slot of the table. The list decides about the order, also when there is a tree.
+struct Slot { list: Vec<u32>, root: u32 = NO_NODE }
+
+/// A hash table that keeps its slots in the same order as Java does.
+struct SlotTable { nodes: Vec<SlotNode>, slots: Vec<Slot>, count: u64 }
+
+fn crowded_order(hashes: Vec<u32>) -> Vec<u32> {
+    let table = SlotTable { nodes: [SlotNode { hash: hash.to_i32() } for hash in hashes], slots: [Slot { list: [] } for _ in 0..16u64], count: 0 }
+    for i in 0..hashes.len() { table.add(i.to_u32()) }
+    let order: Vec<u32> = []
+    for slot in table.slots { for node in slot.list { order.push(node) } }
+    order
+}
+
+/// The number of a hash that decides about the slot.
+fn SlotTable.bits(t: SlotTable, node: u32) -> u64 { t.nodes[node.to_u64()].hash.to_u32().to_u64() }
+
+fn SlotTable.add(mut t: SlotTable, node: u32) {
+    let slot = t.bits(node) & (t.slots.len() - 1)
+    if t.slots[slot].root != NO_NODE {
+        let parent = t.insert(slot, node)
+        let list: Vec<u32> = []
+        for other in t.slots[slot].list {
+            list.push(other)
+            if other == parent { list.push(node) }
+        }
+        t.slots[slot].list = move list
+        t.root_to_front(slot)
+    } else {
+        t.slots[slot].list.push(node)
+        if t.slots[slot].list.len() >= CROWDED { if t.slots.len() < SMALLEST_TREE_TABLE { t.double() } else { t.grow_tree(slot) } }
+    }
+    t.count += 1
+    if t.count * 4 > t.slots.len() * 3 { t.double() }
+}
+
+fn SlotTable.grow_tree(mut t: SlotTable, slot: u64) {
+    t.slots[slot].root = NO_NODE
+    for node in t.slots[slot].list.clone() { let _ = t.insert(slot, node) }
+    t.root_to_front(slot)
+}
+
+fn SlotTable.root_to_front(mut t: SlotTable, slot: u64) {
+    let root = t.slots[slot].root
+    let list: Vec<u32> = [root]
+    for node in t.slots[slot].list { if node != root { list.push(node) } }
+    t.slots[slot].list = move list
+}
+
+fn SlotTable.double(mut t: SlotTable) {
+    let size = t.slots.len()
+    let (lower, upper): (Vec<Slot>, Vec<Slot>) = ([], [])
+    let rebuilt: Vec<u64> = []
+    for i in 0..size {
+        let root = t.slots[i].root
+        let low = [node for node in t.slots[i].list if t.bits(node) & size == 0]
+        let high = [node for node in t.slots[i].list if t.bits(node) & size != 0]
+        let is_whole = low.is_empty() || high.is_empty()
+        if root != NO_NODE && !is_whole {
+            if low.len() > SPARSE { rebuilt.push(i) }
+            if high.len() > SPARSE { rebuilt.push(i + size) }
+        }
+        let low_root = if is_whole && low.len() > SPARSE { root } else { NO_NODE }
+        let high_root = if is_whole && high.len() > SPARSE { root } else { NO_NODE }
+        lower.push(Slot { list: low, root: low_root })
+        upper.push(Slot { list: high, root: high_root })
+    }
+    for slot in upper { lower.push(Slot { list: slot.list.clone(), root: slot.root }) }
+    t.slots = move lower
+    for slot in rebuilt { t.grow_tree(slot) }
+}
+
+/// Puts a node into the tree of a slot and balances it. Gives the node above its first place.
+fn SlotTable.insert(mut t: SlotTable, slot: u64, node: u32) -> u32 {
+    let hash = t.nodes[node.to_u64()].hash
+    t.nodes[node.to_u64()] = SlotNode { hash }
+    let (above, next) = (NO_NODE, t.slots[slot].root)
+    while next != NO_NODE {
+        above = next
+        next = if hash < t.nodes[next.to_u64()].hash { t.nodes[next.to_u64()].left } else { t.nodes[next.to_u64()].right }
+    }
+    if above == NO_NODE {
+        t.slots[slot].root = node
+        return NO_NODE
+    }
+    t.nodes[node.to_u64()].above = above
+    t.nodes[node.to_u64()].is_red = true
+    if hash < t.nodes[above.to_u64()].hash { t.nodes[above.to_u64()].left = node } else { t.nodes[above.to_u64()].right = node }
+    t.balance(slot, node)
+    above
+}
+
+fn SlotTable.is_red(t: SlotTable, node: u32) -> bool { node != NO_NODE && t.nodes[node.to_u64()].is_red }
+
+fn SlotTable.balance(mut t: SlotTable, slot: u64, from: u32) {
+    let node = from
+    while t.is_red(t.nodes[node.to_u64()].above) {
+        let above = t.nodes[node.to_u64()].above
+        let top = t.nodes[above.to_u64()].above
+        if top == NO_NODE { return }
+        let is_left = t.nodes[top.to_u64()].left == above
+        let beside = if is_left { t.nodes[top.to_u64()].right } else { t.nodes[top.to_u64()].left }
+        if t.is_red(beside) {
+            t.nodes[beside.to_u64()].is_red = false
+            t.nodes[above.to_u64()].is_red = false
+            t.nodes[top.to_u64()].is_red = true
+            node = top
+            continue
+        }
+        let inner = if is_left { t.nodes[above.to_u64()].right } else { t.nodes[above.to_u64()].left }
+        let middle = if node == inner { node } else { above }
+        if node == inner { t.rotate(slot, above, is_left) }
+        t.nodes[middle.to_u64()].is_red = false
+        t.nodes[top.to_u64()].is_red = true
+        t.rotate(slot, top, !is_left)
+        return
+    }
+    if t.nodes[node.to_u64()].above == NO_NODE { t.nodes[node.to_u64()].is_red = false }
+}
+
+/// Moves a node down to the left or to the right. Its child on the other side takes its place.
+fn SlotTable.rotate(mut t: SlotTable, slot: u64, node: u32, to_left: bool) {
+    let old = t.nodes[node.to_u64()]
+    let child = if to_left { old.right } else { old.left }
+    let inner = if to_left { t.nodes[child.to_u64()].left } else { t.nodes[child.to_u64()].right }
+    if to_left {
+        t.nodes[node.to_u64()].right = inner
+        t.nodes[child.to_u64()].left = node
+    } else {
+        t.nodes[node.to_u64()].left = inner
+        t.nodes[child.to_u64()].right = node
+    }
+    if inner != NO_NODE { t.nodes[inner.to_u64()].above = node }
+    t.nodes[node.to_u64()].above = child
+    t.nodes[child.to_u64()].above = old.above
+    if old.above == NO_NODE {
+        t.slots[slot].root = child
+    } else if t.nodes[old.above.to_u64()].left == node {
+        t.nodes[old.above.to_u64()].left = child
+    } else { t.nodes[old.above.to_u64()].right = child }
+}

@@ -1,0 +1,259 @@
+namespace worldgen
+
+/// What features ask about a state. Sides are bits in the order down, up, north, south, west, east.
+@derive(Copy, Eq, Show)
+struct BlockFacts {
+    is_air: bool = false,
+    /// The old property that many plants ask for.
+    is_solid: bool = false,
+    is_replaceable: bool = false,
+    /// Hides everything behind it.
+    is_opaque: bool = false,
+    has_water: bool = false,
+    has_lava: bool = false,
+    is_source: bool = false,
+    /// Only the blocks water and lava.
+    is_liquid: bool = false,
+    has_collision: bool = false,
+    /// Its collision is exactly one whole cube.
+    is_full: bool = false,
+    blocks_motion: bool = false,
+    blocks_motion_below_leaves: bool = false,
+    has_top: bool = false,
+    burns: bool = false,
+    sturdy: u8 = 0,
+    sturdy_centre: u8 = 0,
+    full_collision: u8 = 0,
+    full_occlusion: u8 = 0,
+    /// What the lower face covers for a wall below: the way from the middle to each side, and the middle itself at bit 0.
+    /// First of the collision, then of the outline.
+    posts: [u8; 2] = [0, 0],
+}
+
+const DOWN: u64 = 0
+const UP: u64 = 1
+const NORTH: u64 = 2
+const SOUTH: u64 = 3
+const WEST: u64 = 4
+const EAST: u64 = 5
+const STEPS: [Pos; 6] = [
+    Pos { x: 0, y: -1, z: 0 }, Pos { x: 0, y: 1, z: 0 }, Pos { x: 0, y: 0, z: -1 }, Pos { x: 0, y: 0, z: 1 }, Pos { x: -1, y: 0, z: 0 },
+    Pos { x: 1, y: 0, z: 0 },
+]
+/// North, east, south, west, as vanilla counts horizontal directions in features.
+const AROUND: [u64; 4] = [2, 5, 3, 4]
+const ALL_SIDES: u8 = 63
+
+@inline
+fn opposite(side: u64) -> u64 { side ^ 1 }
+
+fn clockwise(side: u64) -> u64 { match side { NORTH => EAST, EAST => SOUTH, SOUTH => WEST, _ => NORTH } }
+
+@inline
+fn has_side(sides: u8, side: u64) -> bool { (sides >> side.to_u8()) & 1 == 1 }
+
+/// One horizontal direction.
+fn draw_side(mut random: StageRandom) -> u64 { AROUND[random.below(4).to_u64()] }
+
+@derive(Copy, Eq, Show)
+struct Pos { x: i32, y: i32, z: i32 }
+
+@inline
+fn Pos.up(s: Pos, count: i32) -> Pos { Pos { x: s.x, y: s.y + count, z: s.z } }
+
+fn Pos.at_height(s: Pos, y: i32) -> Pos { Pos { x: s.x, y, z: s.z } }
+
+@inline
+fn Pos.plus(s: Pos, x: i32, y: i32, z: i32) -> Pos { Pos { x: s.x + x, y: s.y + y, z: s.z + z } }
+
+@inline
+fn Pos.to(s: Pos, side: u64) -> Pos { s.steps(side, 1) }
+
+@inline
+fn Pos.steps(s: Pos, side: u64, count: i32) -> Pos {
+    let step = STEPS[side]
+    Pos { x: s.x + step.x * count, y: s.y + step.y * count, z: s.z + step.z * count }
+}
+
+const BLOCK_FACTS: str = "papercut/block"
+const SHAPE_FACTS: str = "papercut/block_shape"
+
+/// An entry of all packs together. A field comes from the highest pack that has it.
+struct Sheet { place: str, fields: Map<str, std.json.Value> }
+
+fn Sheet.read(packs: pack.Packs, folder: str, id: str) -> Sheet needs { std.sys.Fs } fails { pack.BadPack } {
+    let sheet = Sheet { place: "$folder/$id", fields: Map.new() }
+    for file in packs.read_all(folder, id)? {
+        let doc = file.json()?
+        let root = doc.root()
+        let fields = root.fields()
+        while fields.next(root) is .Some(field) { sheet.fields.insert(field.key_str(), field.value.to_value()) }
+    }
+    if sheet.fields.is_empty() { fail pack.BadPack { place: sheet.place, why: "no pack has it" } }
+    sheet
+}
+
+fn Sheet.bad(sheet: Sheet, field: str) -> pack.BadPack { pack.BadPack { place: sheet.place.clone(), why: "$field has a wrong value" } }
+
+fn fits_variant(parts: Vec<str>, variant: str) -> bool { std.slice.all(variant.split(","), { part => parts.contains(part) }) }
+
+/// A fact for each state of a block: one value, or an object with one value for each variant, like `lit=true`.
+fn Sheet.fact<T: Copy>(sheet: Sheet, parts: Vec<Vec<str>>, field: str, default: Vec<T>, read: std.json.Value -> Option<T>) -> Vec<T>
+    fails { pack.BadPack }
+{
+    let .Some(given) = sheet.fields.get_view_str(field) else { return default.clone() }
+    match given {
+        .Object { keys, values } => {
+            let read_values: Vec<T> = []
+            for i in 0..keys.len() { read_values.push(read(values[i]) ?? fail sheet.bad(field)) }
+            let found = default.clone()
+            for i in 0..parts.len() {
+                for k in 0..keys.len() { if fits_variant(parts[i], keys[k]) { found[i] = read_values[k].clone() } }
+            }
+            found
+        },
+        _ => Vec.filled(parts.len(), read(given) ?? fail sheet.bad(field)),
+    }
+}
+
+fn read_flag(value: std.json.Value) -> Option<bool> { value.as_bool() }
+
+fn read_side_bits(value: std.json.Value) -> Option<u8> {
+    let sides: u8 = 0
+    match value {
+        .List { items } => for i in 0..items.len() {
+            let name = items[i].as_str() ?? { return .None }
+            for side in 0..6u64 { if SIDE_NAMES[side] == name { sides |= 1u8 << side.to_u8() } }
+        },
+        _ => { return .None }
+    }
+    .Some(sides)
+}
+
+/// What the boxes of a shape cover, as far as features need it.
+@derive(Copy, Eq)
+struct Hull { full: u8, is_cube: bool, has_top: bool, is_empty: bool, posts: u8 }
+
+const CUBE: Hull = Hull { full: 63, is_cube: true, has_top: true, is_empty: false, posts: 63 }
+/// The strips of `BlockFacts.posts` as x and z of their corners.
+const POST_AREAS: [(u64, [f64; 4]); 5] = [
+    (DOWN, [7.0, 7.0, 9.0, 9.0]), (NORTH, [7.0, 0.0, 9.0, 9.0]), (SOUTH, [7.0, 7.0, 9.0, 16.0]), (WEST, [0.0, 7.0, 9.0, 9.0]), (EAST, [7.0, 7.0, 16.0, 9.0]),
+]
+
+fn read_hull(value: std.json.Value) -> Option<Hull> {
+    let boxes: Vec<[f64; 6]> = []
+    match value {
+        .List { items } => for i in 0..items.len() { boxes.push(read_box(items[i]) ?? { return .None }) },
+        _ => { return .None }
+    }
+    let full: u8 = 0
+    // Which numbers of a box are its lower and upper end on the axis of a side, and across it.
+    for (side, axis, across, along) in [(DOWN, 1u64, 0u64, 2u64), (UP, 1, 0, 2), (NORTH, 2, 0, 1), (SOUTH, 2, 0, 1), (WEST, 0, 1, 2), (EAST, 0, 1, 2)] {
+        let touching = [b for b in boxes if if side % 2 == 0 { b[axis] <= 0.0 && b[axis + 3] > 0.0 } else { b[axis + 3] >= 16.0 && b[axis] < 16.0 }]
+        if covers_area(touching, across, along, [0.0, 0.0, 16.0, 16.0]) { full |= 1u8 << side.to_u8() }
+    }
+    let posts: u8 = 0
+    let low = [b for b in boxes if b[1] <= 0.0 && b[4] > 0.0]
+    for (side, area) in POST_AREAS { if covers_area(low, 0, 2, area) { posts |= 1u8 << side.to_u8() } }
+    let is_cube = boxes.len() == 1 && boxes[0] == [0.0, 0.0, 0.0, 16.0, 16.0, 16.0]
+    .Some(Hull { full, is_cube, posts, is_empty: boxes.is_empty(), has_top: std.slice.any(boxes, { b => b[4] >= 16.0 && b[1] < 16.0 }) })
+}
+
+fn read_box(value: std.json.Value) -> Option<[f64; 6]> {
+    let numbers: [f64; 6] = [0.0; 6]
+    match value {
+        .List { items } => {
+            if items.len() != 6 { return .None }
+            for i in 0..6u64 { numbers[i] = items[i].as_f64() ?? { return .None } }
+        },
+        _ => { return .None }
+    }
+    .Some(numbers)
+}
+
+/// Between two edges nothing changes, so it is enough to look right behind each of them.
+fn covers_area(boxes: Vec<[f64; 6]>, across: u64, along: u64, area: [f64; 4]) -> bool {
+    let (firsts, seconds): (Vec<f64>, Vec<f64>) = ([area[0]], [area[1]])
+    for b in boxes {
+        for edge in [b[across], b[across + 3]] { if edge > area[0] && edge < area[2] { firsts.push(edge) } }
+        for edge in [b[along], b[along + 3]] { if edge > area[1] && edge < area[3] { seconds.push(edge) } }
+    }
+    for u in firsts {
+        for v in seconds {
+            if !std.slice.any(boxes, { b => b[across] <= u && u < b[across + 3] && b[along] <= v && v < b[along + 3] }) { return false }
+        }
+    }
+    true
+}
+
+struct ShapeSheet { outline: Vec<Hull>, collision: Vec<Hull>, occlusion: Vec<Hull>, sturdy: Vec<u8>, centre: Vec<u8> }
+
+fn read_shapes(layers: Sheet, parts: Vec<Vec<str>>) -> ShapeSheet fails { pack.BadPack } {
+    let outline = layers.fact(parts, "outline", Vec.filled(parts.len(), CUBE), read_hull)?
+    let collision = layers.fact(parts, "collision", outline, read_hull)?
+    let support = layers.fact(parts, "support", collision, read_hull)?
+    let occlusion = layers.fact(parts, "occlusion", outline, read_hull)?
+    let sturdy = layers.fact(parts, "sturdy_full", [hull.full for hull in support], read_side_bits)?
+    let centre = layers.fact(parts, "sturdy_center", sturdy, read_side_bits)?
+    ShapeSheet { outline, collision, occlusion, sturdy, centre }
+}
+
+/// The facts of all states, from what the packs say in `docs/data-packs.md`.
+fn read_block_facts(packs: pack.Packs, blocks: Blocks, states: States, plain: Vec<StateFacts>, replaceable: Vec<bool>) -> Vec<BlockFacts>
+    needs { std.sys.Fs } fails { pack.BadPack }
+{
+    let facts: Vec<BlockFacts> = []
+    let known: Map<str, ShapeSheet> = Map.new()
+    for block in states.blocks {
+        let first = block.first.to_u64()
+        let id = id_of(blocks.states[first]).to_owned()
+        let parts = [property_parts(blocks.states[i]) for i in first..first + block.count.to_u64()]
+        let sheet = Sheet.read(packs, BLOCK_FACTS, id)?
+        let shape = match sheet.fields.get_view_str("shape") { .None => "minecraft:cube", .Some(given) => pack.full_id(given.as_str() ?? "") }
+        // Blocks share a file only for the variants that they have themselves.
+        let key = "$shape ${blocks.states[first][id.len()..]} ${parts.len()}"
+        if !known.contains(key) {
+            known.insert(key.clone(), read_shapes(Sheet.read(packs, SHAPE_FACTS, shape)?, parts)?)
+        }
+        let .Some(ShapeSheet { outline, collision, occlusion, sturdy, centre }) = known.get_view(key) else { continue }
+        let never = Vec.filled(parts.len(), false)
+        let air = sheet.fact(parts, "air", never, read_flag)?
+        let occludes = sheet.fact(parts, "occludes", Vec.filled(parts.len(), true), read_flag)?
+        let solid = sheet.fact(parts, "legacy_solid", [hull.is_cube for hull in collision], read_flag)?
+        let water = sheet.fact(parts, "fluid", never, { value => names_fluid(value, "minecraft:water", "minecraft:flowing_water") })?
+        let lava = sheet.fact(parts, "fluid", never, { value => names_fluid(value, "minecraft:lava", "minecraft:flowing_lava") })?
+        let source = sheet.fact(parts, "fluid", never, { value => names_fluid(value, "minecraft:water", "minecraft:lava") })?
+        let amount = sheet.fact(parts, "fluid_level", Vec.filled(parts.len(), 8.0), { value => value.as_f64() })?
+        let falls = sheet.fact(parts, "fluid_falling", never, read_flag)?
+        let burns = sheet.fact(parts, "catch_chance", never, { value => value.as_f64().map { move chance => chance > 0.0 } })?
+        for i in 0..parts.len() {
+            facts.push(BlockFacts {
+                is_air: air[i],
+                is_solid: solid[i],
+                is_replaceable: replaceable[first + i],
+                is_opaque: occludes[i] && occlusion[i].is_cube,
+                has_water: water[i],
+                has_lava: lava[i],
+                is_source: source[i] && amount[i] == 8.0 && !falls[i],
+                is_liquid: id == "minecraft:water" || id == "minecraft:lava",
+                has_collision: !collision[i].is_empty,
+                is_full: collision[i].is_cube,
+                blocks_motion: plain[first + i].blocks_motion,
+                blocks_motion_below_leaves: plain[first + i].blocks_motion_below_leaves,
+                has_top: collision[i].has_top,
+                burns: burns[i],
+                sturdy: sturdy[i],
+                sturdy_centre: centre[i],
+                full_collision: collision[i].full,
+                full_occlusion: if occludes[i] { occlusion[i].full } else { 0 },
+                posts: [collision[i].posts, outline[i].posts],
+            })
+        }
+    }
+    facts
+}
+
+fn names_fluid(value: std.json.Value, first: str, second: str) -> Option<bool> {
+    let name = value.as_str() ?? { return .None }
+    .Some(name == first || name == second)
+}
