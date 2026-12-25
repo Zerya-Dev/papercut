@@ -15,6 +15,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `packs/papercut`: our own data pack, which says what each block and mob does, see [docs/data-packs.md](docs/data-packs.md).
 - `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
   `mpt/docs/protocol.md` and `mpt/src/protocol.ts`.
+- `pkg/light`: the light of blocks and of the sky, without a server around it.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
 - The founding decisions are in `docs/decisions/`.
 
