@@ -1,0 +1,229 @@
+namespace world
+
+const MOBS: str = "papercut/mob"
+/// Mobs count from here, far above the numbers of players. It is a multiple of 1024, because half of the mobs think in
+/// even and half in odd ticks: a mob gets the same half as in a vanilla world with the same players.
+const FIRST_MOB: i32 = 1048577
+const MOB_SALT: u64 = 0x6d6f62
+
+/// Eyes for mobs, who see players with the numbers of vanilla's floats.
+const PERSON_EYES: f64 = 1.6200000047683716
+const SNEAKING_EYES: f64 = 1.2699999809265137
+/// Players reach 3 blocks, in creative mode 2 more, and the server allows for 3 more.
+const ATTACK_REACH: f64 = 8.0
+/// Ticks until a hit with the bare hand has its full strength.
+const ATTACK_TICKS: f32 = 5.0
+const SPRINT_KNOCKBACK: f64 = 0.5
+
+impl entity.Terrain for Chunks {
+    fn state(chunks: Chunks, x: i32, y: i32, z: i32) -> u16 { chunks.get(BlockPos { x, y, z }).id }
+    fn heights(_chunks: Chunks) -> (i32, i32) { (MIN_Y, MAX_Y + 1) }
+    fn is_active(_chunks: Chunks, _x: i32, _z: i32) -> bool { true }
+    /// The world does not know its light, `pkg/net` works it out for clients only.
+    fn light(_chunks: Chunks, _x: i32, _y: i32, _z: i32) -> u8 { 15 }
+}
+
+/// What entities have to know about all states, in the order of their numbers.
+fn Blocks.ground(blocks: Blocks) -> entity.Ground {
+    let ground = entity.Ground.new()
+    let sorts: Vec<(Vec<bool>, entity.Step)> = [
+        (blocks.in_tag("minecraft:pathfinding/open"), .Open), (blocks.in_tag("minecraft:pathfinding/drop_down"), .DropDown),
+        (blocks.in_tag("minecraft:pathfinding/powder_snow"), .PowderSnow), (blocks.in_tag("minecraft:pathfinding/rails"), .Rail),
+        (blocks.in_tag("minecraft:pathfinding/damaging"), .Damage), (blocks.in_tag("minecraft:pathfinding/leaves"), .Leaves),
+        (blocks.in_tag("minecraft:pathfinding/sticky"), .Sticky), (blocks.in_tag("minecraft:pathfinding/avoid_in_air"), .Cocoa),
+        (blocks.in_tag("minecraft:pathfinding/damage_cautious"), .Cautious),
+    ]
+    let (fire, campfires) = (blocks.in_tag("minecraft:fire"), blocks.in_tag("minecraft:campfires"))
+    let (doors, gates) = (blocks.in_tag("minecraft:doors"), blocks.in_tag("minecraft:fence_gates"))
+    let (fences, walls) = (blocks.in_tag("minecraft:fences"), blocks.in_tag("minecraft:walls"))
+    let catching = blocks.in_tag("minecraft:fall_damage_resetting")
+    let smothering = blocks.in_tag("minecraft:causes_suffocation")
+    for id in 0..blocks.len() {
+        let state = BlockState { id: id.to_u16() }
+        let number = blocks.block_of(state)
+        let block = number.to_u64()
+        let facts = blocks.facts(state)
+        let name = blocks.name_of(number)
+        let is_open = blocks.property(state, "open") == .Some("true")
+        let (is_water, is_lava) = (facts.fluid is .Water | .FlowingWater, facts.fluid is .Lava | .FlowingLava)
+        let is_burning = fire[block] || name == "magma_block" || name == "lava_cauldron" || campfires[block] && blocks.property(state, "lit") == .Some("true")
+        let step: entity.Step = if sorts.find_index({ s => s.0[block] }) is .Some(i) { sorts[i].1 }
+            else if is_lava { .Lava } else if is_burning { .Fire }
+            else if doors[block] { if is_open { .OpenDoor } else { .ClosedDoor } }
+            else if fences[block] || walls[block] || gates[block] && !is_open { .Fence }
+            else if !facts.is_open_to(.Land) { .Blocked } else if is_water { .Water } else { .Open }
+        let is_cube = facts.collision == CUBE_SHAPE
+        let matter = blocks.matter(number)
+        let solid = [
+            entity.Box { low: entity.Spot { x: b.low.x, y: b.low.y, z: b.low.z }, high: entity.Spot { x: b.high.x, y: b.high.y, z: b.high.z } }
+            for b in blocks.solid_parts(state)
+        ]
+        ground.add(entity.Facts {
+            block: number,
+            step,
+            water: if is_water { facts.fluid_level } else { 0 },
+            lava: if is_lava { facts.fluid_level } else { 0 },
+            is_firm: is_cube && facts.is_opaque(),
+            smothers: smothering[block] && is_cube && (facts.is_opaque() || facts.is_conductor())
+                || name == "soul_sand" || name == "mud" || name == "dirt_path" || name == "farmland",
+            is_grass: name == "grass_block",
+            post: if fences[block] { .Fence } else if walls[block] || gates[block] { .WallOrGate } else { .None },
+            matter: entity.Matter {
+                friction: matter.friction, speed: matter.speed_factor, jump: matter.jump_factor,
+                bounce: matter.bounce, fall_height: matter.fall_factor, fall_damage: matter.fall_damage,
+                is_sticky: matter.surface == .Honey, is_slimy: matter.surface == .Slime,
+                web: entity.Web { side: matter.slows_side, up: matter.slows_up }, catches: catching[block],
+            },
+        }, solid)
+    }
+    ground
+}
+
+fn Blocks.read_mobs(mut blocks: Blocks, before: Numbering, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    blocks.entities.items = before.items.clone()
+    for id in packs.list(MOBS) {
+        let file = packs.read(MOBS, id)?
+        blocks.fingerprint = mix2(blocks.fingerprint, std.hash.xxh64(file.text, 0))
+        try { blocks.entities.add_kind(file.text)? } catch { entity.BadKind { message } => fail file.bad(message) }
+    }
+    if blocks.entities.put_first(before.mobs) is .Some(name) {
+        fail pack.BadPack { place: "", why: "minecraft:$name is in no pack any more, but there can be some in the world" }
+    }
+}
+
+/// Hands on what happened to entities.
+fn World.collect_events(mut w: World) {
+    if w.herd.events.is_empty() { return }
+    for event in move std.mem.take(mut w.herd.events) { w.outputs.push(.Entity { event }) }
+}
+
+fn World.spawn(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
+    let .Some(kind) = blocks.entities.find_kind(spawn.kind) else { return .None }
+    let values: Vec<(entity.Attribute, f64)> = []
+    for (name, value) in spawn.attributes {
+        if entity.Attribute.from_name(name) is .Some(attribute) { values.push((attribute, value)) }
+    }
+    let id = w.herd.add(blocks.entities, entity.Birth {
+        kind, at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z },
+        seed: mix2(mix2(w.seed.to_u64(), MOB_SALT), w.herd.next_id.to_u64()).to_i64(),
+        first_draw: spawn.seed, velocity: entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }, yaw: spawn.yaw, pitch: spawn.pitch, health: spawn.health,
+        has_ai: spawn.has_ai, is_silent: spawn.is_silent, values,
+    })
+    w.collect_events()
+    .Some(id)
+}
+
+fn World.run_entities(mut w: World, blocks: Blocks) {
+    w.meter.begin(.Entities, 0, NO_PLACE)
+    w.people.clear()
+    for p in w.players { w.people.push(p.person()) }
+    let scene: entity.Scene<Chunks> = entity.Scene {
+        terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.tick.to_i64(), version: w.shapes_version,
+    }
+    w.herd.tick(scene)
+    // As in vanilla, players act after everybody else.
+    for i in 0..w.players.len() {
+        let drift = w.players[i].drift
+        w.herd.push_from(scene, i, mut drift, w.players[i].on_ground)
+        if drift != w.players[i].drift {
+            w.players[i].drift = drift
+            w.players[i].changed = true
+        }
+    }
+    w.collect_events()
+    w.meter.end()
+}
+
+fn Player.person(p: Player) -> entity.Person {
+    entity.Person {
+        id: p.id.raw.to_i32(), at: entity.Spot { x: p.x, y: p.y, z: p.z },
+        eye_height: if p.sneaking { SNEAKING_EYES } else { PERSON_EYES },
+        height: if p.sneaking { BODY_HEIGHTS[1] } else { BODY_HEIGHTS[p.height.to_u64()] },
+        is_sneaking: p.sneaking, is_spectator: p.mode == .Spectator, main: p.main_item, off: p.off_item,
+    }
+}
+
+/// A hit with the bare hand. Tools and enchantments come with items.
+fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
+    if w.players[i].mode == .Spectator || w.players[i].teleported { return }
+    let .Some(mob) = w.herd.find(id) else { return }
+    let person = w.players[i].person()
+    let eyes = entity.Spot { y: person.at.y + person.eye_height, ..person.at }
+    if w.herd.bodies[mob].box().square_to(eyes) > ATTACK_REACH * ATTACK_REACH { return }
+    let ticks = std.num.min(w.tick - w.players[i].swung_at, 100).to_f32()
+    let strength = std.num.clamp((ticks + 0.5) / ATTACK_TICKS, 0.0, 1.0)
+    w.players[i].swung_at = w.tick
+    let is_strong = strength > 0.9
+    let is_running = w.players[i].sprinting && is_strong
+    let is_critical = is_strong && w.players[i].fall > 0.0 && !w.players[i].on_ground && !w.players[i].sprinting
+    if is_running { w.speak_attack(person, entity.ATTACK_KNOCKBACK) }
+    let amount = (0.2f32 + strength * strength * 0.8) * (if is_critical { 1.5f32 } else { 1.0f32 })
+    let hit = entity.Hit { harm: .Player, amount, from: .Some(person.at), by: .Some(person.id) }
+    if !w.herd.hurt(blocks.entities, mob, hit) {
+        w.speak_attack(person, entity.ATTACK_NO_DAMAGE)
+        return
+    }
+    if is_running {
+        w.herd.knock_back(blocks.entities, mob, SPRINT_KNOCKBACK, w.players[i].yaw)
+        w.players[i].sprinting = false
+        w.players[i].changed = true
+    }
+    w.speak_attack(person, if is_critical { entity.ATTACK_CRITICAL } else if is_strong { entity.ATTACK_STRONG } else { entity.ATTACK_WEAK })
+}
+
+fn World.speak_attack(mut w: World, person: entity.Person, sound: u16) {
+    w.herd.note(.Sound { sound, by_player: true, at: person.at, volume: 1.0, pitch: 1.0 })
+}
+
+fn World.command_summon(mut w: World, blocks: Blocks, i: u64, mut line: Line) fails { Confusion, Failure, Missing } {
+    let (name, _) = line.next()?
+    let kind = bare_name(name)
+    let p = w.players[i]
+    let (x, y, z) = if line.is_done() { (p.x, p.y, p.z) } else { line.place(p, false)? }
+    if !line.is_done() { fail Missing { what: "/summon with data" } }
+    if blocks.entities.find_kind(kind).is_none() { fail Missing { what: "entity $kind" } }
+    if !(BlockPos { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }).in_world() {
+        fail Failure { key: "commands.summon.invalidPosition" }
+    }
+    let _ = w.spawn(blocks, Spawn { kind: kind.clone(), x, y, z })
+    w.answer(i, "commands.summon.success", [.Key { key: "entity.minecraft.$kind" }])
+}
+
+/// A click on a block with a spawn egg. False if the item in the hand is something else.
+fn World.use_egg(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) -> bool {
+    let item = w.players[i].main_item
+    let .Some(kind) = blocks.entities.kinds.find_index({ k => k.spawn_egg == item }) else { return false }
+    let place = if blocks.solid_parts(w.chunks.get(pos)).is_empty() { pos } else { pos.step(face) }
+    if !place.in_world() { return true }
+    let yaw = (mix2(w.seed.to_u64(), w.herd.next_id.to_u64()) % 360).to_f32() - 180.0
+    let name = blocks.entities.kinds[kind].name.clone()
+    let _ = w.spawn(blocks, Spawn { kind: name, x: place.x.to_f64() + 0.5, y: place.y.to_f64(), z: place.z.to_f64() + 0.5, yaw })
+    w.outputs.push(.BlockUsed { player: w.players[i].id, pos })
+    true
+}
+
+/// `@e` and `@e[type=cow]`, of the many selectors that vanilla has.
+fn World.command_kill(mut w: World, blocks: Blocks, i: u64, mut line: Line) fails { Confusion, Failure, Missing } {
+    if line.is_done() { fail Missing { what: "/kill for players" } }
+    let (who, _) = line.next()?
+    line.end()?
+    let wanted: Option<str> = if who == "@e" { .None } else if who.starts_with("@e[type=") && who.ends_with("]") {
+        .Some(bare_name(who[8..who.len() - 1].clone()))
+    } else { fail Missing { what: "selector $who for /kill" } }
+    let killed: u64 = 0
+    let last = ""
+    for mob in 0..w.herd.len() {
+        let kind = blocks.entities.kinds[w.herd.lives[mob].kind.to_u64()].name
+        if wanted is .Some(only) && only != kind { continue }
+        if w.herd.hurt(blocks.entities, mob, entity.Hit { harm: .Kill, amount: std.f32.MAX }) {
+            killed += 1
+            last = kind.clone()
+        }
+    }
+    if killed == 0 { fail Failure { key: "argument.entity.notfound.entity" } }
+    if killed == 1 {
+        w.answer(i, "commands.kill.success.single", [.Key { key: "entity.minecraft.$last" }])
+    } else {
+        w.answer(i, "commands.kill.success.multiple", [text_word("$killed")])
+    }
+}
