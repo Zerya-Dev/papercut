@@ -3,7 +3,11 @@
 namespace driver
 
 @derive(std.Json)
-struct Recorded { players: u32 = 1, scene: Vec<Filled>, steps: Vec<RecordedStep>, ticks: Vec<Vec<RecordedEntity>> }
+struct Recorded { players: u32 = 1, seeds: Vec<ChosenSeed> = [], scene: Vec<Filled>, steps: Vec<RecordedStep>, ticks: Vec<Vec<RecordedEntity>> }
+
+/// The seed of a mob that is born later. The first number of an entity is 1025 in the recordings.
+@derive(std.Json)
+struct ChosenSeed { id: i32, seed: str }
 
 @derive(std.Json)
 struct Filled { state: str, from: Vec<i32>, to: Vec<i32> }
@@ -13,17 +17,18 @@ struct RecordedStep { after: u64, who: u64 = 0, player: Option<Act> = .None, spa
 
 @derive(std.Json)
 struct Act {
-    kind: str, to: Vec<f64> = [], yaw: f64 = 0.0, pitch: f64 = 0.0, text: str = "", on: bool = false,
+    kind: str, to: Vec<f64> = [], yaw: f64 = 0.0, pitch: f64 = 0.0, text: str = "", on: bool = false, entity: str = "cow",
 }
 
-/// What is not there is as in the tick before, and `age` has gone on by one. When one comes or goes, everything is there.
+/// What is not there is as in the tick before, and `age`, `growth` and `love` have gone on by one. When one comes or goes, everything is there.
 @derive(std.Json)
 struct RecordedEntity {
     pos: Option<Vec<f64>> = .None, velocity: Option<Vec<f64>> = .None, yaw: Option<f64> = .None, pitch: Option<f64> = .None,
     head: Option<f64> = .None, body: Option<f64> = .None, ground: Option<bool> = .None, fall: Option<f64> = .None,
     age: Option<i32> = .None, health: Option<f64> = .None,
     @std.Json(rename: "hurtTime") hurt_time: Option<i32> = .None, cooldown: Option<i32> = .None,
-    @std.Json(rename: "deathTime") death_time: Option<i32> = .None, idle: Option<i32> = .None, goals: Option<Vec<str>> = .None,
+    @std.Json(rename: "deathTime") death_time: Option<i32> = .None, idle: Option<i32> = .None, growth: Option<i32> = .None,
+    love: Option<i32> = .None, goals: Option<Vec<str>> = .None,
     /// Without nodes there is no path.
     path: Option<PathView> = .None, random: Option<str> = .None,
 }
@@ -41,6 +46,8 @@ fn EntityView.follow(mut e: EntityView, change: RecordedEntity) {
     e.ground = change.ground ?? e.ground
     e.fall = change.fall ?? e.fall
     e.age = change.age ?? (e.age + 1)
+    e.growth = change.growth ?? (if e.growth > 0 { e.growth - 1 } else if e.growth < 0 { e.growth + 1 } else { 0 })
+    e.love = change.love ?? (std.num.max(e.love, 1) - 1)
     e.health = change.health ?? e.health
     e.hurt_time = change.hurt_time ?? e.hurt_time
     e.cooldown = change.cooldown ?? e.cooldown
@@ -61,7 +68,12 @@ fn fill(mut engine: world.Engine, scene: Vec<Filled>) needs { world.Journal } fa
     }
 }
 
-fn act(mut engine: world.Engine, who: u64, act: Act) -> Option<world.Input> {
+/// The numbers of vanilla begin elsewhere.
+fn our_number(id: i32) -> i32 { id + 1047552 }
+
+fn act(mut engine: world.Engine, who: u64, act: Act) -> Option<world.Input> needs { world.Journal } fails { std.sys.IoError } {
+    let player = engine.world.players[who].id
+    let mob: u64 = if act.entity.ends_with("#2") { 1 } else { 0 }
     match act.kind {
         "move" => {
             // The recorded player was moved by the tool, so nothing checks the way.
@@ -76,14 +88,27 @@ fn act(mut engine: world.Engine, who: u64, act: Act) -> Option<world.Input> {
             engine.world.players[who] = p
             .None
         },
-        "attack" => .Some(.Attack { player: TESTER, entity: engine.world.herd.lives[0].id }),
+        "attack" => .Some(.Attack { player, entity: engine.world.herd.lives[mob].id }),
+        "interact" => .Some(.Interact { player, entity: engine.world.herd.lives[mob].id, is_off_hand: false }),
+        "put" => {
+            engine.world.herd.bodies[0].at = entity.Spot { x: act.to[0], y: act.to[1], z: act.to[2] }
+            .None
+        },
+        "hurt" => {
+            let p = engine.world.players[0]
+            let hit = entity.Hit { harm: .Player, amount: 1.0, from: .Some(entity.Spot { x: p.x, y: p.y, z: p.z }), by: .Some(1) }
+            let _ = engine.world.herd.hurt(engine.blocks.entities, mob, hit)
+            .None
+        },
         "sprint" => .Some(.Stand { player: TESTER, sneaking: false, sprinting: act.on }),
         "command" => if act.text.starts_with("item ") {
             let words = [word.clone() for word in std.text.split(act.text, " ")]
-            let name = "minecraft:${words[6]}"
-            let main = engine.blocks.entities.items.find_index({ known => known == name }) ?? 0
-            .Some(.HoldItems { player: TESTER, main: main.to_u16(), off: 0 })
-        } else if act.text.contains("spectator") { .Some(.Command { player: TESTER, text: "gamemode spectator" }) } else { .None },
+            let thing = engine.blocks.items.find("minecraft:${words[6]}") ?? 0
+            let count = if words.len() > 7 { std.num.parse_u64(words[7]) ?? 1 } else { 1u64 }
+            let stack = if thing == 0 { item.Stack {} } else { item.Stack { item: thing, count: count.to_u8() } }
+            engine.give(player, engine.world.players[who].bag.chosen, stack)?
+            .None
+        } else if act.text.starts_with("gamemode") { .Some(.Command { player, text: act.text.clone() }) } else { .None },
         _ => .None,
     }
 }
@@ -98,6 +123,7 @@ fn differences(ours: EntityView, theirs: EntityView) -> str {
         ("health", ours.health, theirs.health), ("age", ours.age.to_f64(), theirs.age.to_f64()),
         ("hurtTime", ours.hurt_time.to_f64(), theirs.hurt_time.to_f64()), ("cooldown", ours.cooldown.to_f64(), theirs.cooldown.to_f64()),
         ("deathTime", ours.death_time.to_f64(), theirs.death_time.to_f64()), ("idle", ours.idle.to_f64(), theirs.idle.to_f64()),
+        ("growth", ours.growth.to_f64(), theirs.growth.to_f64()), ("love", ours.love.to_f64(), theirs.love.to_f64()),
     ] { if a != b { found.push_str("; $name $a, vanilla $b") } }
     if ours.ground != theirs.ground { found.push_str("; ground ${ours.ground}") }
     if ours.random != theirs.random { found.push_str("; random ${ours.random}, vanilla ${theirs.random}") }
@@ -124,16 +150,31 @@ fn replay_recorded(mut engine: world.Engine, recorded: Recorded) -> Option<str>
     let players = [world.PlayerId { raw: n } for n in 1..=recorded.players]
     for player in [world.PlayerId { raw: 1 }, world.PlayerId { raw: 2 }] { engine.tick([.Leave { player }])? }
     engine.reset(0)?
+    engine.world.herd.chosen_seeds = [(our_number(chosen.id), std.num.parse_i64(chosen.seed) ?? 0) for chosen in recorded.seeds]
+    engine.world.drops_loot = !recorded.seeds.is_empty()
     fill(mut engine, recorded.scene)?
     let known: Vec<EntityView> = []
+    let late: Vec<Act> = []
+    let was_put = false
     let inputs: Vec<world.Input> = [.Join { player, uuid_high: 0, uuid_low: player.raw.to_u64(), name: "Tester${player.raw}", level: 4 } for player in players]
     for tick in 1..=recorded.ticks.len() {
+        for done in late {
+            let _ = act(mut engine, 0, done)?
+            if done.kind == "put" { was_put = true }
+        }
+        late.clear()
         engine.tick(inputs)?
         inputs.clear()
         for step in recorded.steps {
             if step.after != tick { continue }
             if step.spawn is .Some(wanted) { spawn(mut engine, std.json.Cursor.new(std.json.encode(wanted)))? }
-            if step.player is .Some(done) { if act(mut engine, step.who, done) is .Some(input) { inputs.push(input) } }
+            if step.player is .Some(done) {
+                if done.kind == "put" || done.kind == "hurt" {
+                    late.push(done.clone())
+                    continue
+                }
+                if act(mut engine, step.who, done)? is .Some(input) { inputs.push(input) }
+            }
         }
         let ours = [mob_view(engine, i) for i in 0..engine.world.herd.len()]
         for drop in engine.world.drops.list { ours.push(as_mob(item_view(drop))) }
@@ -144,6 +185,8 @@ fn replay_recorded(mut engine: world.Engine, recorded: Recorded) -> Option<str>
         if known.len() != ours.len() { known = ours.clone() }
         for i in 0..ours.len() {
             known[i].follow(theirs[i])
+            // What `/tp` does to the one it moves is not the matter here, only what the others make of it.
+            if was_put && i == 0 { continue }
             let found = differences(ours[i], known[i])
             if !found.is_empty() { return .Some("tick $tick, entity $i: $found") }
         }

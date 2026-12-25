@@ -71,6 +71,7 @@ pub struct Mind {
     priv steady_head: f32 = 0.0,
     priv steady_ticks: i32 = 0,
     priv pace: Pace = Pace {},
+    priv labour: Option<Labour> = .None,
 }
 
 /// Whether a mob gets on with its path.
@@ -84,7 +85,7 @@ struct Leg { cell: Cell = Cell { x: 0, y: 0, z: 0 }, since: i64 = 0, last_tick: 
 
 /// What a mob cannot change about itself while it thinks.
 @derive(Copy)
-struct Thinker { kind: view Kind, id: i32, water: f64, lava: f64 }
+struct Thinker { kind: view Kind, company: Company, eye_height: f64, id: i32, water: f64, lava: f64 }
 
 /// The goals that run, as the kind of the mob calls them.
 pub fn Mind.goal_names(m: Mind, kind: Kind) -> Vec<str> { [kind.goals[i].name.clone() for i in 0..kind.goals.len() if m.runs(i)] }
@@ -97,6 +98,11 @@ fn Mind.forget(mut m: Mind) {
     m.running = 0
     m.memos = [Memo {}; 12]
     m.gait = .Rest
+}
+
+fn Mind.is_panicking(m: Mind, kind: Kind) -> bool {
+    for i in 0..kind.goals.len() { if m.runs(i) && kind.goals[i].task is .Panic { return true } }
+    false
 }
 
 fn bit(i: u64) -> u16 { 1u16 << i.to_u16() }
@@ -149,8 +155,20 @@ fn Scene.can_start<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, body: Body
             m.memos[i].place = place
             true
         },
-        // An adult that nobody fed does neither.
-        .Breed | .FollowParent => false,
+        .Breed => {
+            if l.love <= 0 { return false }
+            let .Some(partner) = t.company.nearest else { return false }
+            m.memos[i].who = partner.id
+            true
+        },
+        .FollowParent => {
+            if !l.is_young() { return false }
+            let .Some(parent) = t.company.nearest else { return false }
+            if parent.at.minus(body.at).square() < LONELY_DISTANCE * LONELY_DISTANCE { return false }
+            m.memos[i].who = parent.id
+            m.memos[i].timer = 0
+            true
+        },
         .Tempt { items } => {
             if m.memos[i].timer > 0 {
                 m.memos[i].timer -= 1
@@ -178,7 +196,15 @@ fn Scene.goes_on<T: Terrain>(s: Scene<T>, mut m: Mind, l: Life, body: Body, goal
     match goal.task {
         .Float => t.water > FLOAT_DEPTH || t.lava > 0.0,
         .Panic | .Stroll => m.is_walking(),
-        .Breed | .FollowParent => false,
+        .Breed => {
+            let .Some(partner) = t.company.of(m.memos[i].who) else { return false }
+            partner.is_ready && m.memos[i].timer < LONGEST_COURTSHIP
+        },
+        .FollowParent => {
+            let .Some(parent) = t.company.of(m.memos[i].who) else { return false }
+            let square = parent.at.minus(body.at).square()
+            l.is_young() && parent.is_alive && square >= LONELY_DISTANCE * LONELY_DISTANCE && square <= LOST_DISTANCE * LOST_DISTANCE
+        },
         .Tempt { items } => s.is_tempted(mut m, l, body, items, i),
         .LookAtPlayer { range } => {
             let .Some(who) = s.person(m.memos[i].who) else { return false }
@@ -209,6 +235,7 @@ fn Mind.stop(mut m: Mind, goal: Goal, i: u64) {
             m.memos[i].timer = TEMPT_PAUSE
         },
         .Panic | .Stroll => m.path = .None,
+        .Breed => m.memos[i].timer = 0,
         _ => {},
     }
 }
@@ -233,10 +260,26 @@ fn Scene.act<T: Terrain>(s: Scene<T>, mut m: Mind, mut l: Life, body: Body, goal
         .LookAround => {
             m.memos[i].timer -= 1
             let way = m.memos[i].place
-            let at = Spot { x: body.at.x + way.x, y: body.at.y + t.kind.eye_height, z: body.at.z + way.z }
+            let at = Spot { x: body.at.x + way.x, y: body.at.y + t.eye_height, z: body.at.z + way.z }
             m.look = .Some(LookWish { at, speed: HEAD_SPEED, ticks: LOOK_TICKS })
         },
-        .Panic | .Stroll | .Breed | .FollowParent => {},
+        .Breed => {
+            let .Some(partner) = t.company.of(m.memos[i].who) else { return }
+            m.look = .Some(LookWish { at: partner.eyes, speed: HEAD_SPEED, ticks: LOOK_TICKS })
+            s.go_to(mut m, body, t, partner.at, goal.speed, true, mut f)
+            m.memos[i].timer += 1
+            if m.memos[i].timer >= COURTSHIP && partner.at.minus(body.at).square() < PARTNER_REACH * PARTNER_REACH {
+                m.labour = .Some(Labour { partner: partner.id, at: body.at })
+            }
+        },
+        .FollowParent => {
+            m.memos[i].timer -= 1
+            if m.memos[i].timer > 0 { return }
+            m.memos[i].timer = FOLLOW_PAUSE
+            let .Some(parent) = t.company.of(m.memos[i].who) else { return }
+            s.go_to(mut m, body, t, parent.at, goal.speed, true, mut f)
+        },
+        .Panic | .Stroll => {},
     }
 }
 
@@ -270,7 +313,7 @@ fn Scene.is_tempted<T: Terrain>(s: Scene<T>, mut m: Mind, l: Life, body: Body, i
 }
 
 fn Scene.player_to_look_at<T: Terrain>(s: Scene<T>, body: Body, t: Thinker, range: f64) -> Option<i32> {
-    let eyes = Spot { y: body.at.y + t.kind.eye_height, ..body.at }
+    let eyes = Spot { y: body.at.y + t.eye_height, ..body.at }
     let best: Option<(f64, i32)> = .None
     for p in s.everybody() {
         if p.is_spectator || !p.is_seen_within(p.at.minus(body.at).square(), range) { continue }
@@ -286,7 +329,7 @@ fn Scene.turn_head<T: Terrain>(s: Scene<T>, mut m: Mind, mut body: Body, t: Thin
     body.pitch = 0.0
     if m.look is .Some(wish) {
         let circle = s.rules.circle
-        let way = wish.at.minus(Spot { y: body.at.y + t.kind.eye_height, ..body.at })
+        let way = wish.at.minus(Spot { y: body.at.y + t.eye_height, ..body.at })
         let across = way.flat_square().sqrt()
         if way.x.abs() > SAME_WAY || way.z.abs() > SAME_WAY { m.head = turned(m.head, circle.yaw(way.x, way.z), wish.speed) }
         if way.y.abs() > SAME_WAY || across > SAME_WAY { body.pitch = turned(0.0, circle.pitch(way.y, across), MOST_PITCH) }

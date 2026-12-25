@@ -107,9 +107,9 @@ fn World.spawn(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
     }
     let id = w.herd.add(blocks.entities, entity.Birth {
         kind, at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z },
-        seed: mix2(mix2(w.seed.to_u64(), MOB_SALT), w.herd.next_id.to_u64()).to_i64(),
+        seed: w.herd.seed_of(w.herd.next_id),
         first_draw: spawn.seed, velocity: entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }, yaw: spawn.yaw, pitch: spawn.pitch, health: spawn.health,
-        has_ai: spawn.has_ai, is_silent: spawn.is_silent, values,
+        has_ai: spawn.has_ai, is_silent: spawn.is_silent, growth: spawn.growth, love: spawn.love, values,
     })
     w.collect_events()
     .Some(id)
@@ -132,7 +132,7 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
     w.people.clear()
     for p in w.players { w.people.push(p.person()) }
     let scene: entity.Scene<Chunks> = entity.Scene {
-        terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.tick.to_i64(), version: w.shapes_version,
+        terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.tick.to_i64(), version: w.shapes_version, has_loot: w.drops_loot,
     }
     if !w.herd.is_empty() { w.herd.tick(scene) }
     if !w.drops.is_empty() { w.drops.tick(scene, mut w.herd.events) }
@@ -165,13 +165,42 @@ fn Player.blow(p: Player, blocks: Blocks) -> (f32, f32) {
     (ATTACK_DAMAGE + held.hit_damage, 20.0 / (ATTACK_SPEED + held.hit_speed))
 }
 
+/// Players touch what is so near to their eyes.
+fn World.reaches(w: World, i: u64, mob: u64) -> bool {
+    let person = w.players[i].person()
+    let eyes = entity.Spot { y: person.at.y + person.eye_height, ..person.at }
+    w.herd.bodies[mob].box().square_to(eyes) <= ATTACK_REACH * ATTACK_REACH
+}
+
+/// Food and spawn eggs do something to a mob, everything else is missing.
+fn World.interact(mut w: World, blocks: Blocks, i: u64, id: i32, is_off_hand: bool) {
+    let p = w.players[i]
+    if p.mode == .Spectator || p.teleported { return }
+    let .Some(mob) = w.herd.find(id) else { return }
+    if !w.reaches(i, mob) || !w.herd.lives[mob].is_alive() { return }
+    let kind = blocks.entities.kinds[w.herd.lives[mob].kind.to_u64()]
+    let held = if is_off_hand { p.off_item } else { p.main_item }
+    if held == 0 { return }
+    if held == kind.spawn_egg {
+        if kind.small.is_none() { return }
+        let _ = w.herd.add_young(blocks.entities, mob)
+        w.outputs.push(.ArmMoved { player: p.id, is_off_hand, is_told: true })
+    } else {
+        if !kind.food.contains(held) { return }
+        let meal = w.herd.feed(mob)
+        if meal == .Refused { return }
+        w.outputs.push(.ArmMoved { player: p.id, is_off_hand, is_told: meal == .Love })
+    }
+    w.use_up(blocks, i, is_off_hand)
+    w.collect_events()
+}
+
 /// Enchantments do not exist yet.
 fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
     if w.players[i].mode == .Spectator || w.players[i].teleported { return }
     let .Some(mob) = w.herd.find(id) else { return }
     let person = w.players[i].person()
-    let eyes = entity.Spot { y: person.at.y + person.eye_height, ..person.at }
-    if w.herd.bodies[mob].box().square_to(eyes) > ATTACK_REACH * ATTACK_REACH { return }
+    if !w.reaches(i, mob) { return }
     let ticks = std.num.min(w.tick - w.players[i].swung_at, 100).to_f32()
     let (base, pause) = w.players[i].blow(blocks)
     let strength = std.num.clamp((ticks + 0.5) / pause, 0.0, 1.0)

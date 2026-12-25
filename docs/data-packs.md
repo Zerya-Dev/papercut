@@ -185,12 +185,13 @@ is not empty there), `water` (a source) and `anything` (no air).
 
 A kind of mob, for example [cow.json](../packs/papercut/data/papercut/papercut/mob/cow.json). `entity` is its name in
 Minecraft without `minecraft:`, and `spawn_egg` the item that makes one. Sizes are in blocks, `tracking_range` is in chunks
-and times are in ticks. `attributes` that are missing have vanilla's default. `path_costs` names kinds of ground from
+and times are in ticks. `food` lists the items that make it fall in love or grow. `young` has the size of its young ones,
+and a kind without it has none. `attributes` that are missing have vanilla's default. `path_costs` names kinds of ground from
 `pkg/entity/step.blood`; below 0 the mob never goes there.
 
 `goals` are what it can want. The lowest `priority` wins when two need the same: the legs, the head or a jump. The goals
 are `float`, `panic`, `breed`, `tempt` (with `items`), `follow_parent`, `stroll`, `look_at_player` (with `range`) and
-`look_around`. `breed` and `follow_parent` do nothing yet. A new goal needs code in `pkg/entity/mind.blood`.
+`look_around`. A new goal needs code in `pkg/entity/mind.blood`.
 
 ## Several packs
 
