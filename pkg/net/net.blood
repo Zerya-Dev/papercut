@@ -2,23 +2,37 @@
 /// world `take_inputs` before a tick and `publish` after it. The rest of the package is codecs.
 namespace net
 
-/// Where players appear, from `mpt/docs/protocol.md`.
+/// Where a player is until the world says so.
 pub const JOINING_PLACE: Place = Place { x: 0.5, y: 66.0, z: 0.5 }
 
 /// Frames the network thread may lag behind before `publish` waits for it.
 priv const FRAMES_IN_FLIGHT: u64 = 64
 
+priv const ALL_CHUNKS: u64 = 1000000
+
 pub struct Options {
     pub motd: str = "Papercut",
     /// How many chunks a player sees in each direction, unless the client asks for less.
     pub view: i32 = 12,
-    pub chunks_per_tick: u64 = 64,
+    /// How far blocks and entities tick. Clients only want to know it.
+    pub simulation: i32 = 12,
+    pub dimension: Dimension = Dimension {},
     /// Sends chunks as fast as each client asks for. Off under a test driver, which wants them all at once.
     pub follow_pace: bool = true,
     pub max_players: u64 = 100,
     /// Off under a test driver, where nothing may depend on real time.
     pub kick_silent: bool = true,
     pub rights: Rights = Rights {},
+}
+
+/// What clients hear about the world that they are in.
+pub struct Dimension {
+    /// Without `minecraft:`. Its type has the same name.
+    pub name: str = "overworld",
+    pub sea_level: i32 = 63,
+    /// Clients draw the horizon of a flat world lower.
+    pub is_flat: bool = true,
+    pub spawn: world.BlockPos = world.SPAWN,
 }
 
 pub struct Network {
@@ -211,7 +225,7 @@ pub fn Network.drop_inputs(n: Network) {
 pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
     let frame = Frame {
         tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
-        views: [], chunks: ChunkNews {}, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
+        views: [], chunks: ChunkNews { has_sky: engine.world.climate.has_sky }, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
         let gone: Vec<(world.PlayerId, world.PlayerId)> = []
@@ -274,6 +288,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                         } else if s.seen.remove(player.raw) { gone.push((s.player, player)) }
                     }
                 },
+                .ChunkReady { pos } => for s in mut seats { if s.in_world { s.chunk_is_ready(pos) } },
                 _ => (),
             }
         }
@@ -311,8 +326,8 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
             }
             frame.places.push((s.player, s.place))
             if s.take_ack() is .Some(sequence) { frame.acks.push((s.player, sequence)) }
-            let most = n.options.chunks_per_tick
-            let change = s.update_view(n.options.view, if n.options.follow_pace { s.pace(most) } else { most })
+            let limit = if n.options.follow_pace { s.take_turn() } else { ALL_CHUNKS }
+            let change = s.update_view(engine.world.chunks, n.options.view, limit)
             for pos in change.add {
                 if !frame.chunks.has(pos) {
                     frame.chunks.add(engine.world.chunks.copy_chunk(pos, true))
