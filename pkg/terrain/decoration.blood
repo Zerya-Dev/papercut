@@ -1,0 +1,430 @@
+namespace terrain
+
+/// A chunk is finished when those around it are decorated, which need others before them: along x and along z up to so many
+/// chunks away. See `worldgen.decorations_for`.
+const MARGIN: (i32, i32) = (18, 6)
+/// So much farther than the players need them chunks stay, for those who turn around.
+const SPARE: i32 = 8
+/// So many more chunks than the last time make it worth to look for those that nobody needs.
+const SWEEP_EVERY: u64 = 512
+/// So many beds in which no thread works right now stay, those that were used last.
+const MOST_IDLE: u64 = 8
+/// The places of chunks that are gone take room too.
+const MOST_BEGUN: u64 = 200000
+/// As long as nobody says where the players are, a new bed begins beyond these numbers.
+const MOST_RAW: u64 = 3000
+const MOST_FINISHED: u64 = 10000
+/// Unfinished chunks that are not packed have about 300 KB each.
+const MOST_AWAKE: u64 = 512
+
+/// Unfinished chunks that grew together. A chunk that is thrown away takes along what its neighbours wrote into it, and
+/// they are not decorated twice. So whoever needs it again begins another bed, and the others go on in theirs.
+struct Bed {
+    number: u64,
+    /// Those that are not finished and that no thread works on.
+    raw: Map<world.ChunkPos, Plot> = Map.new(),
+    /// All that were ever begun here.
+    begun: Set<world.ChunkPos> = Set.new(),
+    decorated: Set<world.ChunkPos> = Set.new(),
+    /// Those that were thrown away.
+    lost: Set<world.ChunkPos> = Set.new(),
+    /// How many threads make a chunk here.
+    users: u64 = 0,
+    /// The number of the last request that came here.
+    last_use: u64 = 0,
+    /// Nobody begins anything here any more.
+    is_closed: bool = false,
+}
+
+struct Plots {
+    /// The oldest first.
+    beds: Vec<Bed> = [],
+    next_bed: u64 = 0,
+    requests: u64 = 0,
+    /// The chunks that nobody packed yet with their beds, the one that waits longest at the front. Those with an old number
+    /// are gone.
+    unpacked: std.VecDeque<(u64, u64, world.ChunkPos)> = std.VecDeque.new(),
+    awake: u64 = 0,
+    most_awake: u64 = MOST_AWAKE,
+    next_number: u64 = 0,
+    /// Nothing as long as nobody said where the players are.
+    views: Option<Vec<world.ChunkPos>> = .None,
+    radius: i32 = 0,
+    /// Chunks that threads make right now, wherever the players are.
+    asked: Vec<world.ChunkPos> = [],
+    next_sweep: u64 = 0,
+    finished: Map<world.ChunkPos, world.Chunk> = Map.new(),
+    waiting: u64 = 0,
+}
+
+/// What is thrown away. It is freed when the others can go on.
+@derive(std.Default)
+struct Rubbish { plots: Vec<Plot> = [], chunks: Vec<world.Chunk> = [], beds: Vec<Bed> = [] }
+
+/// Decorates chunks on several threads. A decoration changes the chunks around it and depends on the decorations there, so
+/// the threads share all chunks that are not finished, and take each other's work. The order in which chunks are asked for
+/// never matters. See `worldgen.is_decorated_before`.
+struct Garden {
+    plots: Mutex<Plots>,
+    /// One item for each thread that waits for the work of another one.
+    news: std.sync.Channel<()>,
+    caves: worldgen.Caves,
+}
+
+/// A chunk wakes up and rests again about ten times until it is finished. That costs a fifth of making it, so only those
+/// that wait long are packed.
+enum Plot {
+    Awake { chunk: worldgen.Chunk, number: u64 }
+    Resting { chunk: worldgen.RestingChunk }
+}
+
+enum Job {
+    Finished { chunk: world.Chunk }
+    Generate { pos: world.ChunkPos }
+    Decorate { pos: world.ChunkPos, chunks: Vec<Plot> }
+    Pack { chunk: Plot }
+    Wait
+}
+
+fn Garden.new() -> Garden {
+    Garden { plots: Mutex.new(Plots {}), news: std.sync.Channel.new(0), caves: worldgen.Caves.new() }
+}
+
+fn Garden.release(move garden: Garden) {
+    let Garden { plots, news, caves, .. } = move garden
+    worldgen.Caves.release(move caves)
+    let _ = Mutex.into_inner(move plots)
+    std.sync.Channel.release(move news)
+}
+
+/// Works, also for other chunks that this one needs, until the chunk is finished.
+fn Garden.chunk(garden: Garden, d: worldgen.Decorator, g: worldgen.Generator, mut worker: worldgen.Worker, pos: world.ChunkPos) -> world.Chunk {
+    let needed = [world.ChunkPos { x, z } for (x, z) in worldgen.decorations_for(pos.x, pos.z)]
+    let (bed, _rubbish) = garden.plots.with { mut p =>
+        p.asked.push(pos)
+        let rubbish = p.sweep()
+        (p.join(pos, needed), move rubbish)
+    }
+    let chunk = garden.finish_chunk(d, g, mut worker, pos, needed, bed)
+    let _rest = garden.plots.with { mut p =>
+        if p.asked.find_index({ other => other == pos }) is .Some(i) { let _ = try p.asked.swap_remove(i) }
+        p.leave(bed)
+    }
+    chunk
+}
+
+fn Garden.finish_chunk(
+    garden: Garden, d: worldgen.Decorator, g: worldgen.Generator, mut worker: worldgen.Worker, pos: world.ChunkPos, needed: Vec<world.ChunkPos>, bed: u64,
+) -> world.Chunk {
+    loop {
+        match move garden.plots.with({ mut p => p.next(bed, pos, needed) }) {
+            .Finished { chunk } => return chunk,
+            .Generate { pos: place } => {
+                worker.generate_shared(g, garden.caves, place.x, place.z)
+                let made = worker.take_chunk(g, place.x, place.z)
+                garden.tell(garden.plots.with { mut p => p.put_back(bed, [(place, move made)], .None) })
+                garden.pack_oldest()
+            }
+            .Decorate { pos: middle, chunks } => {
+                let awake: Vec<worldgen.Chunk> = []
+                for plot in move chunks { awake.push(plot.wake()) }
+                let area = worldgen.Area.new(move awake)
+                d.decorate(g, mut area)
+                let done: Vec<(world.ChunkPos, worldgen.Chunk)> = []
+                for chunk in move area.into_chunks() { done.push((world.ChunkPos { x: chunk.x, z: chunk.z }, move chunk)) }
+                garden.tell(garden.plots.with { mut p => p.put_back(bed, move done, .Some(middle)) })
+                garden.pack_oldest()
+            }
+            .Pack { chunk } => {
+                let result = pack_chunk(chunk.wake(), pos)
+                garden.tell(garden.plots.with { mut p => p.finish(result) })
+                return result
+            }
+            .Wait => { let _ = garden.news.recv() ?? () }
+        }
+    }
+}
+
+fn Garden.memory(garden: Garden) -> Vec<world.Holder> {
+    let raw = world.Room {}
+    let finished = world.Room {}
+    garden.plots.with { mut p =>
+        for bed in p.beds {
+            raw.add(world.Room.from_map(bed.raw))
+            bed.raw.for_each { _, plot => raw.add(world.Room { count: 0, used: plot.bytes(), held: plot.bytes() }) }
+            raw.add(world.Room.from_set(bed.begun).counting(0))
+            raw.add(world.Room.from_set(bed.decorated).counting(0))
+            raw.add(world.Room.from_set(bed.lost).counting(0))
+        }
+        finished = world.Room.from_map(p.finished)
+        p.finished.for_each { _, chunk => finished.add(chunk.room().counting(0)) }
+    }
+    let caves = garden.caves.bytes()
+    [
+        world.Holder { part: "terrain in the making", room: raw }, world.Holder { part: "finished terrain", room: finished },
+        world.Holder { part: "caves", room: world.Room { count: 1, used: caves, held: caves } },
+    ]
+}
+
+/// Packs chunks until no more than `most_awake` are not.
+fn Garden.pack_oldest(garden: Garden) {
+    while garden.plots.with({ mut p => p.take_oldest() }) is .Some((bed, pos, chunk)) {
+        let resting = chunk.rest()
+        garden.tell(garden.plots.with { mut p =>
+            if p.place_of(bed) is .Some(i) { p.beds[i].raw.insert(pos, .Resting { chunk: move resting }) }
+            std.mem.replace(mut p.waiting, 0)
+        })
+    }
+}
+
+fn Plot.bytes(plot: Plot) -> u64 {
+    match plot {
+        .Awake { chunk, .. } => chunk.bytes(),
+        .Resting { chunk } => chunk.bytes(),
+    }
+}
+
+fn Plot.wake(move plot: Plot) -> worldgen.Chunk {
+    match move plot {
+        .Awake { chunk, .. } => chunk,
+        .Resting { chunk } => chunk.wake(),
+    }
+}
+
+fn Garden.tell(garden: Garden, waiting: u64) { for _ in 0..waiting { let _ = garden.news.send(()) } }
+
+/// From now on chunks far from all squares up to `radius` around the centers may be forgotten.
+fn Garden.stay_near(garden: Garden, move centers: Vec<world.ChunkPos>, radius: i32) {
+    let _rubbish = garden.plots.with { mut p =>
+        // Nobody asks for more chunks then, so nothing else would throw these away.
+        if centers.is_empty() { p.next_sweep = 0 }
+        p.views = .Some(move centers)
+        p.radius = radius
+        p.sweep()
+    }
+}
+
+fn Plots.place_of(p: Plots, bed: u64) -> Option<u64> { p.beds.find_index { other => other.number == bed } }
+
+/// The oldest bed that still has everything the chunk needs, or a new one. `leave` has to follow.
+fn Plots.join(mut p: Plots, pos: world.ChunkPos, needed: Vec<world.ChunkPos>) -> u64 {
+    p.requests += 1
+    for i in 0..p.beds.len() {
+        if !p.beds[i].suits(pos, needed) { continue }
+        p.beds[i].users += 1
+        p.beds[i].last_use = p.requests
+        return p.beds[i].number
+    }
+    p.next_bed += 1
+    p.beds.push(Bed { number: p.next_bed, users: 1, last_use: p.requests })
+    p.next_bed
+}
+
+fn Bed.suits(bed: Bed, pos: world.ChunkPos, needed: Vec<world.ChunkPos>) -> bool {
+    if bed.is_closed || bed.lost.contains(pos) { return false }
+    if bed.lost.is_empty() { return true }
+    std.slice.all(needed, { middle => bed.decorated.contains(middle) || !std.slice.any(around(middle), { place => bed.lost.contains(place) }) })
+}
+
+/// The 3 x 3 chunks that a decoration changes.
+fn around(middle: world.ChunkPos) -> [world.ChunkPos; 9] {
+    let (x, z) = (middle.x, middle.z)
+    [
+        world.ChunkPos { x: x - 1, z: z - 1 }, world.ChunkPos { x: x - 1, z }, world.ChunkPos { x: x - 1, z: z + 1 },
+        world.ChunkPos { x, z: z - 1 }, middle, world.ChunkPos { x, z: z + 1 },
+        world.ChunkPos { x: x + 1, z: z - 1 }, world.ChunkPos { x: x + 1, z }, world.ChunkPos { x: x + 1, z: z + 1 },
+    ]
+}
+
+fn Plots.leave(mut p: Plots, bed: u64) -> Rubbish {
+    if p.place_of(bed) is .Some(i) { p.beds[i].users -= 1 }
+    let rubbish = Rubbish {}
+    p.drop_beds(mut rubbish)
+    rubbish
+}
+
+/// Throws away the beds in which nothing grows any more.
+fn Plots.drop_beds(mut p: Plots, mut rubbish: Rubbish) {
+    let i: u64 = 0
+    while i < p.beds.len() {
+        if p.beds[i].users > 0 || !(p.beds[i].is_closed || p.beds[i].raw.is_empty()) {
+            i += 1
+            continue
+        }
+        p.beds[i].raw.for_each { _, plot => if plot is .Awake { .. } { p.awake -= 1 } }
+        if (try p.beds.remove(i)) is .Ok(bed) { rubbish.beds.push(move bed) }
+    }
+}
+
+/// Without those in closed beds, which are gone soon.
+fn Plots.unfinished(p: Plots) -> u64 {
+    let raw: u64 = 0
+    for bed in p.beds { if !bed.is_closed { raw += bed.raw.len() } }
+    raw
+}
+
+fn Plots.sweep(mut p: Plots) -> Rubbish {
+    let rubbish = Rubbish {}
+    let raw = p.unfinished()
+    if p.views.is_none() {
+        if raw < MOST_RAW && p.finished.len() < MOST_FINISHED { return rubbish }
+        for bed in mut p.beds { bed.is_closed = true }
+        p.lose_finished(mut rubbish)
+        p.drop_beds(mut rubbish)
+        return rubbish
+    }
+    if raw + p.finished.len() < p.next_sweep { return rubbish }
+    for i in 0..p.beds.len() {
+        if p.beds[i].begun.len() > MOST_BEGUN { p.beds[i].is_closed = true }
+        let far = [pos for pos in p.beds[i].raw.keys() if !p.is_needed(pos, MARGIN)]
+        for pos in far {
+            if p.take(i, pos) is .Some(plot) { rubbish.plots.push(move plot) }
+            let _ = p.beds[i].lost.insert(pos)
+        }
+    }
+    p.lose_finished(mut rubbish)
+    p.close_needless_beds()
+    p.drop_beds(mut rubbish)
+    p.next_sweep = p.unfinished() + p.finished.len() + SWEEP_EVERY
+    rubbish
+}
+
+/// Without this everybody who comes back to the edge of what stays for others would leave a bed behind.
+fn Plots.close_needless_beds(mut p: Plots) {
+    let idle: Vec<(u64, u64)> = []
+    for i in 0..p.beds.len() {
+        if p.beds[i].users > 0 || p.beds[i].is_closed { continue }
+        if p.is_covered(i) { p.beds[i].is_closed = true } else { idle.push((p.beds[i].last_use, i)) }
+    }
+    idle.sort()
+    for k in 0..idle.len().saturating_sub(MOST_IDLE) { p.beds[idle[k].1].is_closed = true }
+}
+
+/// Whether older beds, which are asked first, still have the place of everything here.
+fn Plots.is_covered(p: Plots, i: u64) -> bool {
+    std.slice.all(p.beds[i].raw.keys(), { pos => std.slice.any(p.beds[..i], { older => !older.is_closed && !older.lost.contains(pos) }) })
+}
+
+fn Plots.is_needed(p: Plots, pos: world.ChunkPos, margin: (i32, i32)) -> bool {
+    let (x, z) = (p.radius + margin.0 + SPARE, p.radius + margin.1 + SPARE)
+    if p.views is .Some(views) && std.slice.any(views, { view => (pos.x - view.x).abs() <= x && (pos.z - view.z).abs() <= z }) { return true }
+    std.slice.any(p.asked, { at => (pos.x - at.x).abs() <= margin.0 && (pos.z - at.z).abs() <= margin.1 })
+}
+
+fn Plots.lose_finished(mut p: Plots, mut rubbish: Rubbish) {
+    let old = [pos for pos in p.finished.keys() if !p.is_needed(pos, (0, 0))]
+    for pos in old {
+        if p.finished.remove(pos) is .Some(chunk) { rubbish.chunks.push(move chunk) }
+        for i in 0..p.beds.len() { if p.beds[i].begun.contains(pos) && !p.beds[i].raw.contains(pos) { let _ = p.beds[i].lost.insert(pos) } }
+    }
+}
+
+/// `needed` is in a possible order, so the first thing that can be done now is found from the front.
+fn Plots.next(mut p: Plots, bed: u64, pos: world.ChunkPos, needed: Vec<world.ChunkPos>) -> Job {
+    if p.finished.lookup(pos) is .Some(chunk) { return .Finished { chunk: chunk.clone() } }
+    let i = p.place_of(bed) ?? 0
+    let is_complete = true
+    for middle in needed {
+        if p.beds[i].decorated.contains(middle) { continue }
+        is_complete = false
+        if !p.beds[i].may_decorate(middle) { continue }
+        let is_ready = true
+        for place in around(middle) {
+            if p.beds[i].begun.insert(place) { return .Generate { pos: place } }
+            is_ready = is_ready && p.beds[i].raw.contains(place)
+        }
+        if is_ready { return .Decorate { pos: middle, chunks: p.lend(i, middle) } }
+    }
+    if is_complete {
+        if p.take(i, pos) is .Some(chunk) { return .Pack { chunk: move chunk } }
+    }
+    p.waiting += 1
+    .Wait
+}
+
+fn Bed.may_decorate(bed: Bed, pos: world.ChunkPos) -> bool {
+    for x in -2..=2i32 {
+        for z in -2..=2i32 {
+            let other = world.ChunkPos { x: pos.x + x, z: pos.z + z }
+            if worldgen.is_decorated_before(other.x, other.z, pos.x, pos.z) && !bed.decorated.contains(other) { return false }
+        }
+    }
+    true
+}
+
+/// Out of the bed at this place in the list.
+fn Plots.take(mut p: Plots, i: u64, pos: world.ChunkPos) -> Option<Plot> {
+    let .Some(plot) = p.beds[i].raw.remove(pos) else { return .None }
+    if plot is .Awake { .. } { p.awake -= 1 }
+    .Some(move plot)
+}
+
+fn Plots.take_oldest(mut p: Plots) -> Option<(u64, world.ChunkPos, worldgen.Chunk)> {
+    while p.unpacked.pop_front() is .Some((bed, number, pos)) {
+        let .Some(i) = p.place_of(bed) else { continue }
+        let is_there = p.beds[i].raw.get_view(pos) is .Some(plot) && plot is .Awake { number: found, .. } && found == number
+        if !is_there { continue }
+        if p.awake <= p.most_awake {
+            p.unpacked.push_front((bed, number, pos))
+            return .None
+        }
+        if p.take(i, pos) is .Some(plot) { return .Some((bed, pos, plot.wake())) }
+    }
+    .None
+}
+
+fn Plots.lend(mut p: Plots, i: u64, middle: world.ChunkPos) -> Vec<Plot> {
+    let chunks: Vec<Plot> = []
+    for place in around(middle) { if p.take(i, place) is .Some(chunk) { chunks.push(move chunk) } }
+    chunks
+}
+
+/// Returns how many threads wait for this.
+fn Plots.put_back(mut p: Plots, bed: u64, move chunks: Vec<(world.ChunkPos, worldgen.Chunk)>, decorated: Option<world.ChunkPos>) -> u64 {
+    if p.place_of(bed) is .Some(i) {
+        for (pos, chunk) in move chunks {
+            p.next_number += 1
+            p.awake += 1
+            p.unpacked.push_back((bed, p.next_number, pos))
+            p.beds[i].raw.insert(pos, .Awake { chunk: move chunk, number: p.next_number })
+        }
+        if decorated is .Some(middle) { let _ = p.beds[i].decorated.insert(middle) }
+    }
+    std.mem.replace(mut p.waiting, 0)
+}
+
+fn Plots.finish(mut p: Plots, chunk: world.Chunk) -> u64 {
+    p.finished.insert(chunk.pos, chunk.clone())
+    std.mem.replace(mut p.waiting, 0)
+}
+
+fn pack_chunk(chunk: worldgen.Chunk, pos: world.ChunkPos) -> world.Chunk {
+    let sections: Vec<world.Section> = []
+    let blocks: Vec<u16> = Vec.with_capacity<u16>(4096)
+    let biomes: Vec<u16> = Vec.with_capacity<u16>(4096)
+    for i in 0..(chunk.room.height / 16).to_u64() {
+        chunk.copy_section(i, mut blocks, mut biomes)
+        sections.push(world.Section { blocks: world.Cells.from_blocks(blocks), biomes: world.Cells.from_biomes(biomes) })
+    }
+    world.Chunk { pos, sections, marks: marks_of(chunk), wakeups: [wakeup_in(chunk, w) for w in chunk.wakeups] }
+}
+
+fn marks_of(chunk: worldgen.Chunk) -> world.Marks {
+    let height = chunk.room.height.to_u64()
+    let sections: Vec<Vec<u64>> = [[] for _ in 0..height / 16]
+    for at in chunk.updates { sections[at.to_u64() % height / 16].push(at.to_u64()) }
+    let marks = world.Marks.new()
+    for i in 0..sections.len() {
+        if sections[i].is_empty() { continue }
+        marks.begin_section(i)
+        for at in sections[i] { marks.add(at / height / 16, at % height % 16, at / height % 16) }
+    }
+    marks
+}
+
+fn wakeup_in(chunk: worldgen.Chunk, w: worldgen.Wakeup) -> world.Wakeup {
+    let height = chunk.room.height.to_u32()
+    let column = (w.at / height).to_i32()
+    let pos = world.BlockPos { x: chunk.x * 16 + column / 16, y: chunk.room.lowest + (w.at % height).to_i32(), z: chunk.z * 16 + column % 16 }
+    world.Wakeup { pos, state: w.state, delay: w.delay, is_flow: w.is_fluid }
+}

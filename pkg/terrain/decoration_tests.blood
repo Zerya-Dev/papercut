@@ -1,0 +1,116 @@
+namespace terrain
+
+/// What a thread does for a chunk, but nothing is generated.
+fn Plots.pretend(mut p: Plots, pos: world.ChunkPos) {
+    let needed = [world.ChunkPos { x, z } for (x, z) in worldgen.decorations_for(pos.x, pos.z)]
+    p.asked.push(pos)
+    let _ = p.sweep()
+    let bed = p.join(pos, needed)
+    loop {
+        match move p.next(bed, pos, needed) {
+            .Finished { .. } => break,
+            .Generate { pos: place } => { let _ = p.put_back(bed, [(place, worldgen.Chunk.empty(place.x, place.z))], .None) }
+            .Decorate { pos: middle, chunks } => {
+                let done: Vec<(world.ChunkPos, worldgen.Chunk)> = []
+                for plot in move chunks {
+                    let chunk = plot.wake()
+                    done.push((world.ChunkPos { x: chunk.x, z: chunk.z }, move chunk))
+                }
+                let _ = p.put_back(bed, move done, .Some(middle))
+            }
+            .Pack { .. } => { let _ = p.finish(world.Chunk { pos, sections: [] }) }
+            .Wait => { assert false }
+        }
+    }
+    p.asked.clear()
+    let _ = p.leave(bed)
+}
+
+/// Shows these players everything around them.
+fn Plots.look(mut p: Plots, views: Vec<world.ChunkPos>, radius: i32) {
+    p.views = .Some(views.clone())
+    p.radius = radius
+    let _ = p.sweep()
+    for view in views { for pos in rows_around(view, radius) { if p.finished.lookup(pos) is .None { p.pretend(pos) } } }
+}
+
+fn rows_around(center: world.ChunkPos, radius: i32) -> Vec<world.ChunkPos> {
+    let places: Vec<world.ChunkPos> = []
+    for x in -radius..=radius { for z in -radius..=radius { places.push(world.ChunkPos { x: center.x + x, z: center.z + z }) } }
+    places
+}
+
+fn Plots.count_raw(p: Plots) -> u64 {
+    let raw: u64 = 0
+    for bed in p.beds { raw += bed.raw.len() }
+    raw
+}
+
+
+/// After this nothing is left that the next look round would throw away.
+fn Plots.look_and_tidy(mut p: Plots, views: Vec<world.ChunkPos>, radius: i32) {
+    p.look(views, radius)
+    p.next_sweep = 0
+    let _ = p.sweep()
+}
+
+test "nothing stays of a player who comes back 24 times to the edge of what stays for another" {
+    let p = Plots {}
+    let home = world.ChunkPos { x: 0, z: 0 }
+    p.look_and_tidy([home, world.ChunkPos { x: 28, z: 0 }], 4)
+    p.look_and_tidy([home], 4)
+    assert p.beds.len() == 1
+    let raw = p.count_raw()
+    for _ in 0..24u8 {
+        p.look_and_tidy([home, world.ChunkPos { x: 28, z: 0 }], 4)
+        p.look_and_tidy([home], 4)
+        assert p.beds.len() == 1 && p.count_raw() == raw
+    }
+}
+
+test "a player who walks out and home 50 times leaves nothing more than after the first times" {
+    let p = Plots {}
+    let (most_beds, most_raw) = (0u64, 0u64)
+    for trip in 0..50u64 {
+        let (beds, raw) = (0u64, 0u64)
+        for step in 0..10i32 {
+            p.look_and_tidy([world.ChunkPos { x: 50 - (step * 10 - 50).abs(), z: 0 }], 1)
+            beds = std.num.max(beds, p.beds.len())
+            raw = std.num.max(raw, p.count_raw())
+        }
+        assert trip < 2 || beds <= most_beds && raw <= most_raw
+        most_beds = std.num.max(most_beds, beds)
+        most_raw = std.num.max(most_raw, raw)
+    }
+}
+
+test "of the beds that are needed only those that were used last stay, and those in use" {
+    let p = Plots {}
+    let places = [world.ChunkPos { x, z: 0 } for x in 0..20i32]
+    for number in 0..20u64 {
+        // What this one has, no other can give back.
+        let bed = Bed { number, last_use: (number * 7 + 3) % 20, users: if number == 1 { 1 } else { 0 } }
+        for pos in places { if pos != places[number] { bed.lost.insert(pos) } }
+        bed.raw.insert(places[number], .Resting { chunk: worldgen.Chunk.empty(0, 0).rest() })
+        p.beds.push(move bed)
+    }
+    p.close_needless_beds()
+    let open = [(bed.users, bed.last_use) for bed in p.beds if !bed.is_closed]
+    assert open.len() == MOST_IDLE + 1
+    for (users, last_use) in open { assert users > 0 || last_use >= 20 - MOST_IDLE }
+}
+
+test "the places that a bed remembers count as memory" {
+    let garden = Garden.new()
+    defer Garden.release(move garden)
+    let places = rows_around(world.ChunkPos { x: 0, z: 0 }, 9)
+    let rooms: Vec<u64> = [garden.memory()[0].room.used]
+    garden.plots.with { mut p => p.beds.push(Bed { number: 1 }) }
+    for pos in places { garden.plots.with { mut p => p.beds[0].begun.insert(pos) } }
+    rooms.push(garden.memory()[0].room.used)
+    for pos in places { garden.plots.with { mut p => p.beds[0].decorated.insert(pos) } }
+    rooms.push(garden.memory()[0].room.used)
+    for pos in places { garden.plots.with { mut p => p.beds[0].lost.insert(pos) } }
+    rooms.push(garden.memory()[0].room.used)
+    for i in 1..rooms.len() { assert rooms[i] >= rooms[i - 1] + places.len() * std.mem.size_of<world.ChunkPos>() }
+}
