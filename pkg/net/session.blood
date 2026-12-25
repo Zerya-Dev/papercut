@@ -61,7 +61,7 @@ priv struct Session {
     /// Which commands the player may use.
     level: u8 = 0,
     settings: Settings,
-    chunks: Set<ChunkPos>,
+    chunks: Set<world.ChunkPos>,
     awaits_keep_alive: bool,
     /// Is in the world already and only gets other registries.
     returns: bool = false,
@@ -80,7 +80,6 @@ priv struct Io {
     next_id: u32,
     /// Everyone in the player list of the clients.
     listed: Map<u32, Listed>,
-    writer: ChunkWriter,
     /// Lent to one session after the other, and empty in between.
     received: std.bytes.Bytes,
     /// Since the last wake-up.
@@ -143,7 +142,7 @@ priv fn Io.take_load(mut io: Io, woke: Option<Woke>) -> NetworkLoad {
 }
 
 /// Serves the connections until `stop`, and starts with the first `load`. Give it a thread of its own.
-pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Data { data } = n.parcels.recv() ?? { return } else { return }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, n.listener, token(LISTENER), std.sys.Interest.of(.Readable))?
@@ -153,7 +152,7 @@ pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock 
     std.sys.Waker.release(move waker)
 
     let io = Io {
-        poll, sessions: Map.new(), next_id: 1, listed: Map.new(), writer: ChunkWriter.new(data.blocks),
+        poll, sessions: Map.new(), next_id: 1, listed: Map.new(),
         received: std.bytes.Bytes.new(), load: NetworkLoad {},
     }
     let unpacker = Unpacker.new()
@@ -464,7 +463,7 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
 priv struct News {
     player: Option<world.PlayerId>,
     not: Option<world.PlayerId> = .None,
-    chunk: Option<ChunkPos>,
+    chunk: Option<world.ChunkPos>,
     near: Option<Near> = .None,
     /// One of `HerdNews.audiences`.
     audience: Option<u32> = .None,
@@ -521,7 +520,7 @@ priv fn place_of(frame: Frame, player: world.PlayerId) -> Place {
 priv fn return_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.returned.find_index({ r => r.player == player }) }
 
 /// Sends one finished tick to every player.
-priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let packets = data.packets.play_out
     let news = std.bytes.Bytes.new()
     let pieces: Vec<News> = []
@@ -536,11 +535,11 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
         match output {
             .BlockChanged { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
-                pieces.push(News { player: .None, chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .BlockShown { player, pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
-                pieces.push(News { player: .Some(player), chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .Some(player), chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .Message { player, text } => {
                 packets.put(mut news, PlayOut.message(Text.plain(text)))
@@ -692,7 +691,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
             .BlockLanded { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
                 packets.put(mut news, .AddTransientBlock { pos, state: VarInt(data.blocks.shown(state.id)) })
-                pieces.push(News { player: .None, chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .Happened { pos, event, detail } => {
                 packets.put(mut news, .LevelEvent { event, pos, detail, is_global: false })
@@ -753,14 +752,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
             .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } => (),
         }
     }
-    let chunks = std.bytes.Bytes.new()
-    let chunk_ends: Vec<u64> = []
-    let light = Light.of(data.blocks, frame.chunks, frame.around)
-    for chunk in frame.chunks {
-        packets.put(mut chunks, io.writer.packet(data, chunk, light))
-        chunk_ends.push(chunks.len())
-    }
-
+    let chunks = encode_chunks(data, frame.chunks)
     let sights = io.encode_people(data, frame.people, mut news)
     put_herd(mut news, data, frame.herd, mut sights)
     let marker = std.bytes.Bytes.new()
@@ -802,7 +794,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
             if reborn is .Some(mode) { put_return(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty) }
             for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, bag.1) } }
             // Otherwise it would not hear of the blocks that a reset takes away.
-            if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, frame.chunks, chunks, chunk_ends) } } }
+            if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
             let place = place_of(frame, player)
             for piece in pieces {
                 let is_mine = piece.player == .None || piece.player == .Some(player)
@@ -811,7 +803,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
                     else if piece.audience is .Some(who) { frame.herd.audiences[who.to_u64()].contains(id) } else { true }
                 if is_mine && is_near && piece.not != .Some(player) { s.outbox.push_bytes(news.view_range(piece.from, piece.to)) }
             }
-            if reborn.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, frame.chunks, chunks, chunk_ends) } } }
+            if reborn.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
             if sights.get_view(id) is .Some(ranges) {
                 for i in 0..ranges.len() { s.outbox.push_bytes(news.view_range(ranges[i].0, ranges[i].1)) }
             }
@@ -826,7 +818,6 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
 /// Brings everybody from the old data to the new. Tags can change while a client plays, but for other registries it
 /// goes back to the configuration, which shows a loading screen.
 priv fn Io.renew(mut io: Io, old: GameData, new: GameData, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    io.writer = ChunkWriter.new(new.blocks)
     let is_configured = old.entries == new.entries
     if is_configured && old.tags.view_of() == new.tags.view_of() { return }
     let sessions = std.mem.replace(mut io.sessions, Map.new())
@@ -878,7 +869,34 @@ priv fn note(mut sights: Map<u32, Vec<(u64, u64)>>, viewer: world.PlayerId, from
     sights.insert(viewer.raw, move ranges)
 }
 
-priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, blocks: Vec<ChunkBlocks>, encoded: std.bytes.Bytes, ends: Vec<u64>) {
+/// Light is worked out together for groups of 4 x 4 chunks.
+priv const LIGHT_GROUP_BITS: i32 = 2
+
+/// The packets of all chunks that go out, each once for everybody who gets it.
+priv fn encode_chunks(data: GameData, news: ChunkNews) -> Map<world.ChunkPos, std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let groups: Map<world.ChunkPos, Vec<world.ChunkPos>> = Map.new()
+    for pos in news.fresh { groups.push_entry(world.ChunkPos { x: pos.x >> LIGHT_GROUP_BITS, z: pos.z >> LIGHT_GROUP_BITS }, pos) }
+    let encoded: Map<world.ChunkPos, std.bytes.Bytes> = Map.new()
+    for group in move std.tasks.par_map_dynamic(groups.values_view(), 1, { group => encode_group(data, news, group) }) {
+        for (pos, packet) in move group { encoded.insert(pos, move packet) }
+    }
+    encoded
+}
+
+/// Chunks beside each other share the work for their light.
+priv fn encode_group(data: GameData, news: ChunkNews, group: Vec<world.ChunkPos>) -> Vec<(world.ChunkPos, std.bytes.Bytes)> {
+    let light = Light.of(data.blocks, news, group)
+    let encoded: Vec<(world.ChunkPos, std.bytes.Bytes)> = []
+    for pos in group {
+        let .Some(i) = news.places.lookup(pos) else { continue }
+        let packet = std.bytes.Bytes.new()
+        data.packets.play_out.put(mut packet, chunk_packet(data, news.copies[i], light))
+        encoded.push((pos, move packet))
+    }
+    encoded
+}
+
+priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, encoded: Map<world.ChunkPos, std.bytes.Bytes>) {
     let packets = data.packets.play_out
     if change.center is .Some(center) { packets.put(mut s.outbox, .SetChunkCacheCenter { x: VarInt(center.x), z: VarInt(center.z) }) }
     for chunk in change.forget {
@@ -887,11 +905,9 @@ priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, 
     }
     if change.add.is_empty() { return }
     packets.put(mut s.outbox, .ChunkBatchStart)
-    for i in 0..blocks.len() {
-        if change.add.contains(blocks[i].pos) {
-            s.chunks.insert(blocks[i].pos)
-            s.outbox.push_bytes(encoded.view_range(if i == 0 { 0 } else { ends[i - 1] }, ends[i]))
-        }
+    for pos in change.add {
+        s.chunks.insert(pos)
+        if encoded.get_view(pos) is .Some(packet) { s.outbox.push_bytes(packet.view_range(0, packet.len())) }
     }
     packets.put(mut s.outbox, .ChunkBatchFinished { count: varint(change.add.len()) })
 }

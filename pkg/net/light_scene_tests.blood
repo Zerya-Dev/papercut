@@ -1,0 +1,143 @@
+namespace net
+
+/// Kinds of blocks that treat light in different ways.
+const SCENE_STATES: [str; 50] = [
+    "stone",
+    "stone",
+    "stone",
+    "glass",
+    "tinted_glass",
+    "water[level=0]",
+    "oak_leaves[distance=7,persistent=true,waterlogged=false]",
+    "stone_slab[type=bottom,waterlogged=false]",
+    "stone_slab[type=top,waterlogged=false]",
+    "stone_slab[type=double,waterlogged=false]",
+    "oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]",
+    "oak_stairs[facing=north,half=top,shape=straight,waterlogged=false]",
+    "oak_stairs[facing=west,half=bottom,shape=inner_left,waterlogged=false]",
+    "snow[layers=1]",
+    "snow[layers=8]",
+    "snow[layers=5]",
+    "farmland[moisture=0]",
+    "dirt_path",
+    "glowstone",
+    "torch",
+    "lava[level=0]",
+    "sea_lantern",
+    "soul_torch",
+    "redstone_lamp[lit=true]",
+    "magma_block",
+    "ice",
+    "cobweb",
+    "spawner",
+    "oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]",
+    "sticky_piston[extended=true,facing=up]",
+    "piston_head[facing=down,short=false,type=normal]",
+    "sculk_sensor[power=0,sculk_sensor_phase=inactive,waterlogged=false]",
+    "daylight_detector[inverted=false,power=0]",
+    "lectern[facing=north,has_book=false,powered=false]",
+    "enchanting_table",
+    "stonecutter[facing=north]",
+    "oak_trapdoor[facing=north,half=top,open=false,powered=false,waterlogged=false]",
+    "honey_block",
+    "slime_block",
+    "copper_grate[waterlogged=false]",
+    "end_portal_frame[eye=false,facing=north]",
+    "stone_slab[type=bottom,waterlogged=true]",
+    "glow_lichen[down=true,east=false,north=false,south=false,up=false,waterlogged=false,west=false]",
+    "candle[candles=3,lit=true,waterlogged=false]",
+    "light[level=9,waterlogged=false]",
+    "cave_air",
+    "ladder[facing=north,waterlogged=false]",
+    "chest[facing=north,type=single,waterlogged=false]",
+    "beacon",
+    "scaffolding[bottom=false,distance=7,waterlogged=false]",
+]
+
+/// 3 x 3 chunks that are filled by chance, and hashes of what vanilla's light is in the middle one.
+struct Scene { seed: u64, share: u64, lamps: u64, sky: u64 }
+
+const SCENES: [Scene; 4] = [
+    Scene { seed: 1010, share: 10, lamps: 0x29fa9da3e9ed1cce, sky: 0x83b007ecfdd9a65b },
+    Scene { seed: 1035, share: 35, lamps: 0xd333125d6e32df11, sky: 0xe036742a59cddcec },
+    Scene { seed: 1060, share: 60, lamps: 0x4fe60429e5e51c5f, sky: 0x98fb30772f40c90e },
+    Scene { seed: 1085, share: 85, lamps: 0x0295ab304bf5cd1a, sky: 0xbdfb22742f7a4b3f },
+]
+
+const SCENE_HEIGHT: u64 = 48
+const SCENE_SIDE: u64 = 48
+const FACTOR: u64 = 25214903917
+const LOW_48: u64 = (1u64 << 48) - 1
+
+fn below(mut state: u64, limit: u64) -> u64 {
+    loop {
+        state = (state.wrapping_mul(FACTOR) + 11) & LOW_48
+        let bits = state >> 17
+        if bits - bits % limit + limit - 1 < 1u64 << 31 { return bits % limit }
+    }
+}
+
+/// The states with x outermost, then z, then y.
+fn Scene.fill(scene: Scene, kinds: Vec<u16>) -> Vec<u16> {
+    let state = (scene.seed ^ FACTOR) & LOW_48
+    [if below(mut state, 100) < scene.share { kinds[below(mut state, kinds.len())] } else { 0u16 } for _ in 0..SCENE_SIDE * SCENE_SIDE * SCENE_HEIGHT]
+}
+
+fn scene_chunk(cells: Vec<u16>, x: u64, z: u64) -> world.ChunkCopy {
+    let sections: Vec<world.SectionCopy> = []
+    let lowest = (0 - world.OVERWORLD.min_y()).to_u64() / 16
+    for i in 0..world.OVERWORLD.count.to_u64() {
+        if i < lowest || i >= lowest + SCENE_HEIGHT / 16 {
+            sections.push(.Air)
+            continue
+        }
+        let base = (i - lowest) * 16
+        sections.push(.Open { states: [
+            cells[((x * 16 + (at & 15)) * SCENE_SIDE + z * 16 + (at >> 4 & 15)) * SCENE_HEIGHT + base + (at >> 8)] for at in 0..SECTION_BLOCKS
+        ] })
+    }
+    world.ChunkCopy { pos: world.ChunkPos { x: x.to_i32() - 1, z: z.to_i32() - 1 }, sections }
+}
+
+/// The hash of the light in the middle chunk, also where no light is stored.
+fn Light.middle_hash(l: Light, levels: Vec<u8>, outside: u8) -> u64 {
+    let hash = std.hash.Fnv64.new()
+    let size = l.size()
+    let mask = l.masks[4]
+    let sections = world.OVERWORLD.count.to_u64()
+    for x in 16..32u64 {
+        for z in 16..32u64 {
+            let column: Vec<u8> = Vec.filled(sections * 16, outside)
+            let above = outside
+            for back in 0..sections {
+                let i = sections - back
+                let is_stored = i >= l.lowest && i < l.lowest + l.height && (mask >> i.to_u32()) & 1 == 1
+                for y in 0..16u64 {
+                    column[(i - 1) * 16 + y] = if is_stored { levels[((i - l.lowest) * 16 + y) * size.layer + z * size.x + x] } else { above }
+                }
+                if is_stored && outside > 0 { above = column[(i - 1) * 16] }
+            }
+            hash.update(column)
+        }
+    }
+    hash.finish()
+}
+
+@tag("minecraft")
+test "light between blocks of all shapes is as in vanilla" {
+    provide { std.sys.Host } {
+        let notes: Vec<str> = []
+        let blocks = world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?
+        let table = BlockTable.of(blocks)
+        let kinds: Vec<u16> = []
+        for text in SCENE_STATES { kinds.push(blocks.parse(text)?.id) }
+        for scene in SCENES {
+            let cells = scene.fill(kinds)
+            let news = ChunkNews { fresh: [world.ChunkPos { x: 0, z: 0 }] }
+            for x in 0..3u64 { for z in 0..3u64 { news.add(scene_chunk(cells, x, z)) } }
+            let light = Light.of(table, news, [world.ChunkPos { x: 0, z: 0 }])
+            assert light.middle_hash(light.lamps, 0) == scene.lamps
+            assert light.middle_hash(light.sky, FULL) == scene.sky
+        }
+    }
+}
