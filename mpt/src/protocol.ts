@@ -51,6 +51,8 @@ export interface Ready {
   driver: number
   /** A file for the names of the tests, for a server that records what passes, see docs/protocol.md. */
   tests?: string
+  /** The folder of the world's data packs, absolute. Without it, a test that adds a pack is unsupported. */
+  datapacks?: string
 }
 
 /** One line of the file `tests` in `Ready`. */
@@ -286,6 +288,8 @@ export type Operation = { source?: Source } & (
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
+  /** A data pack appeared in the folder of the world, in place of one with the same name. Nothing has read it yet. */
+  | { tick: number; kind: "pack"; name: string; files: Record<string, string> }
 )
 
 /** One piece of a run file while the test still runs. Whoever does not know a kind ignores it. */

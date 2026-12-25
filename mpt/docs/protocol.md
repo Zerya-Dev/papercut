@@ -17,6 +17,9 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - That file may also hold `"tests": "<path>"`. Then the runner appends one JSON line `{ "at", "test" }` to that path before
   each `reset`, with the time in milliseconds and the name of the test. It is for servers that record what passes, such
   as the packet proxy, and changes nothing else.
+- That file may also hold `"datapacks": "<path>"`, the folder with the data packs of the world. The runner then writes packs
+  into it during a test, and the test lets the server read them with `/reload` or a restart. A `/reload` has ended when
+  the tick with the command ends. Afterwards the server is not used for another test.
 - With `MPT_VIEW=<chunks>` the test needs more room than usual. The server then has at least this view distance and ticks
   everything that a player sees with it. A server that ignores it is noticed when the player joins.
 - With `MPT_COMPRESSION=<bytes>` it compresses packets from this size on. Without it, it compresses nothing. A server that

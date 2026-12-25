@@ -65,7 +65,7 @@ const control = createServer((socket) => {
   })
 })
 control.listen(0, "127.0.0.1", async () => {
-  const ready: Ready = { game: await proxy.listen(), driver: (control.address() as { port: number }).port }
+  const ready: Ready = { game: await proxy.listen(), driver: (control.address() as { port: number }).port, datapacks: join(workdir, "world/datapacks") }
   const path = process.env.MPT_READY!
   writeFileSync(`${path}.partial`, JSON.stringify(ready))
   renameSync(`${path}.partial`, path)
