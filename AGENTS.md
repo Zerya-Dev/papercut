@@ -37,8 +37,9 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - Read `mpt/docs/writing.md` before you write a scene. `just mpt fuzz` looks for differences from vanilla by itself.
 - `mpt/engines/papercut.unsupported.txt` lists the tests that need what Papercut does not have yet. Take a test off when it
   passes, and never add one to get a green run.
-- `just` lists the recipes. Run `just ci` once before you finish, `just net-check` too after edits in `pkg/net`, and
-  `just proxy-test` after edits in `mpt/proxy`: CI on GitHub runs the parts of `just ci`, but neither of these.
+- `just` lists the recipes. Run `just ci` once before you finish, `just net-check` too after edits in `pkg/net`,
+  `just proxy-test` after edits in `mpt/proxy` and `just saving-check` after edits to how worlds are saved: CI on GitHub
+  runs the parts of `just ci`, but none of these.
   `just ci` leaves out MPT's own tests if they passed here with the same files, `just mpt-check` always runs them.
   `just doctor` says what is missing.
 - Heavy commands take turns over all worktrees, two at a time: `ci`, `mpt-check`, `mpt-calibrate`, `bench`,
