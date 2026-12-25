@@ -18,11 +18,11 @@ lint:
 
 # Build ./papercut
 build:
-    blood build -o ./papercut
+    blood build papercut.main -o ./papercut
 
 # Build and run the server
 run:
-    blood run
+    blood run papercut.main
 
 # Everything CI runs
 ci: guard check lint build
