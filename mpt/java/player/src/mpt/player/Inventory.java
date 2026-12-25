@@ -9,6 +9,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.component.TypedDataComponent;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.HashedStack;
 import net.minecraft.network.protocol.Packet;
@@ -24,6 +25,7 @@ import net.minecraft.network.protocol.game.ServerboundContainerButtonClickPacket
 import net.minecraft.network.protocol.game.ServerboundContainerClickPacket;
 import net.minecraft.network.protocol.game.ServerboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ServerboundSelectBundleItemPacket;
+import net.minecraft.util.HashOps;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.item.ItemStack;
 
@@ -187,7 +189,7 @@ final class Inventory {
         return items.getOrDefault(byInventoryIndex(slot), ItemStack.EMPTY);
     }
 
-    /** Leaves the prediction empty, so that the server tells what the click really did. */
+    /** Says that the click changed nothing, so that the server tells what it really did. */
     ServerboundContainerClickPacket click(String windowName, String slot, int button, String input) throws RequestError {
         Window window = byName(windowName);
         ContainerInput kind;
@@ -197,7 +199,11 @@ final class Inventory {
             throw RequestError.invalid("unknown kind of click " + input);
         }
         return new ServerboundContainerClickPacket(window.id, window.state, (short) numberOf(window, slot), (byte) button, kind,
-            Int2ObjectMaps.emptyMap(), HashedStack.EMPTY);
+            Int2ObjectMaps.emptyMap(), HashedStack.create(items.getOrDefault(CURSOR, ItemStack.EMPTY), this::hash));
+    }
+
+    private int hash(TypedDataComponent<?> component) {
+        return component.encodeValue(registries.createSerializationContext(HashOps.CRC32C_INSTANCE)).getOrThrow().asInt();
     }
 
     ServerboundContainerButtonClickPacket press(String windowName, int button) throws RequestError {
