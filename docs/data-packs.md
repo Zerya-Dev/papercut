@@ -1,8 +1,8 @@
 # Data packs
 
-Minecraft's own data packs leave out what its code knows about blocks. Papercut adds six kinds of files for that,
-below `data/<namespace>/papercut/`. `just build` writes the first three and the names for all of vanilla, see
-[extractor.md](extractor.md).
+Minecraft's own data packs leave out what its code knows about blocks and biomes. Papercut adds seven kinds of
+files for that, below `data/<namespace>/papercut/`. `just build` writes the first three, the names and the climates for
+vanilla, see [extractor.md](extractor.md).
 
 `"extracted_from_minecraft"` marks generated files. It means nothing to the server, and other packs do not need it.
 
@@ -192,6 +192,35 @@ and a kind without it has none. `attributes` that are missing have vanilla's def
 `goals` are what it can want. The lowest `priority` wins when two need the same: the legs, the head or a jump. The goals
 are `float`, `panic`, `breed`, `tempt` (with `items`), `follow_parent`, `stroll`, `look_at_player` (with `range`) and
 `look_around`. A new goal needs code in `pkg/entity/mind.blood`.
+
+## `biome_list/<name>.json`
+
+Which climate each biome likes, for a dimension whose `biome_source` is `minecraft:multi_noise`. It has the one field
+`biomes`, in the form that `biome_source` has for a list of its own:
+
+```json
+{
+  "biomes": [
+    {
+      "biome": "minecraft:plains",
+      "parameters": {
+        "temperature": [-0.4, 0.2], "humidity": 0.0, "continentalness": [0.0, 1.0], "erosion": 0.0, "depth": 0.0,
+        "weirdness": [-1.0, 1.0], "offset": 0.0
+      }
+    }
+  ]
+}
+```
+
+A parameter is a number or a range. When two biomes fit equally well, the order of the list can decide. The `preset` in
+`worldgen/multi_noise_biome_source_parameter_list/<name>.json` names the file: `minecraft:overworld` and
+`minecraft:nether` are vanilla's, and `mine:islands` is `data/mine/papercut/biome_list/islands.json`.
+
+## Features and structures
+
+Files below `worldgen/` have Minecraft's own format. A type that the generator does not have yet is left out and named once.
+Not there yet: what lies in containers, the mobs of spawners, and the entities of templates.
+See [world-generation.md](world-generation.md).
 
 ## Several packs
 
