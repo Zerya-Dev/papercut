@@ -107,6 +107,8 @@ export interface Player {
   swing(): Promise<void>
   /** Takes the item of a block into the hand, as the middle button does. */
   pick(pos: string): Promise<void>
+  /** Closes the editor of a sign with these lines. A server takes them only from a player who may edit that sign now. */
+  write(pos: string, lines: readonly string[], options?: { back?: true }): Promise<void>
   say(text: string): Promise<void>
   /** Comes back after death. */
   respawn(): Promise<void>
@@ -548,6 +550,7 @@ export class Run {
       swing: () => act({ kind: "swing" }),
       say: (text) => act({ kind: "say", text }),
       pick: async (pos) => act({ kind: "pick", pos: parsePos(pos) }),
+      write: async (pos, lines, options) => act({ kind: "write", pos: parsePos(pos), lines: [0, 1, 2, 3].map((line) => lines[line] ?? ""), ...options }),
       respawn: () => act({ kind: "respawn" }),
       sneak: (on = true) => act({ kind: "sneak", on }),
       sprint: (on = true) => act({ kind: "sprint", on }),
@@ -1089,7 +1092,7 @@ function toScene<Kind extends Probe>(probe: Kind): Kind {
 
 function toWorld(action: Action): Action {
   if (action.kind === "move") return { ...action, to: add(action.to, ORIGIN) }
-  if (action.kind === "use" || action.kind === "break" || action.kind === "pick") return { ...action, pos: add(action.pos, ORIGIN) }
+  if (action.kind === "use" || action.kind === "break" || action.kind === "pick" || action.kind === "write") return { ...action, pos: add(action.pos, ORIGIN) }
   return action
 }
 

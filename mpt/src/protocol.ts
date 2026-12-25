@@ -106,6 +106,8 @@ export type Action =
   | { kind: "say"; text: string }
   /** Asks for the item of a block, as a click with the middle button does. */
   | { kind: "pick"; pos: Pos }
+  /** The four lines of a sign, as the editor sends them when it closes. */
+  | { kind: "write"; pos: Pos; lines: string[]; back?: true }
   /** Presses the button after death. */
   | { kind: "respawn" }
   /** Chooses a hotbar slot, 0 to 8. */

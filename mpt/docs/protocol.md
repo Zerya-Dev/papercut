@@ -51,6 +51,7 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - `move` with `ground` says that the player stands on something. A server believes it when it works out the damage of a
   fall. Without it the player says that it is in the air.
 - `pick` asks for the item of a block, like a click with the middle button, without the contents of the block.
+- `write` sends the four `lines` of a sign, for its front or, with `back: true`, its back.
 - `use-ahead` looks for the block with Mojang's shapes, in the blocks this player knows. Buckets are used without a block,
   because they look for fluids themselves. Entities do not stop the look, `interact` clicks on one by its name.
 - Clicks carry a number, and the server acknowledges them after it has sent the changes of blocks. Until then a client
