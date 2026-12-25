@@ -76,7 +76,8 @@ gateway`), which passes everything on to the game port.
 - `seed` is a signed 64-bit integer in decimal.
 - It stays noon and clear: the rules `advance_time`, `advance_weather` and `spawn_mobs` are off, and so is
   `show_advancement_messages`. So is `block_drops`, because dropped items fly in a random direction, may press a plate or
-  a tripwire, and would make the same scene end differently. A test that needs drops turns the rule on with a command.
+  a tripwire, and would make the same scene end differently. `random_tick_speed` is 0, or leaves would decay and crops
+  grow by chance. A test that needs drops or random ticks turns the rule on with a command.
   Everything else has vanilla's default value.
 - `scene` places blocks without causing updates, all at once and between two ticks. A property left out has its default
   value. An unknown block or property is the error `invalid`, and nothing is placed.

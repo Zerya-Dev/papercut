@@ -93,7 +93,8 @@ lowest corner comes to `at`. After that it is like `scene.place`, and both can b
   change up to now in the place of the changes. Do it every few ticks: the first check that differs says where to look,
   and `mpt explore` on both servers shows the block.
 - A test must be able to fail. A scene in which nothing changes is refused when it is recorded.
-- Items that drop from blocks are off (`block_drops`), and so are mobs, weather and the daylight cycle.
+- Items that drop from blocks are off (`block_drops`), and so are random ticks (`random_tick_speed`), mobs, weather and
+  the daylight cycle.
 
 ## Mobs, items, windows and other players
 

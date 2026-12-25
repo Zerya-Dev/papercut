@@ -296,6 +296,7 @@ public final class World {
         wanted.set(GameRules.ADVANCE_WEATHER, false, null);
         wanted.set(GameRules.SPAWN_MOBS, false, null);
         wanted.set(GameRules.BLOCK_DROPS, false, null);
+        wanted.set(GameRules.RANDOM_TICK_SPEED, 0, null);
         wanted.set(GameRules.SHOW_ADVANCEMENT_MESSAGES, false, null);
         GameRules current = server.getGameRules();
         current.availableRules().forEach(rule -> copyRule(wanted, current, rule));

@@ -18,6 +18,7 @@ export const GAME_RULES = {
   spawn_mobs: false,
   show_advancement_messages: false,
   block_drops: false,
+  random_tick_speed: 0,
   respawn_radius: 0,
 }
 
