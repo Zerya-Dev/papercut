@@ -1,0 +1,161 @@
+namespace nbt
+
+/// What the allocator adds at most to a block of memory.
+const BLOCK_BYTES: u64 = 32
+/// Room for the first fields of a compound, which doubles when it is full.
+const FIRST_FIELDS: u64 = 2
+
+/// The memory that a tree may still take. A list of small values takes much more of it than its bytes in the file.
+@derive(Copy)
+struct Budget { left: u64, deepest: u64 }
+
+/// The outermost compound of a file and its name.
+@derive(Eq, Show)
+pub struct Root { pub name: Text = .Plain(""), pub fields: Compound }
+
+/// What is read and written again has the same bytes, except for one thing that vanilla never writes: in a list, a compound
+/// without a name around another compound, `{"": {b: 5}}`, becomes the inner one if that does not need it.
+pub fn read_file(bytes: [u8], most_memory: u64) -> Root fails { BadNbt } {
+    let r = Reader { bytes, at: 0 }
+    if r.kind()? != .Compound { fail BadNbt { at: 0, why: "it does not start with a compound" } }
+    let budget = Budget { left: most_memory, deepest: DEEPEST }
+    let name = r.any_text(mut budget)?
+    let root = Root { name, fields: r.compound(0, mut budget)? }
+    if r.at < bytes.len() { fail r.bad("something stands behind its end") }
+    root
+}
+
+pub fn write_file(root: Root) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(Kind.Compound.tag())
+    add_java_text(mut out, root.name)
+    add_fields(mut out, root.fields)
+    out.into_vec()
+}
+
+/// The value of a kind that is known. One that a player sent may be `DEEPEST_ALONE` deep.
+pub fn Reader.value(mut r: Reader, kind: Kind, most_memory: u64, deepest: u64) -> Value fails { BadNbt } {
+    r.tree(kind, 0, mut Budget { left: most_memory, deepest })?
+}
+
+/// Takes one block of memory from the budget. An empty one needs none.
+@inline
+fn Reader.spend(r: Reader, mut budget: Budget, bytes: u64) fails { BadNbt } {
+    if bytes == 0 { return }
+    if bytes + BLOCK_BYTES > budget.left { fail r.bad("it needs too much memory") }
+    budget.left -= bytes + BLOCK_BYTES
+}
+
+fn Reader.tree(mut r: Reader, kind: Kind, depth: u64, mut budget: Budget) -> Value fails { BadNbt } {
+    if depth > budget.deepest { fail r.bad("it is nested too deep") }
+    match kind {
+        .End => fail r.bad("a value has no kind"),
+        .Byte => .Byte(r.byte()?),
+        .Short => .Short(r.short()?),
+        .Int => .Int(r.int()?),
+        .Long => .Long(r.long()?),
+        .Float => .Float(r.float()?),
+        .Double => .Double(r.double()?),
+        .Text => .Text(r.any_text(mut budget)?),
+        .Bytes => {
+            let bytes = r.byte_array()?.to_vec()
+            r.spend(mut budget, bytes.len())?
+            .Bytes(bytes)
+        },
+        .Ints => {
+            let numbers = r.ints()?
+            r.spend(mut budget, numbers.len() * 4)?
+            .Ints(numbers)
+        },
+        .Longs => {
+            let numbers = r.longs()?
+            r.spend(mut budget, numbers.len() * 8)?
+            .Longs(numbers)
+        },
+        .Compound => .Compound(r.compound(depth, mut budget)?),
+        .List => {
+            let (own, count) = r.any_list()?
+            r.spend(mut budget, count * std.mem.size_of<Value>())?
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for _ in 0..count {
+                items.push(unwrap(r.tree(own, depth + 1, mut budget)?))
+            }
+            .List(List { kind: own, items })
+        },
+    }
+}
+
+fn Reader.compound(mut r: Reader, depth: u64, mut budget: Budget) -> Compound fails { BadNbt } {
+    let fields: Vec<Field> = []
+    let room: u64 = 0
+    loop {
+        let kind = r.kind()?
+        if kind == .End { break }
+        if fields.len() == room {
+            let more = std.num.max(room, FIRST_FIELDS)
+            r.spend(mut budget, more * std.mem.size_of<Field>())?
+            fields.reserve(more)
+            room += more
+        }
+        let name = r.any_text(mut budget)?
+        fields.push(Field { name, value: r.tree(kind, depth + 1, mut budget)? })
+    }
+    Compound { fields }
+}
+
+fn Reader.any_text(mut r: Reader, mut budget: Budget) -> Text fails { BadNbt } {
+    let at = r.at
+    let count = r.count_of_text()?
+    r.spend(mut budget, count)?
+    let .Some(text) = Text.from_java(r.bytes[r.at - count..r.at]) else { fail BadNbt { at, why: "a text has broken characters" } }
+    text
+}
+
+fn unwrap(move item: Value) -> Value {
+    if !is_wrapper(item) { return item }
+    match move item {
+        .Compound(own) => {
+            let Compound { fields } = move own
+            try {
+                let Field { value, .. } = fields.pop()?
+                value
+            } catch { std.NotFound { .. } => .Compound(Compound {}) }
+        },
+        other => other,
+    }
+}
+
+/// A value without its kind and name.
+pub fn add_value(mut out: std.bytes.Bytes, value: Value) {
+    match value {
+        .Byte(number) => out.push_byte(number.to_u8()),
+        .Short(number) => out.push_u16_be(number.to_u16()),
+        .Int(number) => out.push_u32_be(number.to_u32()),
+        .Long(number) => out.push_u64_be(number.to_u64()),
+        .Float(number) => out.push_u32_be(number.to_bits()),
+        .Double(number) => out.push_u64_be(number.to_bits()),
+        .Bytes(bytes) => add_bytes(mut out, bytes),
+        .Text(text) => add_java_text(mut out, text),
+        .Ints(numbers) => add_ints(mut out, numbers),
+        .Longs(numbers) => add_longs(mut out, numbers),
+        .Compound(fields) => add_fields(mut out, fields),
+        .List(list) => {
+            add_list(mut out, list.kind, list.items.len())
+            for item in list.items {
+                if list.kind == .Compound && needs_wrapper(item) {
+                    put_value(mut out, "", item)
+                    end_compound(mut out)
+                } else { add_value(mut out, item) }
+            }
+        },
+    }
+}
+
+fn add_fields(mut out: std.bytes.Bytes, compound: Compound) {
+    for field in compound.fields {
+        out.push_byte(field.value.kind().tag())
+        add_java_text(mut out, field.name)
+        add_value(mut out, field.value)
+    }
+    end_compound(mut out)
+}
