@@ -1,9 +1,12 @@
 namespace world
 
+/// To look up what a stack is.
+fn Blocks.shelf(blocks: Blocks, variants: item.Variants) -> item.Shelf from { blocks, variants } { item.Shelf { items: blocks.items, variants } }
+
 /// After every change of what a player carries.
 fn World.bag_changed(mut w: World, blocks: Blocks, i: u64) {
     let p = w.players[i].clone()
-    p.bag_sum = p.bag.code(mix2)
+    p.bag_sum = p.bag.code(w.variants, mix2)
     let (main, off) = (p.bag.held(), p.bag.slots[item.OFF_HAND.to_u64()])
     p.held = if !main.is_empty() && blocks.items.has(main.item) { BlockState { id: blocks.items.get(main.item).places } } else { BlockState.AIR }
     p.main_item = blocks.bait(main)
@@ -22,9 +25,8 @@ fn Blocks.bait(blocks: Blocks, stack: item.Stack) -> u16 {
 }
 
 fn World.fill_slot(mut w: World, blocks: Blocks, i: u64, slot: i32, stack: item.Stack) {
-    let is_known = stack.item == 0 || blocks.items.has(stack.item) && stack.count <= blocks.items.most(stack.item)
-    if w.players[i].mode != .Creative || !is_known {
-        w.outputs.push(.BagChanged { player: w.players[i].id })
+    if !w.may_wish_for(blocks, i, stack.item) || stack.item != 0 && stack.count > blocks.shelf(w.variants).most(stack) {
+        w.show_bag(i)
         return
     }
     if item.slot_in_bag(slot) is .Some(at) {
@@ -34,8 +36,30 @@ fn World.fill_slot(mut w: World, blocks: Blocks, i: u64, slot: i32, stack: item.
     } else if slot < 0 && !stack.is_empty() && w.may_throw(i, THROW_PRICE) { w.throw(blocks, i, stack) }
 }
 
+/// Only the bag of a client is wrong. Said once, however often it asks for what it cannot have.
+fn World.show_bag(mut w: World, i: u64) {
+    let shown: Output = .BagChanged { player: w.players[i].id }
+    if w.outputs.is_empty() || w.outputs[w.outputs.len() - 1] != shown { w.outputs.push(shown) }
+}
+
+/// Whatever else a client says about an item, first it must be one that there is, and the player one who may have it.
+fn World.may_wish_for(w: World, blocks: Blocks, i: u64, thing: u16) -> bool { w.players[i].mode == .Creative && (thing == 0 || blocks.items.has(thing)) }
+
+fn World.fill_slot_with(mut w: World, blocks: Blocks, i: u64, slot: i32, stack: item.Plain, packed: [u8]) {
+    let known = blocks.items.components
+    let parts: Option<Vec<item.Part>> = if !w.may_wish_for(blocks, i, stack.item) || w.variants.are_too_many() { .None } else {
+        try { .Some(known.unpack_parts(stack.item, packed, .Refuse)?) } catch { item.Wrong { .. } => .None }
+    }
+    let .Some(parts) = parts else {
+        w.show_bag(i)
+        return
+    }
+    w.fill_slot(blocks, i, slot, w.variants.stack(blocks.items, stack.item, stack.count, parts))
+}
+
 /// `slot` is a place in the bag.
-fn World.put_in_bag(mut w: World, blocks: Blocks, player: PlayerId, slot: u8, stack: item.Stack) {
+fn World.put_in_bag(mut w: World, blocks: Blocks, player: PlayerId, slot: u8, given: item.Plain) {
+    let stack = given.stack()
     let .Some(i) = w.find_player(player) else { return }
     if slot.to_u64() >= item.SLOTS || !stack.is_empty() && !blocks.items.has(stack.item) { return }
     w.players[i].bag.slots[slot.to_u64()] = stack
@@ -54,7 +78,7 @@ fn World.choose_slot(mut w: World, blocks: Blocks, i: u64, slot: u8) {
 fn World.click_bag(mut w: World, blocks: Blocks, i: u64, click: item.Click) {
     let mode = w.players[i].mode
     if mode != .Spectator && w.players[i].health > 0.0 {
-        for stack in w.players[i].bag.click(blocks.items, click, mode == .Creative) {
+        for stack in w.players[i].bag.click(blocks.shelf(w.variants), click, mode == .Creative) {
             if w.may_throw(i, 1) { w.throw(blocks, i, stack) }
         }
     }
@@ -62,15 +86,14 @@ fn World.click_bag(mut w: World, blocks: Blocks, i: u64, click: item.Click) {
 }
 
 fn World.close_bag(mut w: World, blocks: Blocks, i: u64) {
-    if w.players[i].bag.carried.is_empty() { return }
-    let left = w.players[i].bag.close(blocks.items)
-    w.throw(blocks, i, left)
+    if w.players[i].bag.is_closed() { return }
+    for stack in w.players[i].bag.close(blocks.shelf(w.variants)) { w.throw(blocks, i, stack) }
     w.bag_changed(blocks, i)
 }
 
 fn World.throw_held(mut w: World, blocks: Blocks, i: u64, all: bool) {
     if w.players[i].mode == .Spectator || w.players[i].health <= 0.0 || !w.may_throw(i, 1) {
-        w.outputs.push(.BagChanged { player: w.players[i].id })
+        w.show_bag(i)
         return
     }
     let stack = w.players[i].bag.take(w.players[i].bag.chosen.to_u64(), all)
@@ -119,4 +142,17 @@ fn World.use_up(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) {
     if !w.players[i].mode.is_mortal() { return }
     let _ = w.players[i].bag.take(w.players[i].slot_of(is_off_hand), false)
     w.bag_changed(blocks, i)
+}
+
+/// Of the variants only those stay that somebody has or that lie somewhere. Only between two ticks, because what players are
+/// still to be told names variants too.
+fn World.forget_variants(mut w: World) {
+    let alive: Set<u32> = Set.new()
+    for p in w.players {
+        for stack in p.bag.slots { let _ = alive.insert(stack.extra) }
+        let _ = alive.insert(p.bag.carried.extra)
+        for stack in p.ender_chest { let _ = alive.insert(stack.extra) }
+    }
+    for drop in w.drops.list { let _ = alive.insert(drop.stack.extra) }
+    w.variants.keep(alive)
 }

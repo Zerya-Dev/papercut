@@ -1,18 +1,28 @@
 /// Items without a world: what they are, how players carry them and what falls out of a block.
 namespace item
 
-/// Of one kind and equally worn. Components, such as names and enchantments, are not kept yet.
-@derive(Copy, Eq, Show, bind.Pack)
-pub struct Stack { pub item: u16 = 0, pub count: u8 = 0, pub worn: u16 = 0 }
+/// Of one kind and equally worn.
+@derive(Copy, Eq, Show)
+pub struct Stack {
+    pub item: u16 = 0,
+    pub count: u8 = 0,
+    pub worn: u32 = 0,
+    /// The number of its variant, or 0 for one that is as its item is by itself.
+    pub extra: u32 = 0,
+}
 
 pub fn Stack.is_empty(s: Stack) -> bool { s.count == 0 || s.item == 0 }
 
-pub fn Stack.is_like(a: Stack, b: Stack) -> bool { a.item == b.item && a.worn == b.worn }
+pub fn Stack.is_like(a: Stack, b: Stack) -> bool { a.item == b.item && a.worn == b.worn && a.extra == b.extra }
 
 /// The same with another count, or nothing.
 pub fn Stack.of(s: Stack, count: u8) -> Stack { if count == 0 { Stack {} } else { Stack { count, ..s } } }
 
-pub fn Stack.code(s: Stack) -> u64 { s.item.to_u64() << 32 | s.worn.to_u64() << 8 | s.count.to_u64() }
+/// A stack without its variant, as recordings have it.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Plain { pub item: u16 = 0, pub count: u8 = 0, pub worn: u16 = 0 }
+
+pub fn Plain.stack(p: Plain) -> Stack { Stack { item: p.item, count: p.count, worn: p.worn.to_u32() } }
 
 /// Where on the body something is worn, by its place in the inventory.
 pub const FEET: u8 = 36
@@ -26,7 +36,7 @@ pub struct Item {
     pub color: str = "white",
     pub most: u8 = 64,
     /// How often it can be used before it breaks, or 0.
-    pub durability: u16 = 0,
+    pub durability: u32 = 0,
     pub tool: Option<Tool> = .None,
     /// Wear by a hit.
     pub hit_wear: u8 = 0,
@@ -54,12 +64,13 @@ pub struct Dish {
     pub fits_always: bool = false,
     pub nutrition: u8 = 0,
     pub saturation: f32 = 0.0,
-    /// The item that is left over, or 0.
+    /// The item that is left over, or 0. A stack with a `use_remainder` of its own says it there.
     pub leaves: u16 = 0,
 }
 
 pub struct Tool {
-    pub rules: Vec<ToolRule> = [],
+    /// In the order of the blocks, each at most once.
+    pub rules: Vec<BlockRule> = [],
     /// For blocks without a rule.
     pub speed: f32 = 1.0,
     /// Wear by a block.
@@ -67,11 +78,33 @@ pub struct Tool {
     pub breaks_in_creative: bool = true,
 }
 
-pub struct ToolRule {
-    /// For each block whether the rule is for it.
-    pub blocks: Vec<bool>,
-    pub speed: Option<f32> = .None,
-    pub is_right: Option<bool> = .None,
+@derive(Copy)
+pub struct BlockRule { pub block: u16, pub speed: Option<f32> = .None, pub is_right: Option<bool> = .None }
+
+/// Collects the rules of a tool. The first one for a block wins.
+pub struct RuleBook { found: Vec<BlockRule> = [] }
+
+pub fn RuleBook.new() -> RuleBook { RuleBook {} }
+
+fn first<T: Copy>(one: Option<T>, other: Option<T>) -> Option<T> { if one.is_some() { one } else { other } }
+
+pub fn RuleBook.add(mut b: RuleBook, block: u32, speed: Option<f32>, is_right: Option<bool>) {
+    let at = block.to_u64()
+    if block > 65535 { return }
+    while b.found.len() <= at { b.found.push(BlockRule { block: b.found.len().to_u16() }) }
+    let old = b.found[at]
+    b.found[at] = BlockRule { block: old.block, speed: first(old.speed, speed), is_right: first(old.is_right, is_right) }
+}
+
+pub fn RuleBook.rules(b: RuleBook) -> Vec<BlockRule> { [rule for rule in b.found if rule.speed.is_some() || rule.is_right.is_some()] }
+
+fn Tool.rule_for(t: Tool, block: u16) -> BlockRule {
+    let (from, to) = (0u64, t.rules.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if t.rules[middle].block < block { from = middle + 1 } else { to = middle }
+    }
+    if from < t.rules.len() && t.rules[from].block == block { t.rules[from] } else { BlockRule { block } }
 }
 
 /// All items by their numbers. Number 0 is no item.
@@ -108,33 +141,42 @@ pub fn Items.get(items: Items, item: u16) -> view Item { items.list[item.to_u64(
 
 fn Items.most(items: Items, item: u16) -> u8 { if items.has(item) { items.list[item.to_u64()].most } else { 64 } }
 
-pub fn Items.withstands_lava(items: Items, item: u16) -> bool { items.has(item) && items.list[item.to_u64()].withstands_lava }
+/// Items and their variants, to look up what a stack is.
+@derive(Copy)
+pub struct Shelf { pub items: view Items, pub variants: view Variants }
 
-pub fn Items.tool(items: Items, item: u16) -> Option<view Tool> {
-    if !items.has(item) { return .None }
-    match items.list[item.to_u64()].tool { .Some(tool) => .Some(tool), .None => .None }
+/// What this stack is. Nothing is like an ordinary item.
+pub fn Shelf.get(s: Shelf, stack: Stack) -> view Item from { s } {
+    if stack.extra != 0 && s.variants.get(stack.extra) is .Some(variant) { return variant.facts }
+    s.items.get(if s.items.has(stack.item) { stack.item } else { 0 })
+}
+
+/// How many of it fit into a slot.
+pub fn Shelf.most(s: Shelf, stack: Stack) -> u8 { s.get(stack).most }
+
+/// How many more of it a slot takes. What is worn stays alone.
+fn Shelf.free_in(s: Shelf, stack: Stack) -> u8 {
+    let it = s.get(stack)
+    if stack.worn > 0 && it.durability > 0 { 0 } else { std.num.max(it.most, stack.count) - stack.count }
 }
 
 /// How much faster than a bare hand.
-pub fn Items.speed_on(items: Items, item: u16, block: u16) -> f32 {
-    let .Some(tool) = items.tool(item) else { return 1.0 }
-    for rule in tool.rules { if rule.speed is .Some(speed) && rule.is_for(block) { return speed } }
-    tool.speed
+pub fn Shelf.speed_on(s: Shelf, stack: Stack, block: u16) -> f32 {
+    let .Some(tool) = s.get(stack).tool else { return 1.0 }
+    tool.rule_for(block).speed ?? tool.speed
 }
 
 /// Whether a block that needs a tool gives something when it is broken with this one.
-pub fn Items.is_right_for(items: Items, item: u16, block: u16) -> bool {
-    let .Some(tool) = items.tool(item) else { return false }
-    for rule in tool.rules { if rule.is_right is .Some(is_right) && rule.is_for(block) { return is_right } }
-    false
+pub fn Shelf.is_right_for(s: Shelf, stack: Stack, block: u16) -> bool {
+    let .Some(tool) = s.get(stack).tool else { return false }
+    tool.rule_for(block).is_right ?? false
 }
 
-fn ToolRule.is_for(r: ToolRule, block: u16) -> bool { block.to_u64() < r.blocks.len() && r.blocks[block.to_u64()] }
-
-/// One step of wear. Nothing is left of what breaks.
-pub fn Items.wear(items: Items, s: Stack, by: u8) -> Stack {
-    let durability = if items.has(s.item) { items.list[s.item.to_u64()].durability } else { 0 }
-    if durability == 0 || by == 0 { return s }
-    let worn = s.worn.to_u32() + by.to_u32()
-    if worn >= durability.to_u32() { Stack {} } else { Stack { worn: worn.to_u16(), ..s } }
+/// One step of wear. What breaks is one less, and the next ones break as soon as they are used.
+pub fn Shelf.wear(s: Shelf, stack: Stack, by: u8) -> Stack {
+    let durability = s.get(stack).durability
+    if durability == 0 || by == 0 { return stack }
+    let worn = stack.worn + by.to_u32()
+    if worn < durability { return Stack { worn, ..stack } }
+    if stack.count > 1 { Stack { count: stack.count - 1, worn: durability, ..stack } } else { Stack {} }
 }

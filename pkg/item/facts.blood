@@ -1,0 +1,98 @@
+namespace item
+
+const BODY: [str; 5] = ["feet", "legs", "chest", "head", "offhand"]
+
+/// What an item becomes with these parts.
+fn Item.with(base: Item, registries: Registries, parts: [Part]) -> Item {
+    let it = base.clone()
+    let (can_wear, is_unbreakable) = (base.durability > 0, false)
+    let life = base.durability
+    // It counts for the meal, which may stand behind it.
+    let food: Option<Option<nbt.Compound>> = .None
+    for part in parts {
+        if part.number == UNKNOWN { continue }
+        let name = pack.short_id(part.name)
+        let value = part.value.clone() ?? nbt.Value.Compound(nbt.Compound.new())
+        let is_there = part.value.is_some()
+        let fields = if value is .Compound(fields) { fields.clone() } else { nbt.Compound.new() }
+        match name {
+            "max_stack_size" => it.most = if is_there { (value.whole() ?? 1).to_u8() } else { 1 },
+            "max_damage" => life = if is_there { (value.whole() ?? 0).to_u32() } else { 0 },
+            "damage" => can_wear = is_there,
+            "unbreakable" => is_unbreakable = is_there,
+            "rarity" => it.color = color_of_rarity(if value is .Text(text) { text.to_str() } else { "common" }),
+            "weapon" => it.hit_wear = if is_there { std.num.min(fields.whole("item_damage_per_attack") ?? 1, 255).to_u8() } else { 0 },
+            "tool" => it.tool = if is_there { .Some(Tool.read(registries, fields)) } else { .None },
+            "attribute_modifiers" => {
+                it.hit_damage = hit_bonus(value, "attack_damage")
+                it.hit_speed = hit_bonus(value, "attack_speed")
+            },
+            "equippable" => it.worn_on = place_on_body(fields.text("slot") ?? ""),
+            "damage_resistant" => it.withstands_lava = fields.text("types") == .Some("#minecraft:is_fire"),
+            "food" => food = .Some(if is_there { .Some(fields) } else { .None }),
+            "consumable" => {
+                it.dish = if is_there { .Some(with_meal(it.dish, fields)) } else { .None }
+                it.meal_sound = if is_there { fields.text("sound") ?? "minecraft:entity.generic.eat" } else { "" }
+            },
+            _ => (),
+        }
+    }
+    if food is .Some(food) { it.dish = with_food(it.dish, food) }
+    it.durability = if can_wear && !is_unbreakable { life } else { 0 }
+    it
+}
+
+/// The color of a name in messages.
+pub fn color_of_rarity(rarity: str) -> str { match rarity { "uncommon" => "yellow", "rare" => "aqua", "epic" => "light_purple", _ => "white" } }
+
+/// The slot for this word of vanilla's, if players have one.
+pub fn place_on_body(slot: str) -> Option<u8> {
+    for i in 0..BODY.len() { if BODY[i] == slot { return .Some(FEET + i.to_u8()) } }
+    .None
+}
+
+fn hit_bonus(value: nbt.Value, attribute: str) -> f32 {
+    let .List(modifiers) = value else { return 0.0 }
+    let sum: f64 = 0.0
+    for modifier in modifiers.items() {
+        let .Compound(m) = modifier else { continue }
+        let fits = (m.text("slot") ?? "any") is "any" | "hand" | "mainhand"
+        if fits && m.text("type") == .Some("minecraft:$attribute") && m.text("operation") == .Some("add_value") { sum += m.number("amount") ?? 0.0 }
+    }
+    sum.to_f32()
+}
+
+fn with_food(before: Option<Dish>, food: Option<nbt.Compound>) -> Option<Dish> {
+    let dish = before?
+    let .Some(food) = food else { return .Some(Dish { is_food: false, fits_always: false, nutrition: 0, saturation: 0.0, ..dish }) }
+    .Some(Dish {
+        is_food: true, fits_always: food.whole("can_always_eat") == .Some(1), nutrition: std.num.clamp(food.whole("nutrition") ?? 0, 0, 20).to_u8(),
+        saturation: (food.number("saturation") ?? 0.0).to_f32(), ..dish
+    })
+}
+
+fn with_meal(before: Option<Dish>, consumed: nbt.Compound) -> Dish {
+    let ticks = (consumed.number("consume_seconds") ?? 1.6).to_f32() * 20.0
+    Dish { ticks: std.num.min(ticks, 65535.0).to_u16(), is_drink: consumed.text("animation") == .Some("drink"), ..before ?? Dish {} }
+}
+
+fn Tool.read(registries: Registries, written: nbt.Compound) -> Tool {
+    let tool = Tool {
+        speed: (written.number("default_mining_speed") ?? 1.0).to_f32(), wear: std.num.min(written.whole("damage_per_block") ?? 1, 255).to_u8(),
+        breaks_in_creative: written.whole("can_destroy_blocks_in_creative") != .Some(0),
+    }
+    let .Some(rules) = written.list("rules") else { return tool }
+    let book = RuleBook {}
+    let seen: Set<str> = Set.new()
+    for rule in rules.items() {
+        let .Compound(r) = rule else { continue }
+        let .Some(names) = r.get("blocks") else { continue }
+        let speed: Option<f32> = if r.number("speed") is .Some(speed) { .Some(speed.to_f32()) } else { .None }
+        let is_right: Option<bool> = if r.whole("correct_for_drops") is .Some(right) { .Some(right != 0) } else { .None }
+        // The same large tag can stand in many rules.
+        if names is .Text(tag) && !seen.insert("$tag ${speed.is_some()} ${is_right.is_some()}") { continue }
+        for block in registries.named("block", names) { book.add(block, speed, is_right) }
+    }
+    tool.rules = book.rules()
+    tool
+}
