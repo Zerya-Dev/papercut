@@ -1,0 +1,376 @@
+namespace save
+
+/// A server whose disk only does something when the test says so.
+struct Bench { engine: world.Engine, cutter: Cutter, writer: Writer }
+
+fn Bench.new() -> Bench needs { std.sys.Fs, world.Journal, world.ChunkSource } fails { std.sys.IoError, Refused, pack.BadPack } {
+    let level = start_some_world()?
+    level.changed.clear()
+    let engine = world.Engine.streamed(sample_blocks()?, level.seed(), world.Distances { view: 2, simulation: 2 })?
+    engine.be_saved()
+    let state = world.GameState { spawn: world.SPAWN, ..level.state() }
+    engine.go_on(state, true, entity.Identity { high: 1 })?
+    Bench { engine, cutter: Cutter.new(state.clone()), writer: Writer { state, level } }
+}
+
+fn joins() -> world.Input { .Join { player: PLAYER, uuid_high: 0, uuid_low: 1, name: "Alice", level: 4 } }
+
+/// One tick after everything that was wanted has come.
+fn Bench.tick(mut b: Bench, s: Store, inputs: [world.Input]) needs { world.Journal, world.ChunkSource, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let orders = b.engine.take_orders()
+    b.engine.bring([world.Delivery.new(orders.seed, s.chunk(pos, { => world.ChunkSource.chunk(orders.seed, pos) })) for pos in orders.wanted])?
+    b.engine.tick(inputs)?
+    if b.cutter.try_after_tick(mut b.engine, s, 5000) is .Err(e) { fail e }
+}
+
+fn Bench.run(mut b: Bench, s: Store, commands: [str]) needs { world.Journal, world.ChunkSource, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for text in commands {
+        let inputs: Vec<world.Input> = if text.is_empty() { [] } else { [.Command { player: PLAYER, text: text.clone() }] }
+        b.tick(s, inputs)?
+    }
+}
+
+/// Asks for a moment and copies all of it. The disk does not have it yet.
+fn Bench.cut(mut b: Bench, s: Store) needs { world.Journal, world.ChunkSource, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let sent = b.cutter.sent
+    b.cutter.is_asked = true
+    b.run(s, ["", ""])?
+    while b.cutter.sent == sent && b.cutter.running.is_some() { b.run(s, [""])? }
+}
+
+/// The disk does what it was asked for.
+fn Bench.write(mut b: Bench, s: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let _ = b.writer.receive(s, false)
+}
+
+fn block_on_disk(s: Store, at: world.BlockPos) -> str needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack } {
+    let there = world.ChunkPos.of(at)
+    let chunk = s.chunk(there, { => world.Chunk { pos: there, sections: [] } })
+    if chunk.sections.is_empty() { return "nothing" }
+    let cell = cell_number(at, world.OVERWORLD).to_u64()
+    sample_blocks()?.format(world.BlockState { id: chunk.sections[cell >> 12].blocks.get(cell & 4095) })
+}
+
+fn high_in(x: i32, z: i32) -> world.BlockPos { world.BlockPos { x: x * 16 + 3, y: 120, z: z * 16 + 3 } }
+
+fn x_on_disk(s: Store) -> Option<f64> needs { std.sys.Fs, std.sys.Stdio } { if s.player((0, 1)) is .Known(b) { .Some(b.x) } else { .None } }
+
+const HOME: world.ChunkPos = world.ChunkPos { x: 0, z: 0 }
+const GO_FAR: str = "tp @s 4000 130 0"
+const GO_HOME: str = "tp @s 0 130 0"
+
+fn Bench.fill(mut b: Bench, places: [world.BlockPos], state: str) needs { world.Journal } fails { std.sys.IoError, world.BadState } {
+    b.engine.place([(at, b.engine.blocks.parse(state)?) for at in places])?
+}
+
+test "every chunk goes to the disk as it was at the moment, whatever happens until it is copied" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let places = [high_in(i % 7 - 3, i / 7 - 3) for i in 0..49i32]
+        b.fill(places, "glass")?
+        b.run(s, ["save-all"])?
+        assert b.cutter.running.is_some()
+        // The first chunks are copied after one change, the others after two.
+        b.fill(places, "stone")?
+        b.run(s, [""])?
+        b.fill(places, "redstone_block")?
+        while b.cutter.running.is_some() { b.run(s, [""])? }
+        b.write(s)
+        for at in places { assert block_on_disk(s, at)? == "glass" }
+        b.cut(s)?
+        b.write(s)
+        for at in places { assert block_on_disk(s, at)? == "redstone_block" }
+    } }
+}
+
+test "a moment waits until the one before is on the disk" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let at = high_in(0, 0)
+        b.fill([at], "glass")?
+        b.cut(s)?
+        b.fill([at], "stone")?
+        b.run(s, ["save-all"])?
+        for _ in 0..TICKS_BETWEEN + 5 { b.run(s, [""])? }
+        assert b.cutter.sent == 1 && b.cutter.running.is_none()
+        b.write(s)
+        assert block_on_disk(s, at)? == "glass"
+        b.cut(s)?
+        b.write(s)
+        assert block_on_disk(s, at)? == "stone"
+    } }
+}
+
+test "a chunk that nobody is near stays in memory until the disk has it" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let at = high_in(0, 0)
+        b.fill([at], "glass")?
+        b.run(s, [GO_FAR, "", ""])?
+        assert b.engine.world.is_resting(HOME)
+        b.cut(s)?
+        b.run(s, ["", ""])?
+        assert b.engine.world.is_resting(HOME) && block_on_disk(s, at)? == "nothing"
+        b.write(s)
+        b.run(s, [""])?
+        assert !b.engine.world.is_resting(HOME) && block_on_disk(s, at)? == "glass"
+    } }
+}
+
+test "a chunk whose animals changed stays in memory until the disk knows it" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        b.run(s, [GO_HOME, "summon cow 5 100 5"])?
+        b.cut(s)?
+        // The disk is about to get the cow. No block of the chunk has ever changed.
+        b.run(s, ["kill @e[type=cow]"])?
+        for _ in 0..30u8 { b.run(s, [""])? }
+        assert b.engine.world.herd.is_empty()
+        b.run(s, [GO_FAR, "", ""])?
+        b.write(s)
+        b.cut(s)?
+        b.write(s)
+        b.run(s, [GO_HOME, "", ""])?
+        assert b.engine.world.herd.is_empty()
+    } }
+}
+
+test "ticks that wait in a chunk that nobody is near go to the disk" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let button = world.BlockPos { x: 3, y: 100, z: 3 }
+        b.fill([button], "stone_button[face=floor]")?
+        b.run(s, ["tp @s 3 101 3"])?
+        b.tick(s, [.UseBlock { player: PLAYER, pos: button, face: .Up, point: world.Point { x: 0.5, y: 0.1, z: 0.5 }, sequence: 1 }])?
+        b.run(s, [GO_FAR, "", ""])?
+        b.cut(s)?
+        b.write(s)
+        let chunk = s.chunk(HOME, { => world.Chunk { pos: HOME, sections: [] } })
+        assert chunk.business.resting.len() == 1
+    } }
+}
+
+test "who left is saved, and who comes back before that has what he had" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        b.run(s, ["tp @s 7.5 130 0"])?
+        b.cut(s)?
+        b.write(s)
+        b.run(s, ["tp @s 9.5 130 0"])?
+        b.tick(s, [.Leave { player: PLAYER }])?
+        assert x_on_disk(s) == .Some(7.5)
+        // His login has read the file before he left the first time.
+        let old: Vec<world.Belongings> = if s.player((0, 1)) is .Known(known) { [known] } else { [] }
+        let inputs: Vec<world.Input> = [.Join { player: PLAYER, uuid_high: 0, uuid_low: 1, name: "Alice", level: 4, saved: old }]
+        b.cutter.recall(mut inputs)
+        b.tick(s, inputs)?
+        assert b.engine.world.players[0].x == 9.5
+        b.tick(s, [.Leave { player: PLAYER }])?
+        b.cut(s)?
+        b.write(s)
+        assert x_on_disk(s) == .Some(9.5)
+    } }
+}
+
+test "after a reset nobody gets anything of the world before" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let at = high_in(0, 0)
+        b.fill([at], "glass")?
+        b.run(s, ["tp @s 7.5 130 0"])?
+        b.cut(s)?
+        b.write(s)
+        b.run(s, [""])?
+        b.cutter.start_over(s, some_level())
+        assert s.player((0, 1)) == .New && block_on_disk(s, at)? == "nothing"
+        b.tick(s, [.Leave { player: PLAYER }])?
+        b.run(s, ["", ""])?
+        assert s.player((0, 1)) == .New
+        while b.cutter.sent == 1 { b.run(s, [""])? }
+        assert s.player((0, 1)) == .New
+        b.write(s)
+        b.run(s, [""])?
+        assert !s.is_outdated.load(.Acquire) && !std.sys.Fs.exists("w/${player_path((0, 1))}_old")?
+    } }
+}
+
+test "made chunks never go over changed ones, and nobody waits for the disk with them" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let at = high_in(0, 0)
+        s.keep_made(made())
+        b.fill([at], "glass")?
+        b.cut(s)?
+        assert b.writer.receive(s, false)
+        s.keep_made(made())
+        b.writer.write_made(s)
+        assert block_on_disk(s, at)? == "glass"
+        let one = made()
+        for i in 0..MOST_MADE + 10 { s.keep_made(world.Chunk { pos: world.ChunkPos { x: 100 + (i % 100).to_i32(), z: (i / 100).to_i32() }, sections: one.sections.clone() }) }
+        assert s.made.with({ mut all => all.len() }) == MOST_MADE
+    } }
+}
+
+test "what somebody broke on the disk meanwhile is copied before it is written over" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        b.fill([high_in(0, 0)], "glass")?
+        b.cut(s)?
+        b.write(s)
+        put_record(s.region_folder(), [1, 2, 3])?
+        b.fill([high_in(0, 0)], "stone")?
+        b.cut(s)?
+        b.write(s)
+        assert block_on_disk(s, high_in(0, 0))? == "stone"
+        let copies = [entry.name.clone() for entry in std.sys.Fs.list(s.region_folder())? if entry.name.contains("_corrupted_")]
+        assert copies.len() == 1 && std.sys.Fs.read("${s.region_folder()}/${copies[0]}")?[..8] == [0, 0, 0, 4, 3, 1, 2, 3]
+    } }
+}
+
+test "a file that cannot be written does not keep the rest from the disk, and is written later" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let path = "w/${player_path((0, 1))}"
+        // Nothing can be written there, but what is beside it can be read.
+        std.sys.Fs.make_dir_all("$path.part/in the way")?
+        b.fill([high_in(0, 0)], "glass")?
+        b.run(s, ["tp @s 7.5 130 0"])?
+        b.cut(s)?
+        b.write(s)
+        assert b.cutter.sent == 1 && s.saved_count() == 1 && block_on_disk(s, high_in(0, 0))? == "glass"
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.exists("w/$BATCH_FILE")? && x_on_disk(s) == .Some(7.5)
+        let _ = b.engine.take_outputs()
+        let told: u64 = 0
+        for _ in 0..TICKS_BETWEEN * 3 {
+            b.run(s, [""])?
+            b.write(s)
+            for o in b.engine.take_outputs() { if o is .Message { text, .. } && text.contains(path) { told += 1 } }
+        }
+        assert told == 1
+
+        // Later moments carry it along, and also a server that starts then.
+        b.fill([high_in(1, 0)], "glass")?
+        b.cut(s)?
+        b.write(s)
+        assert x_on_disk(s) == .Some(7.5) && block_on_disk(s, high_in(1, 0))? == "glass"
+        let why = refusal()?
+        assert why.contains(path) && why.contains("nothing is lost")
+        std.sys.Fs.remove_tree("$path.part")?
+        let picture = std.sys.Fs.read("w/$BATCH_FILE")?
+        assert open_folder("w", NOW)?.get()?.notes.len() == 1 && std.sys.Fs.exists(path)?
+        // The same without a new start.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write("w/$BATCH_FILE", picture)?
+        b.cut(s)?
+        b.write(s)
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("w/$BATCH_FILE")? && s.trouble().is_none()
+    } }
+}
+
+test "a region that cannot be written is held for whoever reads it" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let large = Batch { before: 0, after: 0, regions: [("${s.dimension}/region", [put_of(HOME, 7, 1100000), put_of(at_chunk(1, 0), 7, 10)]), ("${s.dimension}/entities", [put_of(HOME, 8, 10)])] }
+        std.sys.Fs.make_dir_all("${s.region_folder()}/c.0.0.mcc.part/in the way")?
+        write_batch("w", large)?
+        let held = finish_batch("w", large)?
+        assert held.puts.len() == 2 && held.files.is_empty() && held.why.contains("c.0.0.mcc")
+        assert read_record(s.entity_folder(), HOME)?.is_some() && read_record(s.region_folder(), at_chunk(1, 0))?.is_none()
+        s.held.with { mut now => now = move held }
+        assert s.has_record("region", at_chunk(1, 0))? && s.record("region", at_chunk(1, 0))? == .Some((.Bare, Vec.filled(10u64, 7u8)))
+        let next = Batch { before: 0, after: 0, regions: [("${s.dimension}/region", [put_of(HOME, 9, 10)])] }
+        s.held.with { mut now => next.add_held(now) }
+        assert next.regions.len() == 1 && next.regions[0].1 == [put_of(HOME, 9, 10), put_of(at_chunk(1, 0), 7, 10)]
+    } }
+}
+
+test "a file that cannot be read keeps its changes in memory, and no others" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        let (here, other) = (high_in(0, 0), high_in(-1, 0))
+        b.fill([here, other], "glass")?
+        b.run(s, ["summon cow 5 100 5"])?
+        b.cut(s)?
+        b.write(s)
+        let file = "${s.region_folder()}/r.0.0.mca"
+        std.sys.Fs.rename(file, "w/away")?
+        std.sys.Fs.make_dir_all(file)?
+        b.fill([here, other], "stone")?
+        b.cut(s)?
+        b.write(s)
+        assert block_on_disk(s, other)? == "stone" && s.is_waiting(HOME) && s.trouble().get()?.contains(file)
+        b.run(s, [GO_FAR, "", ""])?
+        b.cut(s)?
+        b.write(s)
+        b.run(s, ["", ""])?
+        assert b.engine.world.is_resting(HOME)
+        std.sys.Fs.remove_tree(file)?
+        std.sys.Fs.rename("w/away", file)?
+        b.cut(s)?
+        b.write(s)
+        b.run(s, [""])?
+        assert s.trouble().is_none() && !b.engine.world.is_resting(HOME) && block_on_disk(s, here)? == "stone"
+    } }
+}
+
+test "the age of a world in which nothing happens is only written when somebody asks" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        for _ in 0..TICKS_BETWEEN + 5 { b.run(s, [""])? }
+        b.write(s)
+        assert s.saved_count() == 0
+        b.cut(s)?
+        b.write(s)
+        assert s.saved_count() == 1 && open_folder("w", NOW)?.get()?.level.state().age > TICKS_BETWEEN.to_i64()
+    } }
+}

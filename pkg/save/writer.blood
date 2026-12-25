@@ -1,0 +1,385 @@
+namespace save
+
+/// One moment of the world, to be saved as a whole. Copied from the game, so that the game goes on meanwhile.
+pub struct Cut {
+    state: world.GameState,
+    clock_ms: i64,
+    players: Vec<((u64, u64), world.Belongings)> = [],
+    /// The world begins anew with these files, and nothing stays of the old one.
+    level: Option<Level> = .None,
+}
+
+/// A chunk as the game has it in memory, with what is needed to go back to the moment of the cut.
+struct Sketch {
+    copy: world.ChunkCopy,
+    /// Blocks that changed between the cut and the copy, by `cell_number`, with what was there at the cut.
+    undone: Vec<(u32, u16)> = [],
+    marks: world.Marks,
+    business: world.Business,
+    replaced: Vec<u32>,
+    has_same_blocks: bool,
+    /// Which files have to be written, see `Changes.parts`.
+    parts: Parts,
+}
+
+const LOOK_NS: u64 = 50000000
+/// So long the writer waits before it tries again to use a disk that refuses.
+const RETRY_NS: u64 = 2000000000
+/// A server that ends tries so often.
+const LAST_TRIES: u64 = 3
+/// A file that stays broken is named again after this.
+const TELL_NS: u64 = 300000000000
+/// The writer packs these on its own. More only wait when somebody waits for the disk, and then other threads help. They
+/// would cost the tick several milliseconds.
+const PACKED_AT_ONCE: u64 = MOST_COPIES / 4
+
+/// What the game has handed over and the writer has not taken yet.
+@derive(std.Default)
+struct Coming {
+    /// Begins a moment. What has come of an unfinished one before it does not count.
+    cut: Option<Cut> = .None,
+    chunks: Vec<Sketch> = [],
+    /// These are the last chunks of the moment.
+    is_whole: bool = false,
+}
+
+/// More copies than these never wait in memory. The writer makes a tenth of the size out of each.
+const MOST_COPIES: u64 = 256
+
+/// Begins the next moment. The one before has to be on the disk already, see `saved_count`.
+fn Store.begin_moment(s: Store, move cut: Cut) { s.coming.with { mut coming => coming = Coming { cut: .Some(move cut) } } }
+
+fn Store.add_to_moment(s: Store, move chunks: Vec<Sketch>, is_last: bool) {
+    s.coming.with { mut coming =>
+        coming.chunks.append_move(move chunks)
+        coming.is_whole = is_last
+    }
+    let _ = s.looks.try_send(())
+}
+
+fn Store.is_behind(s: Store) -> bool { s.coming.with { mut coming => coming.chunks.len() >= MOST_COPIES } }
+
+fn Store.wait_for_room(s: Store) { while s.is_behind() { let _ = s.news.recv_timeout(LOOK_NS) } }
+
+/// How many moments are on the disk.
+fn Store.saved_count(s: Store) -> u64 { s.saved.load(.Acquire) }
+
+/// Waits until so many moments are on the disk, or false if the disk refuses.
+fn Store.wait_for(s: Store, count: u64) -> bool {
+    let failures = s.failures.load(.Acquire)
+    while s.saved_count() < count {
+        if s.failures.load(.Acquire) >= failures + LAST_TRIES { return false }
+        let _ = s.news.recv_timeout(LOOK_NS)
+    }
+    true
+}
+
+/// Lets `run` return when everything is written. From now on it does not try forever.
+pub fn Store.finish(s: Store) {
+    s.is_last.store(true, .Release)
+    s.looks.close()
+}
+
+/// What only the writing thread knows.
+struct Writer {
+    level: Level,
+    state: world.GameState,
+    /// The hash of the last level.dat that got to its place.
+    level_hash: u64 = 0,
+    /// Chunks and players whose files cannot be read now. What is in them must not get lost, so they stay in memory.
+    waiting: Map<world.ChunkPos, Sketch> = Map.new(),
+    players: Map<(u64, u64), world.Belongings> = Map.new(),
+    /// Why they wait.
+    why: str = "",
+    making: Option<Making> = .None,
+    /// What the log has said, and when.
+    told: Map<str, u64> = Map.new(),
+}
+
+/// A moment of which some chunks may still come.
+struct Making {
+    cut: Cut,
+    /// What an earlier moment could not write, until the chunk comes again or the moment is whole.
+    old: Map<world.ChunkPos, Sketch>,
+    batch: Batch,
+    blocks: Vec<Put> = [],
+    entities: Vec<Put> = [],
+    places: Vec<Put> = [],
+}
+
+/// Writes until `Store.finish`. `level` is what the disk has.
+pub fn write_moments(store: std.sync.Shared<Store>, level: Level) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    store.with { s => s.run(level.clone()) }
+}
+
+fn Store.run(s: Store, move level: Level) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let state = level.state()
+    let w = Writer { level, state }
+    let is_open = true
+    while is_open {
+        if s.looks.recv_timeout(LOOK_NS) is .Err(.Closed) { is_open = false }
+        if !w.receive(s, !is_open) { return }
+    }
+    if !s.held.with({ mut held => held.is_empty() }) { std.sys.Stdio.eprintln("What could not be written is in ${s.folder}/$BATCH_FILE, and the next start puts it to its place") }
+    if !w.waiting.is_empty() || !w.players.is_empty() { std.sys.Stdio.eprintln("The last changes of ${w.waiting.len()} chunks and ${w.players.len()} players are not saved: ${w.why}") }
+}
+
+/// Takes what has come. False if the server ends without the moment.
+fn Writer.receive(mut w: Writer, s: Store, is_end: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    // Whatever these chunks were made from is in `made` by now.
+    let Coming { cut, chunks, is_whole } = s.coming.with { mut coming => std.mem.take(mut coming) }
+    if is_whole || is_end || !chunks.is_empty() || !s.is_held.load(.Acquire) { w.write_made(s) }
+    if move cut is .Some(new) { w.begin(s, move new) }
+    let .Some(making) = move std.mem.take(mut w.making) else { return true }
+    if !chunks.is_empty() {
+        w.add_chunks(s, mut making, move chunks)
+        let _ = s.news.try_send(())
+    }
+    if !is_whole {
+        w.making = .Some(move making)
+        return true
+    }
+    let left = [move old for (_, old) in move std.mem.take(mut making.old).into_entries()]
+    w.add_chunks(s, mut making, move left)
+    w.save(s, move making)
+}
+
+fn Writer.write_made(mut w: Writer, s: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let made = s.made.with { mut made => std.mem.take(mut made) }
+    sort_by_region(mut made)
+    for (from, to) in runs_of_regions(made) {
+        try {
+            // The disk may have got a changed one since the generator began.
+            let new: Vec<Put> = []
+            for put in made[from..to] { if !s.has_record("region", put.pos)? { new.push(put.clone()) } }
+            finish_region(s.region_folder(), new)?
+        } catch { std.sys.IoError { path, kind } => w.tell("New chunks are not saved, but they can be made again: $path $kind") }
+    }
+}
+
+fn Writer.tell(mut w: Writer, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if w.told.lookup_str(text) is .Some(last) && now < last + TELL_NS { return }
+    w.told.insert(text.clone(), now)
+    std.sys.Stdio.eprintln(text)
+}
+
+/// Something is wrong, or nothing any more.
+fn Writer.report(mut w: Writer, s: Store, what: Option<str>) needs { std.sys.Stdio, std.sys.Clock } {
+    if what is .Some(text) { w.tell(text) } else if s.trouble().is_some() {
+        w.told.clear()
+        std.sys.Stdio.eprintln("Saving works again")
+    }
+    s.trouble.with { mut now => now = what.clone() }
+}
+
+/// Tries until the moment is on the disk, in its place or at least in the file of the moment. False if the server ends
+/// without it.
+fn Writer.save(mut w: Writer, s: Store, move making: Making) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let state = making.cut.state.clone()
+    let tries: u64 = 0
+    let whole = w.whole_batch(s, move making)
+    loop {
+        try {
+            write_batch(s.folder, whole)?
+            let held = finish_batch(s.folder, whole)?
+            if whole.after != 0 && !held.files.contains(LEVEL.clone()) { w.level_hash = whole.after }
+            w.keep(s, move held)
+            w.state = state
+            let _ = s.saved.fetch_add(1, .AcqRel)
+            let _ = s.news.try_send(())
+            return true
+        } catch { std.sys.IoError { path, kind } => w.report(s, .Some("Saving fails: $path $kind. Papercut keeps everything in memory and tries again.")) }
+        let _ = s.failures.fetch_add(1, .AcqRel)
+        tries += 1
+        if s.is_last.load(.Acquire) && tries >= LAST_TRIES {
+            std.sys.Stdio.eprintln("The last changes are not saved")
+            return false
+        }
+        std.sys.Clock.sleep(std.time.nanos(if s.is_last.load(.Acquire) { RETRY_NS / 10 } else { RETRY_NS }))
+    }
+}
+
+/// Before the game hears that the moment is saved, so that it does not let go of what only it has.
+fn Writer.keep(mut w: Writer, s: Store, move held: Held) needs { std.sys.Stdio, std.sys.Clock } {
+    let waiters = Waiters.default()
+    for pos in w.waiting.keys_view() { let _ = waiters.chunks.insert(pos) }
+    for uuid in w.players.keys_view() { let _ = waiters.players.insert(uuid) }
+    let is_waiting = !w.waiting.is_empty() || !w.players.is_empty()
+    let what: Option<str> = if !held.is_empty() {
+        .Some("Papercut cannot write ${held.why}. Everything else is saved, what belongs there is safe in ${s.folder}/$BATCH_FILE, and Papercut tries again.")
+    } else if is_waiting {
+        .Some("Papercut cannot read ${w.why}. Everything else is saved, what belongs there stays in memory, and Papercut tries again.")
+    } else { .None }
+    s.held.with { mut now => now = move held }
+    s.waiting.with { mut now => now = move waiters }
+    w.report(s, what)
+}
+
+/// The disk has not seen what `old` was to write, so it is part of this.
+fn Sketch.follow(mut s: Sketch, old: Sketch) {
+    s.parts = Parts { blocks: s.parts.blocks || old.parts.blocks, entities: s.parts.entities || old.parts.entities }
+    s.has_same_blocks = s.has_same_blocks && old.has_same_blocks
+    for cell in old.replaced { if !s.replaced.contains(cell) { s.replaced.push(cell) } }
+}
+
+fn Writer.begin(mut w: Writer, s: Store, move cut: Cut) {
+    let batch = Batch { before: 0, after: 0 }
+    let old = std.mem.take(mut w.waiting)
+    if cut.level is .Some(new) {
+        w.level = new.clone()
+        w.state = new.state()
+        w.players = Map.new()
+        old = Map.new()
+        batch.gone = ["${s.dimension}/region", "${s.dimension}/entities", "${s.dimension}/poi", "players"]
+    }
+    w.making = .Some(Making { cut, old, batch })
+}
+
+/// Reads what the disk has now and puts the changes over it.
+fn Writer.add_chunks(mut w: Writer, s: Store, mut making: Making, move chunks: Vec<Sketch>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if chunks.is_empty() { return }
+    // What waits is as it was at an older moment. If it had changed since then, the game would have sent it again.
+    for sketch in mut chunks { if making.old.remove(sketch.copy.pos) is .Some(old) { sketch.follow(old) } }
+    let (is_new, state, clock_ms) = (making.cut.level.is_some(), making.cut.state.clone(), making.cut.clock_ms)
+    let packed = std.tasks.par_map_dynamic(chunks, PACKED_AT_ONCE, { sketch => try { Result.Ok(s.pack_chunk(sketch, state.age, clock_ms, is_new)?) } catch { bad => Result.Err(bad) } })
+    let i: u64 = 0
+    for result in move packed {
+        let sketch = chunks[i]
+        i += 1
+        let one = match move result {
+            .Ok(fine) => fine,
+            .Err(std.sys.IoError { path, kind }) => {
+                w.why = "$path: $kind"
+                w.waiting.insert(sketch.copy.pos, sketch.clone())
+                continue
+            },
+        }
+        let Packed { blocks, entities, places, broken } = move one
+        making.blocks.append_move(blocks)
+        making.entities.append_move(entities)
+        making.places.append_move(places)
+        making.batch.files.append_move(broken)
+    }
+}
+
+/// With everything that is not a chunk.
+fn Writer.whole_batch(mut w: Writer, s: Store, move making: Making) -> Batch needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let Making { cut, batch, blocks, entities, places, .. } = move making
+    let is_new = cut.level.is_some()
+    batch.before = try { hash_of_file("${s.folder}/$LEVEL")? } catch { std.sys.IoError { .. } => w.level_hash }
+    let kinds: Vec<(str, Vec<Put>)> = [("region", move blocks), ("entities", move entities), ("poi", move places)]
+    for (kind, puts) in move kinds {
+        if puts.is_empty() { continue }
+        sort_by_region(mut puts)
+        batch.regions.push(("${s.dimension}/$kind", move puts))
+    }
+    let stamp = stamp_of(std.sys.Clock.wall())
+    let players = cut.players.clone()
+    let old = std.mem.take(mut w.players)
+    for (uuid, _) in players { let _ = old.remove(uuid) }
+    for (uuid, belongings) in move old.into_entries() { players.push((uuid, move belongings)) }
+    for (uuid, belongings) in players {
+        try { batch.files.append_move(s.pack_player(uuid, belongings, is_new, stamp)?) } catch {
+            std.sys.IoError { path, kind } => {
+                w.why = "$path: $kind"
+                w.players.insert(uuid, belongings.clone())
+            },
+        }
+    }
+    w.level.follow(w.state, cut.state, cut.clock_ms)
+    for file in move w.level.take_changes() { batch.files.push(move file) }
+    if !is_new { s.held.with { mut held => batch.add_held(held) } }
+    batch.after = batch.hash_of_level() ?? 0
+    batch
+}
+
+/// What goes to the files for one chunk, with copies of what nobody can read there.
+struct Packed { blocks: Vec<Put> = [], entities: Vec<Put> = [], places: Vec<Put> = [], broken: Vec<NewFile> = [] }
+
+fn Store.pack_chunk(s: Store, sketch: Sketch, age: i64, clock_ms: i64, is_new: bool) -> Packed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pos = sketch.copy.pos
+    let seconds = (clock_ms / 1000).to_u32()
+    let packed = Packed {}
+    if sketch.parts.blocks {
+        let bytes = s.replace_record("region", pos, is_new, mut packed.broken, { before =>
+            s.with_names { n => try { Result.Ok(.Some(n.write_chunk(sketch.picture(n, before, age, s.heights), s.heights, before)?.view_of().to_vec())) } catch { bad => Result.Err(bad) } }
+        })?
+        if bytes.is_some() { packed.blocks.push(Put { pos, form: .Zlib, data: bytes, seconds }) }
+        if !is_new && !sketch.replaced.is_empty() && s.has_record("poi", pos)? {
+            let left = s.replace_record("poi", pos, false, mut packed.broken, { before =>
+                if before.is_empty() { Result.Ok(.None) } else { try { Result.Ok(without_places(before, sketch.replaced, s.heights.lowest)?) } catch { bad => Result.Err(bad) } }
+            })?
+            packed.places.push(Put { pos, form: .Zlib, data: left, seconds })
+        }
+    }
+    if sketch.parts.entities {
+        let bytes = s.replace_record("entities", pos, is_new, mut packed.broken, { before =>
+            s.with_names { n => try { Result.Ok(n.write_guests(pos, sketch.business, before)?) } catch { bad => Result.Err(bad) } }
+        })?
+        if bytes.is_some() || !is_new && s.has_record("entities", pos)? { packed.entities.push(Put { pos, form: .Zlib, data: bytes, seconds }) }
+    }
+    packed
+}
+
+/// Makes a record out of the one before, packed for its file. If nobody can read that one, it is copied and does not count.
+fn Store.replace_record(
+    s: Store, kind: str, pos: world.ChunkPos, is_new: bool, mut broken: Vec<NewFile>, write: ([u8]) -> Result<Option<Vec<u8>>, Unreadable>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "${s.dimension}/$kind"
+    let folder = "${s.folder}/$place"
+    let before: Vec<u8> = []
+    let is_bad = false
+    if !is_new {
+        try { if s.record(kind, pos)? is .Some((form, data)) { before = unpack_record(form, data)? } } catch {
+            Unreadable { .. } => is_bad = true,
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+        }
+    }
+    let written = write(before)
+    if written is .Err(_) {
+        is_bad = true
+        written = write([])
+    }
+    if is_bad {
+        let raw = raw_record(folder, pos)?
+        broken.push(NewFile { path: "$place/c.${pos.x}.${pos.z}_corrupted_${std.hash.xxh64(raw, 0)}", bytes: raw })
+    }
+    match move written {
+        .Ok(.Some(bytes)) => .Some(nbt.pack(bytes, .Zlib)),
+        _ => .None,
+    }
+}
+
+fn Sketch.picture(sketch: Sketch, n: Names, before: [u8], time: i64, heights: world.Heights) -> Picture {
+    let sections: Vec<world.Section> = []
+    // A world without borders does not know its biomes.
+    let biomes = sketch.copy.biomes.clone()
+    if biomes.is_empty() {
+        biomes = Vec.filled(sketch.copy.sections.len(), world.Cells.filled(n.plains()))
+        if !before.is_empty() && (try n.read_chunk(before, sketch.copy.pos, heights)) is .Ok(.Finished(old)) { biomes = [section.biomes.clone() for section in old.sections] }
+    }
+    for i in 0..sketch.copy.sections.len() {
+        let undone = [(cell & 4095, state) for (cell, state) in sketch.undone if (cell >> 12).to_u64() == i]
+        let blocks = match sketch.copy.sections[i] {
+            .Packed(cells) => if undone.is_empty() { cells.clone() } else { with_undone(sketch.copy.sections[i], undone) },
+            _ => with_undone(sketch.copy.sections[i], undone),
+        }
+        sections.push(world.Section { blocks, biomes: biomes[i].clone() })
+    }
+    Picture {
+        chunk: world.Chunk { pos: sketch.copy.pos, sections, marks: sketch.marks.clone(), business: sketch.business.clone() },
+        replaced: sketch.replaced.clone(), has_same_blocks: sketch.has_same_blocks, time,
+    }
+}
+
+fn with_undone(section: world.SectionCopy, undone: [(u32, u16)]) -> world.Cells {
+    let states: Vec<u16> = []
+    section.unpack(mut states)
+    if states.is_empty() {
+        if undone.is_empty() { return world.Cells.filled(world.BlockState.AIR.id) }
+        states = Vec.filled(4096, world.BlockState.AIR.id)
+    }
+    for (cell, state) in undone { states[cell.to_u64()] = state }
+    world.Cells.from_blocks(states)
+}

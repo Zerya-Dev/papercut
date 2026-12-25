@@ -1,0 +1,265 @@
+namespace save
+
+/// So many made chunks wait for the disk, up to 70 MB. More are not kept: they can be made again.
+const MOST_MADE: u64 = 8192
+
+/// The world on the disk. Many threads read it, and `Store.run` is the only one that writes.
+pub struct Store {
+    folder: str,
+    /// The folder of the dimension, counted from the one of the world.
+    dimension: str,
+    dimension_name: str,
+    /// Where players begin whose file does not say it.
+    spawn: entity.Spot,
+    heights: world.Heights,
+    /// Other data packs bring other ones.
+    names: Mutex<std.sync.Shared<Names>>,
+    /// Chunks as the generator made them. What the disk has already is newer.
+    made: Mutex<Vec<Put>>,
+    /// Holds an item when there is something in `coming`.
+    looks: std.sync.Channel<()>,
+    coming: Mutex<Coming>,
+    /// How many of them are on the disk.
+    saved: Atomic<u64>,
+    /// Holds an item when there is a new one.
+    news: std.sync.Channel<()>,
+    /// The server ends, so nobody tries forever to save.
+    is_last: Atomic<bool>,
+    failures: Atomic<u64>,
+    /// The world has begun anew, and what the disk has is still from the one before.
+    is_outdated: Atomic<bool>,
+    /// Nothing is written but what somebody asks for.
+    is_held: Atomic<bool>,
+    /// What the writer could not put to its place, and why.
+    held: Mutex<Held>,
+    /// What it could not even read, so only the memory of the game has it, see `Writer.waiting`.
+    waiting: Mutex<Waiters>,
+    /// What is wrong with the disk, as long as something is.
+    trouble: Mutex<Option<str>>,
+    /// The broken records that the log has named already.
+    told: Mutex<Set<str>>,
+    /// The chunks that nobody gets from the disk now. What seems to be there instead is not written.
+    shut: Mutex<Set<world.ChunkPos>>,
+}
+
+@derive(std.Default)
+struct Waiters { chunks: Set<world.ChunkPos> = Set.new(), players: Set<(u64, u64)> = Set.new() }
+
+pub fn Store.new(folder: str, dimension: str, heights: world.Heights, move names: Names, spawn: world.BlockPos) -> Store {
+    Store {
+        folder: folder.clone(), dimension: "dimensions/${std.text.replace(dimension, ":", "/")}", dimension_name: dimension.clone(), heights,
+        spawn: entity.Spot { x: spawn.x.to_f64() + 0.5, y: spawn.y.to_f64(), z: spawn.z.to_f64() + 0.5 },
+        names: Mutex.new(std.sync.Shared.new(names)), made: Mutex.new([]), looks: std.sync.Channel.new(1), coming: Mutex.new(Coming.default()), saved: Atomic.new(0u64),
+        news: std.sync.Channel.new(1), is_last: Atomic.new(false), failures: Atomic.new(0u64), is_held: Atomic.new(false), is_outdated: Atomic.new(false), told: Mutex.new(Set.new()),
+        shut: Mutex.new(Set.new()), held: Mutex.new(Held.default()), waiting: Mutex.new(Waiters.default()), trouble: Mutex.new(.None),
+    }
+}
+
+pub fn Store.release(move s: Store) {
+    let Store { names, made, looks, coming, news, told, shut, held, waiting, trouble, .. } = move s
+    std.sync.Shared.release(Mutex.into_inner(move names))
+    let _ = Mutex.into_inner(move made)
+    std.sync.Channel.release(move looks)
+    let _ = Mutex.into_inner(move coming)
+    std.sync.Channel.release(move news)
+    let _ = Mutex.into_inner(move told)
+    let _ = Mutex.into_inner(move shut)
+    let _ = Mutex.into_inner(move held)
+    let _ = Mutex.into_inner(move waiting)
+    let _ = Mutex.into_inner(move trouble)
+}
+
+fn Store.hold(s: Store, is_held: bool) { s.is_held.store(is_held, .Release) }
+
+/// For the blocks and biomes of other data packs. The numbers of the old ones stay.
+pub fn Store.use_names(s: Store, move names: Names) {
+    s.names.with { mut now => std.sync.Shared.release(std.mem.replace(mut now, std.sync.Shared.new(names))) }
+}
+
+fn Store.with_names<R>(s: Store, use: (Names) -> R) -> R {
+    let names = s.names.with { mut now => std.sync.Shared.share(now) }
+    defer std.sync.Shared.release(move names)
+    names.with(use)
+}
+
+fn Store.entity_folder(s: Store) -> str { "${s.folder}/${s.dimension}/entities" }
+
+fn Store.region_folder(s: Store) -> str { "${s.folder}/${s.dimension}/region" }
+
+/// The record of a chunk as the last moment has it, also if it is not at its place yet.
+fn Store.record(s: Store, kind: str, pos: world.ChunkPos) -> Option<(Form, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let place = "${s.dimension}/$kind"
+    let held = s.held.with { mut held => held.puts.get_cloned((place.clone(), pos)) }
+    if move held is .Some(put) {
+        let Put { form, data, .. } = move put
+        return if move data is .Some(bytes) { .Some((form, bytes)) } else { .None }
+    }
+    read_record("${s.folder}/$place", pos)?
+}
+
+fn Store.has_record(s: Store, kind: str, pos: world.ChunkPos) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = "${s.dimension}/$kind"
+    let held = s.held.with { mut held => if held.puts.get_view((place.clone(), pos)) is .Some(put) { Option.Some(put.data.is_some()) } else { Option.None } }
+    if held is .Some(is_there) { return is_there }
+    has_record("${s.folder}/$place", pos)?
+}
+
+/// Whether the disk does not have a chunk or a player of an earlier moment, not even in the file of that moment.
+fn Store.is_waiting(s: Store, pos: world.ChunkPos) -> bool { s.waiting.with { mut w => w.chunks.contains(pos) } }
+
+fn Store.is_player_waiting(s: Store, uuid: (u64, u64)) -> bool { s.waiting.with { mut w => w.players.contains(uuid) } }
+
+fn Store.trouble(s: Store) -> Option<str> { s.trouble.with { mut now => now.clone() } }
+
+/// What the disk has of a chunk.
+enum Found {
+    Chunk { chunk: world.Chunk }
+    /// Nothing, or only something that the generator of vanilla has not finished.
+    Nothing { is_empty: bool }
+    Broken { why: str }
+}
+
+fn Store.find(s: Store, pos: world.ChunkPos) -> Found needs { std.sys.Fs } {
+    if s.is_outdated.load(.Acquire) { return .Nothing(true) }
+    let bytes = try {
+        let .Some((form, data)) = s.record("region", pos)? else { return .Nothing(true) }
+        unpack_record(form, data)?
+    } catch {
+        Unreadable { why, .. } => return .Broken(why),
+        std.sys.IoError { kind, .. } => return .Broken("the disk says $kind"),
+    }
+    let stored = s.with_names { n => try { Result.Ok(n.read_chunk(bytes, pos, s.heights)?) } catch { Unreadable { why, .. } => Result.Err(why) } }
+    match move stored {
+        .Ok(.Finished(chunk)) => .Chunk(chunk),
+        .Ok(.Unfinished) => .Nothing(false),
+        .Err(why) => .Broken(why),
+    }
+}
+
+/// A chunk from the disk, or from `make` if the disk has none. One that cannot be read has no sections: nothing may take
+/// its place, or what was built there would be lost.
+fn Store.chunk(s: Store, pos: world.ChunkPos, make: () -> world.Chunk) -> world.Chunk needs { std.sys.Fs, std.sys.Stdio } {
+    match s.find(pos) {
+        .Chunk(chunk) => {
+            s.shut.with { mut shut => shut.remove(pos) }
+            s.with_guests(move chunk)
+        },
+        .Broken(why) => s.closed(pos, why),
+        .Nothing(is_empty) => {
+            let chunk = make()
+            chunk = s.with_guests(move chunk)
+            if is_empty && KEEPS_MADE_CHUNKS && !chunk.sections.is_empty() { s.keep_made(chunk) }
+            chunk
+        },
+    }
+}
+
+/// Adds the entities. If they are broken, the blocks come alone, and what replaces the entities leaves a copy of them. But if
+/// they are fine and Papercut only does not get them, nobody may enter the chunk, or the next save would remove them.
+fn Store.with_guests(s: Store, move chunk: world.Chunk) -> world.Chunk needs { std.sys.Fs, std.sys.Stdio } {
+    let pos = chunk.pos
+    let why = try {
+        let .Some((form, data)) = s.record("entities", pos)? else { return chunk }
+        let bytes = unpack_record(form, data)?
+        let found = s.with_names { n => try { Result.Ok(n.read_guests(bytes)?) } catch { bad => Result.Err(bad) } }
+        match move found {
+            .Ok(guests) => {
+                chunk.business.mobs = guests.mobs
+                chunk.business.drops = guests.drops
+                if chunk.business.has_guests() { chunk.is_saved = true }
+                return chunk
+            },
+            .Err(bad) => {
+                if bad.is_of_other_version { return s.closed(pos, bad.why) }
+                bad.why
+            },
+        }
+    } catch {
+        Unreadable { why, .. } => why,
+        std.sys.IoError { kind, .. } => return s.closed(pos, "the disk does not give its entities and says $kind"),
+    }
+    s.tell("The entities of the chunk ${pos.x} ${pos.z} cannot be read: $why. They stay away, and a copy of them stays on the disk.", s.entity_folder(), pos)
+    chunk
+}
+
+/// As in vanilla, chunks are written that nobody has changed. Without them the folder has holes for other programs, and
+/// another version of the generator leaves seams.
+const KEEPS_MADE_CHUNKS: bool = true
+
+fn Store.keep_made(s: Store, chunk: world.Chunk) {
+    let written = s.with_names { n => try { Result.Ok(n.write_chunk(Picture { chunk: chunk.clone(), time: 0 }, s.heights, [])?) } catch { bad => Result.Err(bad) } }
+    let .Ok(bytes) = move written else { return }
+    let put = Put { pos: chunk.pos, form: .Zlib, data: .Some(nbt.pack(bytes.view_of(), .Zlib)), seconds: 0 }
+    s.made.with { mut made => if made.len() < MOST_MADE { made.push(move put) } }
+}
+
+fn Store.closed(s: Store, pos: world.ChunkPos, why: str) -> world.Chunk needs { std.sys.Fs, std.sys.Stdio } {
+    s.tell_broken(pos, why)
+    world.Chunk { pos, sections: [], is_saved: true }
+}
+
+fn Store.is_shut(s: Store, pos: world.ChunkPos) -> bool { s.shut.with { mut shut => shut.contains(pos) } }
+
+fn Store.tell_broken(s: Store, pos: world.ChunkPos, why: str) needs { std.sys.Fs, std.sys.Stdio } {
+    s.shut.with { mut shut => let _ = shut.insert(pos) }
+    s.tell("The chunk ${pos.x} ${pos.z} cannot be read: $why. It stays as it is on the disk, and nobody can enter it.", s.region_folder(), pos)
+}
+
+/// Tells the owner of the server once, and copies what the disk has under a name of its own.
+fn Store.tell(s: Store, text: str, folder: str, pos: world.ChunkPos) needs { std.sys.Fs, std.sys.Stdio } {
+    if !s.told.with({ mut told => told.insert("$folder ${pos.x} ${pos.z}") }) { return }
+    std.sys.Stdio.eprintln(text)
+    try { keep_broken(folder, pos)? } catch {
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("No copy of the chunk ${pos.x} ${pos.z}: $path $kind"),
+    }
+}
+
+/// Copies the sectors of a record that nobody understands.
+fn keep_broken(folder: str, pos: world.ChunkPos) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = raw_record(folder, pos)?
+    if bytes.is_empty() { return }
+    let path = "$folder/c.${pos.x}.${pos.z}_corrupted_${std.hash.xxh64(bytes, 0)}"
+    if !std.sys.Fs.exists(path)? { replace_file(path, bytes)? }
+}
+
+pub layer world.ChunkSource.Kept(store: std.sync.Shared<Store>): world.ChunkSource needs { world.ChunkSource, std.sys.Fs, std.sys.Stdio } {
+    fn chunk(seed: i64, pos: world.ChunkPos) -> world.Chunk { store.with { s => s.chunk(pos, { => world.ChunkSource.chunk(seed, pos) }) } }
+    fn heights() -> world.Heights { world.ChunkSource.heights() }
+    fn climate() -> world.Climate { world.ChunkSource.climate() }
+    fn kind() -> world.SourceKind { world.ChunkSource.kind() }
+    fn memory() -> Vec<world.Holder> { world.ChunkSource.memory() }
+    fn stay_near(centers: Vec<world.ChunkPos>, radius: i32) { world.ChunkSource.stay_near(centers, radius) }
+}
+
+/// Every chunk on the disk, for a world without borders. In the order of their places.
+pub fn Store.try_all_chunks(s: Store) -> Result<Vec<world.Chunk>, std.sys.IoError> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Ok(s.all_chunks()?) } catch { e => .Err(e) }
+}
+
+fn Store.all_chunks(s: Store) -> Vec<world.Chunk> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let folder = s.region_folder()
+    let chunks: Vec<world.Chunk> = []
+    if !std.sys.Fs.exists(folder)? { return chunks }
+    let regions: Vec<(i32, i32)> = []
+    for entry in std.sys.Fs.list(folder)? {
+        let parts = entry.name.split(".")
+        if parts.len() != 4 || parts[0] != "r" || parts[3] != "mca" { continue }
+        let place: Option<(i32, i32)> = try { (std.num.parse_i32(parts[1])?, std.num.parse_i32(parts[2])?) }
+        if place is .Some(there) { regions.push(there) }
+    }
+    regions.sort()
+    for (x, z) in regions {
+        for i in 0..REGION_CHUNKS.to_i32() {
+            let pos = world.ChunkPos { x: x * 32 + i % 32, z: z * 32 + i / 32 }
+            match s.find(pos) {
+                .Chunk(chunk) => {
+                    let whole = s.with_guests(move chunk)
+                    if !whole.sections.is_empty() { chunks.push(whole) }
+                },
+                .Broken(why) => s.tell_broken(pos, why),
+                .Nothing { .. } => (),
+            }
+        }
+    }
+    chunks
+}
