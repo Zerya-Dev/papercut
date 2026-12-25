@@ -1,0 +1,187 @@
+namespace worldgen
+
+/// One block, or a plant of two blocks.
+fn Decorator.simple_block(d: Decorator, mut a: Area, provider: Provider, wakes: bool, at: Pos) -> bool {
+    let .Some(state) = d.provide(mut a, provider, at) else { return false }
+    if !d.survives(mut a, state, at) { return false }
+    if d.states.value(state, "half") is .Some(half) && (half == "lower" || half == "upper") {
+        let above = d.facts_at(mut a, at.up(1))
+        let own = d.fact(state)
+        let fits = above.is_air || above.is_replaceable && above.has_water == own.has_water && above.has_lava == own.has_lava && above.is_source == own.is_source
+        if !fits { return false }
+        let lower = d.states.in_water(d.states.with(state, "half", "lower"), d.facts_at(mut a, at).has_water)
+        let _ = d.write(mut a, at, lower)
+        let upper = d.states.in_water(d.states.with(state, "half", "upper"), d.facts_at(mut a, at.up(1)).has_water)
+        let _ = d.write(mut a, at.up(1), upper)
+    } else if d.states.is_same_block(state, d.names.carpet) {
+        d.place_carpet(mut a, at)
+    } else { let _ = d.write(mut a, at, state) }
+    if wakes { a.wake(at, 1, false) }
+    true
+}
+
+/// What a pale moss carpet does at its sides, between two other blocks. `grows` lets it climb where it did not before.
+fn Decorator.carpet_sides(d: Decorator, mut a: Area, state: u16, at: Pos, grows: bool, below: u16, above: u16) -> u16 {
+    let is_base = d.states.is(state, "bottom", "true")
+    let hangs = !is_base && d.states.is_same_block(below, d.names.carpet)
+    let goes_on = d.is_upper_carpet(above)
+    let sides = state
+    for side in AROUND {
+        let name = SIDE_NAMES[side]
+        let own = if grows || is_base { "low" } else { d.states.value(state, name) ?? "none" }
+        let height = if hangs && d.states.is(below, name, "none") || !d.attaches(mut a, at, side) {
+            "none"
+        } else if own == "low" && goes_on && !d.states.is(above, name, "none") { "tall" } else { own }
+        sides = d.states.with(sides, name, height)
+    }
+    sides
+}
+
+fn Decorator.is_upper_carpet(d: Decorator, state: u16) -> bool { d.states.is_same_block(state, d.names.carpet) && d.states.is(state, "bottom", "false") }
+
+fn Decorator.has_carpet_side(d: Decorator, state: u16) -> bool { std.slice.any(AROUND, { side => !d.states.is(state, SIDE_NAMES[side], "none") }) }
+
+fn Decorator.place_carpet(d: Decorator, mut a: Area, at: Pos) {
+    let (below, above) = (a.at(at.up(-1)), a.at(at.up(1)))
+    let base = d.carpet_sides(mut a, d.names.carpet, at, true, below, above)
+    if d.climbing_carpet(mut a, at.up(1), base, above) is .Some(upper) {
+        base = d.carpet_sides(mut a, base, at, true, below, upper)
+        let _ = d.write(mut a, at.up(1), upper)
+    }
+    let _ = d.write(mut a, at, base)
+}
+
+/// The carpet above another one, if it changes something there.
+fn Decorator.climbing_carpet(d: Decorator, mut a: Area, at: Pos, base: u16, now: u16) -> Option<u16> {
+    if !d.fact(now).is_replaceable && !d.is_upper_carpet(now) { return .None }
+    let above = a.at(at.up(1))
+    let upper = d.carpet_sides(mut a, d.states.with(d.names.carpet, "bottom", "false"), at, true, base, above)
+    for side in AROUND {
+        if !d.states.is(upper, SIDE_NAMES[side], "none") && !a.world_random.bool() { upper = d.states.with(upper, SIDE_NAMES[side], "none") }
+    }
+    if d.has_carpet_side(upper) && upper != now { .Some(upper) } else { .None }
+}
+
+fn Decorator.disk(d: Decorator, mut a: Area, provider: Provider, target: Predicate, radius: i32, half_height: i32, at: Pos) -> bool {
+    let worked = false
+    for z in 0 - radius..radius + 1 {
+        for x in 0 - radius..radius + 1 {
+            if x * x + z * z > radius * radius { continue }
+            let in_run = false
+            for down in 0..2 * half_height + 1 {
+                let place = at.plus(x, half_height - down, z)
+                if !d.holds(mut a, target, place) {
+                    in_run = false
+                    continue
+                }
+                let .Some(state) = d.provide(mut a, provider, place) else { continue }
+                let _ = d.write(mut a, place, state)
+                if !in_run { d.mark_above(mut a, place) }
+                in_run = true
+                worked = true
+            }
+        }
+    }
+    worked
+}
+
+/// Blocks in a line, in layers. When there is less room, it loses blocks at the end, or at the start to keep its tip.
+fn Decorator.column(d: Decorator, mut a: Area, layers: Vec<ColumnLayer>, side: u64, allowed: Predicate, keeps_tip: bool, at: Pos) -> bool {
+    let heights: Vec<i32> = []
+    let total: i32 = 0
+    for layer in layers {
+        let height = layer.height.draw(mut a.random)
+        heights.push(height)
+        total += height
+    }
+    if total == 0 { return false }
+    let room: i32 = 0
+    while room < total && d.holds(mut a, allowed, at.steps(side, room + 1)) { room += 1 }
+    for n in 0..heights.len() {
+        let layer = if keeps_tip { heights.len() - 1 - n } else { n }
+        heights[layer] = std.num.min(heights[layer], room)
+        room -= heights[layer]
+    }
+    let place = at
+    for n in 0..layers.len() {
+        for _ in 0..heights[n] {
+            if d.provide(mut a, layers[n].provider, place) is .Some(state) { let _ = d.write(mut a, place, state) }
+            place = place.to(side)
+        }
+    }
+    true
+}
+
+fn Decorator.is_cold(d: Decorator, biome: u16, at: Pos) -> bool {
+    is_snowy(d.temperatures.at(d.biomes[biome.to_u64()], at.x, at.y, at.z, d.sea_level))
+}
+
+/// Ice on open water and a layer of snow, where it is cold.
+fn Decorator.freeze(d: Decorator, mut a: Area, at: Pos) -> bool {
+    for dx in 0..16i32 {
+        for dz in 0..16i32 {
+            let (x, z) = (at.x + dx, at.z + dz)
+            let top = Pos { x, y: a.height_of(MOTION_BLOCKING, x, z), z }
+            let biome = a.biome(top)
+            let below = top.up(-1)
+            let ground = a.at(below)
+            if a.has_height(below.y) && d.fact(ground).is_liquid && d.fact(ground).has_water && d.fact(ground).is_source && d.is_cold(biome, below) {
+                let _ = d.write(mut a, below, d.names.ice)
+            }
+            if !d.has_rain[biome.to_u64()] || !a.has_height(top.y) || !d.is_cold(biome, top) { continue }
+            let own = a.at(top)
+            if !d.fact(own).is_air && !d.states.is_same_block(own, d.names.snow) || !d.survives(mut a, d.names.snow, top) { continue }
+            let _ = d.write(mut a, top, d.names.snow)
+            let now = a.at(below)
+            let snowy = d.states.with(now, "snowy", "true")
+            if snowy != now { let _ = d.write(mut a, below, snowy) }
+        }
+    }
+    true
+}
+
+/// Magma on the floor below some water.
+fn Decorator.magma(d: Decorator, mut a: Area, range: i32, radius: i32, chance: f32, at: Pos) -> bool {
+    if !d.states.is_same_block(a.at(at), d.names.water) { return false }
+    let depth: i32 = 1
+    while depth < range && d.states.is_same_block(a.at(at.up(0 - depth)), d.names.water) { depth += 1 }
+    if depth >= range { return false }
+    let floor = at.up(0 - depth)
+    let worked = false
+    for z in 0 - radius..radius + 1 {
+        for y in 0 - radius..radius + 1 {
+            for x in 0 - radius..radius + 1 {
+                if a.random.float() >= chance { continue }
+                let place = floor.plus(x, y, z)
+                let own = a.at(place)
+                if d.states.is_same_block(own, d.names.water) || d.fact(own).is_air { continue }
+                if !has_side(d.facts_at(mut a, place.up(-1)).full_occlusion, UP) { continue }
+                if !std.slice.all(AROUND, { side => has_side(d.facts_at(mut a, place.to(side)).full_occlusion, opposite(side)) }) { continue }
+                let _ = d.write(mut a, place, d.names.magma)
+                worked = true
+            }
+        }
+    }
+    worked
+}
+
+fn Decorator.fill_layer(d: Decorator, mut a: Area, from: Pos, state: u16) -> bool {
+    for x in 0..16i32 {
+        for z in 0..16i32 {
+            let at = from.plus(x, 0, z)
+            if d.is_air_at(mut a, at) { let _ = d.write(mut a, at, state) }
+        }
+    }
+    true
+}
+
+fn Decorator.replace_block(d: Decorator, mut a: Area, at: Pos, targets: Vec<OreTarget>) -> bool {
+    let own = a.at(at)
+    for target in targets {
+        if d.accepts(mut a.random, target.rule, own, at.y) {
+            let _ = d.write(mut a, at, target.state)
+            return true
+        }
+    }
+    true
+}

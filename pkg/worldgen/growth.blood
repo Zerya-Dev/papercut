@@ -1,0 +1,273 @@
+namespace worldgen
+
+/// Glow lichen and sculk veins, which cling to the sides of other blocks.
+struct Lichen { block: u16, sides: Vec<u64>, chance: f32, ground: u32, is_sculk: bool }
+
+fn FeatureLoader.read_lichen(mut l: FeatureLoader, json: Json) -> Lichen fails { pack.BadPack } {
+    let id = match json.find("block") { .None => "minecraft:glow_lichen", .Some(given) => given.id()? }
+    let sides: Vec<u64> = []
+    if json.bool_or("can_place_on_ceiling", false)? { sides.push(UP) }
+    if json.bool_or("can_place_on_floor", false)? { sides.push(DOWN) }
+    if json.bool_or("can_place_on_wall", false)? { for side in AROUND { sides.push(side) } }
+    Lichen {
+        block: l.blocks.number(id)?, sides, chance: match json.find("chance_of_spreading") { .None => 0.5, .Some(given) => given.float()? },
+        ground: l.block_set(json.get("can_be_placed_on")?)?, is_sculk: id == "minecraft:sculk_vein",
+    }
+}
+
+fn Decorator.lichen(d: Decorator, mut a: Area, lichen: Lichen, at: Pos) -> bool {
+    if !d.takes_lichen(mut a, at) { return false }
+    let first = lichen.sides.clone()
+    shuffle(mut first, mut a.random)
+    if d.try_lichen(mut a, lichen, at, first) { return true }
+    for side in first {
+        let order = [other for other in lichen.sides if other != opposite(side)]
+        shuffle(mut order, mut a.random)
+        let place = at.to(side)
+        if !d.takes_lichen(mut a, place) && !d.states.is_same_block(a.at(place), lichen.block) { continue }
+        if d.try_lichen(mut a, lichen, place, order) { return true }
+    }
+    false
+}
+
+fn Decorator.takes_lichen(d: Decorator, mut a: Area, at: Pos) -> bool {
+    let own = a.at(at)
+    d.fact(own).is_air || d.states.is_same_block(own, d.names.water)
+}
+
+/// The state with one side more, if the block can cling there.
+fn Decorator.with_side(d: Decorator, mut a: Area, block: u16, at: Pos, side: u64) -> Option<u16> {
+    let own = a.at(at)
+    let is_same = d.states.is_same_block(own, block)
+    if is_same && d.states.has_side(own, side) || !d.attaches(mut a, at, side) { return .None }
+    let base = if is_same { own } else { d.states.in_water(block, d.fact(own).has_water && d.fact(own).is_source) }
+    .Some(d.states.with_side(base, side, true))
+}
+
+fn Decorator.try_lichen(d: Decorator, mut a: Area, lichen: Lichen, at: Pos, order: Vec<u64>) -> bool {
+    for side in order {
+        if !d.has(lichen.ground, a.at(at.to(side))) { continue }
+        let .Some(state) = d.with_side(mut a, lichen.block, at, side) else { return false }
+        let _ = d.write(mut a, at, state)
+        a.mark(at)
+        if a.random.float() < lichen.chance {
+            let directions: Vec<u64> = [0, 1, 2, 3, 4, 5]
+            shuffle(mut directions, mut a.random)
+            for towards in directions { if d.spread_lichen(mut a, lichen, state, at, side, towards, ALL_GOALS) { break } }
+        }
+        return true
+    }
+    false
+}
+
+const ALL_GOALS: u64 = 3
+
+/// Grows from one side of a block to the first possible one of `goals`: on the same block, on its neighbour, or around the
+/// corner.
+fn Decorator.spread_lichen(d: Decorator, mut a: Area, lichen: Lichen, from: u16, at: Pos, side: u64, towards: u64, goals: u64) -> bool {
+    if towards / 2 == side / 2 { return false }
+    if d.states.is_same_block(from, lichen.block) && (!d.states.has_side(from, side) || d.states.has_side(from, towards)) {
+        return false
+    }
+    let places = [(at, towards), (at.to(towards), side), (at.to(towards).to(side), opposite(towards))]
+    for i in 0..goals {
+        let (place, own_side) = places[i]
+        if !d.can_spread_to(mut a, lichen, place, own_side) { continue }
+        if lichen.is_sculk && i == 2 && has_side(d.facts_at(mut a, at.to(opposite(own_side))).sturdy, own_side) { continue }
+        let .Some(state) = d.with_side(mut a, lichen.block, place, own_side) else { continue }
+        let _ = d.write(mut a, place, state)
+        a.mark(place)
+        return true
+    }
+    false
+}
+
+fn Decorator.can_spread_to(d: Decorator, mut a: Area, lichen: Lichen, at: Pos, side: u64) -> bool {
+    let state = a.at(at)
+    let own = d.fact(state)
+    let is_usual = own.is_air || d.states.is_same_block(state, lichen.block) || state == d.names.water
+    if !lichen.is_sculk { return is_usual }
+    if d.has(d.names.no_vein, a.at(at.to(side))) || d.has(d.names.fire, state) { return false }
+    if own.has_lava || own.has_water && !own.is_source { return false }
+    is_usual || own.is_replaceable
+}
+
+/// A huge mushroom. The brown one is flat, the red one hangs down at its sides.
+struct Mushroom { cap: Provider, stem: Provider, ground: Predicate, radius: i32, is_red: bool }
+
+fn FeatureLoader.read_mushroom(mut l: FeatureLoader, json: Json, is_red: bool) -> Mushroom needs { std.sys.Fs } fails { pack.BadPack } {
+    Mushroom {
+        cap: l.provider(json.get("cap_provider")?)?, stem: l.provider(json.get("stem_provider")?)?, ground: l.predicate(json.get("can_place_on")?)?,
+        radius: json.int_or("foliage_radius", 2)?, is_red,
+    }
+}
+
+fn Decorator.mushroom(d: Decorator, mut a: Area, m: Mushroom, at: Pos) -> bool {
+    let height = a.random.below(3) + 4
+    if a.random.below(12) == 0 { height *= 2 }
+    if at.y < a.lowest + 1 || at.y + height + 1 > a.lowest + a.height - 1 || !d.holds(mut a, m.ground, at.up(-1)) { return false }
+    let r = m.radius
+    for y in 0..height + 1 {
+        let wide = if m.is_red || y <= 3 { 0 } else { r }
+        for x in 0 - wide..wide + 1 {
+            for z in 0 - wide..wide + 1 {
+                let own = a.at(at.plus(x, y, z))
+                if !d.fact(own).is_air && !d.has(d.names.leaves, own) { return false }
+            }
+        }
+    }
+    for y in (if m.is_red { height - 3 } else { height })..height + 1 {
+        // The top of a red one is smaller, but has its corners. Below that it is hollow.
+        let is_square = m.is_red && y == height
+        let wide = if is_square { r - 1 } else { r }
+        for x in 0 - wide..wide + 1 {
+            for z in 0 - wide..wide + 1 {
+                if !is_in_cap(x, z, wide, is_square) || y < height && x.abs() < r && z.abs() < r { continue }
+                let sides = [
+                    m.is_red && y >= height - 1, !is_in_cap(x, z - 1, wide, is_square), !is_in_cap(x, z + 1, wide, is_square),
+                    !is_in_cap(x - 1, z, wide, is_square), !is_in_cap(x + 1, z, wide, is_square),
+                ]
+                d.put_cap(mut a, m, at, at.plus(x, y, z), sides, m.is_red)
+            }
+        }
+    }
+    for y in 0..height { if d.provide(mut a, m.stem, at) is .Some(state) { d.put_mushroom(mut a, at.up(y), state) } }
+    true
+}
+
+fn is_in_cap(x: i32, z: i32, wide: i32, is_square: bool) -> bool {
+    let (far, near) = (std.num.max(x.abs(), z.abs()), std.num.min(x.abs(), z.abs()))
+    far < wide || far == wide && (is_square || near < wide)
+}
+
+/// `sides` says for up, north, south, west and east whether the cap shows its skin there.
+fn Decorator.put_cap(d: Decorator, mut a: Area, m: Mushroom, from: Pos, at: Pos, sides: [bool; 5], turns_up: bool) {
+    let .Some(state) = d.provide(mut a, m.cap, from) else { return }
+    for i in (if turns_up { 0u64 } else { 1 })..5 { state = d.states.with_side(state, i + 1, sides[i]) }
+    d.put_mushroom(mut a, at, state)
+}
+
+fn Decorator.put_mushroom(d: Decorator, mut a: Area, at: Pos, state: u16) {
+    let own = a.at(at)
+    if d.fact(own).is_air || d.has(d.names.open_to_mushrooms, own) { let _ = d.write(mut a, at, state) }
+}
+
+/// A patch of other ground with plants on it.
+struct Patch {
+    replaceable: u32,
+    ground: Provider,
+    plants: u32,
+    /// Where the ground is, seen from the air.
+    side: u64,
+    depth: IntSource,
+    more_depth: f32,
+    range: i32,
+    plant_chance: f32,
+    radius: IntSource,
+    edge_chance: f32,
+    is_wet: bool,
+}
+
+fn FeatureLoader.read_patch(mut l: FeatureLoader, json: Json, is_wet: bool) -> Patch needs { std.sys.Fs } fails { pack.BadPack } {
+    Patch {
+        replaceable: l.block_set(json.get("replaceable")?)?, ground: l.provider(json.get("ground_state")?)?,
+        plants: l.placed_feature(json.get("vegetation_feature")?)?, side: if json.get("surface")?.text()? == "floor" { DOWN } else { UP },
+        depth: IntSource.read(json.get("depth")?)?, more_depth: json.get("extra_bottom_block_chance")?.float()?,
+        range: json.get("vertical_range")?.int()?, plant_chance: json.get("vegetation_chance")?.float()?,
+        radius: IntSource.read(json.get("xz_radius")?)?, edge_chance: json.get("extra_edge_column_chance")?.float()?, is_wet,
+    }
+}
+
+fn Decorator.patch(d: Decorator, mut a: Area, p: Patch, at: Pos) -> bool {
+    let wide = p.radius.draw(mut a.random) + 1
+    let long = p.radius.draw(mut a.random) + 1
+    let grounds: Vec<Pos> = []
+    for x in 0 - wide..wide + 1 {
+        for z in 0 - long..long + 1 {
+            let (at_x, at_z) = (x.abs() == wide, z.abs() == long)
+            if at_x && at_z { continue }
+            if (at_x || at_z) && (p.edge_chance == 0.0 || a.random.float() > p.edge_chance) { continue }
+            if d.patch_column(mut a, p, at.plus(x, 0, z)) is .Some(ground) { grounds.push(ground) }
+        }
+    }
+    let ordered = hash_order(grounds, false)
+    if p.is_wet {
+        ordered = hash_order([ground for ground in ordered if d.holds_water(mut a, ground)], false)
+        for ground in ordered { let _ = d.write(mut a, ground, d.names.water) }
+    }
+    for ground in ordered {
+        if p.plant_chance <= 0.0 || a.random.float() >= p.plant_chance { continue }
+        if !p.is_wet {
+            let _ = d.place(mut a, p.plants, ground.to(opposite(p.side)))
+        } else if d.place(mut a, p.plants, ground) {
+            let own = a.at(ground)
+            if d.states.in_water(own, true) != own { let _ = d.write(mut a, ground, d.states.in_water(own, true)) }
+        }
+    }
+    !ordered.is_empty()
+}
+
+/// Turns the ground of one column. Its highest block, if there was something to turn.
+fn Decorator.patch_column(d: Decorator, mut a: Area, p: Patch, from: Pos) -> Option<Pos> {
+    let .Some(ground) = d.find_patch_ground(mut a, p, from) else { return .None }
+    if !has_side(d.facts_at(mut a, ground).sturdy, opposite(p.side)) { return .None }
+    let depth = p.depth.draw(mut a.random)
+    if p.more_depth > 0.0 && a.random.float() < p.more_depth { depth += 1 }
+    let place = ground
+    for i in 0..depth {
+        let own = a.at(place)
+        let .Some(state) = d.provide(mut a, p.ground, place) else { continue }
+        if d.states.is_same_block(state, own) { continue }
+        if !d.has(p.replaceable, own) { return if i == 0 { .None } else { .Some(ground) } }
+        let _ = d.write(mut a, place, state)
+        place = place.to(p.side)
+    }
+    .Some(ground)
+}
+
+/// The block at the edge between air and ground: from air inwards, from the ground outwards.
+fn Decorator.find_patch_ground(d: Decorator, mut a: Area, p: Patch, from: Pos) -> Option<Pos> {
+    if d.is_air_at(mut a, from) { return .Some(from.steps(p.side, d.free_run(mut a, from, p.side, p.range + 1, true))) }
+    for i in 1..p.range + 1 { if d.is_air_at(mut a, from.steps(p.side, 0 - i)) { return .Some(from.steps(p.side, 1 - i)) } }
+    .None
+}
+
+fn Decorator.holds_water(d: Decorator, mut a: Area, at: Pos) -> bool {
+    for side in [NORTH, EAST, SOUTH, WEST, DOWN] { if !has_side(d.facts_at(mut a, at.to(side)).sturdy, opposite(side)) { return false } }
+    true
+}
+
+fn Decorator.bamboo(d: Decorator, mut a: Area, chance: f32, at: Pos) -> bool {
+    if !d.is_air_at(mut a, at) { return false }
+    if !d.has(d.names.bamboo_ground, a.at(at.up(-1))) { return true }
+    let height = a.random.below(12) + 5
+    if a.random.float() < chance {
+        let radius = a.random.below(4) + 1
+        for x in 0 - radius..radius + 1 {
+            for z in 0 - radius..radius + 1 {
+                if x * x + z * z > radius * radius { continue }
+                let top = Pos { x: at.x + x, y: a.height_of(WORLD_SURFACE, at.x + x, at.z + z) - 1, z: at.z + z }
+                if d.has(d.names.bamboo_podzol, a.at(top)) { let _ = d.write(mut a, top, d.names.podzol) }
+            }
+        }
+    }
+    let stalk = d.states.with(d.states.with(d.states.with(d.names.bamboo, "age", "1"), "leaves", "none"), "stage", "0")
+    let large = d.states.with(stalk, "leaves", "large")
+    let tip = [d.states.with(large, "stage", "1"), large, d.states.with(stalk, "leaves", "small")]
+    let count = d.free_run(mut a, at, UP, height, true)
+    // The tip reaches one place further than what is free, whatever is there.
+    let size = if count < 3 { count } else { count + 1 }
+    for up in 0..size {
+        let from_top = (size - 1 - up).to_u64()
+        let _ = d.write(mut a, at.up(up), if count >= 3 && from_top < tip.len() { tip[from_top] } else { stalk })
+    }
+    true
+}
+
+fn Decorator.vines(d: Decorator, mut a: Area, at: Pos) -> bool {
+    if !d.is_air_at(mut a, at) { return false }
+    for side in [UP, NORTH, SOUTH, WEST, EAST] {
+        if d.attaches(mut a, at, side) { return d.write(mut a, at, d.vine_on(side)) }
+    }
+    false
+}

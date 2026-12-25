@@ -1,0 +1,165 @@
+namespace generator
+
+/// 5 x 5 chunks, by x and then by z, of which the inner 3 x 3 are decorated.
+struct Around { chunks: Vec<worldgen.Chunk> }
+
+/// What one structure or feature changed.
+@derive(Copy)
+struct Change { chunk: (i32, i32), task: worldgen.Task, count: u64, hash: u64 }
+
+/// The numbers of the inner chunks in the order in which they are decorated.
+const INNER: [u64; 9] = [6, 7, 8, 11, 12, 13, 16, 17, 18]
+
+fn places_around(middle: u64) -> Vec<u64> { [middle - 6 + i / 3 * 5 + i % 3 for i in 0..9u64] }
+
+fn World.bare_around(world: World, mut w: worldgen.Worker, x: i32, z: i32) -> Around {
+    let chunks: Vec<worldgen.Chunk> = []
+    for i in 0..25i32 {
+        let (chunk_x, chunk_z) = (x + i / 5 - 2, z + i % 5 - 2)
+        w.generate(world.generator, chunk_x, chunk_z)
+        chunks.push(w.take_chunk(world.generator, chunk_x, chunk_z))
+    }
+    Around { chunks }
+}
+
+/// Decorates the 3 x 3 chunks around one, but only with the first `most` features.
+fn World.decorate_around(world: World, mut w: worldgen.Worker, x: i32, z: i32, most: u64) -> Around {
+    let around = world.bare_around(mut w, x, z)
+    let count: u64 = 0
+    for middle in INNER {
+        let area = around.take(middle)
+        let seed = area.begin(world.generator)
+        for task in world.decorator.tasks(world.generator, area) {
+            if count >= most { break }
+            world.decorator.place_task(mut area, seed, task)
+            count += 1
+        }
+        around.put(middle, move area)
+    }
+    around
+}
+
+fn Around.take(around: Around, middle: u64) -> worldgen.Area { worldgen.Area.new([around.chunks[place].clone() for place in places_around(middle)]) }
+
+fn Around.put(mut around: Around, middle: u64, move area: worldgen.Area) {
+    let done = area.into_chunks()
+    let places = places_around(middle)
+    for i in 0..9u64 { around.chunks[places[i]] = done[i].clone() }
+}
+
+fn Around.hash(around: Around, block_hashes: Vec<u64>) -> u64 {
+    let hash = Hash {}
+    for state in around.inner_blocks() { hash.add(block_hashes[state.to_u64()], 8) }
+    hash.value
+}
+
+/// The blocks of the inner 3 x 3 chunks, y fastest, then z, then x.
+fn Around.inner_blocks(around: Around) -> Vec<u16> {
+    let height = around.chunks[0].room.height.to_u64()
+    let blocks: Vec<u16> = Vec.with_capacity(2304 * height)
+    for x in 0..48u64 {
+        for z in 0..48u64 {
+            let column = (x % 16 * 16 + z % 16) * height
+            for row in 0..height { blocks.push(around.chunks[(x / 16 + 1) * 5 + z / 16 + 1].blocks[column + row]) }
+        }
+    }
+    blocks
+}
+
+fn Around.look_text(around: Around, blocks: worldgen.Blocks) -> str {
+    let first = around.chunks[6].clone()
+    let runs = runs_text(["\"${blocks.states[state.to_u64()]}\"" for state in around.inner_blocks()])
+    "{\"from\":[${first.x * 16},${first.room.lowest},${first.z * 16}],\"size\":[48,${first.room.height},48],\"step\":1,\"runs\":[$runs]}"
+}
+
+/// What waits in the inner 3 x 3 chunks until they are ready: marked blocks, and turns that blocks and fluids have asked for.
+fn Around.waiting_lines(around: Around, names: Vec<str>) -> Vec<str> {
+    let found: Vec<(i32, i32, i32, str)> = []
+    for middle in INNER {
+        let chunk = around.chunks[middle].clone()
+        for row in chunk.updates { found.push(waiting_at(chunk, row, "mark")) }
+        let known: Set<str> = Set.new()
+        for wakeup in chunk.wakeups {
+            let line = waiting_at(chunk, wakeup.at, describe_wakeup(wakeup, names[wakeup.state.to_u64()]))
+            // Whoever asks twice gets only one turn.
+            if known.insert("${wakeup.at} ${line.3}") { found.push(line) }
+        }
+    }
+    found.sort_by { a, b => compare_waiting(a, b) }
+    ["$x $y $z $text" for (x, y, z, text) in found]
+}
+
+fn waiting_at(chunk: worldgen.Chunk, row: u32, move text: str) -> (i32, i32, i32, str) {
+    let height = chunk.room.height.to_u32()
+    let column = (row / height).to_i32()
+    (chunk.x * 16 + column / 16, chunk.room.lowest + (row % height).to_i32(), chunk.z * 16 + column % 16, text)
+}
+
+fn describe_wakeup(wakeup: worldgen.Wakeup, state: str) -> str {
+    let id = state.split("[")[0].clone()
+    if !wakeup.is_fluid { return "block $id 0" }
+    let fluid = if id == "minecraft:lava" { "lava" } else { "water" }
+    "fluid minecraft:$fluid 0"
+}
+
+fn compare_waiting(a: (i32, i32, i32, str), b: (i32, i32, i32, str)) -> Ordering {
+    for (first, second) in [(a.0, b.0), (a.2, b.2), (a.1, b.1)] {
+        if first != second { return if first < second { .Less } else { .Greater } }
+    }
+    if a.3 == b.3 { .Equal } else if a.3 < b.3 { .Less } else { .Greater }
+}
+
+/// Decorates like `decorate_around` and notes what each feature changed.
+fn World.list_changes(world: World, block_hashes: Vec<u64>, mut w: worldgen.Worker, x: i32, z: i32) -> Vec<Change> {
+    let around = world.bare_around(mut w, x, z)
+    let list: Vec<Change> = []
+    for middle in INNER {
+        let area = around.take(middle)
+        let seed = area.begin(world.generator)
+        let before = around.take(middle).into_chunks()
+        let chunk = (before[4].x, before[4].z)
+        for task in world.decorator.tasks(world.generator, area) {
+            world.decorator.place_task(mut area, seed, task)
+            let (count, hash) = compare_chunks(mut before, area.chunks, block_hashes)
+            list.push(Change { chunk, task, count, hash })
+        }
+        around.put(middle, move area)
+    }
+    list
+}
+
+/// How many blocks differ, and their hash. Afterwards `before` is the same as `after`.
+fn compare_chunks(mut before: Vec<worldgen.Chunk>, after: Vec<worldgen.Chunk>, block_hashes: Vec<u64>) -> (u64, u64) {
+    let (count, hash) = (0u64, Hash {})
+    let room = after[0].room
+    let height = room.height.to_u64()
+    for x in 0..48u64 {
+        for z in 0..48u64 {
+            let (chunk, column) = (x / 16 * 3 + z / 16, (x % 16 * 16 + z % 16) * height)
+            for row in 0..height {
+                let state = after[chunk].blocks[column + row]
+                if state == before[chunk].blocks[column + row] { continue }
+                before[chunk].blocks[column + row] = state
+                count += 1
+                for value in [after[0].x * 16 + x.to_i32(), room.lowest + row.to_i32(), after[0].z * 16 + z.to_i32()] { hash.add(value.to_u32().to_u64(), 4) }
+                hash.add(block_hashes[state.to_u64()], 8)
+            }
+        }
+    }
+    (count, hash.value)
+}
+
+fn Session.features(s: Session, params: std.json.DocNode) -> str fails { Refused } {
+    let .Some(world) = s.world else { fail refuse("there is no world yet") }
+    let (x, z) = read_chunk(member(params, "chunk")?)?
+    let w = worldgen.Worker.new(world.generator)
+    let lines: Vec<str> = []
+    for c in world.list_changes(s.block_hashes, mut w, x, z) {
+        let name = match c.task.structure {
+            .Some(structure) => "\"structure\":\"${world.generator.dimension.structures.list[structure.to_u64()].id}\"",
+            .None => "\"feature\":\"${world.decorator.name_of(c.task.step, c.task.index)}\"",
+        }
+        lines.push("{\"chunk\":[${c.chunk.0},${c.chunk.1}],\"step\":${c.task.step},\"index\":${c.task.index},$name,\"changed\":${c.count},\"blocks\":\"${hex_of(c.hash)}\"}")
+    }
+    "[${std.text.join(lines, ",")}]"
+}

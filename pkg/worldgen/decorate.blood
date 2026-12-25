@@ -1,0 +1,323 @@
+namespace worldgen
+
+const WATER_FLUID: u32 = 1
+const LAVA_FLUID: u32 = 2
+
+/// Reads the features of all biomes of a dimension.
+pub fn Decorator.load(packs: pack.Packs, blocks: Blocks, dimension: Dimension) -> Decorator needs { std.sys.Fs } fails { pack.BadPack } {
+    Decorator.load_with(packs, blocks, dimension, [])?
+}
+
+/// Reads more features than the biomes need, by the names of their files.
+fn Decorator.load_with(packs: pack.Packs, blocks: Blocks, dimension: Dimension, more: Vec<str>) -> Decorator needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let numbers: Map<str, u32> = Map.new()
+    for id in blocks.defaults.keys() { numbers.insert(id.clone(), (blocks.defaults.get(id) ?? 0).to_u32()) }
+    let tags = packs.tags("block", numbers, .Drop, mut notes)?
+    let fluids: Map<str, u32> = Map.new()
+    fluids.insert("minecraft:empty", 0)
+    fluids.insert("minecraft:water", WATER_FLUID)
+    fluids.insert("minecraft:lava", LAVA_FLUID)
+    let fluid_tags = packs.tags("fluid", fluids, .Drop, mut notes)?
+    let biome_tags = packs.tags("worldgen/biome", dimension.biomes.numbers, .Refuse, mut notes)?
+    let states = States.new(blocks)
+    let replaceable = blocks.marked(tags, "minecraft:replaceable")
+    for i in 0..replaceable.len() { replaceable[i] = replaceable[blocks.default_of[i].to_u64()] }
+    let facts = read_block_facts(packs, blocks, states, dimension.facts, replaceable)?
+    let loader = FeatureLoader { packs, blocks, biomes: dimension.biomes, heights: dimension.heights, tags, fluid_tags, biome_tags, states, facts, has_skylight: dimension.has_skylight }
+
+    let biomes = dimension.source.biomes()
+    let wanted: Vec<Vec<Vec<u32>>> = Vec.filled(dimension.biomes.ids.len(), [])
+    let has_rain: Vec<bool> = []
+    let text = std.json.Doc.parse("{}") ?? fail pack.BadPack { place: "", why: "" }
+    let nowhere = Json { node: text.root(), place: "blocks" }
+    for number in 0..dimension.biomes.ids.len() {
+        let file = packs.read("worldgen/biome", dimension.biomes.ids[number])?
+        let doc = file.json()?
+        let json = Json.of(file, doc)
+        has_rain.push(json.get("has_precipitation")?.bool()?)
+        if !biomes.contains(number.to_u16()) { continue }
+        let steps = json.get("features")?
+        for step in 0..steps.count()? {
+            let list = steps.at(step)?
+            wanted[number].push(if list.node.len() == 0 { [] } else { loader.placed_list(list)? })
+        }
+    }
+    for id in more { let _ = loader.feature_file(id, nowhere)? }
+    let names = loader.find_names(nowhere)?
+    let survival = loader.survival_rules(nowhere)?
+    let marks = loader.marks(nowhere)?
+    let buildings = loader.building_sets(nowhere)?
+    let grown = loader.grown_blocks(nowhere)?
+    if loader.variants.number.is_empty() { loader.variants.number = Vec.filled(blocks.states.len(), 0u16) }
+    let shapes = [read_shape(id_of(blocks.states[i]), blocks.states[i], survival[i], loader.facts[i]) for i in 0..blocks.states.len()]
+    let FeatureLoader { skipped, notes: missing, sets, joined_rules, noises, features, placed, variants, feature_files, placed_files, states: own_states, facts: own_facts, .. } = move loader
+    let order = feature_order(biomes, wanted)?
+    let lists: Vec<Vec<Vec<u32>>> = []
+    let biome_features: Vec<Vec<bool>> = []
+    for steps in wanted {
+        let own = Vec.filled(placed.len(), false)
+        let places: Vec<Vec<u32>> = []
+        for step in 0..steps.len() {
+            for feature in steps[step] { own[feature.to_u64()] = true }
+            places.push([(order[step].find_index({ other => other == feature }) ?? 0).to_u32() for feature in steps[step]])
+        }
+        lists.push(places)
+        biome_features.push(own)
+    }
+    Decorator {
+        skipped, notes: missing, names, states: own_states, facts: own_facts, survival, shapes, marks, sets, joined_rules, noises, features, placed, variants, buildings, grown, named: feature_files, placed_named: placed_files, order, lists,
+        biome_features,
+        biomes: [biome.clone() for biome in dimension.biomes.list], has_rain, temperatures: Temperatures.new(), sines: Sines.new(),
+        sea_level: dimension.heights.sea_level, lava_delay: dimension.lava_delay, noise_height: dimension.heights.highest - dimension.heights.lowest + 1,
+    }
+}
+
+/// The biomes that can occur, in the order that decides about the order of features.
+fn BiomeSource.biomes(source: BiomeSource) -> Vec<u16> {
+    match source {
+        .Fixed { biome } => [biome],
+        .Checkerboard { biomes, .. } => {
+            let listed: Vec<u16> = []
+            for biome in biomes { if !listed.contains(biome) { listed.push(biome) } }
+            listed
+        },
+        .Climate { climates } => climates.listed.clone(),
+        .End { centre, highlands, midlands, small_islands, barrens } => [centre, highlands, midlands, small_islands, barrens],
+    }
+}
+
+fn FeatureLoader.find_names(mut l: FeatureLoader, json: Json) -> FeatureNames fails { pack.BadPack } {
+    FeatureNames {
+        air: l.blocks.number("minecraft:air")?,
+        water: l.blocks.number("minecraft:water")?,
+        ice: l.blocks.number("minecraft:ice")?,
+        snow: l.blocks.number("minecraft:snow")?,
+        magma: l.blocks.number("minecraft:magma_block")?,
+        vine: l.blocks.number("minecraft:vine")?,
+        cocoa: l.blocks.number("minecraft:cocoa")?,
+        bee_nest: l.blocks.number("minecraft:bee_nest")?,
+        shelf_mushroom: l.blocks.number("minecraft:shelf_mushroom")?,
+        creaking_heart: l.blocks.number("minecraft:creaking_heart")?,
+        hanging_moss: l.blocks.number("minecraft:pale_hanging_moss")?,
+        carpet: l.blocks.number("minecraft:pale_moss_carpet")?,
+        cave_air: l.blocks.number("minecraft:cave_air")?,
+        podzol: l.blocks.number("minecraft:podzol")?,
+        bamboo: l.blocks.number("minecraft:bamboo")?,
+        packed_ice: l.blocks.number("minecraft:packed_ice")?,
+        blue_ice: l.blocks.number("minecraft:blue_ice")?,
+        snow_block: l.blocks.number("minecraft:snow_block")?,
+        sculk: l.blocks.number("minecraft:sculk")?,
+        sculk_vein: l.blocks.number("minecraft:sculk_vein")?,
+        sensor: l.blocks.number("minecraft:sculk_sensor")?,
+        shrieker: l.blocks.number("minecraft:sculk_shrieker")?,
+        chest: l.blocks.number("minecraft:chest")?,
+        spawner: l.blocks.number("minecraft:spawner")?,
+        cobblestone: l.blocks.number("minecraft:cobblestone")?,
+        mossy_cobblestone: l.blocks.number("minecraft:mossy_cobblestone")?,
+        nether_wart_block: l.blocks.number("minecraft:nether_wart_block")?,
+        weeping_vines: l.blocks.number("minecraft:weeping_vines")?,
+        weeping_vines_plant: l.blocks.number("minecraft:weeping_vines_plant")?,
+        end_stone: l.blocks.number("minecraft:end_stone")?,
+        obsidian: l.blocks.number("minecraft:obsidian")?,
+        chorus_plant: l.blocks.number("minecraft:chorus_plant")?,
+        chorus_flower: l.blocks.number("minecraft:chorus_flower")?,
+        end_gateway: l.blocks.number("minecraft:end_gateway")?,
+        end_portal: l.blocks.number("minecraft:end_portal")?,
+        torch: l.blocks.number("minecraft:torch")?,
+        wall_torch: l.blocks.number("minecraft:wall_torch")?,
+        iron_bars: l.blocks.number("minecraft:iron_bars")?,
+        stone: l.blocks.number("minecraft:stone")?,
+        bedrock_block: l.blocks.number("minecraft:bedrock")?,
+        fire_block: l.blocks.number("minecraft:fire")?,
+        lava: l.blocks.number("minecraft:lava")?,
+        structure_void: l.block_set_of("structure_void", json)?,
+        containers: l.fact_named_set("containers", [":chest", "trapped_chest", "copper_chest", "barrel", "dispenser", "dropper", "hopper", "crafter", "decorated_pot", "shulker_box"]),
+        kept_by_deltas: l.set_of([
+            "minecraft:bedrock", "minecraft:nether_bricks", "minecraft:nether_brick_fence", "minecraft:nether_brick_stairs", "minecraft:nether_wart",
+            "minecraft:chest", "minecraft:spawner",
+        ], json)?,
+        chorus_ground: l.tag_set("minecraft:supports_chorus_plant", json)?,
+        pushes_down: l.tag_set("minecraft:enables_bubble_column_drag_down", json)?,
+        pushes_up: l.tag_set("minecraft:enables_bubble_column_push_up", json)?,
+        always_erupting: l.tag_set("minecraft:causes_continuous_geyser_eruptions", json)?,
+        erupting: l.tag_set("minecraft:causes_periodic_geyser_eruptions", json)?,
+        base_stone: l.tag_set("minecraft:base_stone_overworld", json)?,
+        protected: l.tag_set("minecraft:features_cannot_replace", json)?,
+        sculk_growths: l.tag_set("minecraft:sculk_growth_inhibitors", json)?,
+        sculk_ground: l.tag_set("minecraft:sculk_replaceable", json)?,
+        sculk_ground_early: l.tag_set("minecraft:sculk_replaceable_world_gen", json)?,
+        iceberg_ice: l.set_of(["minecraft:packed_ice", "minecraft:blue_ice", "minecraft:snow_block"], json)?,
+        open_to_iceberg: l.set_of(["minecraft:snow_block", "minecraft:ice", "minecraft:water"], json)?,
+        open_to_mushrooms: l.tag_set("minecraft:replaceable_by_mushrooms", json)?,
+        open_to_blue_ice: l.set_of(["minecraft:air", "minecraft:cave_air", "minecraft:water", "minecraft:packed_ice", "minecraft:ice"], json)?,
+        bamboo_ground: l.tag_set("minecraft:supports_bamboo", json)?,
+        bamboo_podzol: l.tag_set("minecraft:beneath_bamboo_podzol_replaceable", json)?,
+        no_vein: l.set_of(["minecraft:sculk", "minecraft:sculk_catalyst", "minecraft:moving_piston"], json)?,
+        fire: l.tag_set("minecraft:fire", json)?,
+        path: l.set_of(["minecraft:dirt_path"], json)?,
+        bedrock: l.set_of(["minecraft:bedrock"], json)?,
+        leaves: l.tag_set("minecraft:leaves", json)?,
+        logs: l.tag_set("minecraft:logs", json)?,
+        open: l.tag_set("minecraft:replaceable_by_trees", json)?,
+        any_snow: l.tag_set("minecraft:snow", json)?,
+        snowy_ground: l.set_of(["minecraft:grass_block", "minecraft:podzol", "minecraft:mycelium"], json)?,
+        keeps_leaves: l.tag_set("minecraft:prevents_nearby_leaf_decay", json)?,
+        cocoa_logs: l.tag_set("minecraft:supports_cocoa", json)?,
+    }
+}
+
+fn FeatureLoader.marks(mut l: FeatureLoader, json: Json) -> Vec<Mark> fails { pack.BadPack } {
+    let own = l.set_of(["minecraft:brown_mushroom", "minecraft:red_mushroom"], json)?.to_u64()
+    let above = l.set_of(["minecraft:soul_sand", "minecraft:magma_block"], json)?.to_u64()
+    [if l.sets[own][i] { Mark.Itself } else if l.sets[above][i] { Mark.Above } else { Mark.None } for i in 0..l.facts.len()]
+}
+
+struct OrderNode { step: u64, feature: u32, next: Vec<u64>, is_open: bool, is_done: bool }
+
+/// Puts the features of all biomes in one order for each step, so that every biome's own order is kept.
+fn feature_order(biomes: Vec<u16>, wanted: Vec<Vec<Vec<u32>>>) -> Vec<Vec<u32>> fails { pack.BadPack } {
+    let numbers: Vec<u32> = []
+    let nodes: Vec<OrderNode> = []
+    let steps: u64 = 0
+    for biome in biomes {
+        let before: Option<u64> = .None
+        let own = wanted[biome.to_u64()]
+        steps = std.num.max(steps, own.len())
+        for step in 0..own.len() {
+            for feature in own[step] {
+                let _ = number_in(mut numbers, feature)
+                let node = nodes.find_index({ n => n.step == step && n.feature == feature }) ?? {
+                    nodes.push(OrderNode { step, feature, next: [], is_open: false, is_done: false })
+                    nodes.len() - 1
+                }
+                if before is .Some(last) && !nodes[last].next.contains(node) { nodes[last].next.push(node) }
+                before = .Some(node)
+            }
+        }
+    }
+    let keys = [(n.step * 1000000 + (numbers.find_index({ f => f == n.feature }) ?? 0)).to_i64() for n in nodes]
+    for node in mut nodes { node.next.sort_by { a, b => compare(keys[a], keys[b]) } }
+    let starts = [i for i in 0..nodes.len()]
+    starts.sort_by { a, b => compare(keys[a], keys[b]) }
+    let done: Vec<u64> = []
+    for start in starts { visit(mut nodes, start, mut done)? }
+    let order: Vec<Vec<u32>> = Vec.filled(steps, [])
+    for i in 0..done.len() {
+        let node = done[done.len() - 1 - i]
+        order[nodes[node].step].push(nodes[node].feature)
+    }
+    order
+}
+
+fn visit(mut nodes: Vec<OrderNode>, at: u64, mut done: Vec<u64>) fails { pack.BadPack } {
+    if nodes[at].is_done { return }
+    if nodes[at].is_open { fail pack.BadPack { place: "worldgen/biome", why: "biomes want the same features in different orders" } }
+    nodes[at].is_open = true
+    for next in nodes[at].next.clone() { visit(mut nodes, next, mut done)? }
+    nodes[at].is_done = true
+    done.push(at)
+}
+
+/// Prepares the shared part for the features of the middle chunk. The result seeds the single features.
+pub fn Area.begin(mut a: Area, g: Generator) -> i64 {
+    let (x, z) = (a.west + 16, a.north + 16)
+    let named = g.seeds.root.named("minecraft:worldgen_region_random")
+    a.world_random = named.places().at(x, 0, z)
+    a.world_seed = g.seeds.seed
+    a.random = StageRandom.new(rng.Random.xoroshiro(0))
+    a.random.seed_chunk(g.seeds.seed, x, z)
+}
+
+/// Runs one feature of the common order as if it was the only one of its chunk.
+pub fn Decorator.decorate_with(d: Decorator, mut a: Area, chunk_seed: i64, step: u64, place: u64) -> bool {
+    a.random.seed_feature(chunk_seed, place.to_i32(), step.to_i32())
+    a.outer = d.order[step][place]
+    d.place(mut a, a.outer, Pos { x: a.west + 16, y: a.lowest, z: a.north + 16 })
+}
+
+/// The steps and places of the features that the biomes of these chunks want, in the order in which they run.
+pub fn Decorator.wanted(d: Decorator, a: Area) -> Vec<(u64, u64)> {
+    let present = Vec.filled(d.lists.len(), false)
+    for chunk in a.chunks { for biome in chunk.palette { present[biome.to_u64()] = true } }
+    let all: Vec<(u64, u64)> = []
+    for step in 0..d.order.len() {
+        let wanted = Vec.filled(d.order[step].len(), false)
+        for biome in 0..present.len() {
+            if present[biome] && step < d.lists[biome].len() { for place in d.lists[biome][step] { wanted[place.to_u64()] = true } }
+        }
+        for place in 0..wanted.len() { if wanted[place] { all.push((step, place)) } }
+    }
+    all
+}
+
+/// The id of a feature of the common order, empty if a biome holds it without a file.
+pub fn Decorator.name_of(d: Decorator, step: u64, place: u64) -> str {
+    for id in d.placed_named.keys() { if d.placed_named.get_cloned(id) == .Some(d.order[step][place]) { return id.clone() } }
+    ""
+}
+
+/// Puts ores, plants and trees into the middle one of the 3 x 3 chunks. They reach into the others and depend on what is
+/// there, so the order in which chunks are decorated changes the world. See `is_decorated_before`.
+pub fn Decorator.decorate(d: Decorator, g: Generator, mut a: Area) {
+    let chunk_seed = a.begin(g)
+    for task in d.tasks(g, a) { d.place_task(mut a, chunk_seed, task) }
+}
+
+/// A structure or a feature that a chunk places. `index` is its place among all of its kind in the step.
+@derive(Copy)
+pub struct Task { step: u64, index: u64, structure: Option<u32> }
+
+/// All that the middle chunk places, in this order: in each step the structures come before the features.
+pub fn Decorator.tasks(d: Decorator, g: Generator, a: Area) -> Vec<Task> {
+    let features = d.wanted(a)
+    if a.chunks[4].starts.is_empty() { return [Task { step, index, structure: .None } for (step, index) in features] }
+    let all: Vec<Task> = []
+    let next: u64 = 0
+    for step in 0..std.num.max(STRUCTURE_STEPS.len(), d.order.len()) {
+        while next < features.len() && features[next].0 == step {
+            all.push(Task { step, index: features[next].1, structure: .None })
+            next += 1
+        }
+    }
+    all
+}
+
+pub fn Decorator.place_task(d: Decorator, mut a: Area, chunk_seed: i64, task: Task) {
+    match task.structure {
+        .Some(_) => {},
+        .None => { let _ = d.decorate_with(mut a, chunk_seed, task.step, task.index) },
+    }
+}
+
+/// How far decorations reach, and how far away two chunks can still touch the same block.
+const DECORATION_REACH: i32 = 1
+
+pub fn order_class(x: i32, z: i32) -> i32 {
+    (std.i64.rem_floor(x.to_i64(), 3) + std.i64.rem_floor(z.to_i64(), 3) * 3).to_i32()
+}
+
+/// The order of decoration, which only depends on positions: of two chunks at most 2 apart, whether the first one goes
+/// first. Others cannot touch the same blocks, and may be decorated at the same time.
+pub fn is_decorated_before(first_x: i32, first_z: i32, second_x: i32, second_z: i32) -> bool {
+    order_class(first_x, first_z) < order_class(second_x, second_z)
+}
+
+/// All chunks that have to be decorated before this one is finished, itself included, in a possible order.
+pub fn decorations_for(x: i32, z: i32) -> Vec<(i32, i32)> {
+    let found: Vec<(i32, i32)> = []
+    for dx in 0 - DECORATION_REACH..DECORATION_REACH + 1 { for dz in 0 - DECORATION_REACH..DECORATION_REACH + 1 { found.push((x + dx, z + dz)) } }
+    let next: u64 = 0
+    while next < found.len() {
+        let (own_x, own_z) = found[next]
+        for dx in -2..3i32 {
+            for dz in -2..3i32 {
+                let other = (own_x + dx, own_z + dz)
+                if is_decorated_before(other.0, other.1, own_x, own_z) && !found.contains(other) { found.push(other) }
+            }
+        }
+        next += 1
+    }
+    found.sort_by { a, b => compare(order_class(a.0, a.1).to_i64(), order_class(b.0, b.1).to_i64()) }
+    found
+}

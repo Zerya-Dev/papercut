@@ -1,0 +1,141 @@
+namespace worldgen
+
+@derive(Copy, Eq, Show)
+enum Mirror { None, LeftRight, FrontBack }
+
+const MIRRORS: [Mirror; 3] = [.None, .LeftRight, .FrontBack]
+const MIRROR_NAMES: [str; 3] = ["none", "left_right", "front_back"]
+
+fn Mirror.number(m: Mirror) -> u64 {
+    match m { .None => 0, .LeftRight => 1, .FrontBack => 2 }
+}
+
+fn Mirror.side(m: Mirror, side: u64) -> u64 {
+    match m {
+        .None => side,
+        .LeftRight => if side == NORTH || side == SOUTH { opposite(side) } else { side },
+        .FrontBack => if side == WEST || side == EAST { opposite(side) } else { side },
+    }
+}
+
+/// Block states as they are after a number of quarter turns, clockwise seen from above.
+@derive(Copy)
+struct Turner { blocks: view Blocks, states: view States }
+
+fn turn_side(side: u64, turns: i32) -> u64 {
+    if side == DOWN || side == UP { return side }
+    let turned = side
+    for _ in 0..turns { turned = clockwise(turned) }
+    turned
+}
+
+fn side_named(name: str) -> Option<u64> {
+    for side in 0..6u64 { if SIDE_NAMES[side] == name { return .Some(side) } }
+    .None
+}
+
+/// `south_east` after one turn is `south_west`. North and south always come first.
+fn turn_rail(shape: str, turns: i32) -> str {
+    let sides: Vec<u64> = []
+    for part in shape.split("_") { if side_named(part) is .Some(side) { sides.push(turn_side(side, turns)) } }
+    if sides.len() == 1 { return "ascending_${SIDE_NAMES[sides[0]]}" }
+    if sides.len() != 2 { return shape.clone() }
+    let first = std.num.min(sides[0], sides[1])
+    let second = std.num.max(sides[0], sides[1])
+    // The numbers of the sides go north, south, west, east.
+    if first == WEST { "east_west" } else { "${SIDE_NAMES[first]}_${SIDE_NAMES[second]}" }
+}
+
+fn turn_name(name: str, turns: i32) -> str { if side_named(name) is .Some(side) { SIDE_NAMES[turn_side(side, turns)].clone() } else { name.clone() } }
+
+fn Turner.turn(t: Turner, state: u16, turns: i32) -> u16 {
+    if turns == 0 { return state }
+    let id = id_of(t.blocks.states[state.to_u64()]).to_owned()
+    let result = state
+    if t.states.value(state, "facing") is .Some(facing) { result = t.states.with(result, "facing", turn_name(facing, turns)) }
+    if t.states.value(state, "orientation") is .Some(given) {
+        result = t.states.with(result, "orientation", std.text.join([turn_name(part, turns) for part in given.split("_")], "_"))
+    }
+    if id != "minecraft:fire" && id != "minecraft:chorus_plant" {
+        for side in AROUND {
+            if t.states.value(state, SIDE_NAMES[side]) is .Some(value) { result = t.states.with(result, SIDE_NAMES[turn_side(side, turns)], value) }
+        }
+    }
+    if t.states.value(state, "axis") is .Some(axis) {
+        if turns % 2 == 1 && axis != "y" { result = t.states.with(result, "axis", if axis == "x" { "z" } else { "x" }) }
+    }
+    if t.states.value(state, "rotation") is .Some(given) {
+        result = t.states.with(result, "rotation", "${((std.num.parse_i64(given) ?? 0) + turns.to_i64() * 4) % 16}")
+    }
+    if id.ends_with("rail") { if t.states.value(state, "shape") is .Some(shape) { result = t.states.with(result, "shape", turn_rail(shape, turns)) } }
+    result
+}
+
+fn mirror_name(name: str, mirror: Mirror) -> str { if side_named(name) is .Some(side) { SIDE_NAMES[mirror.side(side)].clone() } else { name.clone() } }
+
+fn swap_hands(name: str) -> str {
+    if name.contains("left") { name.replace("left", "right") } else { name.replace("right", "left") }
+}
+
+fn Turner.mirrored(t: Turner, state: u16, mirror: Mirror) -> u16 {
+    if mirror == .None { return state }
+    let id = id_of(t.blocks.states[state.to_u64()]).to_owned()
+    if id.ends_with("anvil") { return state }
+    let result = state
+    let facing = t.states.value(state, "facing") ?? ""
+    result = t.states.with(result, "facing", mirror_name(facing, mirror))
+    if t.states.value(state, "orientation") is .Some(given) {
+        result = t.states.with(result, "orientation", std.text.join([mirror_name(part, mirror) for part in given.split("_")], "_"))
+    }
+    if id != "minecraft:fire" && id != "minecraft:chorus_plant" {
+        for side in AROUND {
+            if t.states.value(state, SIDE_NAMES[side]) is .Some(value) { result = t.states.with(result, SIDE_NAMES[mirror.side(side)], value) }
+        }
+    }
+    if t.states.value(state, "rotation") is .Some(given) {
+        let number = std.num.parse_i64(given) ?? 0
+        result = t.states.with(result, "rotation", "${(if mirror == .LeftRight { 24 - number } else { 16 - number }) % 16}")
+    }
+    if id.ends_with("_door") { result = t.states.with(result, "hinge", swap_hands(t.states.value(state, "hinge") ?? "")) }
+    let .Some(shape) = t.states.value(state, "shape") else { return result }
+    if id.ends_with("rail") {
+        let parts: Vec<str> = []
+        for part in shape.split("_") { parts.push(mirror_name(part, mirror)) }
+        // The names always begin with north or south.
+        return t.states.with(result, "shape", if shape == "east_west" { shape.clone() } else if shape == "north_south" { shape.clone() } else { std.text.join(parts, "_") })
+    }
+    if id.ends_with("_stairs") {
+        let side = side_named(facing) ?? NORTH
+        let swaps = if mirror == .LeftRight { side == NORTH || side == SOUTH } else { (side == WEST || side == EAST) && shape.starts_with("outer") }
+        if swaps { result = t.states.with(result, "shape", swap_hands(shape)) }
+    }
+    result
+}
+
+/// The states of templates in all positions: for each of the mirrors the state after 0 to 3 turns.
+@derive(std.Default)
+struct Variants { number: Vec<u16> = [], states: Vec<[u16; 12]> = [] }
+
+/// Has to be called for every state that a template can leave.
+fn FeatureLoader.remember(mut l: FeatureLoader, state: u16) {
+    if l.variants.number.is_empty() { l.variants.number = Vec.filled(l.facts.len(), 0u16) }
+    if l.variants.number[state.to_u64()] != 0 { return }
+    let turner = Turner { blocks: l.blocks, states: l.states }
+    let own: [u16; 12] = [state; 12]
+    for mirror in MIRRORS {
+        let mirrored = turner.mirrored(state, mirror)
+        for turns in 0..4i32 { own[mirror.number() * 4 + turns.to_u64()] = turner.turn(mirrored, turns) }
+    }
+    l.variants.states.push(own)
+    l.variants.number[state.to_u64()] = l.variants.states.len().to_u16()
+}
+
+/// Remembers all states of the blocks of a set.
+fn FeatureLoader.remember_set(mut l: FeatureLoader, set: u32) {
+    for state in 0..l.facts.len() { if l.sets[set.to_u64()][state] { l.remember(state.to_u16()) } }
+}
+
+fn Variants.of(v: Variants, state: u16, mirror: Mirror, turns: i32) -> u16 {
+    let number = v.number[state.to_u64()]
+    if number == 0 { state } else { v.states[number.to_u64() - 1][mirror.number() * 4 + turns.to_u64()] }
+}

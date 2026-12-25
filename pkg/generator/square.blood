@@ -1,0 +1,90 @@
+namespace generator
+
+/// Finished chunks as a server needs them: the terrain of a square with a border of one chunk, and then the decoration of
+/// the chunks inside, in nine phases of chunks that cannot touch the same blocks.
+fn Session.time_square(s: Session, params: std.json.DocNode) -> str needs { std.tasks.Tasks } fails { Refused } {
+    let .Some(world) = s.world else { fail refuse("there is no world yet") }
+    let (corner_x, corner_z) = read_chunk(member(params, "chunk")?)?
+    let side = std.num.min(64, member(params, "side")?.as_u64() ?? fail refuse("side is no number"))
+    let threads = read_threads(params)
+    let wide = side + 2
+    let places = [(corner_x + (i / wide).to_i32() - 1, corner_z + (i % wide).to_i32() - 1) for i in 0..wide * wide]
+    let start = std.perf.now_ns()
+    let shelf = Mutex.new(make_chunks(world.generator, places, threads))
+    let middle = std.perf.now_ns()
+    for phase in 0..9i32 {
+        let numbers: Vec<u64> = []
+        for i in 0..places.len() {
+            let is_border = i / wide == 0 || i / wide > side || i % wide == 0 || i % wide > side
+            if !is_border && worldgen.order_class(places[i].0, places[i].1) == phase { numbers.push(i) }
+        }
+        let next = std.sync.Atomic.new(0u64)
+        let _ = std.tasks.par_map([i for i in 0..threads]) { _ =>
+            decorate_phase(world, shelf, numbers, next, wide)
+            0u8
+        }
+    }
+    let end = std.perf.now_ns()
+    let chunks = Mutex.into_inner(move shelf)
+    let hash = Hash {}
+    for x in 0..side * 16 {
+        for z in 0..side * 16 {
+            let .Some(chunk) = chunks[(x / 16 + 1) * wide + z / 16 + 1] else { continue }
+            let height = chunk.room.height.to_u64()
+            let column = (x % 16 * 16 + z % 16) * height
+            for row in 0..height { hash.add(s.block_hashes[chunk.blocks[column + row].to_u64()], 8) }
+        }
+    }
+    "{\"terrain\":${middle - start},\"decoration\":${end - middle},\"hash\":\"${hex_of(hash.value)}\"}"
+}
+
+fn make_chunks(g: worldgen.Generator, places: Vec<(i32, i32)>, threads: u64) -> Vec<Option<worldgen.Chunk>> needs { std.tasks.Tasks } {
+    let groups = group_neighbours(places)
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.par_map([i for i in 0..threads]) { _ =>
+        let own: Vec<(u64, worldgen.Chunk)> = []
+        let w = worldgen.Worker.new(g)
+        loop {
+            let at = next.fetch_add(1, .Relaxed)
+            if at >= groups.len() { break }
+            for i in groups[at] {
+                w.generate(g, places[i].0, places[i].1)
+                own.push((i, w.take_chunk(g, places[i].0, places[i].1)))
+            }
+            continue()
+        }
+        own
+    }
+    let all: Vec<Option<worldgen.Chunk>> = []
+    for _ in places { all.push(.None) }
+    for part in move parts { for (i, chunk) in move part { all[i] = .Some(move chunk) } }
+    all
+}
+
+/// Takes the next chunk of the phase until there is none.
+fn decorate_phase(world: World, shelf: Mutex<Vec<Option<worldgen.Chunk>>>, numbers: Vec<u64>, next: std.sync.Atomic<u64>, wide: u64) {
+    loop {
+        let at = next.fetch_add(1, .Relaxed)
+        if at >= numbers.len() { break }
+        let around = [numbers[at] + i / 3 * wide + i % 3 - wide - 1 for i in 0..9u64]
+        let area = worldgen.Area.new(shelf.with { mut chunks => take_chunks(mut chunks, around) })
+        world.decorator.decorate(world.generator, mut area)
+        let done = area.into_chunks()
+        shelf.with { mut chunks => put_chunks(mut chunks, around, move done) }
+        continue()
+    }
+}
+
+fn take_chunks(mut chunks: Vec<Option<worldgen.Chunk>>, places: Vec<u64>) -> Vec<worldgen.Chunk> {
+    let taken: Vec<worldgen.Chunk> = []
+    for place in places { if chunks[place].take() is .Some(chunk) { taken.push(move chunk) } }
+    taken
+}
+
+fn put_chunks(mut chunks: Vec<Option<worldgen.Chunk>>, places: Vec<u64>, move done: Vec<worldgen.Chunk>) {
+    let i: u64 = 0
+    for chunk in move done {
+        chunks[places[i]] = .Some(move chunk)
+        i += 1
+    }
+}

@@ -1,0 +1,225 @@
+namespace worldgen
+
+struct Ore { targets: Vec<OreTarget>, size: i32, air_chance: f32 }
+
+@derive(Copy)
+struct OreTarget { rule: RuleTest, state: u16 }
+
+/// Accepts the states of a set between two heights, or only a share of them, if the joined rule with this number does too.
+@derive(Copy)
+struct RuleTest { set: u32, low: i32 = -2147483648, high: i32 = 2147483647, share: Option<f32> = .None, joined: Option<u32> = .None }
+
+@derive(Copy, Eq)
+enum Join { All, Any, Not }
+
+/// Asks its members in their order until the answer is clear, because each question may draw.
+struct JoinedRule { join: Join, members: Vec<RuleTest> }
+
+fn FeatureLoader.read_ore(mut l: FeatureLoader, json: Json) -> Ore fails { pack.BadPack } {
+    let size = json.get("size")?.int_between(0, 64)?
+    Ore { targets: l.read_targets(json)?, size, air_chance: json.get("discard_chance_on_air_exposure")?.float()? }
+}
+
+fn FeatureLoader.read_targets(mut l: FeatureLoader, json: Json) -> Vec<OreTarget> fails { pack.BadPack } {
+    let list = json.get("targets")?
+    let targets: Vec<OreTarget> = []
+    for i in 0..list.count()? {
+        let target = list.at(i)?
+        let state = l.blocks.state(target.get("state")?)?
+        targets.push(OreTarget { rule: l.rule_test(target.get("target")?)?, state })
+    }
+    targets
+}
+
+fn FeatureLoader.rule_test(mut l: FeatureLoader, json: Json) -> RuleTest fails { pack.BadPack } {
+    let kind = json.get("predicate_type")?
+    match kind.id()? {
+        "minecraft:always_true" => RuleTest { set: l.everything() },
+        "minecraft:block_match" => RuleTest { set: l.block_set(json.get("block")?)? },
+        "minecraft:tag_match" => RuleTest { set: l.tag_set(json.get("tag")?.id()?, json)? },
+        "minecraft:random_block_match" => RuleTest { set: l.block_set(json.get("block")?)?, share: .Some(json.get("probability")?.float()?) },
+        "minecraft:blockstate_match" => RuleTest { set: l.one_state(json)? },
+        "minecraft:random_blockstate_match" => RuleTest { set: l.one_state(json)?, share: .Some(json.get("probability")?.float()?) },
+        "minecraft:height_match" =>
+            RuleTest { set: l.everything(), low: json.get("min_inclusive")?.int()?, high: json.get("max_inclusive")?.int()? },
+        "minecraft:all_of" => l.joined_rule(json, .All)?,
+        "minecraft:any_of" => l.joined_rule(json, .Any)?,
+        "minecraft:not" => l.joined_rule(json, .Not)?,
+        other => fail kind.bad("we do not know the rule $other"),
+    }
+}
+
+fn FeatureLoader.everything(mut l: FeatureLoader) -> u32 { l.fact_set("everything", { _ => true }) }
+
+fn FeatureLoader.joined_rule(mut l: FeatureLoader, json: Json, join: Join) -> RuleTest fails { pack.BadPack } {
+    let members: Vec<RuleTest> = []
+    if join == .Not { members.push(l.rule_test(json.get("rule")?)?) } else {
+        let list = json.get("rules")?
+        for i in 0..list.count()? { members.push(l.rule_test(list.at(i)?)?) }
+    }
+    l.joined_rules.push(JoinedRule { join, members })
+    RuleTest { set: l.everything(), joined: .Some((l.joined_rules.len() - 1).to_u32()) }
+}
+
+fn FeatureLoader.one_state(mut l: FeatureLoader, json: Json) -> u32 fails { pack.BadPack } {
+    let state = l.blocks.state(json.get("block_state")?)?
+    let members = [i == state.to_u64() for i in 0..l.facts.len()]
+    l.add_set("state $state", members)
+}
+
+fn Decorator.accepts(d: Decorator, mut random: StageRandom, rule: RuleTest, state: u16, y: i32) -> bool {
+    if y < rule.low || y > rule.high || !d.has(rule.set, state) { return false }
+    if rule.joined is .Some(number) { return d.joined_accepts(mut random, number, state, y) }
+    match rule.share { .None => true, .Some(share) => random.float() < share }
+}
+
+fn Decorator.joined_accepts(d: Decorator, mut random: StageRandom, number: u32, state: u16, y: i32) -> bool {
+    let joined = d.joined_rules[number.to_u64()]
+    for member in joined.members { if d.accepts(mut random, member, state, y) != (joined.join == .All) { return joined.join == .Any } }
+    joined.join != .Any
+}
+
+/// One ball of ore.
+@derive(Copy)
+struct Ball { x: f64, y: f64, z: f64, radius: f64 }
+
+/// The rows of one column that some ball covers.
+@derive(Copy)
+struct Reach { low: i32, high: i32 }
+
+fn mix_double(share: f64, from: f64, to: f64) -> f64 { from + share * (to - from) }
+
+/// A row of balls between two ends. Everything between the lowest and the highest ball of a column is ore.
+fn Decorator.ore(d: Decorator, mut a: Area, ore: Ore, at: Pos) -> bool {
+    let angle = (a.random.float() * PI).to_f64()
+    let spread = ore.size.to_f32() / 8.0
+    let radius = std.f32.ceil((ore.size.to_f32() / 16.0 * 2.0 + 1.0) / 2.0).to_i32()
+    let (sin, cos) = sine_cosine(angle)
+    let (dx, dz) = (sin * spread.to_f64(), cos * spread.to_f64())
+    let first = Ball { x: at.x.to_f64() + dx, y: (at.y + a.random.below(3) - 2).to_f64(), z: at.z.to_f64() + dz, radius: 0.0 }
+    let last = Ball { x: at.x.to_f64() - dx, y: (at.y + a.random.below(3) - 2).to_f64(), z: at.z.to_f64() - dz, radius: 0.0 }
+    let wide = std.f32.ceil(spread).to_i32() + radius
+    let corner = at.plus(0 - wide, -2 - radius, 0 - wide)
+    if !a.reaches(corner, 2 * wide) { return false }
+
+    let balls: Vec<Ball> = []
+    for i in 0..ore.size {
+        let share = i.to_f32() / ore.size.to_f32()
+        let thickness = a.random.double() * ore.size.to_f64() / 16.0
+        let own = ((d.sines.sin(PI * share) + 1.0).to_f64() * thickness + 1.0) / 2.0
+        let t = share.to_f64()
+        balls.push(Ball { x: mix_double(t, first.x, last.x), y: mix_double(t, first.y, last.y), z: mix_double(t, first.z, last.z), radius: own })
+    }
+
+    let side = (2 * wide + 1).to_u64()
+    let reaches: Vec<Reach> = Vec.filled(side * side, Reach { low: std.i32.MAX, high: std.i32.MIN })
+    for ball in outer_balls(balls, first, last) { a.cover(mut reaches, ball, corner, side) }
+    let worked = false
+    for column in 0..side * side {
+        let reach = reaches[column]
+        if reach.low > reach.high { continue }
+        let (x, z) = (corner.x + (column / side).to_i32(), corner.z + (column % side).to_i32())
+        if !a.has_column(x, z) { continue }
+        if d.fill_ore(mut a, ore, x, z, reach) { worked = true }
+    }
+    worked
+}
+
+/// Whether the ground reaches this height somewhere in a square.
+fn Area.reaches(mut a: Area, corner: Pos, width: i32) -> bool {
+    if width > 0 && a.has_column(corner.x, corner.z) && a.has_column(corner.x + width - 1, corner.z + width - 1) {
+        let first = a.column(corner.x, corner.z).0
+        let last = a.column(corner.x + width - 1, corner.z + width - 1).0
+        let is_lower = true
+        for x in first / 3..last / 3 + 1 { for z in first % 3..last % 3 + 1 { is_lower = is_lower && a.highest_floor[x * 3 + z] + 1 < corner.y } }
+        if is_lower { return false }
+    }
+    for x in corner.x..corner.x + width {
+        for z in corner.z..corner.z + width { if a.height_of(OCEAN_FLOOR_WG, x, z) >= corner.y { return true } }
+    }
+    false
+}
+
+/// The balls that do not lie inside of another one. Their middles are `step` apart, so a ball reaches that much less far
+/// with each one that it passes.
+fn outer_balls(balls: Vec<Ball>, first: Ball, last: Ball) -> Vec<Ball> {
+    let (dx, dy, dz) = (first.x - last.x, first.y - last.y, first.z - last.z)
+    let count = balls.len()
+    let step = std.f64.sqrt(dx * dx + dy * dy + dz * dz) / count.to_f64()
+    let is_inside: Vec<bool> = Vec.filled(count, false)
+    let (before, behind) = (0.0f64, 0.0f64)
+    for i in 0..count {
+        let back = count - 1 - i
+        before -= step
+        behind -= step
+        if before > balls[i].radius { is_inside[i] = true }
+        if behind > balls[back].radius { is_inside[back] = true }
+        before = std.f64.max(before, balls[i].radius)
+        behind = std.f64.max(behind, balls[back].radius)
+    }
+    [balls[i] for i in 0..count if !is_inside[i]]
+}
+
+fn Area.cover(a: Area, mut reaches: Vec<Reach>, ball: Ball, corner: Pos, side: u64) {
+    let square = ball.radius * ball.radius
+    for x in floor_int(ball.x - ball.radius)..floor_int(ball.x + ball.radius) + 1 {
+        let dx = x.to_f64() + 0.5 - ball.x
+        let left = square - dx * dx
+        if left <= 0.0 { continue }
+        for z in floor_int(ball.z - ball.radius)..floor_int(ball.z + ball.radius) + 1 {
+            let dz = z.to_f64() + 0.5 - ball.z
+            let rest = left - dz * dz
+            if rest <= 0.0 { continue }
+            let half = std.f64.sqrt(rest)
+            let low = std.num.max(floor_int(ball.y - 0.5 - half) + 1, a.lowest)
+            let high = std.num.min(std.f64.ceil(ball.y - 0.5 + half).to_i32() - 1, a.lowest + a.height - 1)
+            if low > high { continue }
+            let column = (x - corner.x).to_u64() * side + (z - corner.z).to_u64()
+            let known = reaches[column]
+            reaches[column] = Reach { low: std.num.min(known.low, low), high: std.num.max(known.high, high) }
+        }
+    }
+}
+
+/// Tries the targets on some blocks of a column. Heights stay, because ore only takes the place of stone.
+fn Decorator.fill_ore(d: Decorator, mut a: Area, ore: Ore, x: i32, z: i32, reach: Reach) -> bool {
+    let (chunk, column) = a.column(x, z)
+    let start = a.row(column, reach.low)
+    let worked = false
+    for i in 0..(reach.high - reach.low + 1).to_u64() {
+        if d.ore_for(mut a, ore, Pos { x, y: reach.low + i.to_i32(), z }, a.chunks[chunk].blocks[start + i]) is .Some(state) {
+            a.chunks[chunk].blocks[start + i] = state
+            worked = true
+        }
+    }
+    worked
+}
+
+/// What a block turns into, if it is `now`.
+@inline
+fn Decorator.ore_for(d: Decorator, mut a: Area, ore: Ore, at: Pos, now: u16) -> Option<u16> {
+    for target in ore.targets {
+        if !d.accepts(mut a.random, target.rule, now, at.y) { continue }
+        let is_free = ore.air_chance <= 0.0 || ore.air_chance < 1.0 && a.random.float() >= ore.air_chance
+        if !is_free { for side in 0..6u64 { if d.facts_at(mut a, at.to(side)).is_air { return .None } } }
+        return .Some(target.state)
+    }
+    .None
+}
+
+fn Decorator.scattered_ore(d: Decorator, mut a: Area, ore: Ore, at: Pos) -> bool {
+    for i in 0..a.random.below(ore.size + 1) {
+        let far = std.num.min(i, 7).to_f32()
+        let x = scatter(mut a.random, far)
+        let y = scatter(mut a.random, far)
+        let place = at.plus(x, y, scatter(mut a.random, far))
+        let now = a.at(place)
+        if d.ore_for(mut a, ore, place, now) is .Some(state) { let _ = d.write(mut a, place, state) }
+    }
+    true
+}
+
+fn scatter(mut random: StageRandom, far: f32) -> i32 {
+    let first = random.float()
+    std.f32.floor((first - random.float()) * far + 0.5).to_i32()
+}

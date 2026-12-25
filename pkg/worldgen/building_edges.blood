@@ -1,0 +1,108 @@
+namespace worldgen
+
+/// Blocks that the walls, fences and stairs of buildings look for.
+@derive(Copy)
+struct BuildingSets {
+    stairs: u32, fences: u32, wooden_fences: u32, gates: u32, walls: u32, panes: u32, doors: u32,
+    /// Full blocks that nothing joins.
+    lonely: u32,
+    /// Walls ask the outline of these blocks, not what stops somebody.
+    by_outline: u32,
+    keeps_post: u32,
+}
+
+fn FeatureLoader.building_sets(mut l: FeatureLoader, json: Json) -> BuildingSets fails { pack.BadPack } {
+    let (leaves, boxes) = (l.tag_set("minecraft:leaves", json)?, l.named_set("shulker_box"))
+    BuildingSets {
+        stairs: l.tag_set("minecraft:stairs", json)?, fences: l.tag_set("minecraft:fences", json)?, wooden_fences: l.tag_set("minecraft:wooden_fences", json)?,
+        gates: l.tag_set("minecraft:fence_gates", json)?, walls: l.tag_set("minecraft:walls", json)?,
+        panes: l.fact_named_set("panes", ["_bars", "glass_pane"]), doors: l.tag_set("minecraft:doors", json)?,
+        lonely: l.blocks_or(["barrier", "carved_pumpkin", "jack_o_lantern", "melon", "pumpkin"], [leaves, boxes], json)?,
+        by_outline: l.tag_set("minecraft:wall_side_shape_override", json)?, keeps_post: l.tag_set("minecraft:wall_post_override", json)?,
+    }
+}
+
+/// Whether a neighbour at this side is a whole wall that others join, or a gate across.
+fn Decorator.joins(d: Decorator, neighbour: u16, side: u64) -> bool {
+    if d.has(d.buildings.gates, neighbour) { return ((d.states.facing(neighbour) ?? NORTH) >> 1) != side >> 1 }
+    has_side(d.fact(neighbour).sturdy, opposite(side)) && !d.has(d.buildings.lonely, neighbour)
+}
+
+fn Decorator.joins_fence(d: Decorator, state: u16, neighbour: u16, side: u64) -> bool {
+    let sets = d.buildings
+    d.joins(neighbour, side) || d.has(sets.fences, neighbour) && d.has(sets.wooden_fences, neighbour) == d.has(sets.wooden_fences, state)
+}
+
+fn Decorator.joins_pane(d: Decorator, neighbour: u16, side: u64) -> bool {
+    let is_whole = has_side(d.fact(neighbour).sturdy, opposite(side)) && !d.has(d.buildings.lonely, neighbour)
+    is_whole || d.has(d.buildings.panes, neighbour) || d.has(d.buildings.walls, neighbour)
+}
+
+fn Decorator.adapt_stairs(d: Decorator, mut a: Area, state: u16, at: Pos) -> u16 {
+    let facing = d.states.facing(state) ?? NORTH
+    let shape = "straight"
+    for (kind, front) in [("inner", opposite(facing)), ("outer", facing)] {
+        let other = a.at(at.to(front))
+        if !d.has(d.buildings.stairs, other) || !d.has_same(state, other, "half") { continue }
+        let towards = d.states.facing(other) ?? NORTH
+        if towards >> 1 == facing >> 1 { continue }
+        let beside = a.at(at.to(if kind == "outer" { opposite(towards) } else { towards }))
+        if d.has(d.buildings.stairs, beside) && d.has_same(state, beside, "half") && d.has_same(state, beside, "facing") { continue }
+        shape = if towards == opposite(clockwise(facing)) { "${kind}_left" } else { "${kind}_right" }
+    }
+    d.states.with(state, "shape", shape)
+}
+
+fn Decorator.has_same(d: Decorator, a: u16, b: u16, property: str) -> bool { d.states.value(a, property) == d.states.value(b, property) }
+
+fn Decorator.adapt_wall(d: Decorator, mut a: Area, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let above = a.at(at.up(1))
+    let posts = d.fact(above).posts[if d.has(d.buildings.by_outline, above) { 1 } else { 0 }]
+    let next = state
+    let (joined, tall): (u8, u8) = (0, 0)
+    for own in AROUND {
+        let is_joined = if own == side { d.joins(neighbour, side) || d.joins_pane(neighbour, side) } else { !d.states.is(state, SIDE_NAMES[own], "none") }
+        if is_joined { joined |= 1u8 << own.to_u8() }
+        let is_tall = is_joined && has_side(posts, own)
+        if is_tall { tall |= 1u8 << own.to_u8() }
+        next = d.states.with(next, SIDE_NAMES[own], if is_tall { "tall" } else if is_joined { "low" } else { "none" })
+    }
+    let is_row = joined != 0 && has_side(joined, NORTH) == has_side(joined, SOUTH) && has_side(joined, WEST) == has_side(joined, EAST)
+    let has_post = if d.has(d.buildings.walls, above) && d.states.has_side(above, UP) { true } else if !is_row { true }
+        else if has_side(tall, NORTH) && has_side(tall, SOUTH) || has_side(tall, WEST) && has_side(tall, EAST) { false }
+        else { d.has(d.buildings.keeps_post, above) || has_side(posts, DOWN) }
+    d.states.with(next, "up", if has_post { "true" } else { "false" })
+}
+
+/// Where the other half of a double chest is.
+fn Decorator.double_side(d: Decorator, state: u16) -> Option<u64> {
+    let side = clockwise(d.states.facing(state) ?? NORTH)
+    match d.states.value(state, "type") ?? "" {
+        "left" => .Some(side),
+        "right" => .Some(opposite(side)),
+        _ => .None,
+    }
+}
+
+fn Decorator.adapt_chest(d: Decorator, state: u16, side: u64, neighbour: u16) -> u16 {
+    let is_same = d.states.is_same_block(state, neighbour)
+    if d.double_side(state) is .Some(own) { return if own == side && !is_same { d.states.with(state, "type", "single") } else { state } }
+    if !is_same || !d.has_same(state, neighbour, "facing") || d.double_side(neighbour) != .Some(opposite(side)) { return state }
+    d.states.with(state, "type", if d.states.is(neighbour, "type", "left") { "right" } else { "left" })
+}
+
+fn Decorator.adapt_bed(d: Decorator, state: u16, side: u64, neighbour: u16) -> u16 {
+    let facing = d.states.facing(state) ?? NORTH
+    if side != (if d.states.is(state, "part", "foot") { facing } else { opposite(facing) }) { return state }
+    if !d.states.is_same_block(state, neighbour) || d.has_same(state, neighbour, "part") { return d.names.air }
+    d.states.with(state, "occupied", d.states.value(neighbour, "occupied") ?? "false")
+}
+
+fn Decorator.adapt_door(d: Decorator, mut a: Area, state: u16, at: Pos, side: u64, neighbour: u16) -> u16 {
+    let is_lower = d.states.is(state, "half", "lower")
+    if side == (if is_lower { UP } else { DOWN }) {
+        if !d.has(d.buildings.doors, neighbour) || d.has_same(state, neighbour, "half") { return d.names.air }
+        return d.states.with(neighbour, "half", if is_lower { "lower" } else { "upper" })
+    }
+    if is_lower && side == DOWN && !d.survives(mut a, state, at) { d.names.air } else { state }
+}
