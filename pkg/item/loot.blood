@@ -1,0 +1,357 @@
+namespace item
+
+@derive(Eq, Show)
+pub struct BadTable { pub message: str }
+
+const MOST_AT_ONCE: f64 = 100000.0
+
+/// What falls out of a block or a mob, as a file in `loot_table` says it. Explosions and enchantments do not exist yet.
+pub struct Table {
+    pools: Vec<Pool> = [],
+    changes: Vec<Change> = [],
+    /// The changes of the entries, see `Choice.Item`.
+    edits: Vec<Vec<Change>> = [],
+    sequence: str = "",
+}
+
+pub fn Table.nothing() -> Table { Table {} }
+
+struct Pool { when: Vec<Condition>, rolls: Number, entries: Vec<Entry>, changes: Vec<Change> }
+
+struct Entry { what: Choice, when: Vec<Condition>, weight: i32 }
+
+enum Choice { Item { item: u16, edits: u32 }, FirstOf { entries: Vec<Entry> }, Nothing }
+
+/// What an entry stands for in one roll.
+@derive(Copy)
+struct Found { item: u16, edits: u32, weight: i32 }
+
+enum Condition {
+    Always
+    /// Something that nobody can fulfil yet.
+    Never
+    Block { up: i32, blocks: Vec<str>, state: Vec<Wanted> }
+    AnyOf { terms: Vec<Condition> }
+    AllOf { terms: Vec<Condition> }
+    NoneOf { terms: Vec<Condition> }
+    Chance { chance: f32 }
+    Tool { items: Vec<u16> }
+    Somebody
+}
+
+/// A property that is as said, or for numbers in a range.
+pub struct Wanted { pub property: str, pub least: str, pub most: str }
+
+struct Change { when: Vec<Condition>, what: Edit }
+
+enum Edit {
+    Nothing
+    Count { number: Number, adds: bool }
+    Limit { least: i32, most: i32 }
+    /// Draws an int below 1, as without an enchantment.
+    BonusDraw
+    BonusChances { count: i32, chance: f32 }
+}
+
+@derive(Copy)
+enum Number { Fixed { value: f32 }, Between { least: f32, most: f32 }, Chances { count: i32, chance: f32 } }
+
+/// What a table can ask about.
+pub trait Around {
+    /// Whether the block so far above the broken one is one of these with these values. Names can be tags.
+    fn has_block(s: Self, up: i32, blocks: [str], state: [Wanted]) -> bool
+    fn tool(s: Self) -> u16
+    fn is_somebody(s: Self) -> bool
+}
+
+/// Names that tables use, from the packs.
+pub struct Names { pub items: view Items, pub tags: view pack.Tags }
+
+pub fn Table.read(value: std.json.Value, names: Names) -> Table fails { BadTable } {
+    let table = Table { changes: read_changes(value, names)?, sequence: text(value, "random_sequence") ?? "" }
+    for pool in list(value, "pools") {
+        let entries: Vec<Entry> = []
+        for entry in list(pool, "entries") { entries.push(read_entry(entry, names, mut table.edits)?) }
+        let rolls = if pool.get_view("rolls") is .Some(rolls) { read_number(rolls)? } else { Number.Fixed { value: 1.0 } }
+        table.pools.push(Pool { when: read_conditions(pool, names)?, rolls, entries, changes: read_changes(pool, names)? })
+    }
+    table
+}
+
+fn list(value: std.json.Value, field: str) -> Vec<std.json.Value> {
+    let found = value.get(field) ?? { return [] }
+    match found { .List { items } => [items[i].clone() for i in 0..items.len()], _ => [found.clone()] }
+}
+
+fn text(value: std.json.Value, field: str) -> Option<str> { match value.get_view(field) { .Some(found) => found.as_str(), .None => .None } }
+
+fn number(value: std.json.Value, field: str) -> Option<f64> { match value.get_view(field) { .Some(found) => found.as_f64(), .None => .None } }
+
+/// Its type without `minecraft:`.
+fn type_of(value: std.json.Value) -> str {
+    let name = text(value, "type") ?? ""
+    if name.starts_with("minecraft:") { name[10..].clone() } else { name }
+}
+
+/// Sums of such numbers cannot overflow, whatever a pack says.
+fn counted(value: f64) -> i32 { std.num.clamp(value, -MOST_AT_ONCE, MOST_AT_ONCE).to_i32() }
+
+fn read_number(value: std.json.Value) -> Number fails { BadTable } {
+    if value.as_f64() is .Some(fixed) { return .Fixed { value: fixed.to_f32() } }
+    match type_of(value) {
+        "uniform" => .Between { least: (number(value, "min") ?? 0.0).to_f32(), most: (number(value, "max") ?? 0.0).to_f32() },
+        "binomial" => .Chances { count: counted(number(value, "n") ?? 0.0), chance: (number(value, "p") ?? 0.0).to_f32() },
+        other => fail BadTable { message: "there is no number of the type '$other'" },
+    }
+}
+
+fn read_entry(value: std.json.Value, names: Names, mut edits: Vec<Vec<Change>>) -> Entry fails { BadTable } {
+    let what: Choice = match type_of(value) {
+        "item" => {
+            let name = text(value, "name") ?? ""
+            let item = names.items.find(name) ?? fail BadTable { message: "there is no item '$name'" }
+            edits.push(read_changes(value, names)?)
+            .Item { item, edits: (edits.len() - 1).to_u32() }
+        },
+        "alternatives" => {
+            let entries: Vec<Entry> = []
+            for child in list(value, "children") { entries.push(read_entry(child, names, mut edits)?) }
+            .FirstOf { entries }
+        },
+        // What is in a pot. Blocks have no contents yet.
+        "dynamic" | "empty" => .Nothing,
+        other => fail BadTable { message: "there is no entry of the type '$other'" },
+    }
+    let weight = counted(number(value, "weight") ?? 1.0)
+    Entry { what: move what, when: read_conditions(value, names)?, weight }
+}
+
+fn read_conditions(value: std.json.Value, names: Names) -> Vec<Condition> fails { BadTable } { read_terms(value, "condition", names)? }
+
+fn read_terms(value: std.json.Value, field: str, names: Names) -> Vec<Condition> fails { BadTable } {
+    let terms: Vec<Condition> = []
+    for term in list(value, field) { terms.push(read_condition(term, names)?) }
+    terms
+}
+
+fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadTable } {
+    if value.as_str() is .Some(name) {
+        return match name {
+            "minecraft:tool/can_shear" => .Tool { items: names.items_of(["minecraft:shears"]) },
+            "minecraft:tool/can_silk_touch" => .Never,
+            _ => fail BadTable { message: "there is no predicate '$name'" },
+        }
+    }
+    match type_of(value) {
+        "survives_explosion" => .Always,
+        "match_block" => .Block { up: 0, blocks: texts(value, "blocks"), state: read_wanted(value) },
+        "location_check" => {
+            let up = (number(value, "offsetY") ?? 0.0).to_i32()
+            let block = value.get_view("predicate") ?? { return .Never }
+            let place = block.get_view("block") ?? { return .Never }
+            .Block { up, blocks: texts(place, "blocks"), state: read_wanted(place) }
+        },
+        "any_of" => .AnyOf { terms: read_terms(value, "terms", names)? },
+        "all_of" => .AllOf { terms: read_terms(value, "terms", names)? },
+        "inverted" => .NoneOf { terms: read_terms(value, "term", names)? },
+        "table_bonus" => {
+            let chances = list(value, "chances")
+            .Chance { chance: if chances.is_empty() { 0.0 } else { (chances[0].as_f64() ?? 0.0).to_f32() } }
+        },
+        "random_chance" => .Chance { chance: (number(value, "chance") ?? 0.0).to_f32() },
+        "match_tool" => match value.get_view("predicate") {
+            .Some(predicate) => if predicate.get_view("items").is_some() { .Tool { items: names.items_of(texts(predicate, "items")) } } else { .Never },
+            .None => .Never,
+        },
+        "entity_properties" => {
+            let is_plain = match value.get_view("predicate") { .Some(predicate) => predicate is .Object { keys, .. } && keys.len() == 0, .None => true }
+            if is_plain { .Somebody } else { .Never }
+        },
+        other => fail BadTable { message: "there is no condition of the type '$other'" },
+    }
+}
+
+fn texts(value: std.json.Value, field: str) -> Vec<str> { [t.as_str() ?? "" for t in list(value, field)] }
+
+fn Names.items_of(names: Names, wanted: [str]) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for name in wanted {
+        if name.starts_with("#") {
+            if names.tags.get(name[1..]) is .Some(members) { for member in members { found.push(member.to_u16()) } }
+        } else if names.items.find(name) is .Some(item) { found.push(item) }
+    }
+    found
+}
+
+fn read_wanted(value: std.json.Value) -> Vec<Wanted> {
+    let wanted: Vec<Wanted> = []
+    if value.get_view("state") is .Some(state) {
+        match state {
+            .Object { keys, values } => for i in 0..keys.len() {
+                let (least, most) = if values[i].as_str() is .Some(one) { (one.clone(), one) } else { (text(values[i], "min") ?? "", text(values[i], "max") ?? "") }
+                wanted.push(Wanted { property: keys[i].clone(), least, most })
+            },
+            _ => (),
+        }
+    }
+    wanted
+}
+
+fn read_changes(value: std.json.Value, names: Names) -> Vec<Change> fails { BadTable } {
+    let changes: Vec<Change> = []
+    for change in list(value, "modifier") {
+        let what: Edit = match type_of(change) {
+            "set_count" => {
+                let count = change.get_view("count") ?? fail BadTable { message: "set_count has no count" }
+                let adds = match change.get_view("add") { .Some(add) => add.as_bool() ?? false, .None => false }
+                .Count { number: read_number(count)?, adds }
+            },
+            "limit_count" => {
+                let limit = change.get_view("limit") ?? fail BadTable { message: "limit_count has no limit" }
+                if limit.as_f64() is .Some(only) { .Limit { least: counted(only), most: counted(only) } }
+                else {
+                    let least = counted(number(limit, "min") ?? 0.0)
+                    .Limit { least, most: std.num.max(least, counted(number(limit, "max") ?? MOST_AT_ONCE)) }
+                }
+            },
+            "apply_bonus" => match text(change, "formula") ?? "" {
+                "minecraft:ore_drops" => .Nothing,
+                "minecraft:uniform_bonus_count" => .BonusDraw,
+                "minecraft:binomial_with_bonus_count" => {
+                    let numbers = change.get_view("parameters") ?? fail BadTable { message: "the bonus has no parameters" }
+                    .BonusChances { count: counted(number(numbers, "extra") ?? 0.0), chance: (number(numbers, "probability") ?? 0.0).to_f32() }
+                },
+                other => fail BadTable { message: "there is no formula '$other'" },
+            },
+            // Nothing burns, explodes, is enchanted or has contents yet.
+            "explosion_decay" | "copy_components" | "copy_state" | "enchanted_count_increase" | "furnace_smelt" => .Nothing,
+            other => fail BadTable { message: "there is no function '$other'" },
+        }
+        if !(what is .Nothing) { changes.push(Change { when: read_conditions(change, names)?, what: move what }) }
+    }
+    changes
+}
+
+/// The sources of random numbers of the tables. Each goes on for the whole life of a world.
+pub struct Sequences { sources: Map<str, rng.Random> = Map.new(), pub hash: u64 = 0 }
+
+pub fn Sequences.new() -> Sequences { Sequences {} }
+
+/// A sequence that starts again, or from another seed.
+pub fn Sequences.start_again(mut s: Sequences, name: str, seed: i64) {
+    s.sources.insert(name.clone(), rng.Random.of_sequence(seed, name))
+    s.hash = s.hash.rotate_left(1) ^ seed.to_u64()
+}
+
+/// Rolls a table once.
+pub fn Table.roll<A: Around>(table: Table, items: Items, around: A, seed: i64, mut sequences: Sequences) -> Vec<Stack> {
+    if table.pools.is_empty() { return [] }
+    let r = sequences.sources.get_cloned_str(table.sequence) ?? rng.Random.of_sequence(seed, table.sequence)
+    let found: Vec<Stack> = []
+    for pool in table.pools {
+        if !holds_all(pool.when, around, mut r) { continue }
+        for _ in 0..pool.rolls.draw(mut r) {
+            if pool.pick(around, mut r) is .Some(one) {
+                let item = one.item
+                let count: i32 = 1
+                change_count(table.edits[one.edits.to_u64()], around, mut r, mut count)
+                change_count(pool.changes, around, mut r, mut count)
+                change_count(table.changes, around, mut r, mut count)
+                let most = items.most(item).to_i32()
+                while count > 0 {
+                    found.push(Stack { item, count: std.num.min(count, most).to_u8() })
+                    count -= most
+                }
+            }
+        }
+    }
+    sequences.sources.insert(table.sequence.clone(), r)
+    sequences.hash = sequences.hash.rotate_left(1) ^ r.long().to_u64()
+    found
+}
+
+fn change_count<A: Around>(changes: [Change], around: A, mut r: rng.Random, mut count: i32) {
+    for change in changes { if holds_all(change.when, around, mut r) { count = change.what.apply(count, mut r) } }
+}
+
+fn Pool.pick<A: Around>(pool: Pool, around: A, mut r: rng.Random) -> Option<Found> {
+    let open: Vec<Found> = []
+    let sum: i32 = 0
+    for entry in pool.entries {
+        if entry.open(around, mut r) is .Some(found) {
+            if found.weight <= 0 { continue }
+            sum += found.weight
+            open.push(found)
+        }
+    }
+    if open.is_empty() { return .None }
+    if open.len() == 1 { return .Some(open[0]) }
+    let left = r.below(sum)
+    for entry in open {
+        left -= entry.weight
+        if left < 0 { return .Some(entry) }
+    }
+    .None
+}
+
+/// The entry that this one stands for in this roll.
+fn Entry.open<A: Around>(entry: Entry, around: A, mut r: rng.Random) -> Option<Found> {
+    if !holds_all(entry.when, around, mut r) { return .None }
+    match entry.what {
+        .Item { item, edits } => .Some(Found { item, edits, weight: entry.weight }),
+        .FirstOf { entries } => {
+            for child in entries { if child.open(around, mut r) is .Some(found) { return .Some(found) } }
+            .None
+        },
+        .Nothing => .None,
+    }
+}
+
+fn holds_all<A: Around>(when: [Condition], around: A, mut r: rng.Random) -> bool {
+    for condition in when { if !condition.holds(around, mut r) { return false } }
+    true
+}
+
+fn Condition.holds<A: Around>(c: Condition, around: A, mut r: rng.Random) -> bool {
+    match c {
+        .Always => true,
+        .Never => false,
+        .Block { up, blocks, state } => around.has_block(up, blocks, state),
+        .AnyOf { terms } => {
+            for term in terms { if term.holds(around, mut r) { return true } }
+            false
+        },
+        .AllOf { terms } => holds_all(terms, around, mut r),
+        .NoneOf { terms } => !holds_all(terms, around, mut r),
+        .Chance { chance } => r.float() < chance,
+        .Tool { items } => items.contains(around.tool()),
+        .Somebody => around.is_somebody(),
+    }
+}
+
+fn Number.draw(n: Number, mut r: rng.Random) -> i32 {
+    match n {
+        .Fixed { value } => counted(value.round_ties_even().to_f64()),
+        .Between { least, most } => {
+            let (from, to) = (counted(least.to_f64()), counted(most.to_f64()))
+            if from >= to { from } else { from + r.below(to - from + 1) }
+        },
+        .Chances { count, chance } => successes(count, chance, mut r),
+    }
+}
+
+fn successes(count: i32, chance: f32, mut r: rng.Random) -> i32 {
+    let sum: i32 = 0
+    for _ in 0..count { if r.float() < chance { sum += 1 } }
+    sum
+}
+
+fn Edit.apply(e: Edit, count: i32, mut r: rng.Random) -> i32 {
+    match e {
+        .Nothing => count,
+        .Count { number, adds } => number.draw(mut r) + (if adds { count } else { 0 }),
+        .Limit { least, most } => std.num.clamp(count, least, most),
+        .BonusDraw => count + r.below(1),
+        .BonusChances { count: draws, chance } => count + successes(draws, chance, mut r),
+    }
+}

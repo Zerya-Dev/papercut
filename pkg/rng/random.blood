@@ -1,0 +1,205 @@
+namespace rng
+
+/// The two generators of vanilla. Which one a dimension uses is in its noise settings.
+@derive(Copy, Eq, Show)
+pub enum Random {
+    Xoroshiro { low: u64, high: u64 },
+    /// A linear congruential generator with 48 bits, the one of Java.
+    Legacy { state: u64 },
+}
+
+priv const GOLDEN: u64 = 11400714819323198485
+priv const SILVER: u64 = 7640891576956012809
+priv const LEGACY_FACTOR: u64 = 25214903917
+priv const LEGACY_MASK: u64 = 281474976710655
+priv const FLOAT_STEP: f32 = 0.000000059604644775390625
+priv const DOUBLE_STEP: f64 = 0.00000000000000011102230246251565404236316680908203125
+
+@inline @overflow(wrap)
+priv fn mix(seed: u64) -> u64 {
+    let z = (seed ^ (seed >> 30)) * 13787848793156543929
+    z = (z ^ (z >> 27)) * 10723151780598845931
+    z ^ (z >> 31)
+}
+
+@inline
+priv fn Random.xoroshiro_state(low: u64, high: u64) -> Random {
+    if low == 0 && high == 0 { Random.Xoroshiro { low: GOLDEN, high: SILVER } } else { Random.Xoroshiro { low, high } }
+}
+
+pub fn Random.xoroshiro(seed: i64) -> Random {
+    let low = seed.to_u64() ^ SILVER
+    Random.xoroshiro_state(mix(low), mix(low.wrapping_add(GOLDEN)))
+}
+
+pub fn Random.legacy(seed: i64) -> Random { Random.Legacy { state: (seed.to_u64() ^ LEGACY_FACTOR) & LEGACY_MASK } }
+
+/// One step of a xoroshiro source with this state.
+@inline @overflow(wrap)
+priv fn Random.step(mut r: Random, low: u64, high: u64) -> u64 {
+    let both = high ^ low
+    r = .Xoroshiro { low: low.rotate_left(49) ^ both ^ (both << 21), high: both.rotate_left(28) }
+    (low + high).rotate_left(17) + low
+}
+
+/// The first `bits` of the next step.
+@inline
+pub fn Random.bits(mut r: Random, bits: u32) -> i32 {
+    match r {
+        .Xoroshiro { low, high } => (r.step(low, high) >> (64 - bits)).to_i32(),
+        .Legacy { state } => {
+            let next = state.wrapping_mul(LEGACY_FACTOR).wrapping_add(11) & LEGACY_MASK
+            r = .Legacy { state: next }
+            (next >> (48 - bits)).to_i32()
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn Random.long_of_bits(mut r: Random) -> i64 {
+    let high = r.bits(32).to_i64() << 32
+    high + r.bits(32).to_i64()
+}
+
+@overflow(wrap)
+pub fn Random.below_of_bits(mut r: Random, limit: i32) -> i32 {
+    if limit & (limit - 1) == 0 { return ((limit.to_i64() * r.bits(31).to_i64()) >> 31).to_i32() }
+    loop {
+        let drawn = r.bits(31)
+        let result = drawn % limit
+        if drawn - result + (limit - 1) >= 0 { return result }
+        continue()
+    }
+}
+
+pub fn Random.float_of_bits(mut r: Random) -> f32 { r.bits(24).to_f32() * FLOAT_STEP }
+
+pub fn Random.double_of_bits(mut r: Random) -> f64 {
+    let high = r.bits(26).to_i64() << 27
+    (high + r.bits(27).to_i64()).to_f64() * DOUBLE_STEP
+}
+
+pub fn Random.long(mut r: Random) -> i64 {
+    match r {
+        .Xoroshiro { low, high } => r.step(low, high).to_i64(),
+        .Legacy { .. } => r.long_of_bits(),
+    }
+}
+
+pub fn Random.int(mut r: Random) -> i32 {
+    match r {
+        .Xoroshiro { .. } => r.long().to_i32(),
+        .Legacy { .. } => r.bits(32),
+    }
+}
+
+/// A number from 0 to `limit` - 1.
+pub fn Random.below(mut r: Random, limit: i32) -> i32 requires limit > 0 {
+    if r is .Legacy { .. } { return r.below_of_bits(limit) }
+    let range = limit.to_u64()
+    let product = (r.long().to_u64() & 0xffffffff) * range
+    if (product & 0xffffffff) < range {
+        let least = (0x100000000 - range) % range
+        while (product & 0xffffffff) < least { product = (r.long().to_u64() & 0xffffffff) * range }
+    }
+    (product >> 32).to_i32()
+}
+
+pub fn Random.bool(mut r: Random) -> bool {
+    match r {
+        .Xoroshiro { .. } => r.long() & 1 != 0,
+        .Legacy { .. } => r.bits(1) != 0,
+    }
+}
+
+pub fn Random.float(mut r: Random) -> f32 { r.float_of_bits() }
+
+pub fn Random.double(mut r: Random) -> f64 {
+    match r {
+        .Xoroshiro { .. } => (r.long().to_u64() >> 11).to_f64() * DOUBLE_STEP,
+        .Legacy { .. } => r.double_of_bits(),
+    }
+}
+
+/// The source of a named sequence, such as that of a loot table, which goes on for the whole life of a world.
+pub fn Random.of_sequence(seed: i64, name: str) -> Random {
+    let hash = std.crypto.md5(name)
+    let low = seed.to_u64() ^ SILVER
+    let high = low.wrapping_add(GOLDEN)
+    Random.xoroshiro_state(mix(low ^ big_endian(hash[0..8])), mix(high ^ big_endian(hash[8..16])))
+}
+
+/// Leaves out as many draws of an int.
+pub fn Random.skip(mut r: Random, count: u64) { for _ in 0..count { let _ = r.bits(32) } }
+
+/// A source of its own, which moves this one on.
+pub fn Random.fork(mut r: Random) -> Random {
+    match r {
+        .Xoroshiro { .. } => {
+            let low = r.long().to_u64()
+            Random.xoroshiro_state(low, r.long().to_u64())
+        },
+        .Legacy { .. } => Random.legacy(r.long()),
+    }
+}
+
+/// Gives a source for a place or a name. What it gives does not depend on what was asked before.
+@derive(Copy, Eq, Show)
+pub enum Places { Xoroshiro { low: u64, high: u64 }, Legacy { seed: i64 } }
+
+/// Like `fork`, this moves the source on.
+pub fn Random.places(mut r: Random) -> Places {
+    match r {
+        .Xoroshiro { .. } => {
+            let low = r.long().to_u64()
+            Places.Xoroshiro { low, high: r.long().to_u64() }
+        },
+        .Legacy { .. } => Places.Legacy { seed: r.long() },
+    }
+}
+
+@inline @overflow(wrap)
+pub fn place_seed(x: i32, y: i32, z: i32) -> i64 {
+    let mixed = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    (mixed * mixed * 42317861 + mixed * 11) >> 16
+}
+
+@inline
+pub fn Places.at(places: Places, x: i32, y: i32, z: i32) -> Random {
+    let seed = place_seed(x, y, z)
+    match places {
+        .Xoroshiro { low, high } => Random.xoroshiro_state(seed.to_u64() ^ low, high),
+        .Legacy { seed: base } => Random.legacy(seed ^ base),
+    }
+}
+
+pub fn Places.named(places: Places, name: str) -> Random {
+    match places {
+        .Xoroshiro { low, high } => {
+            let hash = std.crypto.md5(name)
+            Random.xoroshiro_state(big_endian(hash[0..8]) ^ low, big_endian(hash[8..16]) ^ high)
+        },
+        .Legacy { seed } => Random.legacy(java_hash(name).to_i64() ^ seed),
+    }
+}
+
+pub fn Places.seeded(places: Places, seed: i64) -> Random {
+    match places {
+        .Xoroshiro { low, high } => Random.xoroshiro_state(seed.to_u64() ^ low, seed.to_u64() ^ high),
+        .Legacy { .. } => Random.legacy(seed),
+    }
+}
+
+priv fn big_endian(bytes: [u8]) -> u64 {
+    let value: u64 = 0
+    for byte in bytes { value = value << 8 | byte.to_u64() }
+    value
+}
+
+/// The hash of a string in Java. All our names are ASCII, where bytes and UTF-16 units are the same.
+@overflow(wrap)
+priv fn java_hash(text: str) -> i32 {
+    let hash: i32 = 0
+    for byte in std.bytes.of_str(text) { hash = hash * 31 + byte.to_i32() }
+    hash
+}
