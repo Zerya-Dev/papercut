@@ -55,7 +55,7 @@ pub fn Engine.start_game(mut e: Engine, seed: i64) needs { Journal } fails { std
 fn Engine.start(mut e: Engine, seed: i64, is_game: bool) needs { Journal } fails { std.sys.IoError } {
     e.record(.Reset { seed, is_game })
     e.write_log()?
-    e.world.reset(seed, is_game)
+    e.world.reset(e.blocks, seed, is_game)
 }
 
 /// Places blocks between two ticks without causing updates.
@@ -162,7 +162,7 @@ pub fn World.hashes(w: World) -> Hashes {
         ticks: mix2(mix2(w.schedule.hash, w.flows.hash), mix2(w.redstone_hash(), w.random.state())),
         players: w.players_hash,
         entities: w.entities_hash(),
-        time: mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64()),
+        time: w.time_hash(),
     }
 }
 
@@ -174,7 +174,13 @@ fn World.entities_hash(w: World) -> u64 {
     if w.falling.is_empty() { hash } else { mix2(hash, w.falling.hash()) }
 }
 
-fn World.reset(mut w: World, seed: i64, is_game: bool) {
+fn World.time_hash(w: World) -> u64 {
+    let hash = mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64())
+    if w.age_before == 0 && w.first_mode == .Creative { return hash }
+    mix2(mix2(hash, w.age_before.to_u64()), match w.first_mode { .Creative => 0, .Spectator => 1, .Survival => 2, .Adventure => 3 })
+}
+
+fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
     let players = std.mem.take(mut w.players)
     let gone = std.mem.take(mut w.changed)
     let changes = std.mem.take(mut w.changes)
@@ -195,7 +201,7 @@ fn World.reset(mut w: World, seed: i64, is_game: bool) {
     if w.difficulty != .Easy { pending.push(.DifficultyChanged) }
     let random = entity.Random.new(mix2(seed.to_u64(), DROP_SALT).to_i64())
     w = World {
-        seed, spawn: w.spawn, chunks, climate: w.climate, loading, changes, outputs: pending, meter, is_loaded: w.is_loaded, random, variants: w.variants.start_anew(),
+        seed, spawn: w.spawn, chunks, climate: w.climate, loading, changes, outputs: pending, meter, is_loaded: w.is_loaded, saves_itself: w.saves_itself, random, variants: w.variants.start_anew(),
         drops_items: is_game, drops_loot: is_game,
     }
     for pos in gone { w.mark_changed(pos) }
@@ -224,10 +230,11 @@ fn World.reset(mut w: World, seed: i64, is_game: bool) {
     w.herd.next_id = FIRST_MOB + w.players.len().to_i32()
     w.herd.identity = entity.Identity { high: mix2(seed.to_u64(), IDENTITY_SALT), low: mix2(IDENTITY_SALT, seed.to_u64()) }
     w.show_changes()
-    w.follow_players()
+    w.follow_players(blocks)
 }
 
 fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [Input]) {
+    w.departed.clear()
     w.meter.begin(.Arrivals, 0, NO_PLACE)
     w.start_young(blocks)
     w.meter.end()
@@ -272,7 +279,7 @@ fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [I
     w.run_players(blocks)
     w.fit_bodies(blocks)
     w.end_player_ticks()
-    w.follow_players()
+    w.follow_players(blocks)
     std.mem.swap(mut w.changes, mut w.last_changes)
     w.changes.clear()
     std.mem.swap(mut w.loading.passages, mut w.loading.last_passages)
@@ -307,10 +314,14 @@ fn World.can_act(w: World, input: Input) -> bool {
 fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input) {
     if !w.can_act(input) { return }
     match input {
-        .Join { player, uuid_high, uuid_low, name, level } => {
-            w.join(Player.new(player, uuid_high, uuid_low, name.clone(), level, w.spawn))
+        .Join { player, uuid_high, uuid_low, name, level, saved } => {
+            let who = Player.new(player, uuid_high, uuid_low, name.clone(), level, w.spawn)
+            who.mode = w.first_mode
+            for b in saved { who.take_up(b, blocks.items, mut w.variants) }
+            w.join(move who)
+            if !saved.is_empty() && w.find_player(player) is .Some(i) { w.bag_changed(blocks, i) }
         }
-        .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(i) },
+        .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(blocks, i) },
         .Move { player, x, y, z, yaw, pitch, on_ground, flying } => if w.find_player(player) is .Some(i) {
             let flying = flying && !w.players[i].mode.is_mortal()
             let is_real = x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
