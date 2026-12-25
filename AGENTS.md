@@ -9,7 +9,8 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `pkg/nbt`: the format of saved worlds, of structures and of some data in packets, also as text in commands.
 - `pkg/item`: items, bags and loot tables, without a world around them.
 - `pkg/worldgen`: makes chunks from data packs and a seed, see [docs/world-generation.md](docs/world-generation.md).
-  `pkg/generator` is the program with which MPT compares them, `pkg/rng` the random numbers.
+  `pkg/generator` is the program with which MPT compares them, `pkg/rng` the random numbers. `pkg/terrain` makes them for a
+  server, see [docs/chunks.md](docs/chunks.md).
 - `pkg/entity`: mobs, without a world around them, see [docs/entities.md](docs/entities.md).
 - `packs/papercut`: our own data pack, which says what each block and mob does, see [docs/data-packs.md](docs/data-packs.md).
 - `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
