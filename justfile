@@ -67,6 +67,17 @@ mpt-test *args: mpt-install
 mpt-watch *args: mpt-install
     @node "{{ justfile_directory() }}/mpt/src/cli.ts" watch "$@"
 
+# Compare how fast servers are
+[group("compare with vanilla"), no-cd, positional-arguments]
+mpt-bench *args: mpt-install
+    @cd "{{ justfile_directory() }}" && mkdir -p .blood/bench && blood build --release papercut.main -o .blood/bench/papercut
+    @node "{{ justfile_directory() }}/mpt/src/cli.ts" bench "$@"
+
+# Find out on vanilla which tests work on servers without a driver
+[group("compare with vanilla")]
+mpt-calibrate *files: mpt-install
+    @node mpt/src/outside/calibrate.ts {{ files }}
+
 # Play `mpt codegen` with a test player that joins like a person: `just codegen-check lamp --draft`
 [group("compare with vanilla"), positional-arguments]
 codegen-check *args: mpt-install
@@ -180,9 +191,10 @@ mpt-check-parts *arguments:
     passed=.papercut/mpt-check.passed
     started=$(mktemp .papercut/mpt-check.XXXXXX)
     trap 'rm -f "$started"' EXIT
-    # The tests open nothing of what is left out here. The scenes in mpt/tests only matter for the typecheck.
+    # The tests open nothing of what is left out here. The scenes in mpt/tests only matter for the typecheck, all but the
+    # benches, which a test loads.
     counted() {
-        find -L justfile mpt \
+        find -L justfile mpt mpt/tests/speed.test.ts \
             \( -name node_modules -o -path mpt/java -o -path mpt/proxy -o -path mpt/tests \) -prune -o \
             "$@" ! -name '*.md' ! -path 'mpt/engines/*.txt' -print0 | sort -z
     }
