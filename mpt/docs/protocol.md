@@ -51,6 +51,17 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - Test players are operators, so the action `command` can do anything.
 - Requests for different players may be in flight together. Answers carry the `id` and come in any order.
 
+## People
+
+`mpt codegen` lets a person play on a server with a driver. Their game connects to the gateway (`mpt/java/run proxy
+gateway`), which passes everything on to the game port.
+
+- The runner steps one tick every 50 ms, also while nobody is there: logging in needs ticks.
+- The gateway counts the play packets of the person like the test player counts its own, so that `step.received` holds
+  for them too. What they did is therefore handled in exactly one known tick, and what they saw ends with the marker.
+- A chat message that starts with `!` is not passed on and not counted. The runner obeys it after the server has handled
+  everything the person did before it.
+
 ## The world
 
 - After `reset` the world is empty: air everywhere, biome `plains`, dimension `overworld`, noon, clear weather, no mob

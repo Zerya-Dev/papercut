@@ -62,6 +62,16 @@ mpt *args: mpt-install
 mpt-test *args: mpt-install
     @node "{{ justfile_directory() }}/mpt/src/cli.ts" test "$@"
 
+# After every save, build and run the tests that it concerns
+[group("compare with vanilla"), no-cd, positional-arguments]
+mpt-watch *args: mpt-install
+    @node "{{ justfile_directory() }}/mpt/src/cli.ts" watch "$@"
+
+# Play `mpt codegen` with a test player that joins like a person: `just codegen-check lamp --draft`
+[group("compare with vanilla"), positional-arguments]
+codegen-check *args: mpt-install
+    @node mpt/src/codegen/check.ts "$@"
+
 # Sounds, events and corrected positions against vanilla. A name keeps the captures, which hold Mojang data
 [group("compare with vanilla"), positional-arguments]
 events-check name="": build mpt-install
@@ -88,7 +98,7 @@ events-check name="": build mpt-install
     done
     exit "$worst"
 
-# MPT itself: types, tests against fake servers
+# MPT itself: types, tests against fake servers, and its viewer
 [group("check one part")]
 mpt-check *arguments: mpt-install
     @just mpt-check-parts {{ arguments }}
