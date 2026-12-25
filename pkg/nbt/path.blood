@@ -1,0 +1,306 @@
+namespace nbt
+
+/// The way to values inside of a value, as commands write it: `Items[{Slot: 1b}].count`.
+@derive(Eq, Show)
+pub struct Path { pub text: str, pub steps: Vec<PathStep> }
+
+/// `end` is how much of the text there is up to here.
+@derive(Eq, Show)
+pub struct PathStep { pub choice: Choice, pub end: u64 }
+
+/// With `like`, only what contains it.
+@derive(Eq, Show)
+pub enum Choice { Field { name: str, like: Option<Value> }, Whole { like: Value }, Element { index: i32 }, Elements { like: Option<Value> } }
+
+@derive(Eq, Show)
+pub enum Change {
+    Set { value: Value }
+    /// Into every compound.
+    Merge { values: Vec<Value> }
+    /// Into every list, before the element with this index. -1 is the end.
+    Insert { index: i32, values: Vec<Value> }
+    Remove
+}
+
+@derive(Eq, Show)
+pub enum BadChange { Nothing { path: str }, NoList { value: Value }, NoCompound { value: Value }, NoIndex { index: i32 }, TooDeep }
+
+/// Whether everything of `wanted` is in there. For lists the order is free, but an empty one is only in an empty one.
+pub fn Value.contains(value: Value, wanted: Value) -> bool {
+    match wanted {
+        .Compound(asked) => value is .Compound(own) && std.slice.all(asked.fields.view_of(), { field => own.has_like(field) }),
+        .List(asked) => value is .List(own) && own.items.len() >= asked.items.len() && own.items.is_empty() == asked.items.is_empty()
+            && std.slice.all(asked.items.view_of(), { item => own.has_like(item) }),
+        _ => value == wanted,
+    }
+}
+
+fn List.has_like(list: List, wanted: Value) -> bool { list.items.any({ item => item.contains(wanted) }) }
+
+fn Compound.has_like(c: Compound, field: Field) -> bool {
+    for own in c.fields { if own.name == field.name && own.value.contains(field.value) { return true } }
+    false
+}
+
+fn Value.fits(value: Value, like: Option<Value>) -> bool { if like is .Some(wanted) { value.contains(wanted) } else { true } }
+
+/// Joins compounds inside each other, everything else is replaced.
+pub fn Compound.merge(mut c: Compound, other: Compound) {
+    for field in other.fields {
+        let at = c.fields.find_index { own => own.name == field.name }
+        if at is .Some(i) {
+            let joined = c.fields[i].value.clone()
+            if joined is .Compound(own) && field.value is .Compound(more) {
+                let both = own.clone()
+                both.merge(more)
+                joined = .Compound(both)
+            } else { joined = field.value.clone() }
+            c.fields[i].value = joined
+        } else { c.fields.push(field.clone()) }
+    }
+}
+
+/// How many elements a list or an array has.
+pub fn Value.len(value: Value) -> Option<u64> {
+    match value {
+        .List(list) => .Some(list.items.len()),
+        .Bytes(bytes) => .Some(bytes.len()),
+        .Ints(numbers) => .Some(numbers.len()),
+        .Longs(numbers) => .Some(numbers.len()),
+        _ => .None,
+    }
+}
+
+fn Value.element(value: Value, i: u64) -> Value {
+    match value {
+        .List(list) => list.items[i].clone(),
+        .Bytes(bytes) => .Byte(bytes[i].to_i8()),
+        .Ints(numbers) => .Int(numbers[i]),
+        .Longs(numbers) => .Long(numbers[i]),
+        _ => value.clone(),
+    }
+}
+
+/// False if it does not fit into an array.
+fn Value.set_element(mut value: Value, i: u64, element: Value) -> bool {
+    let elements = value.elements()
+    elements[i] = element.clone()
+    value.set_elements(elements)
+}
+
+fn Value.elements(value: Value) -> Vec<Value> { [value.element(i) for i in 0..value.len() ?? 0] }
+
+/// Numbers get the kind of an array. As in vanilla, large ones lose bits.
+fn Value.set_elements(mut value: Value, elements: Vec<Value>) -> bool {
+    if value.kind() == .List {
+        value = .List(if elements.is_empty() { List { kind: value.kind_inside(), items: [] } } else { List.of(elements.clone()) })
+        return true
+    }
+    let numbers: Vec<i64> = []
+    for element in elements { numbers.push(element.whole() ?? { return false }) }
+    value = match value.kind() {
+        .Bytes => .Bytes([number.to_u8() for number in numbers]),
+        .Ints => .Ints([number.to_i32() for number in numbers]),
+        _ => .Longs(numbers),
+    }
+    true
+}
+
+fn Value.kind_inside(value: Value) -> Kind { if value is .List(list) { list.kind } else { .End } }
+
+/// Counts from the end if it is negative.
+fn place_of(index: i32, count: u64) -> Option<u64> {
+    let at = if index < 0 { index.to_i64() + count.to_i64() } else { index.to_i64() }
+    if at < 0 || at >= count.to_i64() { .None } else { .Some(at.to_u64()) }
+}
+
+/// Copies of everything that the path finds. The text of the part that finds nothing if there is nothing.
+pub fn Path.find(path: Path, value: Value) -> Vec<Value> fails { BadChange } {
+    let found: Vec<Value> = []
+    let furthest: u64 = 0
+    path.collect(value, 0, mut found, mut furthest)
+    if found.is_empty() { fail path.nothing(furthest) }
+    found
+}
+
+pub fn Path.count(path: Path, value: Value) -> u64 {
+    let found: Vec<Value> = []
+    let furthest: u64 = 0
+    path.collect(value, 0, mut found, mut furthest)
+    found.len()
+}
+
+fn Path.nothing(path: Path, furthest: u64) -> BadChange { .Nothing(path.text[..path.steps[furthest].end].clone()) }
+
+fn Path.collect(path: Path, value: Value, k: u64, mut found: Vec<Value>, mut furthest: u64) {
+    if k == path.steps.len() {
+        found.push(value.clone())
+        return
+    }
+    furthest = std.num.max(furthest, k)
+    match path.steps[k].choice {
+        .Field { name, like } => if value is .Compound(own) && own.get(name) is .Some(inner) && inner.fits(like) { path.collect(inner, k + 1, mut found, mut furthest) },
+        .Whole { like } => if value.contains(like) { path.collect(value, k + 1, mut found, mut furthest) },
+        .Element { index } => if place_of(index, value.len() ?? 0) is .Some(i) { path.collect(value.element(i), k + 1, mut found, mut furthest) },
+        .Elements { like } => for i in 0..value.len() ?? 0 {
+            let element = value.element(i)
+            if element.fits(like) { path.collect(element, k + 1, mut found, mut furthest) }
+        },
+    }
+}
+
+/// How many places changed. What is missing on the way is made, unless something is removed, and also stays after a failure.
+pub fn Path.change(path: Path, mut value: Value, change: Change) -> u64 fails { BadChange } {
+    if path.steps.len() > DEEPEST_ALONE { fail .TooDeep }
+    let furthest: u64 = 0
+    let count = path.change_from(mut value, 0, change, mut furthest)?
+    if value.depth() > DEEPEST_ALONE { fail .TooDeep }
+    // If only the last part finds nothing, nothing changed.
+    if change != .Remove && furthest + 1 < path.steps.len() { fail path.nothing(furthest) }
+    count
+}
+
+fn Path.change_from(path: Path, mut value: Value, k: u64, change: Change, mut furthest: u64) -> u64 fails { BadChange } {
+    furthest = std.num.max(furthest, k)
+    if k == path.steps.len() { return value.take_in(change)? }
+    if k + 1 == path.steps.len() {
+        if change is .Set { value: new } { return path.steps[k].choice.set(mut value, new) }
+        if change == .Remove { return path.steps[k].choice.remove(mut value) }
+    }
+    if change != .Remove { path.make(mut value, k, change) }
+    let count: u64 = 0
+    match path.steps[k].choice {
+        .Whole { like } => if value.contains(like) { count = path.change_from(mut value, k + 1, change, mut furthest)? },
+        .Field { name, like } => if value is .Compound(own) && own.get(name) is .Some(found) && found.fits(like) {
+            let all: Compound = own.clone()
+            let inner = found.to_owned()
+            // What was made inside stays, also if the change fails.
+            let failed: Option<BadChange> = .None
+            try { count = path.change_from(mut inner, k + 1, change, mut furthest)? } catch { bad => failed = .Some(bad) }
+            all.set(name, inner)
+            value = .Compound(all)
+            if failed is .Some(bad) { fail bad.clone() }
+        },
+        .Element { .. } | .Elements { .. } => for i in path.steps[k].choice.places(value) {
+            let inner = value.element(i)
+            let failed: Option<BadChange> = .None
+            let part: u64 = 0
+            try { part = path.change_from(mut inner, k + 1, change, mut furthest)? } catch { bad => failed = .Some(bad) }
+            let _ = value.set_element(i, inner)
+            if failed is .Some(bad) { fail bad.clone() }
+            count += part
+        },
+    }
+    count
+}
+
+/// The elements that this finds.
+fn Choice.places(choice: Choice, value: Value) -> Vec<u64> {
+    let count = value.len() ?? 0
+    match choice {
+        .Element { index } => if place_of(index, count) is .Some(i) { [i] } else { [] },
+        .Elements { like } => [i for i in 0..count if value.element(i).fits(like)],
+        _ => [],
+    }
+}
+
+fn Choice.like(choice: Choice) -> Option<Value> { match choice { .Field { like, .. } | .Elements { like } => like.clone(), _ => .None } }
+
+/// Makes what step `k` looks for if it is missing. An element with a number cannot be made.
+fn Path.make(path: Path, mut value: Value, k: u64, change: Change) {
+    let choice = path.steps[k].choice
+    let is_list = if k + 1 < path.steps.len() { path.steps[k + 1].choice is .Element { .. } | .Elements { .. } } else { change is .Insert { .. } }
+    let fresh: Value = choice.like() ?? if is_list { .List(List.new()) } else { .Compound(Compound.new()) }
+    match choice {
+        .Field { name, .. } => if value is .Compound(own) && !own.has(name) {
+            let more = own.clone()
+            more.set(name, fresh)
+            value = .Compound(more)
+        },
+        .Elements { .. } => if value.len().is_some() && choice.places(value).is_empty() {
+            let elements = value.elements()
+            elements.push(fresh)
+            let _ = value.set_elements(elements)
+        },
+        _ => {},
+    }
+}
+
+fn Choice.set(choice: Choice, mut value: Value, new: Value) -> u64 {
+    match choice {
+        .Whole { .. } => 0,
+        .Field { name, like } => {
+            let .Compound(own) = value else { return 0 }
+            let old = own.get(name)
+            if if old is .Some(found) { found == new || !found.fits(like) } else { like.is_some() } { return 0 }
+            let changed = own.clone()
+            changed.set(name, new.clone())
+            value = .Compound(changed)
+            1
+        },
+        .Element { .. } => {
+            let places = choice.places(value)
+            if places.is_empty() || value.element(places[0]) == new || !value.set_element(places[0], new) { 0 } else { 1 }
+        },
+        .Elements { like } => {
+            let elements = value.elements()
+            let count: u64 = 0
+            if elements.is_empty() && value.len().is_some() {
+                elements.push(new.clone())
+                count = 1
+            } else { for i in choice.places(value) { if elements[i] != new {
+                elements[i] = new.clone()
+                count += 1
+            } } }
+            if count == 0 { return 0 }
+            if value.set_elements(elements) { return count }
+            // Vanilla empties an array before it finds out that something does not fit.
+            if like.is_none() { let _ = value.set_elements([]) }
+            0
+        },
+    }
+}
+
+fn Choice.remove(choice: Choice, mut value: Value) -> u64 {
+    if choice is .Field { name, like } {
+        let .Compound(own) = value else { return 0 }
+        if if own.get(name) is .Some(found) { !found.fits(like) } else { true } { return 0 }
+        let rest = own.clone()
+        rest.remove(name)
+        value = .Compound(rest)
+        return 1
+    }
+    let places = choice.places(value)
+    if places.is_empty() { return 0 }
+    let _ = value.set_elements([value.element(i) for i in 0..value.len() ?? 0 if !places.contains(i)])
+    places.len()
+}
+
+fn Value.take_in(mut value: Value, change: Change) -> u64 fails { BadChange } {
+    match change {
+        .Merge { values } => {
+            let .Compound(own) = value else { fail .NoCompound(value.clone()) }
+            let joined = own.clone()
+            for more in values {
+                let .Compound(fields) = more else { fail .NoCompound(more.clone()) }
+                joined.merge(fields)
+            }
+            if joined == own { return 0 }
+            value = .Compound(joined)
+            1
+        },
+        .Insert { index, values } => {
+            let count = value.len() ?? fail .NoList(value.clone())
+            let at = if index < 0 { index.to_i64() + count.to_i64() + 1 } else { index.to_i64() }
+            if at < 0 || at > count.to_i64() { fail .NoIndex(at.to_i32()) }
+            let fitting = [more.clone() for more in values if value.kind() == .List || more.whole().is_some()]
+            if fitting.is_empty() { return 0 }
+            let elements = [value.element(i) for i in 0..at.to_u64()]
+            elements.append_move(fitting)
+            for i in at.to_u64()..count { elements.push(value.element(i)) }
+            let _ = value.set_elements(elements)
+            1
+        },
+        _ => 0,
+    }
+}
