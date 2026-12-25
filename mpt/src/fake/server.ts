@@ -162,7 +162,9 @@ async function receive(counts: Record<string, number>): Promise<void> {
         kick(client, "flying is not allowed")
         return
       }
-      if (packet.action.kind === "command" && behaviour === "commandless") {
+      if (packet.action.kind === "command" && behaviour === "commandless" && packet.action.text.startsWith("give")) {
+        send(client, { type: "message", text: "Fake-commandless has no components yet" })
+      } else if (packet.action.kind === "command" && behaviour === "commandless") {
         send(client, { type: "message", text: "Unknown or incomplete command. See below for error" })
         send(client, { type: "message", text: `${packet.action.text}<--[HERE]` })
       } else if (packet.action.kind === "command") {

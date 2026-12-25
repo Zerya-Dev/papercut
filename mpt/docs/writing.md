@@ -131,7 +131,8 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   command `/reload` or `server.restart()` makes the server read it. A test with packs costs a server of its own, so put
   many cases into one.
 - `leave()` takes no time and `join()` one tick. After `server.restart()` nobody is in the world until they join.
-- A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`.
+- A command that the server does not know makes the test `unsupported`, unless it has `{ mayBeUnknown: true }`. So does the
+  answer "NAME has no ... yet" of a server with this name, which knows the command but lacks something for it.
 - A move over 10 blocks is refused by vanilla. The test then stops and says so. Use `player.command("tp ...")`.
   In a test about refused moves `player.tryMoveTo(place)` goes on from wherever the player is then.
 - A mob that thinks does something else in every run. `{ seed: "1" }` as the last argument of `scene.spawn` makes it the

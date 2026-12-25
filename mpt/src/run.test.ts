@@ -364,6 +364,11 @@ test("a command that the engine does not know is unsupported", async () => {
     await step()
   })
   expect(report).toMatchObject({ outcome: "unsupported", reason: expect.stringContaining('the command "/gamerule random_tick_speed 1000"') })
+  const lack = await outcomeOf(await start("commandless"), async ({ player, step }) => {
+    await player.command("give @s stone[damage=1]")
+    await step()
+  })
+  expect(lack).toMatchObject({ outcome: "unsupported", reason: "Fake-commandless has no components yet" })
   const guess = await outcomeOf(await start("commandless"), async ({ player, step, check }) => {
     await player.command("hello", { mayBeUnknown: true })
     await step()
