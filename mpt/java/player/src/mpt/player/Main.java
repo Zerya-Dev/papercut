@@ -101,6 +101,10 @@ public final class Main {
             case "player:inventory" -> player.inventory();
             case "player:welcome" -> player.welcome();
             case "player:received" -> player.received();
+            case "player:column" -> {
+                JsonArray chunk = params.getAsJsonArray("chunk");
+                yield player.column(chunk.get(0).getAsInt(), chunk.get(1).getAsInt());
+            }
             case "player:send" -> player.send(params.getAsJsonArray("packets").asList().stream()
                 .map(packet -> Base64.getDecoder().decode(packet.getAsString())).toList());
             default -> throw new RequestError("unsupported", "unknown method " + method);

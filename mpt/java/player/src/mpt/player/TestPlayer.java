@@ -297,6 +297,11 @@ final class TestPlayer {
         return onNetworkThread(answer -> answer.complete(chunks.describe()));
     }
 
+    /** All blocks of a chunk, also the air. */
+    CompletableFuture<Chunks.Column> column(int x, int z) {
+        return onNetworkThread(answer -> answer.complete(chunks.column(x, z)));
+    }
+
     /** Sends packets as they are, each with its id, so that they may be broken. */
     CompletableFuture<Acted> send(List<byte[]> packets) {
         return onNetworkThread(answer -> {
