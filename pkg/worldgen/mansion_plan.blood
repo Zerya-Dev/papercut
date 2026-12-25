@@ -1,0 +1,180 @@
+namespace worldgen
+
+/// What a mansion has in one square of 8 x 8 blocks of a floor.
+@derive(Copy, Eq)
+enum HouseCell {
+    /// Never part of the house, or not in the end.
+    Outside,
+    /// Nobody has decided yet.
+    Open,
+    Corridor,
+    Room,
+    /// The entrance hall, or the end of the stairs on the third floor.
+    Hall,
+}
+
+/// One floor of a mansion, seen from above: x to the east and y to the south, before the mansion turns.
+struct HousePlan { cells: Vec<HouseCell>, rooms: Vec<HouseRoom> = [] }
+
+@derive(Copy)
+struct HouseRoom {
+    /// The cell in the north-west.
+    low: (i32, i32),
+    /// How many cells it has to the east and to the south.
+    size: (i32, i32),
+    /// The cell with the door, or `low` for a secret room.
+    door: (i32, i32),
+    is_secret: bool,
+}
+
+const HOUSE_SIDE: i32 = 11
+/// North, east, south, west.
+const WAYS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+const WAY_NORTH: u64 = 0
+const WAY_EAST: u64 = 1
+const WAY_SOUTH: u64 = 2
+const WAY_WEST: u64 = 3
+
+fn step(from: (i32, i32), way: u64) -> (i32, i32) { (from.0 + WAYS[way % 4].0, from.1 + WAYS[way % 4].1) }
+
+fn HousePlan.at(plan: HousePlan, cell: (i32, i32)) -> HouseCell {
+    let (x, y) = cell
+    if x < 0 || y < 0 || x >= HOUSE_SIDE || y >= HOUSE_SIDE { .Outside } else { plan.cells[(y * HOUSE_SIDE + x).to_u64()] }
+}
+
+fn HousePlan.put(mut plan: HousePlan, cell: (i32, i32), kind: HouseCell) { plan.cells[(cell.1 * HOUSE_SIDE + cell.0).to_u64()] = kind }
+
+fn HousePlan.is_house(plan: HousePlan, cell: (i32, i32)) -> bool { match plan.at(cell) { .Outside | .Open => false, _ => true } }
+
+/// All cells, one row after the other.
+fn house_cells() -> Vec<(i32, i32)> { [(i % HOUSE_SIDE, i / HOUSE_SIDE) for i in 0..HOUSE_SIDE * HOUSE_SIDE] }
+
+/// The first two floors: a hall in the east with corridors around it, and four corridors that grow from there.
+fn HousePlan.draw(mut random: StageRandom) -> HousePlan {
+    let plan = HousePlan { cells: [first_cell(x, y) for (x, y) in house_cells()] }
+    for (cell, sections) in [((7i32, 2i32), 6i32), ((7, 7), 6), ((5, 3), 3), ((5, 6), 3)] { plan.grow_corridor(cell, WAY_WEST, sections, mut random) }
+    plan.fill_up()
+    plan
+}
+
+fn first_cell(x: i32, y: i32) -> HouseCell {
+    if y < 2 || y > 8 || x > 8 && y < 8 { return .Outside }
+    let is_middle = y == 4 || y == 5
+    if x >= 7 && is_middle { return .Hall }
+    if x == 6 && is_middle { return .Room }
+    if x == 8 && y < 8 || x == 6 && (y == 3 || y == 6) { .Corridor } else { .Open }
+}
+
+/// A corridor of so many sections of two cells. It can bend after each of them, and what is free beside it becomes rooms.
+fn HousePlan.grow_corridor(mut plan: HousePlan, from: (i32, i32), way: u64, sections: i32, mut random: StageRandom) {
+    if sections == 0 { return }
+    let end = step(from, way)
+    plan.put(from, .Corridor)
+    if plan.at(end) == .Open { plan.put(end, .Corridor) }
+    for _ in 0..8u64 {
+        let next = [WAY_SOUTH, WAY_WEST, WAY_NORTH, WAY_EAST][random.below(4).to_u64()]
+        if next == (way + 2) % 4 || next == WAY_EAST && random.bool() { continue }
+        let beyond = step(end, next)
+        if plan.at(beyond) != .Open || plan.at(step(beyond, next)) != .Open { continue }
+        plan.grow_corridor(beyond, next, sections - 1, mut random)
+        break
+    }
+    let beside: Vec<(i32, i32)> = [step(end, way)]
+    for side in [way + 1, way + 3] {
+        beside.push(step(from, side))
+        beside.push(step(step(from, side), side))
+        beside.push(step(end, side))
+    }
+    for cell in beside { if plan.at(cell) == .Open { plan.put(cell, .Room) } }
+}
+
+/// Fills gaps and corners with rooms until nothing changes, and gives up the rest.
+fn HousePlan.fill_up(mut plan: HousePlan) {
+    let has_changed = true
+    while has_changed {
+        has_changed = false
+        for cell in house_cells() {
+            if plan.at(cell) != .Open { continue }
+            let (near, across) = (0i32, 0i32)
+            for way in 0..4u64 {
+                if plan.is_house(step(cell, way)) { near += 1 }
+                if plan.is_house(step(step(cell, way), way + 1)) { across += 1 }
+            }
+            if near < 3 && !(near == 2 && across <= 1) { continue }
+            plan.put(cell, .Room)
+            has_changed = true
+        }
+    }
+    for cell in house_cells() { if plan.at(cell) == .Open { plan.put(cell, .Outside) } }
+}
+
+fn HousePlan.room_at(plan: HousePlan, cell: (i32, i32)) -> Option<HouseRoom> { plan.rooms.find { room => room.has(cell) } }
+
+fn HouseRoom.has(room: HouseRoom, cell: (i32, i32)) -> bool {
+    cell.0 >= room.low.0 && cell.1 >= room.low.1 && cell.0 < room.low.0 + room.size.0 && cell.1 < room.low.1 + room.size.1
+}
+
+/// Divides the cells for rooms into rooms, each as large as what is left of its neighbours.
+fn HousePlan.divide(mut plan: HousePlan, mut random: StageRandom) {
+    let cells = [cell for cell in house_cells() if plan.at(cell) == .Room]
+    shuffle(mut cells, mut random)
+    for (x, y) in cells {
+        if !plan.is_free(x, y) { continue }
+        let choices = [
+            ((x, y), (2i32, 2i32)), ((x - 1, y), (2, 2)), ((x - 1, y - 1), (2, 2)),
+            ((x, y), (2, 1)), ((x, y), (1, 2)), ((x - 1, y), (2, 1)), ((x, y - 1), (1, 2)), ((x, y), (1, 1)),
+        ]
+        for (low, size) in choices {
+            if !plan.has_room_for(low, size) { continue }
+            let room = plan.with_door(low, size, mut random)
+            plan.rooms.push(room)
+            break
+        }
+    }
+}
+
+fn HousePlan.is_free(plan: HousePlan, x: i32, y: i32) -> bool { plan.at((x, y)) == .Room && plan.room_at((x, y)).is_none() }
+
+fn HousePlan.has_room_for(plan: HousePlan, low: (i32, i32), size: (i32, i32)) -> bool {
+    for x in low.0..low.0 + size.0 { for y in low.1..low.1 + size.1 { if !plan.is_free(x, y) { return false } } }
+    true
+}
+
+/// A room whose door cell has a corridor beside it, or a secret one.
+fn HousePlan.with_door(plan: HousePlan, low: (i32, i32), size: (i32, i32), mut random: StageRandom) -> HouseRoom {
+    let (west, east) = (low.0, low.0 + size.0 - 1)
+    let (north, south) = (low.1, low.1 + size.1 - 1)
+    let (x, other_x) = if random.bool() { (west, east) } else { (east, west) }
+    let (y, other_y) = if random.bool() { (north, south) } else { (south, north) }
+    for door in [(x, y), (other_x, other_y), (other_x, y), (x, other_y)] {
+        if !plan.corridors_beside(door).is_empty() { return HouseRoom { low, size, door, is_secret: false } }
+    }
+    HouseRoom { low, size, door: low, is_secret: true }
+}
+
+fn HousePlan.corridors_beside(plan: HousePlan, cell: (i32, i32)) -> Vec<u64> { [way for way in 0..4u64 if plan.at(step(cell, way)) == .Corridor] }
+
+/// The third floor, and the room of the second one where its stairs begin.
+struct UpperFloor { plan: HousePlan, stairs: HouseRoom }
+
+fn HouseRoom.other_cell(room: HouseRoom) -> (i32, i32) { (2 * room.low.0 + room.size.0 - 1 - room.door.0, 2 * room.low.1 + room.size.1 - 1 - room.door.1) }
+
+fn HousePlan.draw_upper(below: HousePlan, mut random: StageRandom) -> Option<UpperFloor> {
+    let choices: Vec<HouseRoom> = []
+    for cell in house_cells() {
+        if below.room_at(cell) is .Some(room) { if room.door == cell && !room.is_secret && room.size.0 + room.size.1 == 3 { choices.push(room) } }
+    }
+    if choices.is_empty() { return .None }
+    let stairs = choices[random.below(choices.len().to_i32()).to_u64()]
+    let end = stairs.other_cell()
+    let plan = HousePlan { cells: [if below.is_house(cell) { HouseCell.Open } else { .Outside } for cell in house_cells()] }
+    plan.put(stairs.door, .Hall)
+    plan.put(end, .Hall)
+    let ways = [way for way in 0..4u64 if plan.at(step(end, way)) == .Open]
+    if ways.is_empty() { return .None }
+    let way = ways[random.below(ways.len().to_i32()).to_u64()]
+    plan.grow_corridor(step(end, way), way, 4, mut random)
+    plan.fill_up()
+    plan.divide(mut random)
+    .Some(UpperFloor { plan, stairs })
+}
