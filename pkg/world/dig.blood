@@ -40,25 +40,21 @@ fn Dig.code(d: Dig) -> u64 {
     mix2(mix2(first, second), (d.stage.to_i32() + 1).to_u64())
 }
 
-fn Blocks.held_item(blocks: Blocks, p: Player) -> view item.Item {
-    let held = p.bag.held().item
-    blocks.items.get(if blocks.items.has(held) { held } else { 0 })
-}
-
 /// How much of the block one tick breaks. Without any speed it is not a number for what breaks at once, which never breaks then.
 fn World.progress(w: World, blocks: Blocks, i: u64, state: BlockState) -> f32 {
     let block = blocks.block_of(state)
     let matter = blocks.matter(block)
     if matter.hardness < 0.0 { return 0.0 }
     let p = w.players[i]
-    let tool = p.bag.held().item
-    let speed = blocks.items.speed_on(tool, block)
+    let tool = p.bag.held()
+    let shelf = blocks.shelf(w.variants)
+    let speed = shelf.speed_on(tool, block)
     if speed > 1.0 { speed += p.value(.MiningEfficiency).to_f32() }
     if p.effect(.Haste) is .Some(dose) { speed *= 1.0 + FASTER_DIGGING * (dose.amplifier.to_f32() + 1.0) }
     speed *= p.value(.BreakSpeed).to_f32()
     if w.has_wet_eyes(blocks, p) { speed *= p.value(.WetMiningSpeed).to_f32() }
     if !w.is_standing(blocks, p) { speed /= 5.0 }
-    speed / matter.hardness / (if blocks.gives_to(tool, block) { 30.0f32 } else { 100.0 })
+    speed / matter.hardness / (if w.gives_to(blocks, tool, block) { 30.0f32 } else { 100.0 })
 }
 
 /// Whether there is something under the feet. What the client says about it does not count for long.
@@ -82,8 +78,8 @@ fn World.is_below_water(w: World, blocks: Blocks, pos: BlockPos, y: f64) -> bool
     above.fluid is .Water | .FlowingWater || y < pos.y.to_f64() + facts.fluid_level.to_f64() / 9.0
 }
 
-fn Blocks.gives_to(blocks: Blocks, tool: u16, block: u16) -> bool {
-    !blocks.matter(block).needs_tool || blocks.items.is_right_for(tool, block)
+fn World.gives_to(w: World, blocks: Blocks, tool: item.Stack, block: u16) -> bool {
+    !blocks.matter(block).needs_tool || blocks.shelf(w.variants).is_right_for(tool, block)
 }
 
 fn World.show_block(mut w: World, i: u64, pos: BlockPos) {
@@ -100,7 +96,7 @@ fn stage_of(progress: f32) -> i8 { if progress.is_nan() { 0 } else { std.num.min
 fn World.start_dig(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) {
     if !w.chunks.holds(pos) || !w.players[i].can_reach(pos) { return }
     let mode = w.players[i].mode
-    let can_break = !(blocks.items.tool(w.players[i].bag.held().item) is .Some(tool)) || tool.breaks_in_creative
+    let can_break = !(blocks.shelf(w.variants).get(w.players[i].bag.held()).tool is .Some(tool)) || tool.breaks_in_creative
     if mode == .Creative && can_break {
         w.break_block(blocks, i, pos)
         return
@@ -192,21 +188,21 @@ fn World.dig_out(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
     }
     let block = blocks.block_of(state)
     let tool = w.players[i].bag.held()
-    let is_right = blocks.gives_to(tool.item, block)
+    let is_right = w.gives_to(blocks, tool, block)
     // Before it goes, because the table may ask about the other half.
     let left = if is_right { w.loot_of(blocks, pos, state, tool.item, true) } else { [] }
     if kind.behavior == .Door && !is_right { w.break_main_part(blocks, i, pos, state) }
     w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos, state })
     if w.chunks.get(pos) == state { w.remove(blocks, pos) }
     if is_right { w.players[i].tire(DIG_COST) }
-    if blocks.items.tool(tool.item) is .Some(used) && blocks.matter(block).hardness != 0.0 { w.wear_held(blocks, i, used.wear) }
+    if blocks.shelf(w.variants).get(tool).tool is .Some(used) && blocks.matter(block).hardness != 0.0 { w.wear_held(blocks, i, used.wear) }
     for stack in left { w.drop_at_block(blocks, pos, stack) }
 }
 
 fn World.wear_held(mut w: World, blocks: Blocks, i: u64, by: u8) {
     if w.players[i].mode == .Creative { return }
     let held = w.players[i].bag.held()
-    let left = blocks.items.wear(held, by)
+    let left = blocks.shelf(w.variants).wear(held, by)
     if left == held { return }
     w.players[i].bag.slots[w.players[i].bag.chosen.to_u64()] = left
     w.bag_changed(blocks, i)
@@ -241,7 +237,7 @@ fn World.drop(mut w: World, blocks: Blocks, at: entity.Spot, stack: item.Stack, 
     let id = w.herd.next_id
     w.herd.next_id += 1
     let seed = mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64()
-    w.drops.add(id, entity.Fall { at, stack, most: blocks.items.most(stack.item), withstands_lava: blocks.items.withstands_lava(stack.item), wait, velocity, seed })
+    w.drops.add(id, entity.Fall { at, stack, most: blocks.shelf(w.variants).most(stack), withstands_lava: blocks.shelf(w.variants).get(stack).withstands_lava, wait, velocity, seed })
 }
 
 /// What the mobs leave that died since events were collected.
@@ -330,7 +326,7 @@ fn World.pick_up(mut w: World, blocks: Blocks, i: u64) {
         let is_mine = drop.owner == (0, 0) || drop.owner == (w.players[i].uuid_high, w.players[i].uuid_low)
         if drop.wait > 0 || !is_mine { continue }
         let (id, stack) = (drop.id, drop.stack)
-        let left = w.players[i].bag.add(blocks.items, stack)
+        let left = w.players[i].bag.add(blocks.shelf(w.variants), stack)
         if w.players[i].mode == .Creative { left = item.Stack {} }
         if left == stack { continue }
         has_new = true

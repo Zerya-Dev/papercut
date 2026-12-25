@@ -1,0 +1,303 @@
+namespace item
+
+/// Values as packets hold them: without names, and with numbers for the entries of registries.
+@derive(Copy)
+struct Sending {
+    c: view Components,
+    /// Whether everything is out of the value already that nobody knows.
+    is_clean: bool = false,
+}
+
+const MOST_PARTS: i64 = 256
+/// The memory that a client gives to one value.
+const MOST_FOR_CLIENTS: u64 = 2097152
+
+fn add_count(mut out: std.bytes.Bytes, number: i32) {
+    let left = number.to_u32()
+    while left > 127 {
+        out.push_byte((left & 127 | 128).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+fn add_name(mut out: std.bytes.Bytes, text: str) fails { Wrong } {
+    if nbt.java_len(text) > LONGEST_TEXT { fail wrong("clients do not read a text of this length") }
+    add_count(mut out, text.len().to_i32())
+    out.push_bytes(text)
+}
+
+fn add_nbt(mut out: std.bytes.Bytes, value: nbt.Value) fails { Wrong } {
+    if value.weight() > MOST_FOR_CLIENTS { fail wrong("clients do not read a value of this size") }
+    out.push_byte(value.kind().tag())
+    nbt.add_value(mut out, value)
+}
+
+fn add_present(mut out: std.bytes.Bytes, is_there: bool) { out.push_byte(if is_there { 1 } else { 0 }) }
+
+/// How a variant looks to clients, apart from how worn it is.
+pub struct Look { added: i32 = 0, gone: i32 = 0, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), can_wear: bool = false }
+
+/// Of this variant.
+pub fn Shelf.look(s: Shelf, extra: u32) -> Look {
+    let .Some(variant) = s.variants.get(extra) else { return Look {} }
+    let damage = s.items.components.find("minecraft:damage")
+    let parts = [part.clone() for part in variant.parts if part.value.is_none() || damage != .Some(part.number)]
+    let look = s.items.components.look_of(parts, false)
+    look.can_wear = parts.len() < variant.parts.len()
+    look
+}
+
+/// What follows the number of an item in a packet. `damage` is the number of that component.
+pub fn sent_after(stack: Stack, look: Option<view Look>, damage: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let (added, gone, can_wear): (i32, i32, bool) = if look is .Some(look) { (look.added, look.gone, look.can_wear) } else { (0, 0, false) }
+    let is_worn = stack.worn > 0 || can_wear
+    add_count(mut out, if is_worn { added + 1 } else { added })
+    add_count(mut out, gone)
+    if is_worn {
+        add_count(mut out, damage)
+        add_count(mut out, stack.worn.to_i32())
+    }
+    if look is .Some(look) { out.push_bytes(look.bytes) }
+    out.into_vec()
+}
+
+fn Components.look_of(c: Components, parts: [Part], is_clean: bool) -> Look {
+    let (added, gone): (std.bytes.Bytes, std.bytes.Bytes) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (more, less): (i32, i32) = (0, 0)
+    for part in parts {
+        if part.number == UNKNOWN { continue }
+        let .Some(value) = part.value else {
+            add_count(mut gone, part.number.to_i32())
+            less += 1
+            continue
+        }
+        let .Some(shape) = c.shape_of(part.number) else { continue }
+        let one = std.bytes.Bytes.new()
+        try { Sending { c, is_clean }.send(shape, value, mut one)? } catch { Wrong { .. } => { continue } }
+        add_count(mut added, part.number.to_i32())
+        added.push_bytes(one)
+        more += 1
+    }
+    added.push_bytes(gone)
+    Look { added: more, gone: less, bytes: added }
+}
+
+fn Sending.entry(s: Sending, registry: str, value: nbt.Value) -> i32 fails { Wrong } {
+    let id = text_in(value)?
+    (s.c.registries.sent(registry, id) ?? fail Wrong { why: "there is no $id" }).to_i32()
+}
+
+fn Sending.send(s: Sending, shape: Shape, value: nbt.Value, mut out: std.bytes.Bytes) fails { Wrong } {
+    match shape {
+        .Int { .. } => add_count(mut out, whole(value)?.to_i32()),
+        .Byte => add_count(mut out, whole(value)?.to_u64().to_u8().to_i32()),
+        .Long => out.push_u64_be(whole(value)?.to_u64()),
+        .Float { .. } => out.push_u32_be(number_of(value)?.to_f32().to_bits()),
+        .Double => out.push_u64_be(number_of(value)?.to_bits()),
+        .Bool => out.push_byte(whole(value)?.to_u8()),
+        .Text | .Tag => add_nbt(mut out, value)?,
+        .AsNbt { of } => {
+            // Some tests of components are kept that clients may not read.
+            let unused = std.bytes.Bytes.new()
+            s.send(of.get(), value, mut unused)?
+            add_nbt(mut out, value)?
+        },
+        .Number | .Range => (),
+        .Properties => if value is .Compound(written) { for field in written.fields { let _ = s.entry("block", .Text(field.name.clone()))? } },
+        .TagText => add_nbt(mut out, .Compound(tag_in(value)?))?,
+        .Str { .. } | .Id => add_name(mut out, text_in(value)?)?,
+        .In { registry } => add_count(mut out, s.entry(registry, value)?),
+        .Own { registry, inside } => match inside {
+            .Some(inside) if !(value is .Text(_)) => {
+                add_count(mut out, 0)
+                s.send(inside.get(), value, mut out)?
+            },
+            _ => add_count(mut out, s.entry(registry, value)? + 1),
+        },
+        .Set { registry } => {
+            if value is .Text(text) && text.to_str().starts_with("#") {
+                add_count(mut out, 0)
+                add_name(mut out, text.to_str()[1..].clone())?
+                return
+            }
+            let names: Vec<nbt.Value> = if value is .Text(_) { [value.clone()] } else { elements(value)? }
+            add_count(mut out, names.len().to_i32() + 1)
+            for name in names { add_count(mut out, s.entry(registry, name)?) }
+        },
+        .Color | .Rgb => out.push_u32_be(whole(value)?.to_u64().to_u32()),
+        .Names { names } => {
+            let name = text_in(value)?
+            let at = names.find_index({ n => n.0 == name }) ?? fail wrong("an unknown word")
+            add_count(mut out, names[at].1)
+        },
+        .List { least, most, of } =>
+            if least == most { for one in elements(value)? { s.send(of.get(), one, mut out)? } } else { s.list(of.get(), elements(value)?, mut out)? },
+        .Some { of } => {
+            let all: Vec<nbt.Value> = if value is .List(list) { list.items().to_vec() } else { [value.clone()] }
+            s.list(of.get(), all, mut out)?
+        },
+        .Map { key, value: of } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            add_count(mut out, written.fields.len().to_i32())
+            for field in written.fields {
+                s.send(key.get(), .Text(field.name.clone()), mut out)?
+                s.send(of.get(), field.value, mut out)?
+            }
+        },
+        .Fields { fields, .. } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            for field in fields {
+                let found = written.get(field.name)
+                if field.need is .May { add_present(mut out, found.is_some()) }
+                match (found, field.need) {
+                    (.Some(found), _) => s.send(field.of, found, mut out)?,
+                    (_, .Usual { value, .. }) => s.send(field.of, value, mut out)?,
+                    (_, .Like { field: other }) => s.send(field.of, usual_like(fields, written, other), mut out)?,
+                    _ => (),
+                }
+            }
+        },
+        .Kinds { registry, kinds } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            let name = written.text("type") ?? ""
+            let at = kinds.find_index({ k => if !registry.is_empty() { "minecraft:${k.0}" == name } else { k.0 == name } }) ?? fail wrong("an unknown word")
+            add_count(mut out, at.to_i32())
+            s.send(kinds[at].1, value, mut out)?
+        },
+        .Filtered { of } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            s.send(of.get(), written.get("raw") ?? fail wrong("nothing is there"), mut out)?
+            add_present(mut out, written.has("filtered"))
+            if written.get("filtered") is .Some(filtered) { s.send(of.get(), filtered, mut out)? }
+        },
+        .Amount { is_whole } => {
+            add_present(mut out, !(value is .Text(_)))
+            if value is .Text(text) { add_name(mut out, text.to_str())? }
+            else if is_whole { out.push_u32_be(whole(value)?.to_u64().to_u32()) } else { out.push_u32_be(number_of(value)?.to_f32().to_bits()) }
+        },
+        .Item => s.item(value, mut out)?,
+        .Slots => {
+            let items = elements(value)?
+            let next: i64 = 0
+            let count: i64 = 0
+            for item in items { if item is .Compound(one) { count = std.num.max(count, (one.whole("slot") ?? 0) + 1) } }
+            add_count(mut out, count.to_i32())
+            for item in items {
+                let .Compound(one) = item else { continue }
+                while next < (one.whole("slot") ?? 0) {
+                    add_present(mut out, false)
+                    next += 1
+                }
+                add_present(mut out, true)
+                s.item(one.get("item") ?? fail wrong("nothing is there"), mut out)?
+                next += 1
+            }
+        },
+        .State => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            add_count(mut out, written.fields.len().to_i32())
+            for field in written.fields {
+                add_name(mut out, field.name.to_str())?
+                add_present(mut out, field.value is .Text(_))
+                if field.value is .Compound(range) {
+                    for limit in ["min", "max"] {
+                        add_present(mut out, range.has(limit))
+                        if range.text(limit) is .Some(text) { add_name(mut out, text)? }
+                    }
+                } else { add_name(mut out, text_in(field.value)?)? }
+            }
+        },
+        .Parts => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            add_count(mut out, written.fields.len().to_i32())
+            for field in written.fields {
+                let number = s.c.find(field.name.to_str()) ?? fail wrong("an unknown component")
+                add_count(mut out, number.to_i32())
+                s.send(s.c.shape_of(number) ?? fail wrong("an unknown component"), field.value, mut out)?
+            }
+        },
+        .Tests => {
+            if !(value is .Compound(written) && written.fields.is_empty()) { fail wrong("tests of components are not sent yet") }
+            add_count(mut out, 0)
+        },
+        .Profile => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            let (name, id) = (written.text("name"), written.get("id"))
+            let is_whole = name.is_some() && id.is_some()
+            add_present(mut out, is_whole)
+            if is_whole {
+                add_id(mut out, id)
+                add_name(mut out, name ?? "")?
+            } else {
+                add_present(mut out, name.is_some())
+                if name is .Some(name) { add_name(mut out, name)? }
+                add_present(mut out, id.is_some())
+                add_id(mut out, id)
+            }
+            let properties = if written.get("properties") is .Some(list) { elements(list)? } else { [] }
+            add_count(mut out, properties.len().to_i32())
+            for property in properties {
+                let .Compound(one) = property else { continue }
+                add_name(mut out, one.text("name") ?? "")?
+                add_name(mut out, one.text("value") ?? "")?
+                add_present(mut out, one.has("signature"))
+                if one.text("signature") is .Some(signature) { add_name(mut out, signature)? }
+            }
+            for look in LOOKS {
+                add_present(mut out, written.has(look))
+                if written.text(look) is .Some(id) { add_name(mut out, id)? }
+            }
+            add_present(mut out, written.has("model"))
+            if written.text("model") is .Some(model) { add_present(mut out, model == "slim") }
+        },
+        .Typed { registry } => {
+            let .Compound(written) = value else { fail not_a("map", value) }
+            add_count(mut out, s.entry(registry, written.get("id") ?? fail wrong("it has no id"))?)
+            let rest = written.clone()
+            rest.remove("id")
+            add_nbt(mut out, .Compound(rest))?
+        },
+        .Pos => {
+            let n = [whole(n)? for n in elements(value)?]
+            out.push_u64_be(((n[0] & 67108863) << 38 | (n[2] & 67108863) << 12 | n[1] & 4095).to_u64())
+        },
+        .Unwritten => fail wrong("it has no written form"),
+        .Same { at } => s.send(s.c.shared[at], value, mut out)?,
+    }
+}
+
+fn add_id(mut out: std.bytes.Bytes, id: Option<view nbt.Value>) {
+    if id is .Some(.Ints { numbers }) { for n in numbers { out.push_u32_be(n.to_u32()) } }
+}
+
+fn Sending.list(s: Sending, of: Shape, items: [nbt.Value], mut out: std.bytes.Bytes) fails { Wrong } {
+    add_count(mut out, items.len().to_i32())
+    for item in items { s.send(of, item, mut out)? }
+}
+
+/// Inside of a component the count follows the item.
+fn Sending.item(s: Sending, value: nbt.Value, mut out: std.bytes.Bytes) fails { Wrong } {
+    let .Compound(written) = value else { fail not_a("map", value) }
+    let item = s.entry("item", written.get("id") ?? fail wrong("it has no id"))?
+    add_count(mut out, item)
+    add_count(mut out, (written.whole("count") ?? 1).to_i32())
+    let look = if written.compound("components") is .Some(components) { s.c.look_of(s.parts_of(item.to_u16(), components)?, true) } else { Look {} }
+    add_count(mut out, look.added)
+    add_count(mut out, look.gone)
+    out.push_bytes(look.bytes)
+}
+
+/// Only the outermost item checks what is in it, or many inside of each other would take too long.
+fn Sending.parts_of(s: Sending, item: u16, written: nbt.Compound) -> Vec<Part> fails { Wrong } {
+    if !s.is_clean { return s.c.parts(item, written, .Drop)? }
+    let parts: Vec<Part> = []
+    for field in written.fields {
+        let name = field.name.to_str()
+        let is_gone = name.starts_with("!")
+        let id = if is_gone { name[1..].clone() } else { name }
+        parts.push(Part { number: s.c.find(id) ?? continue, name: id, value: if is_gone { .None } else { .Some(field.value.clone()) } })
+    }
+    parts
+}

@@ -1,0 +1,291 @@
+namespace item
+
+/// Reads values from packets back into the written form, which `Tidying` checks afterwards.
+struct Hearing {
+    bytes: [u8],
+    at: u64 = 0,
+    /// How many more values there may be, and how much memory for all NBT in them.
+    left: u64 = MOST_HEARD,
+    memory: u64 = MOST_MEMORY,
+}
+
+/// More values of all kinds than this in one item come from nobody honest.
+const MOST_HEARD: u64 = 65536
+const MOST_PAIRS: i64 = 1024
+
+/// A stack that a client in creative mode wants: how many parts are added and taken away, then those with their sizes.
+pub fn Components.heard_parts(c: Components, item: u16, bytes: [u8]) -> Vec<Part> fails { Wrong } {
+    if c.registries.name("item", item.to_i64()).is_none() { fail wrong("there is no item with this number") }
+    let h = Hearing { bytes }
+    let added = h.count(MOST_PARTS)?
+    let gone = h.count(MOST_PARTS)?
+    let written = nbt.Compound.new()
+    for _ in 0..added {
+        let number = h.number()?.to_u32()
+        let size = h.number()?.to_i64().to_u64()
+        if size > bytes.len() - h.at { fail cut_short() }
+        let end = h.at + size
+        if c.name(number).is_empty() { fail no_component() }
+        let shape = c.shape_of(number)
+        // What has no written form lives in the bags of clients only.
+        let .Some(shape) = shape else {
+            h.at = end
+            continue
+        }
+        let own = Hearing { bytes: bytes[..end], at: h.at, left: h.left, memory: h.memory }
+        written.set(c.name(number), own.value(c, shape, 0)?)
+        if own.at != end { fail wrong("a component has another size") }
+        h.left = own.left
+        h.memory = own.memory
+        h.at = end
+    }
+    for _ in 0..gone {
+        let name = c.name(h.number()?.to_u32())
+        if name.is_empty() { fail no_component() }
+        written.set("!$name", .Compound(nbt.Compound.new()))
+    }
+    if h.at != bytes.len() { fail wrong("something follows an item") }
+    c.parts(item, written, .Refuse)?
+}
+
+fn no_component() -> Wrong { wrong("there is no component with this number") }
+
+fn cut_short() -> Wrong { wrong("it ends too early") }
+
+fn Hearing.take(mut h: Hearing, size: u64) -> [u8] from { h } fails { Wrong } {
+    if size > h.bytes.len() - h.at { fail cut_short() }
+    h.at += size
+    h.bytes[h.at - size..h.at]
+}
+
+fn Hearing.byte(mut h: Hearing) -> u8 fails { Wrong } { h.take(1)?[0] }
+
+fn Hearing.is_there(mut h: Hearing) -> bool fails { Wrong } { h.byte()? != 0 }
+
+fn Hearing.number(mut h: Hearing) -> i32 fails { Wrong } {
+    let value: u32 = 0
+    for i in 0u32..5 {
+        let byte = h.byte()?.to_u32()
+        value = value | (byte & 127) << (i * 7)
+        if byte < 128 { return value.to_i32() }
+    }
+    fail wrong("a number is too long")
+}
+
+/// A number of things, of which each needs memory.
+fn Hearing.count(mut h: Hearing, most: i64) -> u64 fails { Wrong } {
+    let count = h.number()?.to_i64()
+    if count < 0 || count > most { fail wrong("a list is too long") }
+    if count.to_u64() > h.left { fail wrong("it has too many values") }
+    h.left -= count.to_u64()
+    count.to_u64()
+}
+
+fn Hearing.bits(mut h: Hearing) -> u32 fails { Wrong } { std.bytes.load_u32_be(h.take(4)?, 0) }
+
+fn Hearing.long_bits(mut h: Hearing) -> u64 fails { Wrong } { std.bytes.load_u64_be(h.take(8)?, 0) }
+
+fn Hearing.name(mut h: Hearing) -> str fails { Wrong } {
+    let size = h.number()?
+    if size < 0 { fail wrong("a text is too short") }
+    std.text.from_utf8_slice(h.take(size.to_u64())?) ?? fail wrong("a text is no UTF-8")
+}
+
+fn Hearing.nbt(mut h: Hearing) -> nbt.Value fails { Wrong } {
+    let (value, end) = try {
+        let r = nbt.Reader.at(h.bytes, h.at)
+        let kind = r.kind()?
+        let value = r.value(kind, h.memory, nbt.DEEPEST_ALONE)?
+        (value, r.position())
+    } catch { nbt.BadNbt { why, .. } => fail Wrong { why } }
+    let weight = value.weight()
+    if weight > std.num.min(h.memory, MOST_FOR_CLIENTS) { fail wrong("it needs too much memory") }
+    h.memory -= weight
+    h.at = end
+    value
+}
+
+fn Hearing.entry(mut h: Hearing, c: Components, registry: str, number: i64) -> nbt.Value fails { Wrong } {
+    text_value(c.registries.name(registry, number) ?? fail Wrong { why: "there is no number $number in $registry" })
+}
+
+fn Hearing.value(mut h: Hearing, c: Components, shape: Shape, depth: u64) -> nbt.Value fails { Wrong } {
+    if depth > DEEPEST_SHAPE { fail wrong("it is nested too deeply") }
+    match shape {
+        .Int { .. } | .Byte => .Int { number: h.number()? },
+        .Long => .Long { number: h.long_bits()?.to_i64() },
+        .Float { .. } => .Float { number: std.f32.from_bits(h.bits()?) },
+        .Double => .Double { number: std.f64.from_bits(h.long_bits()?) },
+        .Bool => .Byte { number: if h.is_there()? { 1 } else { 0 } },
+        .Text | .Tag | .TagText | .AsNbt { .. } | .Number | .Range | .Properties => h.nbt()?,
+        .Str { .. } | .Id => text_value(h.name()?),
+        .In { registry } => {
+            let number = h.number()?.to_i64()
+            h.entry(c, registry, number)?
+        },
+        .Own { registry, inside } => {
+            let number = h.number()?.to_i64()
+            if number > 0 { return h.entry(c, registry, number - 1)? }
+            let .Some(inside) = inside else { fail wrong("a definition stands where only a name can") }
+            h.value(c, inside.get(), depth + 1)?
+        },
+        .Set { registry } => {
+            let size = h.count(MOST_HEARD.to_i64())?
+            if size == 0 { return text_value("#${h.name()?}") }
+            let list = nbt.List.new()
+            for _ in 1..size {
+                let number = h.number()?.to_i64()
+                list.push(h.entry(c, registry, number)?)
+            }
+            .List(list)
+        },
+        .Color | .Rgb => .Int { number: h.bits()?.to_i32() },
+        .Names { names } => {
+            let number = h.number()?
+            let at = names.find_index({ n => n.1 == number }) ?? fail Wrong { why: "there is no number $number" }
+            text_value(names[at].0)
+        },
+        .List { least, most, of } => .List(h.list(c, of.get(), if least == most { least } else { h.count(MOST_HEARD.to_i64())? }, depth)?),
+        .Some { of } => .List(h.list(c, of.get(), h.count(MOST_HEARD.to_i64())?, depth)?),
+        .Map { key, value: of } => {
+            let written = nbt.Compound.new()
+            for _ in 0..h.count(MOST_PAIRS)? {
+                let name = text_in(h.value(c, key.get(), depth + 1)?)?
+                written.set(name, h.value(c, of.get(), depth + 1)?)
+            }
+            .Compound(written)
+        },
+        .Fields { fields, .. } => {
+            let written = nbt.Compound.new()
+            for i in 0..fields.len() {
+                let is_there = !(fields[i].need is .May) || h.is_there()?
+                if is_there { written.set(fields[i].name, h.value(c, fields[i].of, depth + 1)?) }
+            }
+            .Compound(written)
+        },
+        .Kinds { registry, kinds } => {
+            let number = h.number()?.to_i64()
+            if number < 0 || number.to_u64() >= kinds.len() { fail Wrong { why: "there is no number $number" } }
+            let (name, of) = kinds[number.to_u64()]
+            let written = nbt.Compound.new()
+            written.set("type", text_value(if registry.is_empty() { name } else { "minecraft:$name" }))
+            if h.value(c, of, depth + 1)? is .Compound(rest) { for field in rest.fields { written.fields.push(field.clone()) } }
+            .Compound(written)
+        },
+        .Filtered { of } => {
+            let written = nbt.Compound.new()
+            written.set("raw", h.value(c, of.get(), depth + 1)?)
+            if h.is_there()? { written.set("filtered", h.value(c, of.get(), depth + 1)?) }
+            .Compound(written)
+        },
+        .Amount { is_whole } => {
+            if !h.is_there()? { return text_value(h.name()?) }
+            let bits = h.bits()?
+            if is_whole { .Int { number: bits.to_i32() } } else { .Float { number: std.f32.from_bits(bits) } }
+        },
+        .Item => .Compound(h.item(c, depth)?),
+        .Slots => {
+            let list = nbt.List.new()
+            for slot in 0..h.count(256)? {
+                if !h.is_there()? { continue }
+                let one = nbt.Compound.new()
+                one.set("slot", .Int { number: slot.to_i32() })
+                one.set("item", .Compound(h.item(c, depth)?))
+                list.push(.Compound(one))
+            }
+            .List(list)
+        },
+        .State => {
+            let written = nbt.Compound.new()
+            for _ in 0..h.count(MOST_HEARD.to_i64())? {
+                let name = h.name()?
+                if h.is_there()? { written.set(name, text_value(h.name()?)) } else {
+                    let range = nbt.Compound.new()
+                    for limit in ["min", "max"] { if h.is_there()? { range.set(limit, text_value(h.name()?)) } }
+                    written.set(name, .Compound(range))
+                }
+            }
+            .Compound(written)
+        },
+        .Parts => {
+            let written = nbt.Compound.new()
+            for _ in 0..h.count(MOST_PARTS)? {
+                let number = h.number()?.to_u32()
+                let of = c.shape_of(number) ?? fail Wrong { why: "there is no component $number" }
+                written.set(c.name(number), h.value(c, of, depth + 1)?)
+            }
+            .Compound(written)
+        },
+        .Tests => {
+            if h.count(MOST_PARTS)? != 0 { fail wrong("tests of components are not read yet") }
+            .Compound(nbt.Compound.new())
+        },
+        .Profile => .Compound(h.profile()?),
+        .Typed { registry } => {
+            let number = h.number()?.to_i64()
+            let id = h.entry(c, registry, number)?
+            let .Compound(rest) = h.nbt()? else { fail wrong("the data is no compound") }
+            let written = rest.clone()
+            written.set("id", id)
+            .Compound(written)
+        },
+        .Pos => {
+            let bits = h.long_bits()?.to_i64()
+            .Ints { numbers: [(bits >> 38).to_i32(), (bits << 52 >> 52).to_i32(), (bits << 26 >> 38).to_i32()] }
+        },
+        .Unwritten => fail wrong("it has no written form"),
+        .Same { at } => {
+            h.value(c, c.shared[at], depth + 1)?
+        },
+    }
+}
+
+fn Hearing.list(mut h: Hearing, c: Components, of: Shape, count: u64, depth: u64) -> nbt.List fails { Wrong } {
+    let list = nbt.List.new()
+    for _ in 0..count { list.push(h.value(c, of, depth + 1)?) }
+    list
+}
+
+fn Hearing.item(mut h: Hearing, c: Components, depth: u64) -> nbt.Compound fails { Wrong } {
+    if depth > DEEPEST_SHAPE { fail wrong("it is nested too deeply") }
+    let written = nbt.Compound.new()
+    let number = h.number()?.to_i64()
+    written.set("id", h.entry(c, "item", number)?)
+    written.set("count", .Int { number: h.number()? })
+    let added = h.count(MOST_PARTS)?
+    let gone = h.count(MOST_PARTS)?
+    let parts = nbt.Compound.new()
+    for _ in 0..added {
+        let number = h.number()?.to_u32()
+        let of = c.shape_of(number) ?? fail Wrong { why: "there is no component $number" }
+        parts.set(c.name(number), h.value(c, of, depth + 1)?)
+    }
+    for _ in 0..gone { parts.set("!${c.name(h.number()?.to_u32())}", .Compound(nbt.Compound.new())) }
+    if !parts.fields.is_empty() { written.set("components", .Compound(parts)) }
+    written
+}
+
+fn Hearing.id(mut h: Hearing) -> nbt.Value fails { Wrong } { .Ints { numbers: [h.bits()?.to_i32(), h.bits()?.to_i32(), h.bits()?.to_i32(), h.bits()?.to_i32()] } }
+
+fn Hearing.profile(mut h: Hearing) -> nbt.Compound fails { Wrong } {
+    let written = nbt.Compound.new()
+    if h.is_there()? {
+        written.set("id", h.id()?)
+        written.set("name", text_value(h.name()?))
+    } else {
+        if h.is_there()? { written.set("name", text_value(h.name()?)) }
+        if h.is_there()? { written.set("id", h.id()?) }
+    }
+    let properties = nbt.List.new()
+    for _ in 0..h.count(16)? {
+        let one = nbt.Compound.new()
+        one.set("name", text_value(h.name()?))
+        one.set("value", text_value(h.name()?))
+        if h.is_there()? { one.set("signature", text_value(h.name()?)) }
+        properties.push(.Compound(one))
+    }
+    written.set("properties", .List(properties))
+    for look in LOOKS { if h.is_there()? { written.set(look, text_value(h.name()?)) } }
+    if h.is_there()? { written.set("model", text_value(if h.is_there()? { "slim" } else { "wide" })) }
+    written
+}
