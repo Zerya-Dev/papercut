@@ -1,6 +1,6 @@
 # The Java half of MPT
 
-Two programs that speak [the MPT protocol](../docs/protocol.md):
+Two programs that speak [the MPT protocol](../docs/protocol.md), and the build of the packet proxy in [`../proxy`](../proxy):
 
 - **driver**: changes to a real vanilla server, written with Mixin, that make it tick only when it is told to.
 - **player**: one process for any number of test players, built on Mojang's own packet classes. It knows nothing about
@@ -13,6 +13,11 @@ Needs Java 25, Node 26 and `.mc` (`just setup`).
 ```sh
 MPT_READY=/tmp/x/ready.json mpt/java/run vanilla /tmp/x/server   # writes the ports to ready.json
 mpt/java/run player                                              # JSON lines on stdin and stdout
+mpt/java/run proxy help                                          # record and compare packets, also `just proxy`
+mpt/java/run proxy gateway                                       # lets people join for `mpt codegen`, JSON lines again
+mpt/java/run proxy-test                                          # test its questions on made-up captures, also `just proxy-test`
+mpt/java/run proxy-check [folder]                                # test the proxy on real vanilla, also `just proxy-check`
+mpt/java/run proxy-bench <capture>                               # what the proxy costs in time
 mpt/java/run build                                               # only build, for example before many starts
 mpt/java/run build player                                        # only the player, which needs no downloads
 mpt/java/run build-vanilla                                       # build all, and prepare a faster start of vanilla

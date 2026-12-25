@@ -12,6 +12,7 @@ export const REPOSITORY = dirname(resolve(MPT))
 const MINECRAFT = join(REPOSITORY, ".mc")
 const JAVA = join(MPT, "java")
 const BUILD = process.env.MPT_JAVA_BUILD ? resolve(process.env.MPT_JAVA_BUILD) : join(JAVA, "build")
+const PROXY = join(MPT, "proxy")
 const LOCK = join(BUILD, "locked")
 const LOG_SETTINGS = join(JAVA, "shared/log4j2.xml")
 const KEPT_BUILDS = 2
@@ -20,7 +21,11 @@ const HEARTBEAT = 1_000
 /** Whoever builds may be killed, and then nobody unlocks. */
 const DEAD_AFTER = 10_000
 
-export type Part = "game" | "driver" | "player"
+export type Part = "game" | "driver" | "player" | "proxy" | "proxy-check"
+
+const FOLDERS: Partial<Record<Part, string>> = { proxy: PROXY, "proxy-check": join(PROXY, "test") }
+/** Parts that are compiled against another one. */
+const NEEDED: Partial<Record<Part, Part>> = { "proxy-check": "proxy" }
 
 /** Standard output belongs to the program that starts later. */
 export const say = (message: string): void => void writeSync(2, `${message}\n`)
@@ -43,7 +48,7 @@ export function minecraft(): Game {
 const files = (folder: string, pattern: string): string[] =>
   existsSync(folder) ? globSync(pattern, { cwd: realpathSync(folder) }).sort().map((path) => join(realpathSync(folder), path)).filter((path) => statSync(path).isFile()) : []
 
-const folderOf = (part: Part): string => join(JAVA, part)
+const folderOf = (part: Part): string => FOLDERS[part] ?? join(JAVA, part)
 
 const sources = (part: Part): string[] => ["src", "resources"].flatMap((folder) => files(join(folderOf(part), folder), "**/*"))
 
@@ -64,7 +69,7 @@ export function java(): string {
 
 function fingerprint(part: Part, server: string): string {
   const digest = createHash("sha256")
-  for (const path of [...files(import.meta.dirname, "*.ts").filter((path) => !path.endsWith(".test.ts")), LOG_SETTINGS, ...sources(part)]) {
+  for (const path of [...files(import.meta.dirname, "*.ts").filter((path) => !path.endsWith(".test.ts")), LOG_SETTINGS, ...(NEEDED[part] ? sources(NEEDED[part]) : []), ...sources(part)]) {
     digest.update(`${relative(MPT, path)}\0`).update(readFileSync(path)).update("\0")
   }
   for (const path of [server, realpathSync(java())]) {
