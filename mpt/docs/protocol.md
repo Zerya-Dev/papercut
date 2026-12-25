@@ -44,6 +44,11 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - Every action is one client tick: the player ends it with the packet a real client sends at the end of its tick.
 - `use` clicks the middle of the face, or the point `at`: the distance from the lower north-west corner of the block, from
   0 to 1 on each axis. It matters for doors, slabs, trapdoors and other blocks that look at where they were clicked.
+- `break` with a `phase` is one of the three things that a client says while it breaks a block in survival mode: `start`,
+  `stop` when it thinks that the block is through, or `give-up`. The runner decides how many ticks lie between them.
+- `move` with `ground` says that the player stands on something. A server believes it when it works out the damage of a
+  fall. Without it the player says that it is in the air.
+- `pick` asks for the item of a block, like a click with the middle button, without the contents of the block.
 - `use-ahead` looks for the block with Mojang's shapes, in the blocks this player knows. Buckets are used without a block,
   because they look for fluids themselves. Entities do not stop the look, `interact` clicks on one by its name.
 - Clicks carry a number, and the server acknowledges them after it has sent the changes of blocks. Until then a client

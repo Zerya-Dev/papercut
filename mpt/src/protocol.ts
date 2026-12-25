@@ -86,9 +86,10 @@ export type PlayerResponse = DriverResponse
 
 export type Action =
   /** `mayBeRefused` is for the runner: the test goes on when the server puts the player back. */
-  | { kind: "move"; to: [number, number, number]; yaw?: number; pitch?: number; mayBeRefused?: true }
+  | { kind: "move"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean; mayBeRefused?: true }
   | { kind: "use"; pos: Pos; face: Face; at?: [number, number, number] }
-  | { kind: "break"; pos: Pos }
+  /** Without a `phase` it is a start, which breaks the block in creative mode. */
+  | { kind: "break"; pos: Pos; phase?: BreakPhase }
   /** Into the slot 0 of the hotbar, or this one, which is then the selected one. */
   | { kind: "hold"; item: string; count: number; slot?: number }
   /** `mayBeUnknown` is for the runner: the test goes on when the server does not know the command. */
@@ -100,12 +101,20 @@ export type Action =
   | { kind: "drop"; all: boolean }
   | { kind: "swing" }
   | { kind: "sneak" | "sprint"; on: boolean }
+  /** Types a line into the chat. */
+  | { kind: "say"; text: string }
+  /** Asks for the item of a block, as a click with the middle button does. */
+  | { kind: "pick"; pos: Pos }
+  /** Presses the button after death. */
+  | { kind: "respawn" }
   /** Chooses a hotbar slot, 0 to 8. */
   | { kind: "select"; slot: number }
   /** One right click with the main hand at whatever is under the crosshair within `reach`, or into the air. */
   | { kind: "use-ahead"; reach: number }
   /** A right click into the air with the other hand. */
   | { kind: "use-offhand" }
+
+export type BreakPhase = "start" | "stop" | "give-up"
 
 /** `slot` in a click is a number of the window's own slots, or a name such as `hotbar.0`. */
 export type ClickInput = "pickup" | "quick_move" | "swap" | "clone" | "throw" | "quick_craft" | "pickup_all"
@@ -194,6 +203,8 @@ export type Probe =
   /** What the client turns into sound and particles itself, by its name in the game, such as `particles_destroy_block`. */
   | { tick: number; kind: "effect"; effect: string; pos: Place; data?: number | string }
   | { tick: number; kind: "particles"; particle: string; pos: Place; count: number; spread: Place; speed: Place }
+  /** How far `entity` has broken a block, from 0 to 9. Without a stage the cracks go away. */
+  | { tick: number; kind: "cracks"; entity: string; pos: Pos; stage?: number }
   /** Only slots that changed. An empty slot has no `item`. */
   | { tick: number; kind: "inventory"; slot: string; item?: string; count?: number }
   | { tick: number; kind: "health"; health: number; food: number }
@@ -259,6 +270,10 @@ export interface InnerEntity {
   cooldown?: number
   deathTime?: number
   idle?: number
+  /** Below 0: a calf, that many ticks from grown up. Above 0: a parent that has to wait. */
+  growth?: number
+  /** How many ticks it still looks for a partner. */
+  love?: number
   /** What it is doing, the most important first: `stroll`, `panic`, `tempt` ... */
   goals?: string[]
   /** The cells of its way, and the index of the one it walks to. */

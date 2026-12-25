@@ -12,10 +12,12 @@ import mpt.driver.mixin.EntityAccessor;
 import mpt.driver.mixin.LegacyRandomSourceAccessor;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.AgeableMob;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.goal.WrappedGoal;
+import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
@@ -68,6 +70,12 @@ final class Mobs {
             described.put("cooldown", living.damageCooldownTime);
             described.put("deathTime", living.deathTime);
             described.put("idle", living.getNoActionTime());
+        }
+        if (entity instanceof AgeableMob ageable) {
+            described.put("growth", ageable.getAge());
+        }
+        if (entity instanceof Animal animal) {
+            described.put("love", animal.getInLoveTime());
         }
         if (entity instanceof Mob mob) {
             described.put("goals", mob.getGoalSelector().getAvailableGoals().stream()
