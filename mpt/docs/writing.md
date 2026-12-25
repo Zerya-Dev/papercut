@@ -39,6 +39,8 @@ subject and folds the variants of a loop by the bracket, so:
   connects to. If the test needs that, write `east=none`.
 - Properties that you leave out have vanilla's default, which is `face=wall` for a lever and a button.
 - A wrong name or property stops the test as `setup-failed`. `mpt live place` tells you before you write anything.
+- For a rule that holds for many blocks, `everyBlock()` gives all of them with their properties, so that no list has to
+  be kept. [`tests/every-block`](../tests/every-block) sorts them into families.
 
 ## A machine from the game
 
