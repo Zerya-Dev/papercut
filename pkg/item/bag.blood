@@ -1,0 +1,315 @@
+namespace item
+
+/// 0 to 8 are in reach of the number keys, 9 to 35 are behind them, then come feet, legs, chest, head and the second hand.
+pub const SLOTS: u64 = 41
+pub const HOTBAR: u8 = 9
+const MAIN: u64 = 36
+/// The window that a player opens for himself has the crafting field first.
+pub const WINDOW: i32 = 46
+const WINDOW_HEAD: i32 = 5
+const WINDOW_MAIN: i32 = 9
+const WINDOW_HOTBAR: i32 = 36
+const WINDOW_OFF_HAND: i32 = 45
+/// The number of a click beside the window.
+pub const OUTSIDE: i32 = -999
+
+const RIGHT: u8 = 1
+
+/// What a player carries.
+pub struct Bag {
+    pub slots: [Stack; 41] = [Stack {}; 41],
+    pub chosen: u8 = 0,
+    /// At the pointer of the mouse, while the window is open.
+    pub carried: Stack = Stack {},
+    priv drag: Option<Drag> = .None,
+}
+
+pub fn Bag.new() -> Bag { Bag {} }
+
+/// Slots that the pointer passes while a button is held down.
+priv struct Drag { button: u8, slots: Vec<u8> }
+
+/// `slot` is in the numbers of the window.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Click { pub slot: i32, pub button: u8, pub kind: u8 }
+
+/// Where a slot of the window is in the bag. The crafting field is not there yet.
+pub fn slot_in_bag(slot: i32) -> Option<u64> {
+    if slot >= WINDOW_HEAD && slot < WINDOW_MAIN { return .Some((HEAD.to_i32() + WINDOW_HEAD - slot).to_u64()) }
+    if slot >= WINDOW_MAIN && slot < WINDOW_HOTBAR { return .Some(slot.to_u64()) }
+    if slot >= WINDOW_HOTBAR && slot < WINDOW_OFF_HAND { return .Some((slot - WINDOW_HOTBAR).to_u64()) }
+    if slot == WINDOW_OFF_HAND { .Some(OFF_HAND.to_u64()) } else { .None }
+}
+
+/// The hash of everything that decides how the game goes on.
+pub fn Bag.code(b: Bag, mix: (u64, u64) -> u64) -> u64 {
+    let sum = b.chosen.to_u64()
+    for i in 0..SLOTS { if !b.slots[i].is_empty() { sum = mix(sum, i << 56 | b.slots[i].code()) } }
+    if !b.carried.is_empty() { sum = mix(sum, b.carried.code()) }
+    if b.drag is .Some(drag) {
+        sum = mix(sum, drag.button.to_u64())
+        for slot in drag.slots { sum = mix(sum, slot.to_u64()) }
+    }
+    sum
+}
+
+pub fn Bag.held(b: Bag) -> Stack { b.slots[b.chosen.to_u64()] }
+
+fn Items.free_in(items: Items, s: Stack) -> u8 { std.num.max(items.most(s.item), s.count) - s.count }
+
+/// Puts a stack where vanilla puts what a player picks up, and returns what did not fit.
+pub fn Bag.add(mut b: Bag, items: Items, stack: Stack) -> Stack {
+    let left = stack
+    while !left.is_empty() {
+        let i = b.place_for(items, left) ?? { return left }
+        let had = b.slots[i].count
+        let moved = std.num.min(left.count, items.most(left.item) - had)
+        b.slots[i] = left.of(had + moved)
+        left = left.of(left.count - moved)
+    }
+    left
+}
+
+fn Bag.has_room(b: Bag, items: Items, i: u64, s: Stack) -> bool {
+    !b.slots[i].is_empty() && b.slots[i].is_like(s) && items.free_in(b.slots[i]) > 0
+}
+
+fn Bag.place_for(b: Bag, items: Items, s: Stack) -> Option<u64> {
+    for i in [b.chosen.to_u64(), OFF_HAND.to_u64()] { if b.has_room(items, i, s) { return .Some(i) } }
+    for i in 0..MAIN { if b.has_room(items, i, s) { return .Some(i) } }
+    for i in 0..MAIN { if b.slots[i].is_empty() { return .Some(i) } }
+    .None
+}
+
+/// Takes one or all out of a slot, to throw it.
+pub fn Bag.take(mut b: Bag, slot: u64, all: bool) -> Stack {
+    let s = b.slots[slot]
+    if s.is_empty() { return Stack {} }
+    let count = if all { s.count } else { 1u8 }
+    b.slots[slot] = s.of(s.count - count)
+    s.of(count)
+}
+
+pub fn Bag.swap_hands(mut b: Bag) {
+    let main = b.held()
+    b.slots[b.chosen.to_u64()] = b.slots[OFF_HAND.to_u64()]
+    b.slots[OFF_HAND.to_u64()] = main
+}
+
+/// Gets a thing into the hand that is in the bag, or that a creative player asks for. Whether it is there now.
+pub fn Bag.pick(mut b: Bag, thing: Stack, is_creative: bool) -> bool {
+    let found: Option<u64> = .None
+    for i in 0..MAIN { if !b.slots[i].is_empty() && b.slots[i].is_like(thing) { found = .Some(i); break } }
+    if found is .Some(i) && i < HOTBAR.to_u64() {
+        b.chosen = i.to_u8()
+        return true
+    }
+    if found.is_none() && !is_creative { return false }
+    for k in 0..HOTBAR {
+        let slot = (b.chosen + k) % HOTBAR
+        if b.slots[slot.to_u64()].is_empty() { b.chosen = slot; break }
+    }
+    let (old, hand) = (b.held(), b.chosen.to_u64())
+    if found is .Some(i) {
+        b.slots[hand] = b.slots[i]
+        b.slots[i] = old
+    } else {
+        b.slots[hand] = thing
+        // Whole and never onto its like, as in vanilla. Without a free slot it is lost.
+        if !old.is_empty() { for i in 0..MAIN { if b.slots[i].is_empty() { b.slots[i] = old; break } } }
+    }
+    true
+}
+
+/// Empties the pointer when the window closes, and returns what has no place any more.
+pub fn Bag.close(mut b: Bag, items: Items) -> Stack {
+    b.drag = .None
+    let carried = b.carried
+    b.carried = Stack {}
+    b.add(items, carried)
+}
+
+pub fn Bag.clear(mut b: Bag) { b = Bag { chosen: b.chosen } }
+
+/// How many of this item a slot takes. What is worn is worn alone.
+fn limit_of(items: Items, slot: u64, s: Stack) -> u8 {
+    if slot >= FEET.to_u64() && slot <= HEAD.to_u64() {
+        let fits = items.has(s.item) && items.get(s.item).worn_on == .Some(slot.to_u8())
+        return if fits { 1 } else { 0 }
+    }
+    items.most(s.item)
+}
+
+/// Does what a click in the player's own window does, and returns what is thrown.
+pub fn Bag.click(mut b: Bag, items: Items, click: Click, is_creative: bool) -> Vec<Stack> {
+    if click.kind != 5 { b.drag = .None }
+    let slot = slot_in_bag(click.slot)
+    let thrown: Vec<Stack> = []
+    match click.kind {
+        // The middle button, which also ends a drag over one slot, does nothing.
+        0 => if click.button > RIGHT { () } else if click.slot == OUTSIDE {
+            let count = if click.button == RIGHT { std.num.min(b.carried.count, 1) } else { b.carried.count }
+            thrown.push(b.carried.of(count))
+            b.carried = b.carried.of(b.carried.count - count)
+        } else if slot is .Some(i) { b.press(items, i, click.button == RIGHT) },
+        1 => if slot is .Some(i) {
+            let left = b.slots[i].count
+            b.send_over(items, i)
+            // As long as something goes away and something stays: of five pumpkins one goes on the head.
+            while b.slots[i].count > 0 && b.slots[i].count < left {
+                left = b.slots[i].count
+                b.send_over(items, i)
+            }
+        },
+        2 => if slot is .Some(i) && (click.button < HOTBAR || click.button == OFF_HAND) {
+            thrown.push(b.exchange(items, i, click.button.to_u64()))
+        },
+        3 => if slot is .Some(i) && is_creative && b.carried.is_empty() && !b.slots[i].is_empty() {
+            b.carried = b.slots[i].of(items.most(b.slots[i].item))
+        },
+        4 => if slot is .Some(i) && b.carried.is_empty() { thrown.push(b.take(i, click.button == 1)) },
+        5 => b.pull(items, click, is_creative),
+        6 => if slot is .Some(i) { b.gather(items, i, click.button != 0) },
+        _ => (),
+    }
+    thrown.retain { s => !s.is_empty() }
+    thrown
+}
+
+/// A click with the left or the right button on a slot.
+fn Bag.press(mut b: Bag, items: Items, i: u64, is_right: bool) {
+    let (there, carried) = (b.slots[i], b.carried)
+    if carried.is_empty() {
+        let taken = if is_right { there.count - there.count / 2 } else { there.count }
+        b.carried = there.of(taken)
+        b.slots[i] = there.of(there.count - taken)
+        return
+    }
+    let limit = limit_of(items, i, carried)
+    if there.is_empty() || there.is_like(carried) {
+        let room = if limit > there.count { limit - there.count } else { 0 }
+        let moved = std.num.min(room, if is_right { 1u8 } else { carried.count })
+        if moved == 0 { return }
+        b.slots[i] = carried.of(there.count + moved)
+        b.carried = carried.of(carried.count - moved)
+    } else if carried.count <= limit {
+        b.slots[i] = carried
+        b.carried = there
+    }
+}
+
+/// The number key: the slot and a place of the hotbar change what they hold. Returns old armour that has no place.
+fn Bag.exchange(mut b: Bag, items: Items, i: u64, key: u64) -> Stack {
+    let (there, own) = (b.slots[i], b.slots[key])
+    if own.is_empty() {
+        b.slots[key] = there
+        b.slots[i] = Stack {}
+        return Stack {}
+    }
+    let limit = limit_of(items, i, own)
+    if limit == 0 { return Stack {} }
+    if own.count > limit {
+        b.slots[i] = own.of(limit)
+        b.slots[key] = own.of(own.count - limit)
+        return b.add(items, there)
+    }
+    b.slots[i] = own
+    b.slots[key] = there
+    Stack {}
+}
+
+/// Shift and a click. What stays the same item goes on until nothing more fits.
+fn Bag.send_over(mut b: Bag, items: Items, i: u64) {
+    let s = b.slots[i]
+    if s.is_empty() { return }
+    let (feet, head, off) = (FEET.to_u64(), HEAD.to_u64(), OFF_HAND.to_u64())
+    let goals: Vec<u64> = []
+    let wear: Option<u8> = if items.has(s.item) { items.get(s.item).worn_on } else { .None }
+    if i < MAIN && wear is .Some(place) && b.slots[place.to_u64()].is_empty() {
+        goals.push(place.to_u64())
+    } else if i >= HOTBAR.to_u64() && i < MAIN {
+        for g in 0..HOTBAR.to_u64() { goals.push(g) }
+    } else {
+        for g in HOTBAR.to_u64()..MAIN { goals.push(g) }
+        if i >= feet && i <= head || i == off { for g in 0..HOTBAR.to_u64() { goals.push(g) } }
+    }
+    let left = s
+    for only_started in [true, false] {
+        for g in goals {
+            if left.is_empty() { break }
+            let there = b.slots[g]
+            if there.is_empty() == only_started || !there.is_empty() && !there.is_like(left) { continue }
+            let limit = limit_of(items, g, left)
+            if limit <= there.count { continue }
+            let moved = std.num.min(limit - there.count, left.count)
+            b.slots[g] = left.of(there.count + moved)
+            left = left.of(left.count - moved)
+        }
+    }
+    b.slots[i] = left
+}
+
+/// A double click takes everything of the kind that the pointer carries, whole stacks last. With another button than the
+/// left one it begins with the last slot.
+fn Bag.gather(mut b: Bag, items: Items, clicked: u64, is_backwards: bool) {
+    if b.carried.is_empty() || !b.slots[clicked].is_empty() { return }
+    let most = items.most(b.carried.item)
+    for takes_full in [false, true] {
+        for n in 0..WINDOW {
+            let i = slot_in_bag(if is_backwards { WINDOW - 1 - n } else { n }) ?? continue
+            let there = b.slots[i]
+            if there.is_empty() || !there.is_like(b.carried) || !takes_full && there.count == most { continue }
+            // After a reload the pointer can carry more than a stack.
+            let moved = std.num.min(there.count, std.num.max(most, b.carried.count) - b.carried.count)
+            b.slots[i] = there.of(there.count - moved)
+            b.carried = b.carried.of(b.carried.count + moved)
+        }
+    }
+}
+
+/// Three steps: the button goes down, passes slots, and is let go.
+fn Bag.pull(mut b: Bag, items: Items, click: Click, is_creative: bool) {
+    let (step, button) = (click.button & 3, click.button >> 2 & 3)
+    let drag = std.mem.replace(mut b.drag, .None)
+    if b.carried.is_empty() || button == 3 || button == 2 && !is_creative { return }
+    if step == 0 {
+        if drag.is_none() { b.drag = .Some(Drag { button, slots: [] }) }
+        return
+    }
+    let .Some(way) = move drag else { return }
+    if way.button != button { return }
+    if step == 1 {
+        if slot_in_bag(click.slot) is .Some(i) {
+            let there = b.slots[i]
+            let fits = (there.is_empty() || there.is_like(b.carried)) && limit_of(items, i, b.carried) > 0
+            let is_enough = button == 2 || b.carried.count.to_u64() > way.slots.len()
+            if fits && is_enough && !way.slots.contains(i.to_u8()) { way.slots.push(i.to_u8()) }
+        }
+        b.drag = .Some(way)
+        return
+    }
+    if step != 2 || way.slots.is_empty() { return }
+    if way.slots.len() == 1 {
+        if button <= RIGHT { b.press(items, way.slots[0].to_u64(), button == RIGHT) }
+        return
+    }
+    b.share_out(items, button, way.slots)
+}
+
+fn Bag.share_out(mut b: Bag, items: Items, button: u8, slots: [u8]) {
+    let whole = b.carried
+    let part = if button == 0 { (whole.count.to_u64() / slots.len()).to_u8() } else if button == RIGHT { 1u8 } else { items.most(whole.item) }
+    let left = whole.count
+    for slot in slots {
+        let i = slot.to_u64()
+        // Something may have come into the slot since the pointer passed it.
+        if !b.slots[i].is_empty() && !b.slots[i].is_like(whole) { continue }
+        let had = b.slots[i].count
+        let limit = limit_of(items, i, whole)
+        let count = std.num.min(had.to_u32() + part.to_u32(), limit.to_u32()).to_u8()
+        if count <= had { continue }
+        b.slots[i] = whole.of(count)
+        left -= std.num.min(count - had, left)
+    }
+    b.carried = whole.of(left)
+}
