@@ -2,6 +2,8 @@ import { test } from "mpt"
 
 test("entity: mob spawn, teleport, equipment change and death", async ({ scene, player, step, check }) => {
   await scene.floor("stone", { size: 9 })
+  // In the sun the zombie's helmet would wear down by chance.
+  await scene.place({ "-3 3 0": "stone" })
   const cow = await scene.spawn("cow", "2.5 1 0.5", "{NoAI:1b}")
   const zombie = await scene.spawn("zombie", "-2.5 1 0.5", '{NoAI:1b,equipment:{head:{id:"iron_helmet"}}}')
   await step(1)
