@@ -48,20 +48,36 @@ pub struct ItemView {
     pub random: str,
 }
 
-/// The answer to `entities`: mobs and items by rising id.
+/// The same for a falling block.
+@derive(std.Json)
+pub struct FallingView {
+    pub id: i32,
+    @std.Json(rename: "type") pub kind: str,
+    pub block: str,
+    pub pos: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub ground: bool,
+    pub fall: f64,
+    pub age: i32,
+}
+
+/// The answer to `entities`: everything but players by rising id.
 fn entity_list(engine: world.Engine) -> str {
     let herd = engine.world.herd
-    let drops = engine.world.drops
-    let parts: Vec<str> = []
-    let k: u64 = 0
-    for i in 0..=herd.len() {
-        while k < drops.len() && (i == herd.len() || drops.list[k].id < herd.lives[i].id) {
-            parts.push(std.json.encode(item_view(drops.list[k])))
-            k += 1
-        }
-        if i < herd.len() { parts.push(std.json.encode(mob_view(engine, i))) }
+    let found: Vec<(i32, str)> = []
+    for i in 0..herd.len() { found.push((herd.lives[i].id, std.json.encode(mob_view(engine, i)))) }
+    for drop in engine.world.drops.list { found.push((drop.id, std.json.encode(item_view(drop)))) }
+    for block in engine.world.falling.list { found.push((block.id, std.json.encode(falling_view(engine, block)))) }
+    found.sort_by_key { one => one.0 }
+    "{\"entities\":[${std.text.join([one.1.clone() for one in found], ",")}]}"
+}
+
+fn falling_view(engine: world.Engine, block: entity.FallingBlock) -> FallingView {
+    let body = block.body
+    FallingView {
+        id: block.id, kind: "falling_block", block: engine.blocks.format(world.BlockState { id: block.state }), pos: numbers(body.at),
+        velocity: numbers(body.velocity), ground: body.on_ground, fall: body.fall, age: block.ticks,
     }
-    "{\"entities\":[${std.text.join(parts, ",")}]}"
 }
 
 fn item_view(drop: entity.Drop) -> ItemView {
@@ -96,9 +112,14 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
     if wanted.pos.len() != 3 { fail Refusal { code: .Invalid, message: "a position has three coordinates" } }
     let kind = if wanted.kind.starts_with("minecraft:") { wanted.kind[10..].clone() } else { wanted.kind.clone() }
     let mob = world.Spawn { kind: kind.clone(), x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
+    if kind == "falling_block" { mob.state = engine.blocks.parse("sand") ?? world.BlockState.AIR }
     if wanted.data is .Some(text) {
         let data = try { Tag.parse(text)? } catch { BadTag { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
-        if kind == "item" { take_item(engine.blocks, mut mob, data)? } else { take_data(mut mob, data)? }
+        match kind {
+            "item" => take_item(engine.blocks, mut mob, data)?,
+            "falling_block" => take_falling_block(engine.blocks, mut mob, data)?,
+            _ => take_data(mut mob, data)?,
+        }
     }
     if wanted.seed is .Some(text) {
         mob.seed = .Some(std.num.parse_i64(text) ?? {
@@ -138,6 +159,62 @@ fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Re
             _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an item" },
         }
     }
+}
+
+/// What a test says about a falling block, in the names of `/summon`.
+fn take_falling_block(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Refusal } {
+    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
+    let harm = entity.Blow { amount: 0.0, most: 40 }
+    let hurts: Option<bool> = .None
+    for (name, tag) in fields {
+        let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
+        match name {
+            "BlockState" => thing.state = state_of(blocks, tag)?,
+            "Time" => thing.age = (tag.number() ?? fail wrong).to_i32(),
+            "DropItem" => thing.leaves_item = (tag.number() ?? fail wrong) != 0.0,
+            "CancelDrop" => thing.vanishes = (tag.number() ?? fail wrong) != 0.0,
+            "NoGravity" => thing.has_gravity = (tag.number() ?? fail wrong) == 0.0,
+            "Silent" => thing.is_silent = (tag.number() ?? fail wrong) != 0.0,
+            "HurtEntities" => hurts = .Some((tag.number() ?? fail wrong) != 0.0),
+            "FallHurtAmount" => harm.amount = (tag.number() ?? fail wrong).to_f32(),
+            "FallHurtMax" => harm.most = (tag.number() ?? fail wrong).to_i32(),
+            "Motion" => {
+                let n = tag.numbers() ?? fail wrong
+                if n.len() != 3 { fail wrong }
+                thing.speed_x = n[0]
+                thing.speed_y = n[1]
+                thing.speed_z = n[2]
+            },
+            _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of a falling block" },
+        }
+    }
+    if hurts ?? false { thing.harm = .Some(harm) }
+}
+
+/// `"minecraft:sand"` or `{id:"anvil",properties:{facing:"east"}}`
+fn state_of(blocks: world.Blocks, tag: Tag) -> world.BlockState fails { Refusal } {
+    let wrong = Refusal { code: .Invalid, message: "data: a block needs an id and may have properties" }
+    let block: str = ""
+    let properties: Vec<str> = []
+    match tag {
+        .Text { text } => block = text.clone(),
+        .Compound { fields } => for (name, value) in fields {
+            match (name, value) {
+                ("id", .Text { text }) => block = text.clone(),
+                ("properties", .Compound { fields }) => for (key, given) in fields {
+                    let .Text { text } = given else { fail wrong }
+                    properties.push("$key=$text")
+                },
+                _ => (),
+            }
+        },
+        _ => fail wrong,
+    }
+    // As in vanilla, whose own older form `{Name:"stone"}` is sand too.
+    if block.is_empty() { block = "sand" }
+    if block.starts_with("minecraft:") { block = block["minecraft:".len()..].clone() }
+    let text = if properties.is_empty() { block } else { "$block[${std.text.join(properties, ",")}]" }
+    try { blocks.parse(text)? } catch { world.BadState { message } => fail Refusal { code: .Invalid, message } }
 }
 
 /// An item as in the command `give`. Of the components Papercut has only the wear.
