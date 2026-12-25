@@ -1,0 +1,259 @@
+namespace papercut
+
+const CONTROL: str = driver.CONTROL_FILE
+const LEVER: str = "1 66 3"
+const LAMP: str = "2 65 3"
+const CLICK: str = r#""action":{"kind":"use","pos":[1,66,3],"face":"up"}"#
+
+/// The real program in a folder of its own, so that its recordings do not land in the repository.
+struct Site { program: str, folder: str }
+
+fn site_in(folder: str, program: str) -> Site needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/.papercut")?
+    for path in [".mc", "pkg", FACTS] { std.sys.Fs.symlink(std.sys.Fs.resolve(path)?, "$folder/$path")? }
+    Site { program: std.sys.Fs.resolve(program)?, folder: folder.clone() }
+}
+
+/// Ends the process as soon as this test is gone: an assert that fails skips every `defer`.
+fn start_guard(pid: u32) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_stdin(std.sys.argv_command(["bash", "-c", "read -r _; kill -KILL $$0", "$pid"]))?
+}
+
+/// Returns when players can join, with the guard of the server and the port for them.
+fn Site.start(site: Site, options: Vec<str>) -> (std.sys.IoChild, std.sys.PipeChild, u16)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let command = std.sys.command(site.program)
+    command.args = options.clone()
+    command.cwd = site.folder.clone()
+    let log = "${site.folder}/log"
+    let streams = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: false }
+    let server = std.sys.spawn_io(command, streams)?
+    errdefer std.sys.IoChild.abort(move server)
+    let guard = start_guard(server.pid())?
+    let port: u16 = 0
+    until("the server is ready") { =>
+        let ready = (std.sys.Fs.read_text(log) ?? "").split("is on 127.0.0.1:")
+        if ready.len() == 2 { port = std.num.parse_u16(ready[1].split(",")[0]) ?? 0 }
+        port != 0
+    }
+    (move server, move guard, port)
+}
+
+fn Site.run(site: Site, line: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(site.program)
+    command.args = line.split(" ")
+    command.cwd = site.folder.clone()
+    std.sys.Process.run_status(command)?
+}
+
+fn Site.says(site: Site, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let done = site.run(line)?
+    assert (done.status, done.stderr) == (std.sys.Exit.Code { code: 0 }, "")
+    done.stdout.trim_end().clone()
+}
+
+/// A step that waits until exactly this many packets of Alice are there. She and the tools have a connection each, so
+/// only such a step surely has her click.
+fn Site.step(site: Site, ticks: u64, sent: u64) -> u64
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let control = std.json.decode<driver.Announcement>(std.sys.Fs.read_text("${site.folder}/$CONTROL")?)?
+    let connection = std.sys.Net.connect(std.sys.SocketAddr.localhost(control.driver), .None)?
+    defer std.sys.Net.close_quiet(move connection)
+    std.sys.Net.send(connection, "{\"id\":1,\"method\":\"step\",\"params\":{\"ticks\":$ticks,\"received\":{\"Alice\":$sent}}}\n")?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv(connection, mut answer)? > 0 { if answer.to_str()?.ends_with("\n") { break } }
+    std.json.Cursor.new(answer.view_of()).field("result")?.field("tick")?.as_u64()?
+}
+
+/// One question to the test player that is built from Mojang's packet classes. Gives the JSON of the result.
+fn ask(mut player: std.sys.IoChild, method: str, params: str) -> str fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    player.write_all("{\"id\":1,\"method\":\"$method\",\"params\":{\"player\":\"Alice\",$params}}\n")?
+    let answer = std.bytes.Bytes.new()
+    while player.read_stdout_some(mut answer)? > 0 { if answer.to_str()?.ends_with("\n") { break } }
+    std.json.Cursor.new(answer.view_of()).field("result")?.raw()?.to_str()?
+}
+
+/// How many packets Alice has sent once this click is on its way.
+fn click(mut player: std.sys.IoChild) -> u64 fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.Cursor.new(ask(mut player, "act", CLICK)?).field("sent")?.as_u64()?
+}
+
+/// The blocks that changed for Alice up to this tick since she was asked last, like "7: 2 65 3 stone".
+fn seen(mut player: std.sys.IoChild, tick: u64) -> Vec<str> fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let answer = ask(mut player, "observe", "\"tick\":$tick")?
+    let events = std.json.Cursor.new(answer).field("events")?
+    let blocks: Vec<str> = []
+    while events.next_elem()? is .Some(event) {
+        let kind = event.field("kind")?.as_str()?
+        assert kind != "disconnect"
+        if kind != "block" { continue }
+        let pos = std.text.join(["$n" for n in event.field("pos")?.decode<Vec<i32>>()?], " ")
+        blocks.push("${event.field("tick")?.as_u64()?}: $pos ${event.field("state")?.as_str()?}")
+    }
+    blocks
+}
+
+fn until(what: str, is_so: () -> bool) needs { std.sys.Clock, std.sys.Stdio } {
+    let give_up = std.sys.Clock.now() + 20000000000
+    while !is_so() {
+        if std.sys.Clock.now() > give_up { std.sys.Stdio.eprintln("gave up waiting until $what") }
+        assert std.sys.Clock.now() < give_up
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn Site.tick(site: Site) -> Option<u64> needs { std.sys.Process } {
+    let status = std.json.decode<driver.Status>(site.says("status --json") ?? "") ?? { return .None }
+    .Some(status.tick)
+}
+
+fn Site.wait_for_lamp(site: Site, mut player: std.sys.IoChild, is_lit: bool)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    // The player answers only once for each tick, and may already have been asked for this one.
+    let asked = site.tick()
+    until("Alice sees lit=$is_lit") { =>
+        let now = site.tick()
+        if now == asked { return false }
+        asked = now
+        !ticks_of(seen(mut player, now ?? 0) ?? { return false }, "$LAMP redstone_lamp[lit=$is_lit]").is_empty()
+    }
+}
+
+/// The number at the end of "paused at tick 12".
+fn last_number(said: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let words = said.split(" ")
+    std.num.parse_u64(words[words.len() - 1])?
+}
+
+// Only tests with a parameter are named in the output of `blood test`, and this one has to say that it is left out.
+test "a controlled server and its player (LEFT OUT unless `just control-check` runs it)" (_seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let program = std.sys.Env.var("PAPERCUT_CONTROL_CHECK") ?? ""
+        assert program.is_empty() || std.sys.Fs.exists(program)?
+        if program.is_empty() { return }
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let site = site_in(folder.path(), program)?
+        let (server, guard, port) = site.start(["--port", "0", "--control"])?
+        defer std.sys.IoChild.abort(move server)
+        defer std.sys.PipeChild.abort(move guard)
+        let command = std.sys.argv_command(["mpt/java/run", "player"])
+        let streams = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: false }
+        let player = std.sys.spawn_io(command, streams)?
+        defer std.sys.IoChild.abort(move player)
+
+        let _ = ask(mut player, "join", "\"port\":$port")?
+        assert site.says("players")?.starts_with("Alice at 0.5 66.0 0.5")
+        let _ = site.says("place $LEVER lever[face=floor] $LAMP redstone_lamp")?
+
+        // Nothing happens during a pause, and the next step has it all.
+        let _ = site.says("pause")?
+        let here = last_number(site.says("step")?)?
+        assert !ticks_of(seen(mut player, here)?, "$LAMP redstone_lamp[lit=false]").is_empty()
+        let sent = click(mut player)?
+        let _ = site.says("place 3 66 3 glass")?
+        let later = std.sys.Clock.now() + 300000000
+        until("0.3 s are over") { => std.sys.Clock.now() > later }
+        assert site.says("status")?.starts_with("tick $here, paused")
+        assert site.says("block $LAMP")? == "redstone_lamp[lit=false]"
+        let on = site.step(1, sent)?
+        assert on == here + 1
+        let lines = seen(mut player, on)?
+        assert lines.contains("$on: $LAMP redstone_lamp[lit=true]") && lines.contains("$on: 3 66 3 glass")
+        let hash = site.says("hash")?
+        assert site.step(10, click(mut player)?)? == on + 10
+        let lamp = [line.clone() for line in seen(mut player, on + 10)? if line.contains(LAMP)]
+        assert lamp == ["${on + 4}: $LAMP redstone_lamp[lit=false]"]
+
+        // Of two clicks a step takes the first, and one that waits for too much can be cut short.
+        let (first, second) = (click(mut player)?, click(mut player)?)
+        assert site.step(3, first)? == on + 13
+        // The answer to a click repeats the block, so one change can show up twice.
+        assert ticks_of(seen(mut player, on + 13)?, LEVER) == [on + 11]
+        assert site.step(1, second)? == on + 14
+        assert ticks_of(seen(mut player, on + 14)?, LEVER) == [on + 14]
+        scope {
+            let waiting = fork { site.step(1, second + 1000) ?? 0 }
+            until("the step waits for packets") { => (site.says("status") ?? "").starts_with("tick ${on + 14}, stepping") }
+            let _ = site.says("pause") ?? ""
+            assert std.tasks.Task.join(move waiting) is .Ok(tick) && tick == on + 14
+        }
+
+        let _ = site.says("resume")?
+        let resumed = std.sys.Clock.now()
+        let waited = waited_for_core(server.pid())?
+        until("60 more ticks") { => (site.tick() ?? 0) >= on + 74 }
+        // Only the time in which the server had a core counts, so a busy machine does not make it late.
+        let seconds = (std.sys.Clock.now() - resumed).to_f64() / 1e9
+        let lost = waited_for_core(server.pid())? - waited
+        let ticks = ((site.tick() ?? 0) - on - 14).to_f64()
+        assert ticks / 20.0 < seconds + 0.2 && seconds - ticks / 20.0 < lost + 0.3
+        // The lamp is still on from her last click, and another one now would keep it on.
+        site.wait_for_lamp(mut player, false)
+        let _ = click(mut player)?
+        site.wait_for_lamp(mut player, true)
+        assert site.says("hash --tick $on")? == hash
+        assert site.says("inputs $on")?.contains("Alice uses $LEVER")
+
+        // Nobody says when the measuring starts, so she clicks until it is over.
+        scope {
+            let profiling = fork { (site.says("profile 40 --timeline ${site.folder}/trace.json") ?? "").clone() }
+            until("the profile is written") { =>
+                let _ = click(mut player) ?? 0
+                std.sys.Fs.exists("${site.folder}/trace.json") ?? false
+            }
+            let .Ok(report) = std.tasks.Task.join(move profiling) else { assert false }
+            assert report.contains("lever click") && report.contains("the network thread was busy")
+        }
+        let trace = std.sys.Fs.read_text("${site.folder}/trace.json")?
+        assert trace.split("\"name\":\"tick\"").len() == 41 && trace.contains("\"wake-up\"")
+
+        // The network writes down what it holds once a second, so its parts can be missing at first.
+        until("the parts of the network") { =>
+            let report = std.json.decode<driver.MemoryReport>(site.says("memory --json") ?? "") ?? { return false }
+            assert report.parts.fold(0, { sum, part => sum + part.held }) == (report.heap ?? 0)
+            assert held(report, "other") < (report.heap ?? 0) / 2
+            assert report.players.len() == 1 && report.players[0].player == "Alice" && report.players[0].held < 200000
+            held(report, "network buffers") > 0 && held(report, "data for joining") > 0
+        }
+
+        let _ = site.says("pause")?
+        stop(mut server)?
+        assert !std.sys.Fs.exists("${site.folder}/$CONTROL")?
+        let recording = std.sys.Fs.list("${site.folder}/.papercut")?.find({ file => file.name.ends_with(".rec") }) ?? { assert false }
+        assert site.says("diff .papercut/${recording.name}")?.starts_with("no difference in ")
+
+        let (closed, its_guard, _) = site.start(["--port", "0"])?
+        defer std.sys.IoChild.abort(move closed)
+        defer std.sys.PipeChild.abort(move its_guard)
+        assert site.run("pause")?.stderr.contains("no running server")
+        stop(mut closed)?
+    }
+}
+
+fn held(report: driver.MemoryReport, name: str) -> u64 {
+    for part in report.parts { if part.part == name { return part.held } }
+    assert false
+}
+
+/// Seconds in which the thread of the ticks was ready to run and had no core.
+fn waited_for_core(pid: u32) -> f64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    std.num.parse_u64(std.sys.Fs.read_text("/proc/$pid/schedstat")?.split(" ")[1])?.to_f64() / 1e9
+}
+
+/// When `seen` tells of a block, or of one state of it.
+fn ticks_of(lines: Vec<str>, block: str) -> Vec<u64> {
+    let ticks: Vec<u64> = []
+    for line in lines { if line.contains(": $block") { ticks.push(std.num.parse_u64(line.split(":")[0]) ?? 0) } }
+    ticks.dedup()
+    ticks
+}
+
+/// As Ctrl-C does.
+fn stop(mut server: std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Process.kill(server.pid().to_u64(), 2)?
+    assert server.wait_within(10000000000)? == .Some(.Code { code: 0 })
+}

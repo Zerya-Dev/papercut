@@ -3,7 +3,7 @@
 A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per package).
 
 - `app`: the program. `pkg/world`: state, tick, recording. `pkg/net`: packets and connections. They meet only through
-  the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server.
+  the types in `pkg/world/contract.blood`. `pkg/driver`: MPT and live control of a server. `pkg/tool`: the commands.
 - `mpt/`: the test suite for any Minecraft server, under MIT. It never depends on the rest. Its parts meet in
   `mpt/docs/protocol.md` and `mpt/src/protocol.ts`.
 - `pkg/extractor`: gets everything we need out of Minecraft, see [docs/extractor.md](docs/extractor.md).
@@ -20,6 +20,17 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
   on GitHub cannot compare with vanilla, so only your own run shows such a mistake. `just ci` leaves out MPT's own
   tests if they passed here with the same files, `just mpt-check` always runs them. `just doctor` says what is
   missing.
+
+## Looking into a server
+
+- `papercut --control` starts a server that tools may control; the owner decides that, it is off by default.
+- `papercut help` lists the commands. The same ones look at the running server, at an earlier tick of it (`--tick N`) and
+  at a recording (`--recording FILE`); `pause`, `step`, `place` and `resume` control the server.
+- `papercut profile` shows where ticks spend their time, on a running server or on a recording. `--timeline FILE` writes
+  every piece of work for Perfetto. It also counts what each part asks the heap for.
+- `papercut memory` shows what holds the memory of a running server, and what rises steadily, which needs two minutes.
+- After a crash: `papercut status --recording FILE`, then `inputs`, `changes` and `diff`. The recording of a server is in
+  `.papercut/`, the one of an MPT run next to its `MPT_READY` file.
 
 ## Minecraft source and data
 

@@ -67,6 +67,12 @@ mpt-test *args: mpt-install
 mpt-check *arguments: mpt-install
     @just mpt-check-parts {{ arguments }}
 
+# Pause, step and change a server while a test player is on it
+[group("check one part")]
+control-check: extract
+    blood build papercut.main -o .blood/papercut
+    PAPERCUT_CONTROL_CHECK=.blood/papercut BLOOD_TEST_TIMEOUT_MS=120000 blood test app -k 'just control-check' --seeds 1
+
 # Does a server keep the promises of MPT's protocol? `just driver-check -e vanilla`
 [group("check one part")]
 driver-check *arguments: mpt-install
@@ -145,7 +151,7 @@ mpt-check-parts *arguments:
     if [ -z "$(counted \( -type f -o -type d \) -cnewer "$started" | tr -d '\0')" ]; then echo "$inputs" >"$passed"; fi
 
 [private]
-ci-parts: check-all mpt-test driver-check
+ci-parts: check-all mpt-test driver-check control-check
 
 [parallel, private]
 check-all: papercut-check (mpt-check "--unless-passed")

@@ -1,0 +1,163 @@
+namespace tool
+
+/// How many kinds of work the text lists; `--json` has all of them.
+const WORK_LINES: u64 = 20
+
+fn Call.profile(call: Call, setup: Setup) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+{
+    if call.tick is .Some(_) { fail Trouble { message: "name the ticks without --tick, for example: papercut profile 100 200" } }
+    let end: Option<RecordingEnd> = .None
+    let report = if call.recording is .Some(_) || call.run is .Some(_) {
+        call.expect_words(0, 2, "profile [FROM [TO]] --recording FILE")?
+        let past = call.open_past(setup)?
+        end = past.end.clone()
+        call.profile_recording(mut past)?
+    } else {
+        call.expect_words(0, 1, "profile [N]")?
+        let ticks = call.optional_number(0)? ?? 100
+        let params = "{\"ticks\":$ticks,\"timeline\":${call.timeline.is_some()}}"
+        read<driver.ProfileReport>(result_of(call.find_server()?.ask(request_line("papercut:profile", params))?)?)?
+    }
+    if report.ticks == 0 { fail Trouble { message: "no tick ended while the profile ran" } }
+    let note = ""
+    if call.timeline is .Some(path) && std.mem.take(mut report.timeline) is .Some(timeline) {
+        std.sys.Fs.write_atomic(path, trace_of(timeline, report.first_tick))?
+        note = "${counted(timeline.slices.len(), "piece")} of work in $path, open it in https://ui.perfetto.dev\n"
+        if timeline.left_out > 0 { note = "the first $note${timeline.left_out} later ones did not fit, so profile fewer ticks\n" }
+    }
+    if call.is_json { return json_answer(end, std.json.encode(report)) }
+    "${report_text(report)}$note"
+}
+
+/// Ticks that ran in the recorded server run again here, without its network and without writing a recording.
+fn Call.profile_recording(call: Call, mut past: Past) -> driver.ProfileReport
+    needs { std.sys.Stdio } fails { Trouble }
+{
+    let run = past.contents.choose(call.run)?
+    let (from, to) = call.range(0, run)?
+    if from == 0 || from > run.ticks { fail Trouble { message: "run ${run.run} has ticks 1 to ${run.ticks}" } }
+    past.go_to(.Some(run.run), .Some(from - 1))?
+    past.replay.engine.start_profile(if call.timeline is .Some(_) { driver.TIMELINE_LIMIT } else { 0 })
+    while past.replay.engine.world.tick < to {
+        let .Some(done) = past.next()? else { break }
+        past.warn_of_other_code(done)
+    }
+    driver.finish_profile(mut past.replay.engine, .None)
+}
+
+fn report_text(r: driver.ProfileReport) -> str {
+    let lines: Vec<str> = [
+        "ticks ${r.first_tick} to ${r.last_tick}: ${time_text(r.total_ns / r.ticks)} per tick, median ${time_text(r.median_ns)}, p95 ${time_text(r.p95_ns)}, slowest ${time_text(r.slowest_ns)} in tick ${r.slowest_tick}",
+        "about ${percent(r.measuring_ns, r.total_ns)} of this is the measuring itself",
+        "",
+        "${left("part of the tick", 28)}${right("per tick", 12)}${right("share", 8)}${right("allocs", 9)}${right("bytes", 11)}",
+    ]
+    let (rest, allocs, bytes) = (r.total_ns, r.total_allocs, r.total_bytes)
+    for p in r.parts {
+        rest -= std.num.min(p.ns, rest)
+        lines.push("${part_line(p.part, p.ns, r)}${heap_columns(p.allocs, p.bytes, r.ticks)}")
+        allocs -= p.allocs
+        bytes -= p.bytes
+    }
+    lines.push("${part_line("everything else", rest, r)}${heap_columns(allocs, bytes, r.ticks)}")
+    if r.network is .Some(n) {
+        lines.push("")
+        lines.push("beside the ticks the network thread was busy for ${time_text(n.busy_ns / r.ticks)} per tick: ${counted(n.wakes, "wake-up")}, ${counted(n.packets, "packet")} from players, ${n.bytes_in} bytes in, ${n.bytes_out} bytes out, ${per(n.allocs, r.ticks)} allocs of ${size_text(n.alloc_bytes / r.ticks)}")
+    }
+    if r.work.is_empty() { return joined(lines) }
+    lines.push("")
+    lines.push("${left("by behaviour", 28)}${right("per tick", 12)}${right("share", 8)}")
+    for p in by_behavior(r.work) { lines.push("${part_line(p.part, p.ns, r)}${heap_columns(p.allocs, p.bytes, r.ticks)}") }
+    lines.push("")
+    lines.push("${left("work on blocks", 44)}${right("count", 10)}${right("each", 12)}${right("share", 8)}${right("with caused", 13)}${right("allocs", 9)}${right("bytes", 11)}")
+    let shown = std.num.min(r.work.len(), WORK_LINES)
+    for w in r.work[..shown] {
+        let name = if w.block.is_empty() { w.work.clone() } else { "${w.block} ${w.work}" }
+        let whole = if w.total_ns > w.own_ns { time_text(w.total_ns / w.count) } else { "" }
+        lines.push("${left(name, 44)}${right("${w.count}", 10)}${right(time_text(w.own_ns / w.count), 12)}${right(percent(w.own_ns, r.total_ns), 8)}${right(whole, 13)}${heap_columns(w.own_allocs, w.own_bytes, w.count)}".trim_end())
+    }
+    if r.work.len() > shown { lines.push("and ${r.work.len() - shown} more, see --json") }
+    joined(lines)
+}
+
+fn part_line(name: str, ns: u64, r: driver.ProfileReport) -> str {
+    "${left(name, 28)}${right(time_text(ns / r.ticks), 12)}${right(percent(ns, r.total_ns), 8)}"
+}
+
+fn heap_columns(allocs: u64, bytes: u64, pieces: u64) -> str {
+    if allocs == 0 { return "" }
+    "${right(per(allocs, pieces), 9)}${right(size_text(bytes / pieces), 11)}"
+}
+
+fn per(count: u64, pieces: u64) -> str { "${rounded(count.to_f64() / pieces.to_f64(), 100.0)}" }
+
+fn by_behavior(work: Vec<driver.BlockTime>) -> Vec<driver.PartTime> {
+    let found: Vec<driver.PartTime> = []
+    for w in work {
+        if w.behavior.is_empty() { continue }
+        if found.find_index({ p => p.part == w.behavior }) is .Some(i) {
+            found[i].ns += w.own_ns
+            found[i].allocs += w.own_allocs
+            found[i].bytes += w.own_bytes
+        } else {
+            found.push(driver.PartTime { part: w.behavior.clone(), ns: w.own_ns, allocs: w.own_allocs, bytes: w.own_bytes })
+        }
+    }
+    found.sort_by { a, b => b.ns.cmp(a.ns) }
+    found
+}
+
+fn time_text(ns: u64) -> str {
+    if ns < 1000 { return "$ns ns" }
+    if ns < 1000000 { return "${rounded(ns.to_f64() / 1000.0, 10.0)} us" }
+    "${rounded(ns.to_f64() / 1000000.0, 100.0)} ms"
+}
+
+fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1048576 { return "${rounded(bytes.to_f64() / 1024.0, 10.0)} KB" }
+    "${rounded(bytes.to_f64() / 1048576.0, 10.0)} MB"
+}
+
+fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0%" }
+    "${rounded(part.to_f64() * 100.0 / whole.to_f64(), 10.0)}%"
+}
+
+fn left(text: str, width: u64) -> str { "$text${spaces(width, text.len())}" }
+
+fn right(text: str, width: u64) -> str { "${spaces(width, text.len())}$text" }
+
+fn spaces(width: u64, used: u64) -> str { " ".repeat(if width > used { width - used } else { 1 }) }
+
+/// Chrome's trace format, which Perfetto reads. Its times are microseconds.
+fn trace_of(timeline: driver.Timeline, first_tick: u64) -> str {
+    let names = [std.json.encode(name) for name in timeline.names]
+    let events: Vec<str> = Vec.with_capacity(timeline.slices.len() + 1)
+    events.push("{\"ph\":\"M\",\"pid\":1,\"tid\":1,\"name\":\"thread_name\",\"args\":{\"name\":\"ticks\"}}")
+    if !timeline.network.is_empty() {
+        events.push("{\"ph\":\"M\",\"pid\":1,\"tid\":2,\"name\":\"thread_name\",\"args\":{\"name\":\"network\"}}")
+    }
+    for w in timeline.network {
+        events.push("{\"ph\":\"X\",\"pid\":1,\"tid\":2,\"ts\":${micros(w[0])},\"dur\":${micros(w[1])},\"name\":\"wake-up\"}")
+    }
+    let tick = first_tick
+    for s in timeline.slices {
+        let name = timeline.names[s[2].to_u64()]
+        let details = ""
+        if name == "tick" {
+            details = ",\"args\":{\"tick\":$tick}"
+            tick += 1
+        } else if s.len() == 6 {
+            details = ",\"args\":{\"x\":${s[3]},\"y\":${s[4]},\"z\":${s[5]}}"
+        }
+        events.push("{\"ph\":\"X\",\"pid\":1,\"tid\":1,\"ts\":${micros(s[0])},\"dur\":${micros(s[1])},\"name\":${names[s[2].to_u64()]}$details}")
+    }
+    "{\"displayTimeUnit\":\"ns\",\"traceEvents\":[\n${std.text.join(events, ",\n")}\n]}\n"
+}
+
+fn micros(ns: i64) -> str {
+    let rest = "${ns % 1000}"
+    "${ns / 1000}.${"0".repeat(3 - rest.len())}$rest"
+}

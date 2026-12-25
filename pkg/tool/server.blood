@@ -1,0 +1,81 @@
+namespace tool
+
+struct Server { control: str, port: u16, recording: Option<str> }
+
+fn Call.find_server(call: Call) -> Server needs { std.sys.Fs } fails { Trouble } {
+    let text = try { std.sys.Fs.read_text(call.control)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            fail Trouble { message: "no running server with control turned on: cannot read ${call.control}" }
+        }
+    }
+    let driver.Announcement { driver: port, recording } = std.json.decode<driver.Announcement>(text) ?? {
+        fail Trouble { message: "${call.control} was not written by a server" }
+    }
+    Server { control: call.control.clone(), port, recording }
+}
+
+/// Sends one line on a connection of its own and waits for the answer, however long a step takes.
+fn Server.ask(server: Server, line: str) -> str needs { std.sys.Net } fails { Trouble, std.sys.IoError } {
+    let connection = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None) ?? {
+        let rest = if server.recording is .Some(path) { ", look into its recording with --recording $path" } else { "" }
+        fail Trouble { message: "the server of ${server.control} is gone$rest" }
+    }
+    defer std.sys.Net.close_quiet(move connection)
+    std.sys.Net.send(connection, line)?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv(connection, mut answer)? > 0 {
+        if answer.view_of()[answer.len() - 1] == '\n' { break }
+    }
+    if answer.is_empty() { fail Trouble { message: "the server closed the connection without an answer" } }
+    answer.to_str() ?? { fail Trouble { message: "the server gave an answer that is not text" } }
+}
+
+fn Call.control_server(call: Call) -> str needs { std.sys.Net, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let (method, params) = match call.command {
+        "step" => {
+            call.expect_words(0, 1, "step [N]")?
+            ("step", "{\"ticks\":${call.optional_number(0)? ?? 1}}")
+        }
+        "place" => ("scene", std.json.encode(driver.Area { blocks: call.blocks()? })),
+        _ => {
+            call.expect_words(0, 0, call.command)?
+            ("papercut:${call.command}", "{}")
+        }
+    }
+    let result = result_of(call.find_server()?.ask(request_line(method, params))?)?
+    if call.is_json { return "$result\n" }
+    if call.command == "place" { return "placed ${counted(call.words.len() / 4, "block")}\n" }
+    let at = read<driver.AtTick>(result)?.tick
+    match call.command {
+        "pause" => "paused at tick $at\n",
+        "resume" => "running from tick $at\n",
+        _ => "tick $at\n",
+    }
+}
+
+fn Call.blocks(call: Call) -> Vec<driver.Placed> fails { Trouble } {
+    let count = call.words.len()
+    if count == 0 || count % 4 != 0 { fail Trouble { message: "expected: papercut place X Y Z STATE ..." } }
+    let blocks: Vec<driver.Placed> = []
+    for i in 0..count / 4 {
+        blocks.push(driver.Placed { pos: call.position(i * 4)?, state: call.words[i * 4 + 3].clone() })
+    }
+    blocks
+}
+
+fn Call.describe_server(call: Call) -> str needs { std.sys.Net, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let result = result_of(call.find_server()?.ask(request_line("papercut:status", "{}"))?)?
+    if call.is_json { return "$result\n" }
+    let status = read<driver.Status>(result)?
+    let first = "tick ${status.tick}, ${status.mode}"
+    if status.rate is .Some(rate) { first.push(", ${rounded(rate, 10.0)} ticks per second") }
+    let lines: Vec<str> = [first]
+    if status.times is .Some(t) {
+        lines.push("tick time ${t.median_ms} ms median, ${t.p95_ms} ms p95, ${t.max_ms} ms max (last ${t.ticks} ticks)")
+    }
+    lines.push("${counted(status.players, "player")}, ${counted(status.scheduled, "scheduled tick")}")
+    if status.recording is .Some(path) {
+        lines.push(if status.recording_ended is .Some(why) { "the recording $path has ended, $why" } else { "recording $path" })
+    }
+    joined(lines)
+}

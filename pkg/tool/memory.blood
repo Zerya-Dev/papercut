@@ -1,0 +1,177 @@
+namespace tool
+
+/// How many players the text lists; `--json` has all of them.
+const PLAYER_LINES: u64 = 10
+const SLOW_LOOK_NS: u64 = 1000000
+const USUAL_PAUSE_MS: u64 = 5000
+
+fn Call.memory(call: Call) -> str needs { std.sys.Net, std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if call.recording is .Some(_) || call.tick is .Some(_) || call.run is .Some(_) {
+        fail Trouble { message: "memory works only on a running server, a recording does not hold it" }
+    }
+    call.expect_words(0, 0, "memory")?
+    let result = result_of(call.find_server()?.ask(request_line("papercut:memory", "{\"history\":${call.is_json}}"))?)?
+    if call.is_json { "$result\n" } else { memory_text(read<driver.MemoryReport>(result)?) }
+}
+
+fn memory_text(r: driver.MemoryReport) -> str {
+    let lines: Vec<str> = []
+    if r.resident is .Some(resident) {
+        let peak = if r.peak is .Some(peak) { "${size_text(peak)} at most" } else { "the most is unknown" }
+        lines.push("tick ${r.tick}: ${size_text(resident)} resident, $peak")
+    } else {
+        lines.push("tick ${r.tick}: this system does not say how much is resident")
+    }
+    for (name, bytes, what) in [
+        ("in use", r.heap, "listed below"),
+        ("freed, but kept", r.freed, "malloc gives it to the next requests"),
+        ("the program", r.program, "code and libraries"),
+        ("the rest", r.rest, "stacks of threads and what malloc needs itself"),
+    ] {
+        lines.push("  ${left(name, 18)}${right(if bytes is .Some(b) { size_text(b) } else { "unknown" }, 10)}  $what")
+    }
+    if r.untouched is .Some(bytes) && bytes > 0 {
+        lines.push("  ${left("not resident", 18)}${right(size_text(bytes), 10)}  counted above, but nothing is written there")
+    }
+    lines.push("")
+    lines.append_move(part_lines(r))
+    if !r.players.is_empty() { lines.append_move(player_lines(r.players)) }
+    lines.push("")
+    lines.append_move(growth_lines(r))
+    let heap = if r.heap_took_ns >= SLOW_LOOK_NS { ", ${time_text(r.heap_took_ns)} of it in the heap" } else { "" }
+    lines.push("the ticks waited ${time_text(r.took_ns)} for this look$heap")
+    lines.push(if r.look_every_ms <= USUAL_PAUSE_MS {
+        "the server itself looks every ${seconds(r.look_every_ms)}"
+    } else {
+        "the server itself looks again ${seconds(r.look_every_ms)} after its last look, because that took ${time_text(r.last_took_ns)}"
+    })
+    if r.heap_every_ms > r.look_every_ms {
+        lines.push("it looks at the heap again ${seconds(r.heap_every_ms)} after its last look there, because that took ${time_text(r.last_heap_took_ns)}: a heap in many pieces is slow")
+    }
+    joined(lines)
+}
+
+fn part_lines(r: driver.MemoryReport) -> Vec<str> {
+    let recent = if r.recent is .Some(g) && g.over_ms >= 1000 { g.held.clone() } else { [] }
+    let change = if r.recent is .Some(g) && !recent.is_empty() { "last ${minutes(g.over_ms)}" } else { "" }
+    let lines: Vec<str> = ["${left("in use", 26)}${right("holds", 10)}${right("filled", 10)}${right(change, 16)}"]
+    let owners = if r.heap.is_some() { r.parts.len() - 1 } else { r.parts.len() }
+    let order = [i for i in 0..owners]
+    order.sort_by { a, b => r.parts[b].held.cmp(r.parts[a].held) }
+    if r.heap.is_some() { order.push(owners) }
+    for i in order {
+        let p = r.parts[i]
+        if p.held == 0 { continue }
+        let grown = if !recent.is_empty() && recent[i] is .Some(bytes) { signed_size(bytes) } else { "" }
+        let each = if p.part == "world sections" && p.count > 0 { ", ${size_text(p.held / p.count)} each" } else { "" }
+        let count = if p.count > 0 { "  ${counted_things(p.part, p.count)}$each" } else { "" }
+        lines.push("${left(p.part, 26)}${right(size_text(p.held), 10)}${right(size_text(p.used), 10)}${right(grown, 16)}$count")
+    }
+    if r.heap.is_none() { lines.push("${left("other", 26)}${right("unknown", 10)}") }
+    lines
+}
+
+fn counted_things(part: str, count: u64) -> str {
+    match part {
+        "world sections" => counted(count, "section"),
+        "block facts" => counted(count, "block"),
+        "change lists" => counted(count, "entry").replace("entrys", "entries"),
+        "scheduled ticks" | "profile" => counted(count, "tick"),
+        "players in the world" | "views of players" => counted(count, "player"),
+        "recording" => counted(count, "byte"),
+        "memory history" => counted(count, "look"),
+        "tools" | "network buffers" => counted(count, "connection"),
+        "packets not handled yet" => counted(count, "packet"),
+        "chunks on their way" => counted(count, "tick"),
+        _ => "$count",
+    }
+}
+
+fn player_lines(players: Vec<driver.PlayerMemory>) -> Vec<str> {
+    let sorted = players.clone()
+    sorted.sort_by { a, b => b.held.cmp(a.held) }
+    let sum: u64 = 0
+    for p in sorted { sum += p.held }
+    let lines: Vec<str> = ["", "of this for each player, ${size_text(sum / sorted.len())} on average"]
+    let shown = std.num.min(sorted.len(), PLAYER_LINES)
+    for p in sorted[..shown] { lines.push("  ${left(p.player, 24)}${right(size_text(p.held), 10)}") }
+    if sorted.len() > shown { lines.push("  and ${sorted.len() - shown} more, see --json") }
+    lines
+}
+
+fn growth_lines(r: driver.MemoryReport) -> Vec<str> {
+    let lines: Vec<str> = []
+    let shown: u64 = 1000
+    if r.recent is .Some(g) && g.over_ms >= shown && g.heap is .Some(heap) {
+        lines.push(growth_text(r, g, heap))
+        shown = g.over_ms * 11 / 10
+    }
+    if r.since_start is .Some(g) && g.over_ms >= shown && g.heap is .Some(heap) { lines.push(growth_text(r, g, heap)) }
+    let named: u64 = 0
+    for rising in r.rising {
+        let bytes = rising.bytes
+        let more = "rises steadily, ${size_text(bytes)} more in ${minutes(rising.over_ms)}"
+        if rising.what == "heap" || rising.what == "resident" {
+            // Both only repeat what a part already says.
+            if named > 0 { continue }
+            lines.push(if rising.what == "heap" {
+                "in use: $more, but no part alone does"
+            } else {
+                "resident: $more, but not what is in use: freed memory may lie in pieces between used ones"
+            })
+        } else if rising.what == "other" && bytes < named / 3 {
+            // Tables tell their size only roughly, and `other` gets the difference.
+            continue
+        } else if rising.to > rising.from {
+            lines.push("${rising.what}: $more, because there are more of them: ${counted_things(rising.what, rising.from)}, now ${rising.to}")
+        } else {
+            lines.push("${rising.what}: $more, and nothing it counts explains that. If it goes on, it is a leak")
+        }
+        named = std.num.max(named, bytes)
+    }
+    lines.append_move(checked_lines(r))
+    lines
+}
+
+/// Over which times nothing else rose, because a growth outside of them is not seen.
+fn checked_lines(r: driver.MemoryReport) -> Vec<str> {
+    if r.checked_ms.is_empty() { return ["too early to say whether something rises steadily, that needs two minutes"] }
+    let what = if r.rising.is_empty() { "nothing" } else { "nothing else" }
+    if r.checked_heap_ms == r.checked_ms { return ["$what rose steadily in the last ${times(r.checked_ms)}"] }
+    let parts = if r.rising.is_empty() { "no part" } else { "no other part" }
+    let heap = if r.checked_heap_ms.is_empty() {
+        "whether \"other\" rises cannot be said, for too few looks at the heap"
+    } else {
+        "\"other\" is looked at less often, so that only holds for it in the last ${times(r.checked_heap_ms)}"
+    }
+    ["$parts rose steadily in the last ${times(r.checked_ms)}", heap]
+}
+
+fn times(all: Vec<u64>) -> str {
+    let text = minutes(all[0])
+    for i in 1..all.len() { text = "$text${if i == all.len() - 1 { " or " } else { ", " }}${minutes(all[i])}" }
+    text
+}
+
+fn growth_text(r: driver.MemoryReport, g: driver.Growth, heap: i64) -> str {
+    if heap <= 0 { return "in use: ${size_text((-heap).to_u64())} less than ${minutes(g.over_ms)} ago" }
+    let (most, bytes) = (0u64, 0i64)
+    for i in 0..g.held.len() {
+        if g.held[i] is .Some(held) && held > bytes {
+            most = i
+            bytes = held
+        }
+    }
+    "in use: grew by ${size_text(heap.to_u64())} in the last ${minutes(g.over_ms)}, most of it in ${r.parts[most].part} (${size_text(bytes.to_u64())})"
+}
+
+fn signed_size(bytes: i64) -> str {
+    if bytes == 0 { "0" } else if bytes < 0 { "-${size_text((-bytes).to_u64())}" } else { "+${size_text(bytes.to_u64())}" }
+}
+
+fn minutes(ms: u64) -> str {
+    let m = ms.to_f64() / 60000.0
+    if ms < 120000 { "${ms / 1000} s" } else if m < 120.0 { "${rounded(m, 10.0)} min" } else { "${rounded(m / 60.0, 10.0)} h" }
+}
+
+fn seconds(ms: u64) -> str { if ms < 10000 { "${rounded(ms.to_f64() / 1000.0, 10.0)} s" } else { minutes(ms) } }
