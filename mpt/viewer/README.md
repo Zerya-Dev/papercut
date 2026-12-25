@@ -40,6 +40,7 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
   changed or should have. The first failed step is open. Choose a step to see that moment.
 - In a long scene, such as the flight of a machine, the camera goes with what changes, also after you turned or zoomed.
   F shows the whole scene, and F again follows.
+- When the graphics card is too slow for a large scene, it is less sharp while the camera moves.
 - The tape above has a picture for each change, what was done, and the checks as green and red points. Move over it to look,
   click to stay. The wheel zooms, and dragging the numbers or the bar below moves to another part of a long run. **Signals**
   shows the same part.

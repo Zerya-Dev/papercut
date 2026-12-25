@@ -1,10 +1,11 @@
 import type { BlockState } from "../../../src/protocol.ts"
 import { parseBlock } from "../model/block.ts"
 import { type Atlas, plainAtlas } from "./atlas.ts"
-import { SIDES } from "./blocks.ts"
 import { boxFaces, type Hidden } from "./faces.ts"
+import { pack, type Packed } from "./packed.ts"
 import type { BlockFaces, Resources } from "./resources.ts"
 import { simpleShape } from "./shapes.ts"
+import { SIDES } from "./sides.ts"
 
 const JOINS_ITSELF = /(glass|(^|_)ice|water|lava|slime_block|honey_block)$/
 const NONE = new Float32Array()
@@ -43,12 +44,14 @@ export class Looks {
   }
 }
 
+export type PackedFaces = Record<keyof BlockFaces, Packed>
+
 export class Look {
   readonly isFull: boolean
   /** Two neighbours with the same name here hide their sides from each other. */
   readonly joins: string | undefined
   private readonly make: (hidden: Hidden) => BlockFaces
-  private readonly known: BlockFaces[] = []
+  private readonly known: PackedFaces[] = []
 
   constructor(isFull: boolean, joins: string | undefined, make: (hidden: Hidden) => BlockFaces) {
     this.isFull = isFull
@@ -57,7 +60,13 @@ export class Look {
   }
 
   /** Without the sides that neighbours hide, one bit for each of `SIDES`. */
-  faces(hidden: number): BlockFaces {
-    return (this.known[hidden] ??= this.make(Object.fromEntries(SIDES.map(({ side }, bit) => [side, (hidden & (1 << bit)) !== 0]))))
+  faces(hidden: number): PackedFaces {
+    let faces = this.known[hidden]
+    if (!faces) {
+      const { solid, seeThrough } = this.make(Object.fromEntries(SIDES.map(({ side }, bit) => [side, (hidden & (1 << bit)) !== 0])))
+      faces = { solid: pack(solid, true), seeThrough: pack(seeThrough, false) }
+      this.known[hidden] = faces
+    }
+    return faces
   }
 }

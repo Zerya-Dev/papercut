@@ -10,7 +10,17 @@ const RECENT = 20
 const MOST = 0.5
 
 export function boundsOf(timelines: readonly Timeline[]): Bounds {
-  return around(timelines.flatMap(({ history }) => [...history.keys()].map(posOf))) ?? { min: [0, 0, 0], max: [1, 1, 1] }
+  const all = timelines.map(ownBounds).filter((bounds) => bounds !== undefined)
+  return all.length > 0 ? union(all) : { min: [0, 0, 0], max: [1, 1, 1] }
+}
+
+const known = new WeakMap<Timeline, { bounds: Bounds | undefined }>()
+
+/** The scene, its camera and the pictures all ask for them. */
+function ownBounds(timeline: Timeline): Bounds | undefined {
+  let own = known.get(timeline)
+  if (!own) known.set(timeline, (own = { bounds: around([...timeline.history.keys()].map(posOf)) }))
+  return own.bounds
 }
 
 /** For each tick the place to look at, all of the same size, or nothing when the scene is better seen as a whole. */
