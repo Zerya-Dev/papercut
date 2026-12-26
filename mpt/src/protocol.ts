@@ -253,9 +253,9 @@ export type EntityChange =
   | { change: "velocity"; velocity: Place }
   /**
    * Only what changed. Without a word about it, an entity is grown up, has full air and no frost, and its variant and health
-   * are not known. `points` are those of an orb.
+   * are not known.
    */
-  | { change: "state"; health?: number; baby?: boolean; variant?: string; air?: number; frost?: number; points?: number }
+  | { change: "state" } & EntityState
   /** The slot `item` is what a dropped item or a frame holds. */
   | { change: "equip"; slot: string; item?: string; count?: number }
   | { change: "hurt"; by?: string; damage: string }
@@ -266,6 +266,24 @@ export type EntityChange =
   | { change: "event"; event: string }
   | { change: "taken"; by: string; count: number }
   | { change: "disappear" }
+
+/** Told as far as the client learns it. `level`, `profession` and, as `variant`, the biome are of villagers. */
+export interface EntityState {
+  health?: number
+  baby?: boolean
+  /** Also the colour of a sheep. */
+  variant?: string
+  size?: number
+  sheared?: boolean
+  sitting?: boolean
+  markings?: string
+  profession?: string
+  level?: number
+  air?: number
+  frost?: number
+  /** What an experience orb is worth. */
+  points?: number
+}
 
 export interface MoveStep {
   ticks: number
