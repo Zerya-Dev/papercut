@@ -1,0 +1,239 @@
+namespace net
+
+/// Items that lie around are seen so far.
+priv const DROP_RANGE: f64 = 96.0
+priv const FALLING_RANGE: f64 = 160.0
+priv const DROP_PAUSE: u32 = 20
+priv const FIELD_ITEM: u8 = 8
+priv const FIELD_FROM: u8 = 8
+priv const PICKUP_VOLUME: f32 = 0.2
+
+/// Something without a life, as somebody sees it who did not see it before.
+@derive(Copy, Eq)
+struct ThingPortrait { id: i32, uuid: Uuid, place: Place, motion: Motion, turn: Turn, looks: ThingLooks }
+
+@derive(Copy, Eq)
+enum ThingLooks { Item { stack: item.Stack }, Block { state: u16, from: world.BlockPos } }
+
+/// What lies around or falls, for those who tell players about it.
+trait Thing {
+    fn id(t: Self) -> i32;
+    fn uuid(t: Self) -> (u64, u64);
+    fn body(t: Self) -> view entity.Body;
+    /// Its place and velocity when it came into the world.
+    fn born(t: Self) -> (entity.Spot, entity.Spot);
+    /// Ticks in which it has moved.
+    fn ticks(t: Self) -> i32;
+    fn looks(t: Self) -> ThingLooks;
+    /// How far it is seen.
+    fn range(t: Self) -> f64;
+}
+
+impl Thing for entity.Drop {
+    fn id(d: entity.Drop) -> i32 { d.id }
+    fn uuid(d: entity.Drop) -> (u64, u64) { d.uuid }
+    fn body(d: entity.Drop) -> view entity.Body { d.body }
+    fn born(d: entity.Drop) -> (entity.Spot, entity.Spot) { d.born }
+    fn ticks(d: entity.Drop) -> i32 { d.ticks }
+    fn looks(d: entity.Drop) -> ThingLooks { .Item { stack: d.shown } }
+    fn range(_d: entity.Drop) -> f64 { DROP_RANGE }
+}
+
+impl Thing for entity.FallingBlock {
+    fn id(b: entity.FallingBlock) -> i32 { b.id }
+    fn uuid(b: entity.FallingBlock) -> (u64, u64) { b.uuid }
+    fn body(b: entity.FallingBlock) -> view entity.Body { b.body }
+    fn born(b: entity.FallingBlock) -> (entity.Spot, entity.Spot) { b.born }
+    fn ticks(b: entity.FallingBlock) -> i32 { b.ticks }
+    fn looks(b: entity.FallingBlock) -> ThingLooks {
+        let from = b.born.0.cell()
+        .Block { state: b.state, from: world.BlockPos { x: from.x, y: from.y, z: from.z } }
+    }
+    fn range(_b: entity.FallingBlock) -> f64 { FALLING_RANGE }
+}
+
+/// What was sent about it, and to whom.
+struct TrackedThing {
+    portrait: ThingPortrait,
+    viewers: Vec<u32> = [],
+    counter: u32 = 0,
+    differences: u32 = 0,
+    on_ground: bool = false,
+    velocity: entity.Spot,
+    section: (i32, i32, i32),
+    /// Its viewers know that it is gone.
+    is_gone: bool = false,
+}
+
+priv fn TrackedThing.of<T: Thing>(thing: T) -> TrackedThing {
+    let (id, uuid) = (T.id(thing), T.uuid(thing))
+    let (place, velocity) = T.born(thing)
+    TrackedThing {
+        portrait: ThingPortrait {
+            id, uuid: Uuid { high: uuid.0, low: uuid.1 }, place: place_at(place), motion: motion_of(velocity),
+            turn: turn_of(Look { yaw: T.body(thing).yaw, pitch: 0.0 }), looks: T.looks(thing),
+        },
+        velocity, section: section_at(T.body(thing).at),
+    }
+}
+
+fn Tracker.tick_things(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, mut news: HerdNews) {
+    meet(mut t.drops, engine.world.drops.list, seats, mut news)
+    meet(mut t.falling, engine.world.falling.list, seats, mut news)
+    // As in vanilla, players learn about all newcomers before anything moves.
+    for i in 0..t.drops.len() { t.drops[i].send(engine.world.drops.list[i], mut news) }
+    for i in 0..t.falling.len() { t.falling[i].send(engine.world.falling.list[i], mut news) }
+}
+
+/// Afterwards both lists have the same things, in the order of their numbers. What is missing in the world is gone.
+priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], seats: Vec<Seat>, mut news: HerdNews) {
+    if things.is_empty() && known.is_empty() { return }
+    let looks_anew = seats.any({ s => s.looks_anew })
+    let (kept, next) = (0u64, 0u64)
+    for thing in things {
+        while next < known.len() && known[next].portrait.id < T.id(thing) {
+            known[next].tell(.Disappears { id: known[next].portrait.id }, mut news)
+            next += 1
+        }
+        if next == known.len() { known.push(TrackedThing.of(thing)) }
+        if kept != next { known.swap(kept, next) }
+        let section = section_at(T.body(thing).at)
+        if looks_anew || section != known[kept].section || known[kept].counter == 0 {
+            known[kept].section = section
+            known[kept].choose_viewers(T.body(thing).at, T.range(thing), seats, mut news)
+        }
+        kept += 1
+        next += 1
+    }
+    for i in next..known.len() { known[i].tell(.Disappears { id: known[i].portrait.id }, mut news) }
+    known.truncate(kept)
+}
+
+fn forget_viewer(mut things: Vec<TrackedThing>, player: world.PlayerId, mut seen: Vec<i32>) {
+    for t in mut things {
+        if t.viewers.contains(player.raw) { seen.push(t.portrait.id) }
+        t.viewers.retain { v => v != player.raw }
+    }
+}
+
+/// Who sees a falling block that lands now. They hear nothing more about it.
+fn Tracker.lose_falling(mut t: Tracker, id: i32) -> Vec<u32> {
+    let (low, high) = (0u64, t.falling.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if t.falling[middle].portrait.id < id { low = middle + 1 } else { high = middle }
+    }
+    if low == t.falling.len() || t.falling[low].portrait.id != id { return [] }
+    t.falling[low].is_gone = true
+    t.falling[low].viewers.clone()
+}
+
+/// Who sees an item that somebody takes, before it is gone.
+fn Tracker.viewers_of_drop(t: Tracker, id: i32) -> Vec<u32> {
+    for d in t.drops { if d.portrait.id == id { return d.viewers.clone() } }
+    []
+}
+
+priv fn TrackedThing.choose_viewers(mut t: TrackedThing, at: entity.Spot, range: f64, seats: Vec<Seat>, mut news: HerdNews) {
+    let viewers: Vec<u32> = []
+    for s in seats {
+        let was_seen = t.viewers.contains(s.player.raw)
+        if s.in_world && s.sees_mob(at, range) {
+            viewers.push(s.player.raw)
+            if !was_seen {
+                let who = news.audience([s.player.raw])
+                news.notices.push(Notice { who, news: .ThingAppears { thing: t.portrait } })
+            }
+        } else if was_seen && s.in_world {
+            let who = news.audience([s.player.raw])
+            news.notices.push(Notice { who, news: .Disappears { id: t.portrait.id } })
+        }
+    }
+    t.viewers = viewers
+}
+
+priv fn TrackedThing.tell(t: TrackedThing, move what: MobNews, mut news: HerdNews) {
+    if t.viewers.is_empty() || t.is_gone { return }
+    let who = news.audience(t.viewers)
+    news.notices.push(Notice { who, news: what })
+}
+
+priv fn TrackedThing.send<T: Thing>(mut t: TrackedThing, thing: T, mut news: HerdNews) {
+    let body = T.body(thing)
+    // A bounce is always due, and the pause begins anew.
+    if body.has_bounced { t.counter = (t.counter / DROP_PAUSE + 1) * DROP_PAUSE }
+    let looks = T.looks(thing)
+    let is_due = t.counter % DROP_PAUSE == 0 || body.is_marked || looks != t.portrait.looks
+    // What appeared after the entities acted has been sent as it is.
+    if T.ticks(thing) == 0 { return }
+    if is_due {
+        let id = t.portrait.id
+        let velocity = body.velocity
+        let change = velocity.minus(t.velocity).square()
+        if change > SMALL_CHANGE || change > 0.0 && velocity.square() == 0.0 {
+            t.velocity = velocity
+            t.portrait.motion = motion_of(velocity)
+            t.tell(.Pushed { id, motion: t.portrait.motion }, mut news)
+        }
+        t.send_way(body, mut news)
+        if looks != t.portrait.looks {
+            t.portrait.looks = looks
+            t.tell(.ThingChanges { id, looks }, mut news)
+        }
+    } else if body.is_hurt {
+        t.tell(.Pushed { id: t.portrait.id, motion: motion_of(body.velocity) }, mut news)
+    }
+    t.counter += 1
+}
+
+priv fn TrackedThing.send_way(mut t: TrackedThing, body: entity.Body, mut news: HerdNews) {
+    let id = t.portrait.id
+    let (from, to) = (t.portrait.place, place_at(body.at))
+    let (x, y, z) = (to.x - from.x, to.y - from.y, to.z - from.z)
+    let has_moved = x * x + y * y + z * z >= SMALL_WAY || t.counter % SIGN_OF_LIFE == 0
+    // A step would round the place of something that rolls or slides along a wall.
+    let (moves_x, moves_z) = (steps(from.x) != steps(to.x), steps(from.z) != steps(to.z))
+    let is_inexact = body.hit_level && (moves_x && is_between(to.x) || moves_z && is_between(to.z))
+        || body.hit_side && (moves_x && is_between(to.z) || moves_z && is_between(to.x))
+    t.differences += 1
+    let step = Move { id, corners: [], from, to, ticks: 0, starts_now: false, on_ground: body.on_ground, has_turned: false }
+    if body.on_ground != t.on_ground || t.differences > MOST_DIFFERENCES || has_moved && (is_inexact || !(fits_way(from.x, to.x) && fits_way(from.y, to.y) && fits_way(from.z, to.z))) {
+        t.on_ground = body.on_ground
+        t.differences = 0
+        t.portrait.place = to
+        t.tell(.Placed { step, look: Look { yaw: body.yaw, pitch: 0.0 }, head: 0.0 }, mut news)
+    } else if has_moved {
+        t.portrait.place = to
+        t.tell(.Moved { step, turn: t.portrait.turn }, mut news)
+    }
+}
+
+/// Whether the steps of a move cannot say it exactly.
+priv fn is_between(at: f64) -> bool { at * 4096.0 != (at * 4096.0).floor() }
+
+fn put_thing(mut out: std.bytes.Bytes, data: GameData, t: ThingPortrait) {
+    let c = data.packets.play_out
+    let (kind, detail): (i32, i32) = match t.looks { .Item { .. } => (data.item_type, 0), .Block { state, .. } => (data.falling_block_type, data.blocks.shown(state)) }
+    c.put(mut out, .BundleDelimiter)
+    c.put(mut out, .AddEntity {
+        entity: VarInt(t.id), uuid: t.uuid, kind: VarInt(kind), place: t.place, motion: t.motion, pitch: 0, yaw: t.turn.yaw,
+        head_yaw: 0, detail: VarInt(detail),
+    })
+    c.put(mut out, looks_of_thing(data, t.id, t.looks))
+    c.put(mut out, .BundleDelimiter)
+}
+
+/// Something that a player gets by a command, which nobody has to take.
+fn put_gift(mut out: std.bytes.Bytes, data: GameData, gift: ThingPortrait, sound: PlayOut) {
+    put_thing(mut out, data, gift)
+    data.packets.play_out.put(mut out, sound)
+    data.packets.play_out.put(mut out, .RemoveEntities { entities: [VarInt(gift.id)] })
+}
+
+fn looks_of_thing(data: GameData, id: i32, looks: ThingLooks) -> PlayOut {
+    let field = match looks {
+        .Item { stack } => DataField { number: FIELD_ITEM, value: .Stack { value: data.slot(stack) } },
+        .Block { from, .. } => DataField { number: FIELD_FROM, value: .Pos { value: from } },
+    }
+    .SetEntityData { entity: VarInt(id), data: EntityData { fields: [field] } }
+}

@@ -19,63 +19,60 @@ struct TemplateBlock { at: Pos, state: u32, has_data: bool }
 @derive(std.Default)
 struct BlockData { mode: str = "", metadata: str = "", final_state: str = "" }
 
-fn NbtReader.place_of(mut r: NbtReader, tag: u8) -> Pos fails { pack.BadPack } {
-    let (x, y, z) = r.position(tag)?
+/// The most bytes in a template.
+const LARGEST_TEMPLATE: u64 = 67108864
+
+fn read_block_pos(mut r: nbt.Reader) -> Pos fails { nbt.BadNbt } {
+    let (x, y, z) = r.place()?
     Pos { x, y, z }
 }
 
-/// The state of an entry of the palette. Unknown blocks are air, and unknown properties are left out.
-fn FeatureLoader.read_template_state(l: FeatureLoader, mut r: NbtReader) -> u16 fails { pack.BadPack } {
-    let id = ""
-    let properties: Vec<(str, str)> = []
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if (name == "id" || name == "Name") && tag == TAG_TEXT {
-            id = pack.full_id(r.text()?)
-        } else if (name == "properties" || name == "Properties") && tag == TAG_OBJECT {
-            let kind = r.tag()?
-            while kind != 0 {
-                let property = r.text()?
-                if kind == TAG_TEXT {
-                    let value = r.text()?
-                    properties.push((property, value))
-                } else { r.skip(kind, 0)? }
-                kind = r.tag()?
+/// The bytes of a template, which starts with a compound.
+fn unpack(file: pack.File) -> Vec<u8> fails { pack.BadPack } {
+    try { nbt.unpack(file.text, LARGEST_TEMPLATE)? } catch { bad => fail file.bad(bad.why) }
+}
+
+/// A block as the palette of a template names it.
+@derive(std.Default)
+struct NamedState { id: str = "", properties: Vec<(str, str)> = [] }
+
+fn read_named_state(mut r: nbt.Reader) -> NamedState fails { nbt.BadNbt } {
+    let named = NamedState {}
+    while r.next()? is .Some(kind) {
+        if (r.name_is("id") || r.name_is("Name")) && kind == .Text {
+            named.id = pack.full_id(r.text()?)
+        } else if (r.name_is("properties") || r.name_is("Properties")) && kind == .Compound {
+            while r.next()? is .Some(kind) {
+                if kind == .Text { named.properties.push((r.name()?, r.text()?)) } else { let _ = r.skip(kind)? }
             }
-        } else { r.skip(tag, 0)? }
-        tag = r.tag()?
+        } else { let _ = r.skip(kind)? }
     }
-    let state = l.blocks.defaults.get(id) ?? 0
-    for (property, value) in properties { state = l.states.with(state, property, value) }
+    named
+}
+
+/// Unknown blocks are air, and unknown properties are left out.
+fn FeatureLoader.state_named(l: FeatureLoader, named: NamedState) -> u16 {
+    let state = l.blocks.defaults.get(named.id) ?? 0
+    for (property, value) in named.properties { state = l.states.with(state, property, value) }
     state
 }
 
-fn FeatureLoader.read_palette(mut l: FeatureLoader, mut r: NbtReader, tag: u8) -> Vec<u16> fails { pack.BadPack } {
-    let palette: Vec<u16> = []
-    for _ in 0..r.list(tag, TAG_OBJECT)? {
-        let state = l.read_template_state(mut r)?
-        l.remember(state)
-        palette.push(state)
-    }
+fn read_palette(mut r: nbt.Reader) -> Vec<NamedState> fails { nbt.BadNbt } {
+    let palette: Vec<NamedState> = []
+    for _ in 0..r.list(.Compound)? { palette.push(read_named_state(mut r)?) }
     palette
 }
 
-fn read_block_data(mut r: NbtReader) -> BlockData fails { pack.BadPack } {
+fn FeatureLoader.states_named(mut l: FeatureLoader, palette: Vec<NamedState>) -> Vec<u16> {
+    let states = [l.state_named(named) for named in palette]
+    for state in states { l.remember(state) }
+    states
+}
+
+fn read_block_data(mut r: nbt.Reader) -> BlockData fails { nbt.BadNbt } {
     let data = BlockData {}
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if tag != TAG_TEXT { r.skip(tag, 0)? } else {
-            let text = r.text()?
-            match name {
-                "mode" => data.mode = text,
-                "metadata" => data.metadata = text,
-                "final_state" => data.final_state = text,
-                _ => {},
-            }
-        }
-        tag = r.tag()?
+    while r.next()? is .Some(kind) {
+        if kind == .Text && r.name_is("mode") { data.mode = r.text()? } else if kind == .Text && r.name_is("metadata") { data.metadata = r.text()? } else if kind == .Text && r.name_is("final_state") { data.final_state = r.text()? } else { let _ = r.skip(kind)? }
     }
     data
 }
@@ -90,17 +87,14 @@ fn FeatureLoader.state_of_text(l: FeatureLoader, text: str) -> u16 {
     state
 }
 
-fn read_template_block(mut r: NbtReader, mut data: Vec<(Pos, BlockData)>) -> TemplateBlock fails { pack.BadPack } {
+fn read_template_block(mut r: nbt.Reader, mut data: Vec<(Pos, BlockData)>) -> TemplateBlock fails { nbt.BadNbt } {
     let block = TemplateBlock { at: Pos { x: 0, y: 0, z: 0 }, state: 0, has_data: false }
     let own: Option<BlockData> = .None
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if name == "pos" { block.at = r.place_of(tag)? } else if name == "state" && tag == TAG_INT { block.state = r.number(4)?.to_u32() } else {
-            if name == "nbt" { block.has_data = true }
-            if name == "nbt" && tag == TAG_OBJECT { own = .Some(read_block_data(mut r)?) } else { r.skip(tag, 0)? }
-        }
-        tag = r.tag()?
+    while r.next()? is .Some(kind) {
+        if r.name_is("pos") && kind == .List { block.at = read_block_pos(mut r)? } else if r.name_is("state") && kind == .Int { block.state = r.int()?.to_u32() } else if r.name_is("nbt") && kind == .Compound {
+            block.has_data = true
+            own = .Some(read_block_data(mut r)?)
+        } else { let _ = r.skip(kind)? }
     }
     if own is .Some(found) { data.push((block.at, found)) }
     block
@@ -120,33 +114,24 @@ fn FeatureLoader.template(mut l: FeatureLoader, id: str) -> Template needs { std
 }
 
 fn FeatureLoader.read_template(mut l: FeatureLoader, file: pack.File) -> Template fails { pack.BadPack } {
-    let r = NbtReader { bytes: unpack_gzip(file)?, at: 0, place: file.place.clone() }
-    if r.tag()? != TAG_OBJECT { fail r.bad("it does not start with an object") }
-    let _ = r.text()?
+    let bytes = unpack(file)?
     let (size, palettes, blocks): (Pos, Vec<Vec<u16>>, Vec<TemplateBlock>) = (Pos { x: 0, y: 0, z: 0 }, [], [])
     let data: Vec<(Pos, BlockData)> = []
-    let tag = r.tag()?
-    while tag != 0 {
-        let name = r.text()?
-        if name == "size" { size = r.place_of(tag)? } else if name == "palette" {
-            let palette = l.read_palette(mut r, tag)?
-            palettes.push(palette)
-        } else if name == "palettes" {
-            for _ in 0..r.list(tag, TAG_LIST)? {
-                let palette = l.read_palette(mut r, TAG_LIST)?
-                palettes.push(palette)
-            }
-        } else if name == "blocks" {
-            for _ in 0..r.list(tag, TAG_OBJECT)? {
-                let block = read_template_block(mut r, mut data)?
-                blocks.push(block)
-            }
-        } else { r.skip(tag, 0)? }
-        tag = r.tag()?
-    }
+    try {
+        let r = nbt.Reader.of_file(bytes)?
+        while r.next()? is .Some(kind) {
+            if r.name_is("size") && kind == .List { size = read_block_pos(mut r)? } else if r.name_is("palette") && kind == .List {
+                palettes.push(l.states_named(read_palette(mut r)?))
+            } else if r.name_is("palettes") && kind == .List {
+                for _ in 0..r.list(.List)? { palettes.push(l.states_named(read_palette(mut r)?)) }
+            } else if r.name_is("blocks") && kind == .List {
+                for _ in 0..r.list(.Compound)? { blocks.push(read_template_block(mut r, mut data)?) }
+            } else { let _ = r.skip(kind)? }
+        }
+    } catch { bad => fail file.bad(bad.text(bytes)) }
     if palettes.is_empty() { return Template { size, palettes, blocks: [] } }
     for block in blocks {
-        for palette in palettes { if block.state.to_u64() >= palette.len() { fail r.bad("a block has a state that no palette has") } }
+        for palette in palettes { if block.state.to_u64() >= palette.len() { fail file.bad("a block has a state that no palette has") } }
     }
     let keys = [l.template_key(palettes[0][block.state.to_u64()], block) for block in blocks]
     let order = [i for i in 0..keys.len()]

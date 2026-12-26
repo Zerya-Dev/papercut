@@ -24,12 +24,13 @@ const DROWNS: u8 = 67
 
 /// Kinds of damage. What sets them apart are vanilla's tags of `damage_type`, a test in pkg/net compares them.
 @derive(Copy, Eq, Show)
-pub enum Harm { Fall, InWall, Drown, OutOfWorld, Kill, Cramming, Player, Generic, Cactus, Starve }
+pub enum Harm { Fall, InWall, Drown, OutOfWorld, Kill, Cramming, Player, Generic, Cactus, Starve, FallingAnvil, FallingBlock, FallingStalactite }
 
-pub const HARMS: [Harm; 10] = [.Fall, .InWall, .Drown, .OutOfWorld, .Kill, .Cramming, .Player, .Generic, .Cactus, .Starve]
+pub const HARMS: [Harm; 13] = [.Fall, .InWall, .Drown, .OutOfWorld, .Kill, .Cramming, .Player, .Generic, .Cactus, .Starve, .FallingAnvil, .FallingBlock, .FallingStalactite]
 
 pub fn Harm.index(h: Harm) -> u8 {
-    match h { .Fall => 0, .InWall => 1, .Drown => 2, .OutOfWorld => 3, .Kill => 4, .Cramming => 5, .Player => 6, .Generic => 7, .Cactus => 8, .Starve => 9 }
+    match h { .Fall => 0, .InWall => 1, .Drown => 2, .OutOfWorld => 3, .Kill => 4, .Cramming => 5, .Player => 6, .Generic => 7, .Cactus => 8, .Starve => 9,
+        .FallingAnvil => 10, .FallingBlock => 11, .FallingStalactite => 12 }
 }
 
 pub fn Harm.name(h: Harm) -> str {
@@ -37,19 +38,20 @@ pub fn Harm.name(h: Harm) -> str {
         .Fall => "fall", .InWall => "in_wall", .Drown => "drown", .OutOfWorld => "out_of_world", .Kill => "generic_kill",
         .Cramming => "cramming", .Player => "player_attack", .Generic => "generic",
         .Cactus => "cactus", .Starve => "starve",
+        .FallingAnvil => "falling_anvil", .FallingBlock => "falling_block", .FallingStalactite => "falling_stalactite",
     }
 }
 
-pub fn Harm.ignores_armor(h: Harm) -> bool { !(h is .Player | .Cactus) }
+pub fn Harm.ignores_armor(h: Harm) -> bool { !(h is .Player | .Cactus | .FallingAnvil | .FallingBlock | .FallingStalactite) }
 
-pub fn Harm.knocks_back(h: Harm) -> bool { h == .Player }
+pub fn Harm.knocks_back(h: Harm) -> bool { h is .Player | .FallingAnvil | .FallingBlock | .FallingStalactite }
 
 pub fn Harm.pushes(h: Harm) -> bool { h != .Drown }
 
 pub fn Harm.causes_panic(h: Harm) -> bool { h == .Player }
 
 /// How hungry it makes.
-pub fn Harm.exhaustion(h: Harm) -> f32 { if h is .Player | .Cactus { 0.1 } else { 0.0 } }
+pub fn Harm.exhaustion(h: Harm) -> f32 { if h.ignores_armor() { 0.0 } else { 0.1 } }
 
 pub fn Harm.ignores_cooldown(h: Harm) -> bool { h == .Kill }
 
@@ -87,8 +89,7 @@ pub fn Event.dead(e: Event) -> Option<i32> { if e is .Status { id, code: DIES } 
 pub struct Newborn {
     pub id: i32, pub kind: u16, pub uuid: (u64, u64), pub at: Spot, pub velocity: Spot, pub yaw: f32, pub pitch: f32, pub head: f32,
     pub health: f32, pub has_ai: bool, pub is_silent: bool, pub is_young: bool,
-    /// Attributes that somebody asked for, by `Attribute.index`.
-    pub values: Vec<(u8, f64)>,
+    pub tuning: Tuning,
 }
 
 /// Health and time of a living entity.
@@ -115,7 +116,9 @@ pub struct Life {
     /// Tell players the velocity once more: they have to see how it was thrown.
     pub is_thrown: bool = false,
     pub uuid: (u64, u64),
-    pub values: [f64; 14],
+    /// Follow from `tuning` and the kind, by `Attribute.index`.
+    priv values: [f64; 14],
+    pub tuning: Tuning = Tuning {},
     pub random: Random,
     priv last_damage: f32 = 0.0,
     /// Ticks for which it is still afraid, and for which it still knows the player that hit it.
@@ -163,15 +166,17 @@ fn Life.hurt(mut l: Life, mut body: Body, hit: Hit, kind: Kind, mut events: Vec<
     true
 }
 
+/// What armor leaves of the damage.
+pub fn Harm.after_armor(h: Harm, damage: f32, armor: f64, toughness: f64) -> f32 {
+    if h.ignores_armor() || armor == 0.0 { return damage }
+    let soft = 2.0f32 + toughness.to_f32() / 4.0
+    let stopped = std.num.clamp(armor.to_f32() - damage / soft, armor.to_f32() * 0.2, 20.0)
+    damage * (1.0 - stopped / 25.0)
+}
+
 fn Life.lose(mut l: Life, damage: f32, harm: Harm) {
     l.love = 0
-    let left = damage
-    if !harm.ignores_armor() {
-        let armor = l.value(.Armor).to_f32()
-        let soft = 2.0f32 + l.value(.ArmorToughness).to_f32() / 4.0
-        let stopped = std.num.clamp(armor - damage / soft, armor * 0.2, 20.0)
-        left = damage * (1.0 - stopped / 25.0)
-    }
+    let left = harm.after_armor(damage, l.value(.Armor), l.value(.ArmorToughness))
     l.health = std.num.clamp(l.health - left, 0.0, l.value(.MaxHealth).to_f32())
 }
 
@@ -279,16 +284,21 @@ const DROPS: f32 = 20.0
 const SPLASH_LOUDNESS: f32 = 0.2
 const SWIM_LOUDNESS: f32 = 0.35
 
-/// Whether water stands higher than the bottom of this box.
-fn Scene.touches_water<T: Terrain>(s: Scene<T>, box: Box) -> bool {
+@derive(Copy, Eq)
+enum Liquid { Water, Lava }
+
+fn Facts.depth(f: Facts, liquid: Liquid) -> u8 { if liquid == .Water { f.water } else { f.lava } }
+
+/// Whether the liquid stands higher than the bottom of this box.
+fn Scene.touches<T: Terrain>(s: Scene<T>, box: Box, liquid: Liquid) -> bool {
     let (low, high) = (box.low.cell(), box.high.cell())
     for y in low.y..=high.y {
         for z in low.z..=high.z {
             for x in low.x..=high.x {
-                let water = s.facts_at(Cell { x, y, z }).water
-                if water == 0 { continue }
-                let is_full = s.facts_at(Cell { x, y: y + 1, z }).water > 0
-                if y.to_f64() + (if is_full { 1.0f32 } else { water.to_f32() * NINTH }).to_f64() > box.low.y { return true }
+                let depth = s.facts_at(Cell { x, y, z }).depth(liquid)
+                if depth == 0 { continue }
+                let is_full = s.facts_at(Cell { x, y: y + 1, z }).depth(liquid) > 0
+                if y.to_f64() + (if is_full { 1.0f32 } else { depth.to_f32() * NINTH }).to_f64() > box.low.y { return true }
             }
         }
     }

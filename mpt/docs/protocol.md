@@ -85,7 +85,7 @@ gateway`), which passes everything on to the game port.
 - `reset` brings back what players see as well. A server may change a block without telling anyone, as vanilla does when
   a piston pulls its head in, and then a player still sees the old block there. So the server sends the block again at
   every position where it changed without the players learning it.
-- `seed` is a signed 64-bit integer in decimal.
+- `seed` is a signed 64-bit integer in decimal. A test with `repeat` gives each repetition another one.
 - It stays noon and clear: the rules `advance_time`, `advance_weather` and `spawn_mobs` are off, and so is
   `show_advancement_messages`. So is `block_drops`, because dropped items fly in a random direction, may press a plate or
   a tripwire, and would make the same scene end differently. `random_tick_speed` is 0, or leaves would decay and crops

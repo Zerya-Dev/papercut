@@ -1,8 +1,9 @@
 # Entities
 
-`pkg/entity` moves mobs and items, lets mobs think and finds their way. It knows blocks only through its trait `Terrain`,
-so its tests need no world. `World.herd` and `World.drops` in `pkg/world` hold them all, `pkg/world/mobs.blood` connects
-the two packages, and `pkg/net/mobs.blood` tells players about them.
+`pkg/entity` moves mobs, items and falling blocks, lets mobs think and finds their way. It knows blocks only through its
+trait `Terrain`, so its tests need no world. `World.herd`, `World.drops` and `World.falling` in `pkg/world` hold them
+all, `pkg/world/mobs.blood` connects the two packages, and `pkg/net/mobs.blood` and `things.blood` tell players about
+them.
 
 ## A new mob
 
@@ -19,6 +20,14 @@ Two rules keep a mob equal to vanilla:
 - Ids decide who acts first and in which ticks a mob thinks. Players, mobs, items and even the orbs of experience that do
   not exist yet take theirs from one counter.
 
+## Falling blocks
+
+`pkg/entity/falling.blood` moves them, and `pkg/world/falling.blood` knows when a block starts to fall and what becomes
+of it when it lands. The numbers of each block are in its family. A block looks below itself only when it is placed or
+hears from a neighbour, so sand that hangs in the air of a generated world stays there until then, as in vanilla.
+
+`World.water_on_way` is where water ends a fall, and `is_beside_water` where it hardens concrete powder.
+
 ## Players
 
 Players are not saved yet: whoever leaves loses what they carry, and comes back as somebody new.
@@ -26,16 +35,19 @@ Players are not saved yet: whoever leaves loses what they carry, and comes back 
 ## Recordings of vanilla
 
 `pkg/driver/recorded` has mobs and items as they were on vanilla, with a seed and every value of every tick, and
-`recorded/food` the same for hunger and health. The tests want them exactly equal. A mob without a recording is not done.
-`PAPERCUT_RECORDED` and `PAPERCUT_RECORDED_FOOD` name folders with more recordings:
+`recorded/food` the same for hunger and health, and `recorded/falling` for falling blocks. The tests want them exactly
+equal. A mob without a recording is not done. `PAPERCUT_RECORDED`, `PAPERCUT_RECORDED_FOOD` and
+`PAPERCUT_RECORDED_FALLS` name folders with more recordings:
 
 ```bash
 PAPERCUT_RECORDED=/path/to/folder blood test pkg/driver -k vanilla
 ```
 
-What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `players` and `survival`.
+What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `falling`, `players` and `survival`.
 
 ## Speed
 
 `blood run --release measure.main -- mobs 1000` measures a tick with that many cows: without a mind, on their own, and
-behind players with wheat. Finding ways and pushing each other cost the most.
+behind players with wheat. Finding ways and pushing each other cost the most. `falling 32` measures a cube of 32 × 32 ×
+32 blocks of sand that falls. A block that falls straight down through air takes a short way, `Scene.fall_freely`, which
+has to give the same numbers as `move_body`.

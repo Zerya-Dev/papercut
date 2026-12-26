@@ -1,0 +1,379 @@
+namespace nbt
+
+const ENOUGH: u64 = 1 << 24
+
+/// A value with all kinds inside. With `is_text` nothing is in there that a text cannot say.
+fn any_value(mut t: std.Tape, depth: u64, is_text: bool) -> Value {
+    let kind = if depth > 4 { t.pick(8) } else { t.pick(12) }
+    match kind {
+        0 => .Byte(t.pick(std.u64.MAX).to_i8()),
+        1 => .Short(t.pick(std.u64.MAX).to_i16()),
+        2 => .Int(t.pick(std.u64.MAX).to_i32()),
+        3 => .Long(t.pick(std.u64.MAX).to_i64()),
+        4 => .Float(t.pick(1000000).to_f32() / 7.0 + 0.5),
+        5 => .Double(t.pick(1000000).to_f64() / 7.0 - 0.5),
+        6 => .Bytes([t.pick(std.u64.MAX).to_u8() for _ in 0..t.pick(5)]),
+        7 => .Text(any_name(mut t)),
+        8 => .Ints([t.pick(std.u64.MAX).to_i32() for _ in 0..t.pick(5)]),
+        9 => .Longs([t.pick(std.u64.MAX).to_i64() for _ in 0..t.pick(5)]),
+        10 => .List(List.of([any_value(mut t, depth + 1, is_text) for _ in 0..t.pick(4)])),
+        _ => {
+            let compound = Compound.new()
+            for i in 0..t.pick(5) {
+                let name = if !is_text && t.pick(3) == 0 { "" } else { "${any_name(mut t).to_str()}$i" }
+                compound.fields.push(Field { name: Text.of(name), value: any_value(mut t, depth + 1, is_text) })
+            }
+            .Compound(compound)
+        },
+    }
+}
+
+fn any_name(mut t: std.Tape) -> Text {
+    let units = std.bytes.Bytes.new()
+    for _ in 0..t.pick(9) { add_character(mut units, [97u32, 65, 48, 46, 32, 34, 39, 92, 0, 7, 10, 233, 8364, 55357, 56832, 128512][t.pick(16)]) }
+    Text.from_java(units.view_of()) ?? Text.of("")
+}
+
+/// The bytes of a file from its parts: numbers, and text without its length.
+fn bytes_of(parts: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for part in parts.split(" ") {
+        let number: Option<i64> = try std.num.parse_i64(part)
+        if number is .Some(number) { bytes.push(number.to_u8()) } else { bytes.append_copy(std.bytes.of_str(part)) }
+    }
+    bytes
+}
+
+test "every kind has its place in the bytes" {
+    let file = bytes_of("10 0 0 1 0 1 a 255 2 0 1 b 1 2 3 0 1 c 0 0 0 5 4 0 1 d 128 0 0 0 0 0 0 0 5 0 1 e 63 128 0 0 6 0 1 f 191 240 0 0 0 0 0 0 7 0 1 g 0 0 0 2 1 255 8 0 1 h 0 2 hi 9 0 1 i 2 0 0 0 2 0 1 0 2 10 0 1 j 0 11 0 1 k 0 0 0 1 255 255 255 254 12 0 1 l 0 0 0 1 0 0 0 0 0 0 1 0 0")
+    let root = read_file(file, ENOUGH)?
+    assert Value.Compound(root.fields.clone()).format()
+        == "{a: -1b, b: 258s, c: 5, d: -9223372036854775808L, e: 1.0f, f: -1.0d, g: [B; 1b, -1b], h: \"hi\", i: [1s, 2s], j: {}, k: [I; -2], l: [L; 256L]}"
+    assert write_file(root) == file
+    let written = std.bytes.Bytes.new()
+    begin_file(mut written)
+    put_byte(mut written, "a", -1)
+    put_short(mut written, "b", 258)
+    put_int(mut written, "c", 5)
+    put_long(mut written, "d", -9223372036854775808)
+    put_float(mut written, "e", 1.0)
+    put_double(mut written, "f", -1.0)
+    put_bytes(mut written, "g", [1, 255])
+    put_text(mut written, "h", "hi")
+    begin_list(mut written, "i", .Short, 2)
+    for number in [1i16, 2] { add_value(mut written, .Short(number)) }
+    begin_compound(mut written, "j")
+    end_compound(mut written)
+    put_ints(mut written, "k", [-2])
+    put_longs(mut written, "l", [256])
+    end_compound(mut written)
+    assert written.view_of().to_vec() == file
+}
+
+/// Half of a character, a zero without its two bytes, and characters with more bytes than they need.
+fn odd_texts() -> Vec<Vec<u8>> { [[237, 160, 189], [0], [193, 129], [224, 129, 129]] }
+
+fn broken_texts() -> Vec<Vec<u8>> { [[128], [195], [195, 65], [226, 130], [240, 159, 152, 128]] }
+
+test "text is stored as in Java" {
+    let out = std.bytes.Bytes.new()
+    add_text(mut out, "\u{0}a\u{E9}\u{20AC}\u{1F600}")
+    assert out.view_of().to_vec() == [0, 14, 192, 128, 97, 195, 169, 226, 130, 172, 237, 160, 189, 237, 184, 128]
+    for odd in odd_texts() {
+        let text = Text.from_java(odd) ?? Text.of("")
+        assert text is .Odd(_)
+        let again = std.bytes.Bytes.new()
+        add_java_text(mut again, text)
+        assert again.view_range(2, again.len()).to_vec() == odd
+        // The same with more behind it than fits, which must not be cut inside of a character.
+        for count in [65534u64, 65535, 65536, 70000] {
+            let bytes = Vec.filled(count, 97u8)
+            bytes.append_copy([226, 130, 172])
+            bytes.append_copy(odd)
+            again = std.bytes.Bytes.new()
+            add_java_text(mut again, .Odd(bytes))
+            let r = Reader.at(again.view_of(), 0)
+            assert r.any_text(mut Budget { left: ENOUGH, deepest: 0 })? == .Plain(std.text.repeat("a", std.num.min(count, 65535)))
+            assert r.position() == again.len()
+        }
+    }
+    for broken in broken_texts() { assert Text.from_java(broken).is_none() }
+}
+
+test "a text that is too long loses its end" {
+    for (text, count) in [(std.text.repeat("a", 65536), 65535u64), (std.text.repeat("\u{20AC}", 21846), 65535), (std.text.repeat("\u{1F600}", 10923), 65532)] {
+        let out = std.bytes.Bytes.new()
+        add_text(mut out, text)
+        assert out.len() == count + 2
+        let r = Reader.at(out.view_of(), 0)
+        assert text.starts_with(r.text()?)
+    }
+}
+
+test "a list with different kinds has compounds around them" {
+    let mixed = bytes_of("10 0 0 9 0 1 a 10 0 0 0 3 3 0 0 0 0 0 7 0 0 10 0 0 3 0 0 0 0 0 7 0 0 0")
+    let root = read_file(mixed, ENOUGH)?
+    let inner = Compound.new()
+    inner.fields.push(Field { name: Text.of(""), value: .Int(7) })
+    assert root.fields.list("a") is .Some(own) && own.items().to_vec() == [Value.Int(7), Value.Compound(Compound.new()), Value.Compound(inner)]
+    assert write_file(root) == mixed
+    let list = List.of([Value.Int(1), Value.Int(2)])
+    assert list.kind() == .Int
+    list.push(Value.of("x"))
+    assert list.kind() == .Compound
+}
+
+test "an empty list keeps its kind" {
+    let file = bytes_of("10 0 0 9 0 1 a 8 0 0 0 0 9 0 1 b 0 0 0 0 0 0")
+    assert write_file(read_file(file, ENOUGH)?) == file
+}
+
+test "a needless compound in a list goes away" {
+    let file = bytes_of("10 0 0 9 0 1 a 10 0 0 0 1 10 0 0 1 0 1 b 5 0 0 0")
+    assert write_file(read_file(file, ENOUGH)?) == bytes_of("10 0 0 9 0 1 a 10 0 0 0 1 1 0 1 b 5 0 0")
+}
+
+test "the last of two fields with the same name counts" {
+    let file = bytes_of("10 0 0 1 0 1 a 1 10 0 1 b 1 0 1 c 2 0 1 0 1 a 3 10 0 1 b 1 0 1 c 4 1 0 1 c 5 0 0")
+    let own = read_file(file, ENOUGH)?.fields
+    assert own.whole("a") == .Some(3) && own.compound("b") is .Some(inner) && inner.whole("c") == .Some(5)
+    let r = Reader.of_file(file)?
+    assert r.find(["a"])? == .Some(.Byte) && r.byte()? == 3
+    let other = Reader.of_file(file)?
+    assert other.find(["b", "c"])? == .Some(.Byte) && other.byte()? == 5
+    own.set("a", .Byte(6))
+    assert own.whole("a") == .Some(6)
+    own.remove("a")
+    assert !own.has("a") && own.fields.len() == 2
+}
+
+test "names with an emoji are found" {
+    let name = "\u{1F600}\u{0}"
+    let fields = Compound.new()
+    fields.set("a", .Byte(1))
+    fields.set(name, .Text(Text.of(name)))
+    let file = write_file(Root { fields })
+    let r = Reader.of_file(file)?
+    assert r.find([name.clone()])? == .Some(.Text) && r.text_is(name)?
+}
+
+fn double(bits: u64) -> Value { .Double(std.f64.from_bits(bits)) }
+
+test "values are the same if vanilla says so" {
+    // Recorded on a vanilla server with `data modify storage`, which says when nothing has changed.
+    let same: [(str, str); 6] = [("{a:1,b:2}", "{b:2,a:1}"), ("[{a:1,b:2}]", "[{b:2,a:1}]"), ("[1,x]", "[1,x]"), ("0.0f", "-0.0f"), ("0.0d", "-0.0d"), ("[I;1]", "[I;1]")]
+    for (a, b) in same { assert Value.parse(a)? == Value.parse(b)? }
+    let other: [(str, str); 10] = [("1", "1b"), ("1.0f", "1.0d"), ("[I;1]", "[1]"), ("[]", "[I;]"), ("[B;]", "[I;]"), ("{a:1}", "{a:2}"), ("{a:1}", "{b:1}"), ("{a:1}", "{a:1,b:1}"), ("[1,2]", "[2,1]"), ("[1]", "[1,1]")]
+    for (a, b) in other { assert Value.parse(a)? != Value.parse(b)? }
+    assert Value.Float(std.f32.NAN) == Value.Float(std.f32.NAN) && double(0x7ff8000000000000) == double(0xfff8000000000001)
+    assert Value.Float(-0.0) == Value.Float(0.0) && double(1 << 63) == double(0)
+    let was_mixed = List.of([Value.Int(1), Value.of("x")])
+    let _ = was_mixed.items.pop()?
+    assert was_mixed == List.of([Value.Int(1)]) && was_mixed.kind() != List.of([Value.Int(1)]).kind()
+    let empty = read_file(bytes_of("10 0 0 9 0 1 a 1 0 0 0 0 9 0 1 b 8 0 0 0 0 0"), ENOUGH)?.fields
+    assert empty.list("a") is .Some(a) && empty.list("b") is .Some(b) && a == b && a.kind() != b.kind()
+}
+
+test "fields that do not count make no difference" {
+    let few = read_file(bytes_of("10 0 0 1 0 1 a 1 1 0 1 b 2 1 0 1 a 3 0"), ENOUGH)?.fields
+    let last = read_file(bytes_of("10 0 0 1 0 1 a 9 1 0 1 b 2 1 0 1 a 3 0"), ENOUGH)?.fields
+    assert few == last && few == fields_of("{a:3b,b:2b}")? && few != fields_of("{a:1b,b:2b}")?
+    last.set("a", .Byte(4))
+    assert few != last
+}
+
+test "the order of fields makes no difference" (seed: u64, mut t: std.Tape) {
+    let fields = Compound.new()
+    for i in 0..t.pick(80) { fields.fields.push(Field { name: Text.of("${any_name(mut t).to_str()}$i"), value: any_value(mut t, 3, false) }) }
+    let mixed = fields.clone()
+    for i in 1..mixed.fields.len() { mixed.fields.swap(i, t.pick(i + 1)) }
+    assert mixed == fields && fields == mixed
+    if fields.fields.is_empty() { return }
+    let changed = t.pick(mixed.fields.len())
+    mixed.fields[changed].value = .List(List.of([mixed.fields[changed].value.clone()]))
+    assert mixed != fields && fields != mixed
+}
+
+fn fields_of(text: str) -> Compound fails { BadText } { if Value.parse(text)? is .Compound(fields) { fields.clone() } else { Compound.new() } }
+
+test "fields are found, replaced and removed" {
+    let own = fields_of("{a: 1, b: 2.7d, c: x, d: [1], e: {f: 3b}}")?
+    assert (own.whole("a"), own.whole("b"), own.number("b"), own.text("c")) == (.Some(1), .Some(2), .Some(2.7), .Some("x"))
+    assert own.list("d") is .Some(list) && list.items().len() == 1
+    assert own.compound("e") is .Some(inner) && inner.whole("f") == .Some(3)
+    assert own.whole("c").is_none() && own.text("a").is_none() && !own.has("g")
+    let changed = own.clone()
+    changed.set("b", .Byte(5))
+    changed.set("g", .Byte(6))
+    changed.remove("c")
+    assert Value.Compound(changed).format() == "{a: 1, b: 5b, d: [1], e: {f: 3b}, g: 6b}"
+}
+
+test "single fields are found without reading the rest" {
+    let file = write_file(Root { fields: fields_of("{a: [{x: 1}, 2], b: {c: {d: 5, e: hi}}, f: 7L}")? })
+    let r = Reader.of_file(file)?
+    assert r.find(["b", "c", "e"])? == .Some(.Text)
+    assert r.text_is("hi")?
+    let other = Reader.of_file(file)?
+    assert other.find(["f"])? == .Some(.Long)
+    assert other.long()? == 7
+    for path in ["a x", "b d", "nothing"] {
+        let r = Reader.of_file(file)?
+        assert r.find(path.split(" "))?.is_none()
+    }
+}
+
+fn fault_of(file: [u8]) -> str {
+    try {
+        let _ = read_file(file, ENOUGH)?
+        "nothing"
+    } catch { bad => bad.text(file) }
+}
+
+test "what is broken has a place" {
+    let broken: [(str, str); 9] = [
+        ("8 0 0", "it does not start with a compound"),
+        ("10 0 0 3 0 1 a 0 0", "a: it ends too early"),
+        ("10 0 0 10 0 1 a 9 0 1 b 10 0 0 0 2 0 13 0 0 0", "a.b[1]: there is no kind 13"),
+        ("10 0 0 9 0 1 a 3 127 255 255 255 0", "a: it cannot have 2147483647 elements"),
+        ("10 0 0 12 0 1 a 255 255 255 255 0", "a: it cannot have -1 elements"),
+        ("10 0 0 9 0 1 a 0 0 0 0 1 0", "a: a list has 1 elements without a kind"),
+        ("10 0 0 8 0 1 a 0 1 200 0", "a: a text has broken characters"),
+        ("10 0 0 0 5", "something stands behind its end"),
+        ("10 0 0 9 0 1 a 8 0 0 0 3 0 0 0 9 x x 0", "a[1]: it ends too early"),
+    ]
+    for (parts, why) in broken { std.test.assert_eq(parts, fault_of(bytes_of(parts)), why) }
+}
+
+test "a place that is told stays short" {
+    let out = std.bytes.Bytes.new()
+    begin_file(mut out)
+    for i in 0..30u64 { begin_compound(mut out, "${std.text.repeat("x", 60000)}$i") }
+    let told = fault_of(out.view_of())
+    assert told.len() < 1400 && told.starts_with("xxxxxxxx") && told.ends_with("xxx...: it ends too early")
+}
+
+test "lists and places have what the reader wants" {
+    let file = bytes_of("9 3 0 0 0 2 0 0 0 1 0 0 0 2")
+    let r = Reader.at(file, 1)
+    assert (try r.list(.Long)) == .Err(BadNbt { at: 1, why: "a list has elements of the wrong kind" })
+    let other = Reader.at(file, 1)
+    assert (try other.place()) == .Err(BadNbt { at: 6, why: "a position does not have three numbers" })
+    let empty = bytes_of("3 0 0 0 0")
+    let last = Reader.at(empty, 0)
+    assert last.list(.Text)? == 0
+    let whole = bytes_of("3 0 0 0 3 0 0 0 1 255 255 255 255 0 0 1 0")
+    let place = Reader.at(whole, 0)
+    assert place.place()? == (1, -1, 256)
+}
+
+test "words are longs" {
+    let out = std.bytes.Bytes.new()
+    begin_file(mut out)
+    put_words(mut out, "a", [1, 1 << 63])
+    end_compound(mut out)
+    assert Value.Compound(read_file(out.view_of(), ENOUGH)?.fields).format() == "{a: [L; 1L, -9223372036854775808L]}"
+}
+
+/// Compounds or lists inside each other, in one field.
+fn nested(count: u64, are_lists: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    begin_file(mut out)
+    if are_lists {
+        put_name(mut out, .List, "a")
+        for _ in 1..count { add_list(mut out, .List, 1) }
+        add_list(mut out, .End, 0)
+    } else {
+        for _ in 0..count { begin_compound(mut out, "a") }
+        for _ in 0..count { end_compound(mut out) }
+    }
+    end_compound(mut out)
+    out.into_vec()
+}
+
+test "files that are too deep are refused" {
+    for are_lists in [false, true] {
+        let (good, bad) = (nested(DEEPEST, are_lists), nested(DEEPEST + 1, are_lists))
+        assert write_file(read_file(good, ENOUGH)?) == good
+        assert fault_of(bad).ends_with(": it is nested too deep")
+        let r = Reader.of_file(good)?
+        assert r.find(["b"])?.is_none()
+        let other = Reader.of_file(bad)?
+        assert (try other.find(["b"])) is .Err(BadNbt { why: "it is nested too deep", .. })
+        // Without a limit this would go on to the end.
+        assert BadNbt { at: bad.len(), why: "x" }.text(nested(100000, are_lists)).ends_with(": x")
+        let alone = Reader.at(good, 1 + 2 + 1 + 2 + 1)
+        assert (try alone.value(if are_lists { .List } else { .Compound }, ENOUGH, DEEPEST_ALONE)) is .Err(BadNbt { why: "it is nested too deep", .. })
+    }
+}
+
+test "a file may only take the memory that it is allowed" {
+    let byte = Value.Byte(1)
+    let one = Value.Compound(fields_of("{a:1b}")?)
+    let values = [
+        Value.List(List.of(Vec.filled(1000u64, byte.clone()))), .List(List.of(Vec.filled(1000u64, one))), .List(List.of(Vec.filled(1000u64, .List(List.of([byte.clone()]))))),
+        .List(List.of(Vec.filled(1000u64, Value.of("abc")))), .Longs(Vec.filled(1000u64, 1i64)), .Ints(Vec.filled(1000u64, 1i32)), .Bytes(Vec.filled(9000u64, 1u8)),
+        .Text(Text.of(std.text.repeat("a", 9000))), .Compound(Compound { fields: [Field { name: Text.of("$i"), value: byte.clone() } for i in 0..1000u64] }),
+    ]
+    for value in values {
+        let root = Root { fields: Compound.new() }
+        root.fields.set("a", value.clone())
+        let file = write_file(root)
+        let before = std.perf.heap_bytes()
+        let read = read_file(file, ENOUGH)?
+        // Counts all that was ever taken, which is a bit more than twice what the tree has in the end.
+        let taken = std.perf.heap_bytes() - before
+        assert read == root && taken > 4000
+        let refused = match try read_file(file, taken * 2 / 5) {
+            .Err(bad) => bad.why == "it needs too much memory",
+            .Ok(_) => false,
+        }
+        assert refused
+        assert (try read_file(file, taken * 2)) is .Ok(_)
+    }
+}
+
+test "files are packed in two ways" {
+    let bytes = [(i * i / 7).to_u8() for i in 0..5000u64]
+    bytes[0] = 10
+    for packing in [Packing.Bare, Packing.Gzip, Packing.Zlib] {
+        let file = pack(bytes, packing)
+        assert Packing.of(file) == packing
+        assert unpack(file, 5000)? == bytes
+        assert (try unpack(file, 4999)) == .Err(BadNbt { at: 0, why: "it has more than 4999 bytes" })
+        if packing == .Bare { continue }
+        file[file.len() - 1] = file[file.len() - 1] ^ 1
+        assert (try unpack(file, 5000)) == .Err(BadNbt { at: 0, why: "it is packed in a broken way" })
+    }
+}
+
+test "any value comes back with the same bytes" (seed: u64, mut t: std.Tape) {
+    let root = Root { name: any_name(mut t), fields: Compound.new() }
+    root.fields.fields.push(Field { name: Text.of("a"), value: any_value(mut t, 0, false) })
+    let file = write_file(root)
+    assert write_file(read_file(file, ENOUGH)?) == file
+    let r = Reader.of_file(file)?
+    assert r.find(["b"])?.is_none()
+    assert r.position() == file.len()
+}
+
+test "broken bytes are read or refused" (seed: u64, mut t: std.Tape) {
+    let root = Root { fields: Compound.new() }
+    for i in 0..3u64 { root.fields.set("$i", any_value(mut t, 1, false)) }
+    let file = write_file(root)
+    for _ in 0..t.pick(4) { file[t.pick(file.len())] = t.pick(256).to_u8() }
+    file.truncate(file.len() - t.pick(3))
+    try {
+        let again = write_file(read_file(file, ENOUGH)?)
+        assert write_file(read_file(again, ENOUGH)?) == again
+    } catch {
+        bad => {
+            assert bad.at <= file.len()
+            assert bad.text(file).ends_with(bad.why)
+        }
+    }
+    let _ = try {
+        let r = Reader.of_file(file)?
+        r.find(["b"])?.is_none()
+    } catch { BadNbt { .. } => true }
+}

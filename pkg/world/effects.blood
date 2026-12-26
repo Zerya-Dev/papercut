@@ -1,0 +1,154 @@
+namespace world
+
+@derive(Copy, Eq, Show)
+pub enum EffectKind { Haste }
+
+pub struct EffectFacts {
+    pub kind: EffectKind,
+    pub name: str,
+    /// Of its particles, with full opacity.
+    pub color: i32,
+}
+
+pub const EFFECTS: [EffectFacts; 1] = [EffectFacts { kind: .Haste, name: "haste", color: -2506685 }]
+
+const FOREVER: i32 = -1
+/// A client hears so often how long an effect still lasts.
+const REMINDER_TICKS: i32 = 600
+/// Of each level of haste.
+const FASTER_DIGGING: f32 = 0.2
+const FASTER_BLOWS: f64 = 0.10000000149011612
+const HASTE_MODIFIER: str = "minecraft:effect.haste"
+
+/// How strong an effect is and for how many ticks, or `FOREVER`.
+@derive(Copy, Eq, Show)
+pub struct Dose { pub amplifier: u8, pub left: i32, pub is_hidden: bool = false }
+
+/// The first dose counts. Weaker ones that last longer wait behind it.
+@derive(Eq, Show)
+pub struct Effect { pub kind: EffectKind, pub doses: Vec<Dose> }
+
+/// What others see of the effects of a player: the colors of the particles, and whether there are effects without any.
+@derive(Eq, Show)
+pub struct Aura { pub colors: Vec<i32> = [], pub is_faint: bool = false }
+
+pub fn Aura.is_seen(a: Aura) -> bool { a.is_faint || !a.colors.is_empty() }
+
+pub fn EffectKind.index(kind: EffectKind) -> u64 { match kind { .Haste => 0 } }
+
+fn Dose.is_shorter(a: Dose, b: Dose) -> bool { a.left != FOREVER && (b.left == FOREVER || a.left < b.left) }
+
+/// Adds a dose at this place or behind it. Whether the one at this place changed.
+fn Effect.add(mut e: Effect, at: u64, new: Dose) -> bool {
+    if at == e.doses.len() {
+        e.doses.push(new)
+        return true
+    }
+    let old = e.doses[at]
+    if new.amplifier > old.amplifier {
+        if new.is_shorter(old) { let _ = e.doses.insert(at, new) ?? () } else { e.doses[at] = new }
+        return true
+    }
+    let is_longer = old.is_shorter(new)
+    if new.amplifier == old.amplifier { if is_longer { e.doses[at].left = new.left } } else if is_longer { let _ = e.add(at + 1, new) }
+    e.doses[at].is_hidden = new.is_hidden
+    e.doses[at] != old
+}
+
+/// Another tick is over. Whether another dose counts now.
+fn Effect.age(mut e: Effect) -> bool {
+    for dose in mut e.doses { if dose.left != FOREVER { dose.left -= 1 } }
+    let is_over = e.doses[0].left == 0
+    e.doses.retain({ dose => dose.left != 0 })
+    is_over
+}
+
+fn Player.effect(p: Player, kind: EffectKind) -> Option<Dose> {
+    for e in p.effects { if e.kind == kind { return .Some(e.doses[0]) } }
+    .None
+}
+
+fn Player.effects_code(p: Player) -> u64 {
+    let sum: u64 = 0
+    for e in p.effects {
+        for dose in e.doses {
+            sum = mix2(sum, e.kind.index() << 48 | dose.amplifier.to_u64() << 40 | (if dose.is_hidden { 1u64 << 39 } else { 0 }) | dose.left.to_u32().to_u64())
+        }
+    }
+    sum
+}
+
+/// Whether the player took it.
+fn World.give_effect(mut w: World, i: u64, kind: EffectKind, dose: Dose) -> bool {
+    let known = w.players[i].effects.find_index({ e => e.kind == kind })
+    let at = known ?? w.players[i].effects.len()
+    if known.is_none() { w.players[i].effects.push(Effect { kind, doses: [] }) }
+    if !w.players[i].effects[at].add(0, dose) { return false }
+    w.apply_effect(i, at, known.is_none())
+    true
+}
+
+/// Whether there was one.
+fn World.end_effect(mut w: World, i: u64, kind: EffectKind) -> bool {
+    let at = w.players[i].effects.find_index({ e => e.kind == kind }) ?? { return false }
+    w.drop_effect(i, at)
+    true
+}
+
+priv fn World.drop_effect(mut w: World, i: u64, at: u64) {
+    let .Some(gone) = w.players[i].effects.try_remove(at) else { return }
+    match gone.kind { .Haste => { let _ = w.players[i].tuning.remove_modifier(entity.Attribute.AttackSpeed.place(), HASTE_MODIFIER) } }
+    w.players[i].has_new_aura = true
+    w.players[i].changed = true
+    w.outputs.push(.EffectEnded { player: w.players[i].id, kind: gone.kind })
+}
+
+/// After its first dose has changed.
+priv fn World.apply_effect(mut w: World, i: u64, at: u64, is_new: bool) {
+    let kind = w.players[i].effects[at].kind
+    let dose = w.players[i].effects[at].doses[0]
+    match kind {
+        .Haste => {
+            let amount = FASTER_BLOWS * (dose.amplifier.to_f64() + 1.0)
+            let place = entity.Attribute.AttackSpeed.place()
+            let usual = entity.usual_of_player(place)
+            let has_it = if w.players[i].tuning.get(place, usual).modifier(HASTE_MODIFIER) is .Some(old) { old.amount == amount } else { false }
+            if !has_it {
+                let _ = w.players[i].tuning.remove_modifier(place, HASTE_MODIFIER)
+                let faster = entity.Modifier { id: HASTE_MODIFIER, amount, operation: .AddMultipliedTotal }
+                let _ = w.players[i].tuning.add_modifier(place, usual, faster)
+            }
+        },
+    }
+    w.players[i].has_new_aura = true
+    w.players[i].changed = true
+    w.outputs.push(.EffectChanged { player: w.players[i].id, kind, dose, is_new })
+}
+
+fn World.run_effects(mut w: World, i: u64) {
+    let at: u64 = 0
+    while at < w.players[i].effects.len() {
+        let is_next = w.players[i].effects[at].age()
+        if w.players[i].effects[at].doses.is_empty() {
+            w.drop_effect(i, at)
+            continue
+        }
+        let left = w.players[i].effects[at].doses[0].left
+        if left != FOREVER { w.players[i].changed = true }
+        if is_next || left != FOREVER && left % REMINDER_TICKS == 0 { w.apply_effect(i, at, false) }
+        at += 1
+    }
+    w.show_aura(i)
+}
+
+/// The colors go out again with every change. Vanilla leaves `is_faint` as it is when the last effect ends.
+priv fn World.show_aura(mut w: World, i: u64) {
+    if !std.mem.replace(mut w.players[i].has_new_aura, false) { return }
+    let p = w.players[i]
+    let colors = [EFFECTS[e.kind.index()].color for e in p.effects if !e.doses[0].is_hidden]
+    let is_faint = if p.effects.is_empty() { p.aura.is_faint } else { colors.is_empty() }
+    let aura = Aura { colors, is_faint }
+    if aura.colors.is_empty() && aura == p.aura { return }
+    w.players[i].aura = aura.clone()
+    w.outputs.push(.AuraChanged { player: w.players[i].id, aura })
+}

@@ -1,0 +1,232 @@
+namespace world
+
+const FALLING_SALT: u64 = 0x66616c6c
+/// How often a dragon egg looks for another place.
+const EGG_TRIES: u32 = 1000
+const EGG_VANISHES: i32 = 2015
+/// Faster than this in a tick, squared, powder could jump over water.
+const POWDER_JUMPS: f64 = 1.0
+
+/// Whether nothing at this place carries a block that can fall.
+fn World.lets_fall(w: World, blocks: Blocks, pos: BlockPos) -> bool {
+    let state = w.chunks.get(pos)
+    state == BlockState.AIR || blocks.facts(state).is_replaceable()
+}
+
+/// Its neighbours or its place are new, so a block that can fall looks below itself soon.
+fn World.plan_look_below(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    if kind.fall.after > 0 { w.schedule_tick(pos, kind.block, kind.fall.after, PRIORITY_NORMAL) }
+}
+
+/// A block that can fall looks below itself.
+fn World.look_below(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    if w.lets_fall(blocks, pos.step(.Down)) { let _ = w.let_fall(blocks, pos, state) }
+}
+
+/// The block leaves its place and falls. Returns where it is in the list of falling blocks.
+fn World.let_fall(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> u64 {
+    let kind = blocks.kind(state)
+    let at = entity.Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 }
+    let i = w.add_falling_block(kind.with_flag(state, kind.water, false), at, entity.Spot {})
+    if kind.behavior != .Spike { w.falling.list[i].harm = kind.fall.harm }
+    w.falling.list[i].vanishes = kind.fall.shatters
+    w.remove(blocks, pos)
+    i
+}
+
+/// The entity of a block. It acts for the first time when the entities have their next turns.
+fn World.add_falling_block(mut w: World, state: BlockState, at: entity.Spot, velocity: entity.Spot) -> u64 {
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    w.falling.add(id, state.id, at, velocity, mix2(mix2(w.seed.to_u64(), FALLING_SALT), id.to_u64()).to_i64())
+}
+
+fn World.spawn_falling_block(mut w: World, spawn: Spawn) -> Option<i32> {
+    let at = entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }
+    let i = w.add_falling_block(spawn.state, at, entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z })
+    w.falling.list[i].age = spawn.age
+    w.falling.list[i].has_gravity = spawn.has_gravity
+    w.falling.list[i].is_silent = spawn.is_silent
+    w.falling.list[i].leaves_item = spawn.leaves_item
+    w.falling.list[i].vanishes = spawn.vanishes
+    w.falling.list[i].harm = spawn.harm
+    if spawn.seed is .Some(seed) { w.falling.list[i].reseed(seed) }
+    .Some(w.falling.list[i].id)
+}
+
+/// A hanging spike lost its hold: it falls with all parts below it down to the first tip, and the tip hurts.
+fn World.drop_spike(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let block = blocks.block_of(w.chunks.get(pos))
+    let place = pos
+    while true {
+        let state = w.chunks.get(place)
+        let kind = blocks.kind(state)
+        if kind.block != block || kind.face(state) != .Down { return }
+        let i = w.let_fall(blocks, place, state)
+        if kind.get(kind.form, state) is TIP | TIP_MERGED {
+            if kind.fall.harm is .Some(harm) {
+                let parts = (pos.y - place.y + 1).to_f32()
+                w.falling.list[i].harm = .Some(entity.Blow { amount: std.num.max(parts, harm.amount), most: harm.most })
+            }
+            return
+        }
+        place = place.step(.Down)
+    }
+}
+
+/// Lets each falling block move and land, after all entities with lower numbers.
+fn World.run_falling_blocks(mut w: World, blocks: Blocks) {
+    let has_others = !w.herd.is_empty() || !w.drops.is_empty()
+    for i in 0..w.falling.len() {
+        if has_others { w.let_act_before(blocks, w.falling.list[i].id) }
+        if w.falling.list[i].is_out { continue }
+        let from = w.falling.list[i].body.at
+        let now = w.moment()
+        let height = w.falling.advance(blocks.scene(w.chunks, w.people, w.pistons.solids, now), i)
+        if height is .Some(height) { w.hurt_below(blocks, i, height) }
+        w.end_fall(blocks, i, from)
+        w.falling.list[i].slow_down()
+    }
+    w.falling.sweep()
+}
+
+/// What a falling block does in the tick after its move: it lands, or it is too old.
+fn World.end_fall(mut w: World, blocks: Blocks, i: u64, from: entity.Spot) {
+    let state = BlockState { id: w.falling.list[i].state }
+    if state == BlockState.AIR {
+        w.falling.end(i)
+        return
+    }
+    let cell = w.falling.list[i].body.at.cell()
+    let pos = BlockPos { x: cell.x, y: cell.y, z: cell.z }
+    let is_wet = false
+    if blocks.kind(state).behavior == .Powder && w.water_on_way(blocks, from, w.falling.list[i].body) is .Some(water) {
+        pos = water
+        is_wet = true
+    }
+    if !w.falling.list[i].body.on_ground && !is_wet {
+        if w.falling.list[i].is_too_old(MIN_Y, MAX_Y) {
+            w.falling.end(i)
+            w.leave_item(blocks, i)
+        }
+        return
+    }
+    let there = w.chunks.get(pos)
+    if blocks.kind(there).behavior == .MovingPiston {
+        let v = w.falling.list[i].body.velocity
+        w.falling.list[i].body.velocity = entity.Spot { x: v.x * 0.7, y: v.y * -0.5, z: v.z * 0.7 }
+        return
+    }
+    w.falling.end(i)
+    let is_carried = is_wet || !w.lets_fall(blocks, pos.step(.Down))
+    if !w.falling.list[i].vanishes && blocks.makes_room(there, BlockState.AIR) && w.is_held(blocks, pos, state) && is_carried {
+        w.land(blocks, i, pos, there)
+        return
+    }
+    w.tell_gone(i)
+    if w.falling.list[i].vanishes {
+        w.tell_broken(blocks, i, pos)
+    } else if w.falling.list[i].leaves_item && w.drops_entities {
+        w.tell_broken(blocks, i, pos)
+        w.leave_item(blocks, i)
+    }
+}
+
+/// It is a block again.
+fn World.land(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, there: BlockState) {
+    let state = BlockState { id: w.falling.list[i].state }
+    let kind = blocks.kind(state)
+    let state = kind.with_flag(state, kind.water, blocks.facts(there).fluid == .Water)
+    w.outputs.push(.BlockLanded { pos, state })
+    let is_wet = kind.behavior == .Powder && (blocks.facts(there).fluid is .Water | .FlowingWater || w.is_beside_water(blocks, pos))
+    let state = if is_wet { blocks.kind_at(kind.partner).default } else { state }
+    w.tell_gone(i)
+    w.change(blocks, pos, state, .Ordinary)
+    if kind.fall.land_event != 0 && !w.falling.list[i].is_silent { w.outputs.push(.Happened { pos, event: kind.fall.land_event, detail: 0 }) }
+}
+
+/// Before anything that comes of it, so that players see it in this order.
+fn World.tell_gone(mut w: World, i: u64) {
+    w.herd.note(.Gone { id: w.falling.list[i].id })
+    w.collect_events()
+}
+
+/// What players hear and see where it broke.
+fn World.tell_broken(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
+    let state = BlockState { id: w.falling.list[i].state }
+    let fall = blocks.kind(state).fall
+    if fall.shatters {
+        w.outputs.push(.BlockBroken { player: .None, pos, state })
+    } else if fall.break_event != 0 && !w.falling.list[i].is_silent {
+        w.outputs.push(.Happened { pos, event: fall.break_event, detail: 0 })
+    }
+}
+
+fn World.leave_item(mut w: World, blocks: Blocks, i: u64) {
+    if !w.falling.list[i].leaves_item || !w.drops_entities { return }
+    let block = blocks.block_of(BlockState { id: w.falling.list[i].state })
+    let thing = blocks.item_of(block) ?? { return }
+    w.drop(blocks, w.falling.list[i].body.at, item.Stack { item: thing, count: 1 }, DROP_WAIT, .None)
+}
+
+/// It fell on something after a way of this height.
+fn World.hurt_below(mut w: World, blocks: Blocks, i: u64, height: f64) {
+    let .Some(damage) = w.falling.list[i].damage(height) else { return }
+    let state = BlockState { id: w.falling.list[i].state }
+    let kind = blocks.kind(state)
+    let harm: entity.Harm = if kind.behavior == .Spike { .FallingStalactite } else if kind.fall.wears { .FallingAnvil } else { .FallingBlock }
+    let box = w.falling.list[i].body.box()
+    let hit = entity.Hit { harm, amount: damage.to_f32(), from: .Some(w.falling.list[i].body.at), by: .Some(w.falling.list[i].id) }
+    for mob in w.herd.touching(box) { let _ = w.herd.hurt(blocks.entities, mob.to_u64(), hit) }
+    for p in 0..w.players.len() { if w.people[p].is_in(box) { let _ = w.hurt_player(blocks, p, harm, hit.amount, false) } }
+    if damage == 0 || !kind.fall.wears || !w.falling.list[i].is_worn_by(height) { return }
+    if kind.fall.worn == 0 {
+        w.falling.list[i].vanishes = true
+        return
+    }
+    let worn = blocks.kind_at(kind.fall.worn)
+    w.falling.list[i].state = worn.with(worn.default, worn.facing, kind.get(kind.facing, state)).id
+}
+
+/// The first cell with water where powder went, if it got wet. Unless it is still fast, so also after it has hit the
+/// ground, only the end of its way counts. Water that flows counts nowhere else.
+fn World.water_on_way(w: World, blocks: Blocks, from: entity.Spot, b: entity.Body) -> Option<BlockPos> {
+    let (cell, end) = (from.cell(), b.at.cell())
+    if b.velocity.square() > POWDER_JUMPS {
+        let way = b.at.minus(from)
+        let entry = from.y
+        for _ in 0..(end.x - cell.x).abs() + (end.y - cell.y).abs() + (end.z - cell.z).abs() {
+            let (x, y, z) = (share_to_edge(from.x, way.x, cell.x), share_to_edge(from.y, way.y, cell.y), share_to_edge(from.z, way.z, cell.z))
+            let exit = from.y + way.y * std.num.min(std.num.min(x, y), z)
+            let pos = BlockPos { x: cell.x, y: cell.y, z: cell.z }
+            if blocks.facts(w.chunks.get(pos)).fluid == .Water && w.is_below_water(blocks, pos, std.num.min(entry, exit)) { return .Some(pos) }
+            entry = exit
+            if y <= x && y <= z { cell.y += sign_of(way.y) } else if x <= z { cell.x += sign_of(way.x) } else { cell.z += sign_of(way.z) }
+        }
+    }
+    let pos = BlockPos { x: end.x, y: end.y, z: end.z }
+    if blocks.facts(w.chunks.get(pos)).fluid is .Water | .FlowingWater { .Some(pos) } else { .None }
+}
+
+/// The part of a way after which it leaves this cell along one axis.
+fn share_to_edge(from: f64, way: f64, cell: i32) -> f64 {
+    if way > 0.0 { ((cell + 1).to_f64() - from) / way } else if way < 0.0 { (cell.to_f64() - from) / way } else { std.f64.INFINITY }
+}
+
+fn sign_of(way: f64) -> i32 { if way > 0.0 { 1 } else { -1 } }
+
+/// A dragon egg that somebody touches is somewhere else.
+fn World.move_egg(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    for _ in 0..EGG_TRIES {
+        let x = w.random.below(16) - w.random.below(16)
+        let y = w.random.below(8) - w.random.below(8)
+        let z = w.random.below(16) - w.random.below(16)
+        let goal = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+        if !goal.in_world() || !blocks.facts(w.chunks.get(goal)).is_air() || blocks.facts(w.chunks.get(goal.step(.Down))).is_air() { continue }
+        w.outputs.push(.Happened { pos, event: EGG_VANISHES, detail: (x + 16) << 16 | (y + 8) << 8 | (z + 16) })
+        w.change(blocks, goal, state, .Quiet)
+        w.remove(blocks, pos)
+        return
+    }
+}

@@ -28,6 +28,9 @@ pub struct Entities {
     priv shoves: Vec<Spot> = [],
     priv sections: Sections = Sections {},
     priv has_gone: bool = false,
+    /// Whose turn is next in this tick. Those who come during a tick have none in it.
+    priv next_turn: u64 = 0,
+    priv turns: u64 = 0,
     priv finder: Finder = Finder {},
     priv solids: Vec<Box> = [],
     priv near: Vec<u32> = [],
@@ -51,8 +54,8 @@ pub struct Birth {
     pub love: i32 = 0,
     /// It has a mother here, and nobody chose where it looks.
     pub is_born: bool = false,
-    /// Values that differ from those of its kind.
-    pub values: Vec<(Attribute, f64)> = [],
+    /// Bases that differ from those of its kind, by the places of their attributes in `ATTRIBUTES`.
+    pub values: Vec<(u8, f64)> = [],
 }
 
 pub fn Entities.new(first_id: i32) -> Entities { Entities { next_id: first_id } }
@@ -91,8 +94,9 @@ pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
     let angle = random.float() * 360.0
     let head = if birth.is_born { angle } else { birth.yaw }
     if birth.first_draw is .Some(seed) { random = Random.new(seed) }
-    let values = kind.base
-    for (attribute, value) in birth.values { values[attribute.index()] = value }
+    let tuning = Tuning {}
+    for (place, base) in birth.values { tuning.set_base(place, kind.usual(place), base) }
+    let values = kind.values(tuning)
     let most = values[Attribute.MaxHealth.index()].to_f32()
     let health = std.num.min(birth.health ?? most, most)
     let (half, height) = kind.size(birth.growth < 0)
@@ -100,15 +104,28 @@ pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
         at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, half, height,
         step: values[Attribute.StepHeight.index()],
     })
-    e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, uuid, values, random, growth: birth.growth, love: birth.love })
+    e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, uuid, values, tuning: tuning.clone(), random, growth: birth.growth, love: birth.love })
     e.minds.push(Mind { head, body: birth.yaw })
     e.sections.add((e.lives.len() - 1).to_u32(), birth.at)
     e.sections.widen(kind.half, kind.height)
     e.events.push(.Appeared { birth: Newborn {
         id, kind: birth.kind, uuid, at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, head, health, has_ai: birth.has_ai,
-        is_young: birth.growth < 0, is_silent: birth.is_silent, values: [(v.0.index().to_u8(), v.1) for v in birth.values],
+        is_young: birth.growth < 0, is_silent: birth.is_silent, tuning,
     } })
     id
+}
+
+/// Makes a change of its attributes count.
+pub fn Entities.settle(mut e: Entities, rules: Rules, i: u64) {
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    e.lives[i].values = kind.values(e.lives[i].tuning)
+    e.bodies[i].step = e.lives[i].value(.StepHeight)
+}
+
+priv fn Kind.values(kind: Kind, tuning: Tuning) -> [f64; 14] {
+    let values = kind.base
+    for tuned in tuning.list { if tuned.place.to_u64() < MOB_VALUES { values[tuned.place.to_u64()] = tuned.value() } }
+    values
 }
 
 /// What everything about the mob with this number follows from.
@@ -168,11 +185,25 @@ pub fn Entities.begin_tick(mut e: Entities) {
     }
 }
 
-/// Lets every entity act once.
+/// Lets every mob act once.
 pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
+    e.start_turns(s.everybody().len())
+    e.act_before(s, std.i32.MAX)
+    e.end_turns()
+}
+
+pub fn Entities.start_turns(mut e: Entities, people: u64) {
+    e.next_turn = 0
+    e.turns = e.lives.len()
+    e.shoves = Vec.filled(people, Spot {})
+}
+
+/// Lets all mobs with a number below `id` act that did not act yet. The things between them have their turns then.
+pub fn Entities.act_before<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32) {
     e.mind_changes()
-    e.shoves = Vec.filled(s.everybody().len(), Spot {})
-    for i in 0..e.lives.len() {
+    while e.next_turn < e.turns && e.lives[e.next_turn].id < id {
+        let i = e.next_turn
+        e.next_turn += 1
         let at = e.bodies[i].at
         if e.lives[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
         let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
@@ -195,8 +226,9 @@ pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
             e.events.push(.Gone { id: e.lives[i].id })
         }
     }
-    if e.has_gone { e.remove_gone() }
 }
+
+pub fn Entities.end_turns(mut e: Entities) { if e.has_gone { e.remove_gone() } }
 
 fn Scene.let_act<T: Terrain>(
     s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, company: Company, mut finder: Finder, mut solids: Vec<Box>,
@@ -204,6 +236,7 @@ fn Scene.let_act<T: Terrain>(
 ) {
     s.count_idle(mut l, body)
     l.age += 1
+    l.health = std.num.min(l.health, l.value(.MaxHealth).to_f32())
     let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, l.eye_height(kind)) }
     let is_wet = around.water > 0.0
     if is_wet && !l.is_wet && l.age > 1 { l.splash(body, mut events) }
@@ -227,7 +260,11 @@ fn Scene.let_act<T: Terrain>(
         s.think(mut m, mut l, mut body, Thinker { kind, company, eye_height: l.eye_height(kind), id: l.id, water: around.water, lava: around.lava }, mut finder)
     }
     s.jump(mut l, mut body, m.jumps, around)
-    if l.has_ai { s.travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut events) }
+    if l.has_ai {
+        let from = body.at
+        s.travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut events)
+        s.carry(mut body, from)
+    }
 }
 
 /// Animals never disappear, however far away players are, but the draw for it is there.
@@ -321,6 +358,9 @@ const PERSON_STEP: f64 = 0.6000000238418579
 const PERSON_WEIGHT: f64 = 0.08
 
 fn Person.box(p: Person) -> Box { Box.around(p.at, PERSON_HALF, p.height) }
+
+/// Whether this box hits him.
+pub fn Person.is_in(p: Person, area: Box) -> bool { p.is_solid_in(area) }
 
 fn Person.is_solid_in(p: Person, area: Box) -> bool { !p.is_spectator && p.box().touches(area) }
 

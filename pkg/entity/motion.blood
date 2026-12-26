@@ -20,6 +20,8 @@ const THING_BOUNCE: f64 = 0.800000011920929
 /// And the one on which feet land and step.
 const LANDING_DEPTH: f64 = 0.2
 const SLIME_LETS_GO: f64 = 0.1
+/// From this square of a way on, bubbles count along all of it.
+const FAST: f64 = 1.0
 
 /// The part of an entity that has a place and moves.
 pub struct Body {
@@ -44,6 +46,9 @@ pub struct Body {
     pub hit_level: bool = false,
     /// The block that it got caught in.
     priv web: Web = Web {},
+    priv is_in_bubbles: bool = false,
+    /// The last move led through something that hurts, so players learn the new velocity.
+    pub is_hurt: bool = false,
     /// The block that carries it.
     priv support: Option<Cell> = .None,
     /// The way that counts for the sounds of steps, and at which length the next one is due.
@@ -80,6 +85,10 @@ pub struct Scene<T> {
     pub version: u64,
     /// The rule `mob_drops`: a birth leaves experience.
     pub has_loot: bool = true,
+    /// Blocks that a piston moves now, where they are.
+    pub moving: [Box],
+    /// How high powder snow holds who moves now, or 0.
+    powder_height: f64 = 0.0,
 }
 
 fn Scene.state<T: Terrain>(s: Scene<T>, x: i32, y: i32, z: i32) -> u16 { T.state(s.terrain, x, y, z) }
@@ -98,6 +107,7 @@ fn Scene.facts_at<T: Terrain>(s: Scene<T>, c: Cell) -> Facts { s.rules.ground.fa
 fn Scene.gather<T: Terrain>(s: Scene<T>, area: Box, mut into: Vec<Box>) {
     let ground = s.rules.ground
     let side: i32 = if ground.is_wide { 1 } else { 0 }
+    for solid in s.moving { if solid.touches(area) { into.push(solid) } }
     let (low, high) = (area.low.cell(), area.high.cell())
     // Fences and walls reach into the cell above them.
     for y in low.y - 1..=high.y + side {
@@ -108,6 +118,10 @@ fn Scene.gather<T: Terrain>(s: Scene<T>, area: Box, mut into: Vec<Box>) {
                 let corner = Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
                 for part in ground.solid(state) {
                     let solid = part.moved(corner)
+                    if solid.touches(area) { into.push(solid) }
+                }
+                if s.powder_height > 0.0 && ground.facts(state).matter.is_powder {
+                    let solid = Box { low: Spot {}, high: Spot { x: 1.0, y: s.powder_height, z: 1.0 } }.moved(corner)
                     if solid.touches(area) { into.push(solid) }
                 }
             }
@@ -322,6 +336,8 @@ fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut sc
     if found.square() > HAIR || way.square() - found.square() < HAIR { body.at = body.at.plus(found) }
     let passed = s.hold_up(start, found)
     body.web = passed.web
+    body.is_in_bubbles = passed.bubbles != .None
+    body.is_hurt = passed.hurts
     if passed.catches { body.fall = 0.0 }
     let stops_x = (way.x - found.x).abs() >= SAME_WAY
     let stops_z = (way.z - found.z).abs() >= SAME_WAY
@@ -337,7 +353,7 @@ fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut sc
     }
     if found.y < 0.0 {
         body.fall += from - body.at.y
-        if s.touches_water(body.box()) { body.fall = 0.0 }
+        if s.touches(body.box(), .Water) { body.fall = 0.0 }
     }
     let landed_from: Option<f64> = .None
     if body.on_ground {
@@ -353,6 +369,31 @@ fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut sc
     body.velocity.x *= factor
     body.velocity.z *= factor
     Landing { found, landed_from }
+}
+
+/// What the bubbles that the last move ended in, or a fast one went through, do to the speed. Each block of them counts.
+fn Scene.carry<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot) {
+    if !body.is_in_bubbles { return }
+    let way = body.at.minus(from)
+    let area = if way.square() > FAST { body.box().stretched(from.minus(body.at)) } else { body.box() }
+    let (low, high) = (area.low.cell(), area.high.cell())
+    for step in 0..=high.y - low.y {
+        let y = if way.y < 0.0 { high.y - step } else { low.y + step }
+        for z in low.z..=high.z {
+            for x in low.x..=high.x {
+                let bubbles = s.facts_at(Cell { x, y, z }).matter.bubbles
+                if bubbles == .None { continue }
+                let is_top = s.state(x, y + 1, z) == 0
+                let v = body.velocity.y
+                body.velocity.y = match (bubbles, is_top) {
+                    (.Up, true) => std.num.min(v + 0.1, 1.8),
+                    (.Up, false) => std.num.min(v + 0.06, 0.7),
+                    (_, true) => std.num.max(v - 0.03, -0.9),
+                    (_, false) => std.num.max(v - 0.03, -0.3),
+                }
+            }
+        }
+    }
 }
 
 /// Slime holds on to whoever does not jump on it. Sneaking mobs do not exist yet.
@@ -391,6 +432,8 @@ fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, mut held: Matter) {
                 let matter = s.rules.ground.facts(state).matter
                 if matter.web.holds() { held.web = matter.web }
                 held.catches = held.catches || matter.catches
+                held.hurts = held.hurts || matter.hurts
+                if matter.bubbles != .None { held.bubbles = matter.bubbles }
             }
         }
     }

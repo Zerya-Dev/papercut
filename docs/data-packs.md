@@ -121,9 +121,9 @@ Every item has one. The fields of blocks are only there if the item places one.
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |
 
-## `names/entity_type.json`
+## `names/entity_type.json` and `names/mob_effect.json`
 
-`values` lists the names of all kinds of entities, so that commands can tell when one is wrong.
+`values` lists the names of all kinds of entities and of all effects, so that commands can tell when one is wrong.
 
 ## `block_family/<name>.json`
 
@@ -138,12 +138,17 @@ Our own families are in `packs/papercut/`.
 | `needs_power` | false | a hand does not open it |
 | `sticky` | false | the piston takes its block back |
 | `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
-| `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides |
+| `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides, on `powder` only falling blocks stand, `bubbles` carry up, or down with `drag=true` |
 | `fall_damage` | 1 | the part of the damage that a fall on it does |
 | `slows` | `[1, 1]` | what is left of the next move of someone in it, to the sides and up or down |
 | `turns` | `""` | how it faces when a player places it, see below |
 | `support` | | what holds it, see below |
 | `breaks_after` | 0 | ticks between losing its support and breaking |
+| `falls_after` | 0 | ticks until it falls when nothing is below it |
+| `shatters` | false | it breaks where it lands |
+| `fall_hurts` | `[0, 0]` | the damage for each block that it fell, and the most |
+| `wears_into` | | what a hard fall can make of it, `""` for nothing. Without this field no fall wears it |
+| `land_event`, `break_event` | 0 | the number of the event that clients play when it lands, or when it breaks instead |
 | `any_side` | false | looks at its support again when any neighbour changes, not only when the support does |
 | `stays` | false | asks for support only when it is placed |
 | `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |

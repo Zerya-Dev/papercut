@@ -78,7 +78,8 @@ fn put_enter(
     c.put(mut out, .EntityEvent { entity: id, event: RIGHTS + level })
     out.push_bytes(data.commands[level.to_u64()])
     c.put(mut out, .ServerData { motd: Text.plain(motd), icon: .None })
-    c.put(mut out, PlayOut.reach(data, player, .Creative))
+    // Without this a client reaches half a block less far than vanilla lets a creative player.
+    c.put(mut out, attributes_of(data, entity(player), world.fresh_tuning().list))
     c.put(mut out, PlayOut.spawn_point())
     c.put(mut out, PlayOut.time(data, tick, day_time))
     c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
@@ -104,7 +105,7 @@ fn put_respawn(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode) {
 }
 
 fn put_return(
-    mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, mode: world.Mode, level: u8, tick: i64, day_time: i64,
+    mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, level: u8, tick: i64, day_time: i64,
     difficulty: world.Difficulty,
 ) {
     let c = data.packets.play_out
@@ -114,7 +115,6 @@ fn put_return(
     c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
     c.put(mut out, .EntityEvent { entity: player.raw.to_i32(), event: RIGHTS + level })
     out.push_bytes(data.commands[level.to_u64()])
-    c.put(mut out, PlayOut.reach(data, player, mode))
 }
 
 fn PlayOut.difficulty(difficulty: world.Difficulty) -> PlayOut {
@@ -133,9 +133,32 @@ fn PlayOut.time(data: GameData, tick: i64, day_time: i64) -> PlayOut {
 
 /// What `put_enter` leaves out for a player who was here before. The bag follows.
 fn put_comeback(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode, r: Returned) {
-    if mode != .Creative { put_mode(mut out, data, r.player, mode) }
+    if mode != .Creative { put_mode(mut out, data, mode) }
     data.packets.play_out.put(mut out, .SetHeldSlot { slot: VarInt(r.selected) })
     data.packets.play_out.put(mut out, .SetHealth { health: r.health, food: VarInt(r.food.level.to_i32()), saturation: r.food.saturation })
+    if !r.tuned.is_empty() { data.packets.play_out.put(mut out, attributes_of(data, entity(r.player), r.tuned)) }
+    for (kind, dose) in r.effects { data.packets.play_out.put(mut out, PlayOut.effect(data, r.player, kind, dose, false)) }
+    if r.aura.is_seen() { data.packets.play_out.put(mut out, .SetEntityData { entity: entity(r.player), data: EntityData { fields: aura_fields(data, r.aura) } }) }
+}
+
+fn attributes_of(data: GameData, who: VarInt, tuned: Vec<entity.Tuned>) -> PlayOut {
+    let attributes: Vec<Attribute> = []
+    for t in tuned {
+        let modifiers = [Modifier { id: m.id.clone(), amount: m.amount, operation: VarInt(m.operation.number().to_i32()) } for m in t.modifiers]
+        attributes.push(Attribute { attribute: VarInt(data.mobs.attributes[t.place.to_u64()]), base: t.base, modifiers })
+    }
+    .UpdateAttributes { entity: who, attributes }
+}
+
+priv const HAS_PARTICLES: u8 = 2
+priv const HAS_ICON: u8 = 4
+priv const FADES_IN: u8 = 8
+
+fn PlayOut.effect(data: GameData, player: world.PlayerId, kind: world.EffectKind, dose: world.Dose, is_new: bool) -> PlayOut {
+    .UpdateMobEffect {
+        entity: entity(player), effect: VarInt(data.effects[kind.index()]), amplifier: VarInt(dose.amplifier.to_i32()), left: VarInt(dose.left),
+        flags: (if dose.is_hidden { 0 } else { HAS_PARTICLES | HAS_ICON }) | (if is_new { FADES_IN } else { 0 }),
+    }
 }
 
 /// Only a survival player walks and can be hurt. A creative one breaks blocks at once.
@@ -143,26 +166,11 @@ fn PlayOut.abilities(mode: world.Mode) -> PlayOut {
     .PlayerAbilities { flags: match mode { .Creative => 15, .Spectator => 7, .Survival | .Adventure => 0 }, fly_speed: 0.05, walk_speed: 0.1 }
 }
 
-/// Without this a client reaches half a block less far than vanilla lets a creative player.
-fn PlayOut.reach(data: GameData, player: world.PlayerId, mode: world.Mode) -> PlayOut {
-    let reaches: [(i32, f64, f64, str); 2] = [
-        (data.reach.0, 4.5, 0.5, "minecraft:creative_mode_block_range"),
-        (data.reach.1, 3.0, 2.0, "minecraft:creative_mode_entity_range"),
-    ]
-    let attributes: Vec<Attribute> = []
-    for (attribute, base, amount, id) in reaches {
-        let modifiers: Vec<Modifier> = if mode == .Creative { [Modifier { id: id.clone(), amount, operation: VarInt(0) }] } else { [] }
-        attributes.push(Attribute { attribute: VarInt(attribute), base, modifiers })
-    }
-    .UpdateAttributes { entity: entity(player), attributes }
-}
-
 /// For the player whose mode changed.
-fn put_mode(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, mode: world.Mode) {
+fn put_mode(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode) {
     let c = data.packets.play_out
     c.put(mut out, PlayOut.abilities(mode))
     c.put(mut out, .GameEvent { event: CHANGE_GAME_MODE, value: mode_id(mode).to_f32() })
-    c.put(mut out, PlayOut.reach(data, player, mode))
 }
 
 /// Adds a player to the client's player list.
@@ -221,6 +229,7 @@ fn Text.of(word: world.Word) -> Text {
         .Text { text } => Text.plain(text),
         .Number { number } => Text { says: .Number { number } },
         .Float { number } => Text { says: .Float { number } },
+        .Double { number } => Text { says: .Double { number } },
         .Key { key } => Text { says: .Key { key: key.clone(), with: [] } },
         .Item { key, color } => Text { says: .Key { key: "chat.square_brackets", with: [Text { says: .Key { key: key.clone(), with: [] } }] }, color: color.clone() },
         .Names { names } => {

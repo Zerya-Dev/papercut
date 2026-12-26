@@ -1,0 +1,224 @@
+/// Compares falling blocks with recordings that MPT made of vanilla, tick by tick and exactly.
+namespace driver
+
+@derive(std.Json)
+struct RecordedFall {
+    how: str, scene: Vec<Filled>, steps: Vec<FallStep>, end: u64,
+    /// Tick, place and state, as a client saw them.
+    blocks: Vec<Vec<str>>,
+    /// The same for what Papercut does not do yet, so nothing compares it: water that flows, a daylight detector, a
+    /// dripleaf and a tripwire.
+    missing: Vec<Vec<str>> = [],
+    /// Of each falling block in each tick: tick, place, velocity, whether it stands, the way it fell, age.
+    falling: Vec<Vec<f64>>,
+    /// The tick and the place in which an item appeared.
+    items: Vec<Vec<f64>>,
+    /// Of each cow, and of each item that was there before anything fell, in the order of their numbers: tick, place,
+    /// velocity, whether it stands, health, how long it is still red.
+    others: Option<Vec<Vec<f64>>> = .None,
+    /// Tick, who and by what.
+    hurts: Option<Vec<Vec<str>>> = .None,
+    /// The tick and the health that the player then has, with four digits.
+    health: Option<Vec<Vec<f64>>> = .None,
+    /// The random numbers of a falling block where they decide something: the tick of its birth and their state.
+    randoms: Vec<Vec<i64>> = [],
+}
+
+@derive(std.Json)
+struct FallStep { after: u64, who: u64 = 0, player: Option<FallAct> = .None, spawn: Option<SpawnRequest> = .None }
+
+@derive(std.Json)
+struct FallAct {
+    kind: str, text: str = "", to: Vec<f64> = [], yaw: f64 = 0.0, pitch: f64 = 0.0, ground: bool = true, pos: Vec<i32> = [], face: str = "", at: Vec<f64> = [],
+}
+
+/// What makes the state of vanilla's random numbers out of a seed.
+const LEGACY_SCRAMBLER: i64 = 0x5deece66d
+const FALLS: str = "pkg/driver/recorded/falling"
+
+fn face_named(name: str) -> world.Face {
+    match name { "down" => .Down, "up" => .Up, "north" => .North, "south" => .South, "west" => .West, _ => .East }
+}
+
+fn fall_act(mut engine: world.Engine, who: u64, act: FallAct) -> Option<world.Input> needs { world.Journal } fails { std.sys.IoError } {
+    let player = engine.world.players[who].id
+    match act.kind {
+        "move" => .Some(.Move {
+            player, x: act.to[0], y: act.to[1], z: act.to[2], yaw: act.yaw.to_f32(), pitch: act.pitch.to_f32(), on_ground: act.ground, flying: false,
+        }),
+        "use" => .Some(.UseBlock {
+            player, pos: world.BlockPos { x: act.pos[0], y: act.pos[1], z: act.pos[2] }, face: face_named(act.face),
+            point: world.Point { x: act.at[0].to_f32(), y: act.at[1].to_f32(), z: act.at[2].to_f32() }, sequence: 0,
+        }),
+        _ => {
+            let words = [word.clone() for word in std.text.split(act.text, " ")]
+            if words[0] == "item" && words[4] == "weapon.mainhand" {
+                let thing = engine.blocks.items.find("minecraft:${words[6]}") ?? 0
+                engine.give(player, engine.world.players[who].bag.chosen, item.Stack { item: thing, count: (std.num.parse_u64(words[7]) ?? 1).to_u8() })?
+                return .None
+            }
+            .Some(.Command { player, text: act.text.clone() })
+        },
+    }
+}
+
+/// What a client is shown in a tick, sorted.
+fn shown_blocks(engine: world.Engine, outputs: [world.Output]) -> Vec<str> {
+    let shown: Vec<str> = []
+    for output in outputs {
+        match output {
+            .BlockChanged { pos, state } | .BlockLanded { pos, state } => shown.push("${pos.x} ${pos.y} ${pos.z} ${engine.blocks.format(state)}"),
+            _ => (),
+        }
+    }
+    shown.sort()
+    shown.dedup()
+    shown
+}
+
+fn placed_blocks(engine: world.Engine, scene: Vec<Filled>) -> Vec<str> {
+    let placed: Vec<str> = []
+    for filled in scene {
+        for x in filled.from[0]..=filled.to[0] {
+            for y in filled.from[1]..=filled.to[1] {
+                for z in filled.from[2]..=filled.to[2] {
+                    placed.push("$x $y $z ${engine.blocks.format(engine.block(world.BlockPos { x, y, z }))}")
+                }
+            }
+        }
+    }
+    placed
+}
+
+/// Who is hurt in a tick and by what. The recordings have no other mobs than cows.
+fn shown_hurts(engine: world.Engine, outputs: [world.Output]) -> Vec<str> {
+    let shown: Vec<str> = []
+    for output in outputs {
+        match output {
+            .Entity { event: .Hurt { id, harm, .. } } => if engine.world.herd.find(id) is .Some(i) { shown.push("cow${if i > 0 { "#${i + 1}" } else { "" }} ${harm.name()}") },
+            .PlayerHurt { player, harm, .. } => if player == TESTER { shown.push("Tester ${harm.name()}") },
+            _ => (),
+        }
+    }
+    shown.sort()
+    shown
+}
+
+fn other_rows(engine: world.Engine, tick: u64) -> Vec<Vec<f64>> {
+    let others = [mob_view(engine, i) for i in 0..engine.world.herd.len()]
+    for drop in engine.world.drops.list { others.push(as_mob(item_view(drop))) }
+    others.sort_by_key { e => e.id }
+    [[tick.to_f64(), e.pos[0], e.pos[1], e.pos[2], e.velocity[0], e.velocity[1], e.velocity[2], if e.ground { 1.0 } else { 0.0 }, e.health, e.hurt_time.to_f64()] for e in others]
+}
+
+/// Whether this block, written as place and state, is in the world.
+fn is_there(engine: world.Engine, line: str) -> bool fails { world.BadState } {
+    let parts = [part.clone() for part in std.text.split(line, " ")]
+    let pos = world.BlockPos { x: whole_of(parts[0]), y: whole_of(parts[1]), z: whole_of(parts[2]) }
+    engine.world.chunks.get(pos) == engine.blocks.parse(parts[3])?
+}
+
+fn whole_of(text: str) -> i32 { (std.num.parse_i64(text) ?? 0).to_i32() }
+
+/// The places in the recordings are rounded. What falls out of a block is somewhere in it.
+fn are_same_items(ours: Vec<Vec<f64>>, theirs: Vec<Vec<f64>>) -> bool {
+    if ours.len() != theirs.len() { return false }
+    for i in 0..ours.len() {
+        for axis in 1..4u64 {
+            if ours[i][axis].floor() != theirs[i][axis].floor() { return false }
+            if theirs[i][1].floor() + 0.5 == theirs[i][1] && (ours[i][axis] - theirs[i][axis]).abs() > 0.0001 { return false }
+        }
+    }
+    true
+}
+
+fn replay_fall(mut engine: world.Engine, recorded: RecordedFall) -> Option<str>
+    needs { world.Journal } fails { world.BadState, std.sys.IoError, std.json.Bad }
+{
+    for player in [world.PlayerId { raw: 1 }, world.PlayerId { raw: 2 }] { engine.tick([.Leave { player }])? }
+    engine.reset(0)?
+    fill(mut engine, recorded.scene)?
+    let _ = engine.take_outputs()
+    let placed = placed_blocks(engine, recorded.scene)
+    let inputs: Vec<world.Input> = [
+        .Join { player: TESTER, uuid_high: 0, uuid_low: 1, name: "Tester", level: 4 },
+        .Join { player: world.PlayerId { raw: 2 }, uuid_high: 0, uuid_low: 2, name: "Other", level: 4 },
+    ]
+    let known: i32 = 0
+    let health: f64 = 20.0
+    for tick in 1..=recorded.end {
+        engine.tick(inputs)?
+        inputs.clear()
+        let outputs = engine.take_outputs()
+        if recorded.hurts is .Some(hurts) {
+            let theirs = ["${h[1]} ${h[2]}" for h in hurts if h[0] == "$tick"]
+            theirs.sort()
+            let ours = shown_hurts(engine, outputs)
+            if ours != theirs { return .Some("tick $tick: hurt $ours, vanilla $theirs") }
+        }
+        if recorded.health is .Some(changes) {
+            for change in changes { if change[0].to_u64() == tick { health = change[1] } }
+            let ours = engine.world.players[0].health.to_f64()
+            if (ours - health).abs() > 0.0001 { return .Some("tick $tick: health $ours, vanilla $health") }
+        }
+        if recorded.others is .Some(others) {
+            let (ours, theirs) = (other_rows(engine, tick), [line.clone() for line in others if line[0].to_u64() == tick])
+            // A recording looks before what was done in the first ticks.
+            if !theirs.is_empty() && ours != theirs { return .Some("tick $tick: others $ours, vanilla $theirs") }
+        }
+        let ours = shown_blocks(engine, outputs)
+        let theirs = ["${b[1]} ${b[2]}" for b in recorded.blocks if b[0] == "$tick"]
+        theirs.sort()
+        theirs.dedup()
+        // The scene itself is news in the first tick.
+        for line in ours { if !theirs.contains(line) && !(tick == 1 && placed.contains(line)) { return .Some("tick $tick: block $line, vanilla $theirs") } }
+        for line in theirs {
+            // Clients are also told what did not change.
+            if !ours.contains(line) && !is_there(engine, line)? { return .Some("tick $tick: blocks $ours, vanilla $line") }
+        }
+        for known in recorded.randoms {
+            if known[0].to_u64() == tick && engine.world.falling.list.len() > 0 { engine.world.falling.list[0].reseed(known[1] ^ LEGACY_SCRAMBLER) }
+        }
+        let falling: Vec<Vec<f64>> = []
+        for b in engine.world.falling.list {
+            let (at, v) = (b.body.at, b.body.velocity)
+            falling.push([tick.to_f64(), at.x, at.y, at.z, v.x, v.y, v.z, if b.body.on_ground { 1.0 } else { 0.0 }, b.body.fall, b.ticks.to_f64()])
+        }
+        let theirs = [line.clone() for line in recorded.falling if line[0].to_u64() == tick]
+        if falling != theirs { return .Some("tick $tick: falling $falling, vanilla $theirs") }
+        let items: Vec<Vec<f64>> = []
+        for d in engine.world.drops.list {
+            if d.id > known { items.push([tick.to_f64(), d.born.0.x, d.born.0.y, d.born.0.z]) }
+            known = std.num.max(known, d.id)
+        }
+        let theirs = [line.clone() for line in recorded.items if line[0].to_u64() == tick]
+        if !are_same_items(items, theirs) { return .Some("tick $tick: items $items, vanilla $theirs") }
+        for step in recorded.steps {
+            if step.after != tick { continue }
+            if step.spawn is .Some(wanted) {
+                if wanted.kind is "iron_golem" | "armor_stand" { continue }
+                try { spawn(mut engine, std.json.Cursor.new(std.json.encode(wanted)))? } catch { Refusal { message, .. } => return .Some(message), _ => ? }
+            }
+            if step.player is .Some(done) { if fall_act(mut engine, step.who, done)? is .Some(input) { inputs.push(input) } }
+        }
+    }
+    .None
+}
+
+@tag("minecraft")
+test "blocks fall and land as in vanilla" {
+    provide { std.sys.Host, world.Journal.Off } {
+        let folder = std.sys.Env.var("PAPERCUT_RECORDED_FALLS") ?? FALLS
+        let notes: Vec<str> = []
+        let engine = world.Engine.new(world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?, 0)?
+        let wrong: u64 = 0
+        for file in std.sys.Fs.list(folder)? {
+            let recorded = std.json.decode<RecordedFall>(std.text.from_utf8_lossy(std.sys.Fs.read("$folder/${file.name}")?))?
+            if replay_fall(mut engine, recorded)? is .Some(difference) {
+                std.sys.Stdio.eprintln("${file.name}: $difference")
+                wrong += 1
+            }
+        }
+        assert wrong == 0
+    }
+}

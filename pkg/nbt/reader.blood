@@ -1,0 +1,231 @@
+namespace nbt
+
+/// Reads NBT from its start to its end without storing it. After `next` or `list` has told the kind, the caller either
+/// reads the value with the function for this kind or skips it.
+pub struct Reader { priv bytes: [u8], priv at: u64, priv name_from: u64 = 0, priv name_to: u64 = 0 }
+
+/// Starts at the fields of a file. Its outermost compound has a name, which is always empty in practice.
+pub fn Reader.of_file(bytes: [u8]) -> Reader from { bytes } fails { BadNbt } {
+    let r = Reader { bytes, at: 0 }
+    if r.kind()? != .Compound { fail BadNbt { at: 0, why: "it does not start with a compound" } }
+    let _ = r.text_bytes()?
+    r
+}
+
+/// Starts in front of a value that has a kind but no name, as in packets.
+pub fn Reader.at(bytes: [u8], at: u64) -> Reader from { bytes } { Reader { bytes, at: std.num.min(at, bytes.len()) } }
+
+/// How many bytes are read.
+@inline
+pub fn Reader.position(r: Reader) -> u64 { r.at }
+
+pub fn Reader.bad(r: Reader, why: str) -> BadNbt { BadNbt { at: r.at, why: why.clone() } }
+
+/// The next field of a compound, whose name is then known, or `None` at the end of the compound.
+@inline
+pub fn Reader.next(mut r: Reader) -> Option<Kind> fails { BadNbt } {
+    let kind = r.kind()?
+    if kind == .End { return .None }
+    let count = r.count_of_text()?
+    r.name_from = r.at - count
+    r.name_to = r.at
+    .Some(kind)
+}
+
+/// For names in code, which have no emoji and no zeros. This is asked for every field, `find` knows all names.
+@inline
+pub fn Reader.name_is(r: Reader, name: str) -> bool {
+    let wanted: [u8] = name
+    r.has_name(wanted)
+}
+
+@inline
+fn Reader.has_name(r: Reader, java: [u8]) -> bool { std.bytes.eq(r.bytes[r.name_from..r.name_to], java) }
+
+pub fn Reader.name(r: Reader) -> str fails { BadNbt } { r.lossy(r.name_from, r.name_to)? }
+
+@inline
+pub fn Reader.kind(mut r: Reader) -> Kind fails { BadNbt } {
+    let from = r.take(1)?
+    let tag = r.bytes[from].to_u64()
+    if tag >= KINDS.len() { fail BadNbt { at: from, why: "there is no kind $tag" } }
+    KINDS[tag]
+}
+
+pub fn Reader.byte(mut r: Reader) -> i8 fails { BadNbt } {
+    let from = r.take(1)?
+    r.bytes[from].to_i8()
+}
+
+/// How Minecraft stores yes and no.
+pub fn Reader.bool(mut r: Reader) -> bool fails { BadNbt } { r.byte()? != 0 }
+
+pub fn Reader.short(mut r: Reader) -> i16 fails { BadNbt } {
+    let from = r.take(2)?
+    std.bytes.load_i16_be(r.bytes, from)
+}
+
+@inline
+pub fn Reader.int(mut r: Reader) -> i32 fails { BadNbt } {
+    let from = r.take(4)?
+    std.bytes.load_i32_be(r.bytes, from)
+}
+
+pub fn Reader.long(mut r: Reader) -> i64 fails { BadNbt } {
+    let from = r.take(8)?
+    std.bytes.load_i64_be(r.bytes, from)
+}
+
+pub fn Reader.float(mut r: Reader) -> f32 fails { BadNbt } { std.f32.from_bits(r.int()?.to_u32()) }
+
+pub fn Reader.double(mut r: Reader) -> f64 fails { BadNbt } { std.f64.from_bits(r.long()?.to_u64()) }
+
+/// Half a character becomes a replacement character.
+pub fn Reader.text(mut r: Reader) -> str fails { BadNbt } {
+    let count = r.count_of_text()?
+    r.lossy(r.at - count, r.at)?
+}
+
+pub fn Reader.text_is(mut r: Reader, text: str) -> bool fails { BadNbt } {
+    std.bytes.eq(r.text_bytes()?, java_form(text).view_of())
+}
+
+/// The bytes of an array of bytes.
+pub fn Reader.byte_array(mut r: Reader) -> [u8] from { r } fails { BadNbt } {
+    let count = r.count(1)?
+    let from = r.take(count)?
+    r.bytes[from..from + count]
+}
+
+pub fn Reader.ints(mut r: Reader) -> Vec<i32> fails { BadNbt } {
+    let count = r.count(4)?
+    let from = r.take(count * 4)?
+    let bytes = r.bytes[from..from + count * 4]
+    [std.bytes.load_i32_be(bytes, i * 4) for i in 0..count]
+}
+
+pub fn Reader.longs(mut r: Reader) -> Vec<i64> fails { BadNbt } {
+    let count = r.count(8)?
+    let from = r.take(count * 8)?
+    let bytes = r.bytes[from..from + count * 8]
+    [std.bytes.load_i64_be(bytes, i * 8) for i in 0..count]
+}
+
+/// The number of elements of a list, which stand behind each other without kinds. Only an empty list may have another kind.
+pub fn Reader.list(mut r: Reader, wanted: Kind) -> u64 fails { BadNbt } {
+    let at = r.at
+    let (kind, count) = r.any_list()?
+    if count > 0 && kind != wanted { fail BadNbt { at, why: "a list has elements of the wrong kind" } }
+    count
+}
+
+pub fn Reader.any_list(mut r: Reader) -> (Kind, u64) fails { BadNbt } {
+    let kind = r.kind()?
+    let count = r.count(std.num.max(SIZES[kind.tag().to_u64()], smallest(kind)))?
+    if kind == .End && count > 0 { fail r.bad("a list has $count elements without a kind") }
+    (kind, count)
+}
+
+/// How many bytes an element of a list has at least.
+@inline
+fn smallest(kind: Kind) -> u64 {
+    match kind { .Text => 2, .Bytes | .Ints | .Longs => 4, .List => 5, .Compound => 1, _ => 0 }
+}
+
+/// Three numbers, as Minecraft stores the place of a block.
+pub fn Reader.place(mut r: Reader) -> (i32, i32, i32) fails { BadNbt } {
+    if r.list(.Int)? != 3 { fail r.bad("a position does not have three numbers") }
+    let x = r.int()?
+    let y = r.int()?
+    (x, y, r.int()?)
+}
+
+/// Goes over a value and gives its bytes, which can be written elsewhere as they are.
+pub fn Reader.skip(mut r: Reader, kind: Kind) -> [u8] from { r } fails { BadNbt } {
+    let from = r.at
+    r.pass(kind, 0)?
+    r.bytes[from..r.at]
+}
+
+/// Looks for a field in the rest of a compound, and for more names in the compounds inside. The reader then stands in front
+/// of its value. Of two fields with the same name the last one counts.
+pub fn Reader.find(mut r: Reader, path: [str]) -> Option<Kind> fails { BadNbt } {
+    for i in 0..path.len() {
+        let name = java_form(path[i])
+        let last: Option<(Kind, u64)> = .None
+        while r.next()? is .Some(kind) {
+            if r.has_name(name.view_of()) { last = .Some((kind, r.at)) }
+            r.pass(kind, i + 1)?
+        }
+        let (kind, at) = last?
+        if i + 1 < path.len() && kind != .Compound { return .None }
+        r.at = at
+        if i + 1 == path.len() { return .Some(kind) }
+    }
+    .None
+}
+
+fn Reader.pass(mut r: Reader, kind: Kind, depth: u64) fails { BadNbt } {
+    if depth > DEEPEST { fail r.bad("it is nested too deep") }
+    match kind {
+        .Text => {
+            let _ = r.count_of_text()?
+        },
+        .Compound => while r.next()? is .Some(own) { r.pass(own, depth + 1)? },
+        .List => {
+            let (own, count) = r.any_list()?
+            let size = SIZES[own.tag().to_u64()]
+            if size > 0 {
+                let _ = r.take(count * size)?
+            } else { for _ in 0..count { r.pass(own, depth + 1)? } }
+        },
+        .Bytes | .Ints | .Longs => {
+            let size = array_size(kind)
+            let count = r.count(size)?
+            let _ = r.take(count * size)?
+        },
+        _ => {
+            let _ = r.take(SIZES[kind.tag().to_u64()])?
+        },
+    }
+}
+
+fn array_size(kind: Kind) -> u64 { match kind { .Ints => 4, .Longs => 8, _ => 1 } }
+
+/// Where the next `count` bytes start.
+@inline
+fn Reader.take(mut r: Reader, count: u64) -> u64 fails { BadNbt } {
+    if count > r.bytes.len() - r.at { fail r.bad("it ends too early") }
+    r.at += count
+    r.at - count
+}
+
+/// A number of elements, all of which can be there. Without this check a broken file could ask for any amount of memory.
+@inline
+fn Reader.count(mut r: Reader, size: u64) -> u64 fails { BadNbt } {
+    let from = r.at
+    let count = r.int()?
+    if count < 0 || count.to_u64() * size > r.bytes.len() - r.at { fail BadNbt { at: from, why: "it cannot have $count elements" } }
+    count.to_u64()
+}
+
+/// Goes over a text and gives its length.
+@inline
+fn Reader.count_of_text(mut r: Reader) -> u64 fails { BadNbt } {
+    let from = r.take(2)?
+    let count = std.bytes.load_u16_be(r.bytes, from).to_u64()
+    let _ = r.take(count)?
+    count
+}
+
+fn Reader.text_bytes(mut r: Reader) -> [u8] from { r } fails { BadNbt } {
+    let count = r.count_of_text()?
+    r.bytes[r.at - count..r.at]
+}
+
+fn Reader.lossy(r: Reader, from: u64, to: u64) -> str fails { BadNbt } {
+    let bytes = r.bytes[from..to]
+    if is_simple(bytes) { return std.text.from_utf8_lossy(bytes) }
+    let .Some((text, _)) = decode(bytes) else { fail BadNbt { at: from, why: "a text has broken characters" } }
+    text
+}

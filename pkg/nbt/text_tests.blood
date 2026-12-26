@@ -1,0 +1,105 @@
+namespace nbt
+
+/// A line with a text, then one with what vanilla shows of it, or `-` if it refuses the text. Recorded on a vanilla server
+/// through MPT, for each text with `data modify storage a:b x set value TEXT` and `data get storage a:b x`. Not in there
+/// is what we do differently: vanilla has its own order of fields, shows half a character as `?` and knows names of
+/// characters like `\N{SNOWMAN}`.
+const RECORDED: str = "pkg/nbt/data/texts.txt"
+
+test "texts are read and shown as in vanilla" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text(RECORDED)?.lines()
+        assert lines.len() > 800
+        for i in 0..lines.len() / 2 {
+            let shown = try { Value.parse(lines[2 * i])?.shorten() } catch { BadText { .. } => "-" }
+            std.test.assert_eq(lines[2 * i], shown, lines[2 * i + 1])
+        }
+    }
+}
+
+test "what a text says stays the same" {
+    for text in ["{a: 1b, b: [1, {}, \"x\"], \"c d\": [L; -1L], e: {e: 0.5f}}", "'\"'", "\"\\uD800'\\x01\"", "[[], [I;], 1.0E-5d]"] {
+        assert Value.parse(text)?.format() == text
+    }
+}
+
+test "a broken text is refused where it is broken" {
+    let broken: [(str, u64, str); 9] = [
+        ("", 0, "a value is missing"), ("{a: 1 b: 2}", 5, "a comma or a } is missing"), ("[1, 2", 5, "a comma or a ] is missing"),
+        ("{a: 300b}", 4, "300b is no number"), ("[I; 1, 2L]", 7, "an array cannot have this"), ("{\"\": 1}", 1, "a name is missing"),
+        ("1 2", 1, "something stands behind the value"), ("[\"a", 1, "a quote is not closed"), ("\"ab\\q\"", 3, "there is no such escape"),
+    ]
+    let long = std.text.repeat("x", 1000)
+    assert (try Value.parse("1$long")) is .Err(BadText { why, .. }) && why.len() < 100
+    assert (try Value.parse("$long()")) is .Err(BadText { why, .. }) && why.len() < 120
+    for (text, at, why) in broken {
+        let found = try {
+            let _ = Value.parse(text)?
+            BadText { at: 0, why: "nothing" }
+        } catch { bad => bad }
+        std.test.assert_eq(text, found, BadText { at, why: why.clone() })
+    }
+}
+
+test "numbers look as in Java" {
+    let shown: [(f64, str); 9] = [
+        (4.94e-324, "4.9E-324d"), (2.0e-323, "2.0E-323d"), (0.001, "0.001d"), (0.00099, "9.9E-4d"), (9999999.0, "9999999.0d"), (1.0e7, "1.0E7d"),
+        (-0.0, "-0.0d"), (1.0e23, "1.0E23d"), (1.7976931348623157e308, "1.7976931348623157E308d"),
+    ]
+    for (number, text) in shown { assert Value.Double(number).format() == text }
+    let floats: [(u32, str); 7] = [
+        (8388608, "1.1754944E-38f"), (1, "1.4E-45f"), (2, "2.8E-45f"), (6, "8.4E-45f"), (7, "9.8E-45f"), (71, "9.9E-44f"), (0x7f7fffff, "3.4028235E38f"),
+    ]
+    for (bits, text) in floats { assert Value.Float(std.f32.from_bits(bits)).format() == text }
+    assert Value.Double(-std.f64.INFINITY).format() == "-Infinityd"
+    assert Value.Float(std.f32.NAN).format() == "NaNf"
+}
+
+test "nothing is taken behind a value" {
+    for text in ["1", "a", "\"a\"", "{a: 1}", "{}", "[1]", "[]", "[I; 1]", "[I;]", "bool(1)", "2.5f", "true"] {
+        let at: u64 = 0
+        let value = Value.parse_at("$text  x", mut at)?
+        assert at == text.len() && value == Value.parse("  $text")?
+    }
+}
+
+/// `start` many times around nothing, with `end` behind it.
+fn around(count: u64, start: str, end: str) -> str { "${std.text.repeat(start, count)}${std.text.repeat(end, count)}" }
+
+test "what a text may say can be read again inside of a file" {
+    let forms: [(str, str, u64); 4] = [("[", "]", 0), ("{a:", "}", 1), ("[1,", "]", 2), ("[{},[", "]]", 3)]
+    for (start, end, form) in forms {
+        let most: u64 = 0
+        for count in 1..=DEEPEST {
+            let text = around(count, start, end)
+            if form == 1 { text = text.replace("{a:}", "{}") }
+            if (try Value.parse(text)) is .Ok(value) {
+                most = count
+                let around_it = Value.List(List.of([Value.Int(1), value.clone()]))
+                for _ in 0..61u64 { around_it = .List(List.of([around_it.clone()])) }
+                if count % 64 != 0 && count < 200 { continue }
+                let root = Root { fields: Compound.new() }
+                root.fields.set("a", around_it)
+                assert (try read_file(write_file(root), 1 << 28)) == .Ok(root)
+            } else { break }
+        }
+        let wanted: [u64; 4] = [449, 449, 224, 149]
+        std.test.assert_eq(start, most, wanted[form])
+        assert (try Value.parse(around(100000, start, end))) is .Err(BadText { why: "it is nested too deep", .. })
+    }
+}
+
+test "text of any value comes back" (seed: u64, mut t: std.Tape) {
+    let value = any_value(mut t, 0, true)
+    assert Value.parse(value.format())? == value
+}
+
+test "any text is read or refused" (seed: u64, mut t: std.Tape) {
+    let marks = ["{", "}", "[", "]", ":", ",", ";", "\"", "'", "\\", "I", "a", "1", "-", ".", "e", "0x", "u", "b", "(", ")", "_", " ", "\u{E9}", "bool", "uuid"]
+    let text = ""
+    for _ in 0..t.pick(40) { text.push(marks[t.pick(marks.len())]) }
+    try {
+        let value = Value.parse(text)?
+        assert Value.parse(value.format())? == value
+    } catch { BadText { at, .. } => { assert at <= text.len() } }
+}

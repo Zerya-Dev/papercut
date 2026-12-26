@@ -1,0 +1,176 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "attribute <target> <attribute>", level: 2)
+enum AttributeCommand {
+    @Syntax(usage: "get [<scale>]") Get { target: OneEntity, attribute: GivenAttribute, scale: AnyNumber = AnyNumber { number: 1.0 } }
+    @Syntax(usage: "base get [<scale>]") GetBase { target: OneEntity, attribute: GivenAttribute, scale: AnyNumber = AnyNumber { number: 1.0 } }
+    @Syntax(usage: "base set <value>") SetBase { target: OneEntity, attribute: GivenAttribute, value: AnyNumber }
+    @Syntax(usage: "base reset") ResetBase { target: OneEntity, attribute: GivenAttribute }
+    @Syntax(usage: "modifier add <id> <value> <operation>") Add {
+        target: OneEntity, attribute: GivenAttribute, id: NewModifier, value: AnyNumber, operation: Operation
+    }
+    @Syntax(usage: "modifier remove <id>") Remove { target: OneEntity, attribute: GivenAttribute, id: KnownModifier }
+    @Syntax(usage: "modifier value get <id> [<scale>]") GetModifier {
+        target: OneEntity, attribute: GivenAttribute, id: KnownModifier, scale: AnyNumber = AnyNumber { number: 1.0 }
+    }
+}
+
+@derive(Copy, Eq, Show, Syntax)
+enum Operation { AddValue, AddMultipliedBase, AddMultipliedTotal }
+
+/// An attribute by its place in `entity.ATTRIBUTES`.
+@derive(Copy, Eq, Show)
+struct GivenAttribute { place: u8 }
+
+@derive(Copy, Eq, Show)
+struct AnyNumber { number: f64 }
+
+@derive(Eq, Show)
+struct NewModifier { id: str }
+
+@derive(Eq, Show)
+struct KnownModifier { id: str }
+
+const ANY_ATTRIBUTE: str = "minecraft:attribute"
+
+impl Syntax for GivenAttribute {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Resource { registry: ANY_ATTRIBUTE }, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> GivenAttribute fails { Confusion, Missing } {
+        let id = line.id()?
+        let place: Option<u8> = if id.starts_with("minecraft:") { entity.place_of_attribute(short_name(id)) } else { .None }
+        GivenAttribute { place: place ?? fail Confusion { key: "argument.resource.not_found", words: [text_word(id), text_word(ANY_ATTRIBUTE)], at: line.at } }
+    }
+}
+
+impl Syntax for AnyNumber {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Double, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> AnyNumber fails { Confusion, Missing } { AnyNumber { number: line.number()? } }
+}
+
+impl Syntax for NewModifier {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ResourceLocation, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> NewModifier fails { Confusion, Missing } { NewModifier { id: line.id()? } }
+}
+
+impl Syntax for KnownModifier {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.asking(from, name, .ResourceLocation, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> KnownModifier fails { Confusion, Missing } { KnownModifier { id: line.id()? } }
+}
+
+/// Whose attribute a command is about.
+@derive(Copy)
+struct Subject { entity: Entity, place: u8, usual: f64 }
+
+impl Command for AttributeCommand {
+    fn run(c: AttributeCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        let (found, attribute) = match c {
+            .Get { target, attribute, .. } | .GetBase { target, attribute, .. } | .SetBase { target, attribute, .. } | .ResetBase { target, attribute }
+                | .Add { target, attribute, .. } | .Remove { target, attribute, .. } | .GetModifier { target, attribute, .. } => (target.found(mut w, source)?.entity, attribute),
+        }
+        let who = w.name_of(blocks, found)
+        let what = attribute_word(attribute.place)
+        let s = w.subject(blocks, found, attribute.place) ?? fail Failure {
+            key: if found is .Item { .. } { "commands.attribute.failed.entity" } else { "commands.attribute.failed.no_attribute" },
+            words: if found is .Item { .. } { [who] } else { [who, what] },
+        }
+        let tuning = w.tuning_of(found)
+        let tuned = tuning.get(s.place, s.usual)
+        match c {
+            .Get { scale, .. } => {
+                let value = tuned.value(w.held_bonus(blocks, s))
+                w.answer(source, "commands.attribute.value.get.success", [what, who, .Double { number: value }])
+                scaled(value, scale)
+            },
+            .GetBase { scale, .. } => {
+                w.answer(source, "commands.attribute.base_value.get.success", [what, who, .Double { number: tuned.base }])
+                scaled(tuned.base, scale)
+            },
+            .SetBase { value, .. } => {
+                s.need_use()?
+                tuning.set_base(s.place, s.usual, value.number)
+                w.tune(blocks, found, tuning)
+                w.answer(source, "commands.attribute.base_value.set.success", [what, who, .Double { number: value.number }])
+                1
+            },
+            .ResetBase { .. } => {
+                tuning.reset_base(s.place, s.usual)
+                w.tune(blocks, found, tuning)
+                w.answer(source, "commands.attribute.base_value.reset.success", [what, who, .Double { number: s.usual }])
+                1
+            },
+            .Add { id, value, operation, .. } => {
+                s.need_use()?
+                let words: Vec<Word> = [text_word(id.id), what, who]
+                let how: entity.Operation = match operation { .AddValue => .AddValue, .AddMultipliedBase => .AddMultipliedBase, .AddMultipliedTotal => .AddMultipliedTotal }
+                let is_full = tuned.modifiers.len() >= entity.MOST_MODIFIERS && tuned.modifier(id.id).is_none()
+                if is_full { fail Missing { what: "more than ${entity.MOST_MODIFIERS} modifiers of one attribute" } }
+                let change = tuning.add_modifier(s.place, s.usual, entity.Modifier { id: id.id.clone(), amount: value.number, operation: how })
+                if change == .Known { fail Failure { key: "commands.attribute.failed.modifier_already_present", words } }
+                w.tune(blocks, found, tuning)
+                w.answer(source, "commands.attribute.modifier.add.success", words)
+                1
+            },
+            .Remove { id, .. } => {
+                if tuning.remove_modifier(s.place, id.id) == .Unknown { fail Failure { key: "commands.attribute.failed.no_modifier", words: [what, who, text_word(id.id)] } }
+                w.tune(blocks, found, tuning)
+                w.answer(source, "commands.attribute.modifier.remove.success", [text_word(id.id), what, who])
+                1
+            },
+            .GetModifier { id, scale, .. } => {
+                let .Some(modifier) = tuned.modifier(id.id) else {
+                    fail Failure { key: "commands.attribute.failed.no_modifier", words: [what, who, text_word(id.id)] }
+                }
+                w.answer(source, "commands.attribute.modifier.value.get.success", [text_word(id.id), what, who, .Double { number: modifier.amount }])
+                scaled(modifier.amount, scale)
+            },
+        }
+    }
+}
+
+fn attribute_word(place: u8) -> Word { .Key { key: "attribute.name.${entity.ATTRIBUTES[place.to_u64()].0}" } }
+
+fn scaled(value: f64, scale: AnyNumber) -> i64 { std.num.clamp(value * scale.number, -2147483648.0, 2147483647.0).to_i64() }
+
+/// Nothing if the entity does not have this attribute.
+fn World.subject(w: World, blocks: Blocks, one: Entity, place: u8) -> Option<Subject> {
+    let by_player = match one { .Player { .. } => true, .Mob { .. } => false, .Item { .. } | .FallingBlock { .. } => return .None }
+    if entity.use_of(place, by_player) == .None { return .None }
+    let usual = if one is .Mob { id } {
+        blocks.entities.kinds[w.herd.lives[w.herd.find(id)?].kind.to_u64()].usual(place)
+    } else { entity.usual_of_player(place) }
+    .Some(Subject { entity: one, place, usual })
+}
+
+fn Subject.need_use(s: Subject) fails { Missing } {
+    if entity.use_of(s.place, s.entity is .Player { .. }) == .Fixed { fail Missing { what: "use for the attribute ${entity.ATTRIBUTES[s.place.to_u64()].0} of this entity" } }
+}
+
+fn World.held_bonus(w: World, blocks: Blocks, s: Subject) -> f64 {
+    if w.player_of(s.entity) is .Some(i) { w.players[i].held_bonus(blocks, s.place) } else { 0.0 }
+}
+
+fn World.tuning_of(w: World, one: Entity) -> entity.Tuning {
+    match one {
+        .Player { id } => if w.find_player(id) is .Some(i) { return w.players[i].tuning.clone() },
+        .Mob { id } => if w.herd.find(id) is .Some(i) { return w.herd.lives[i].tuning.clone() },
+        .Item { .. } | .FallingBlock { .. } => (),
+    }
+    entity.Tuning {}
+}
+
+/// Gives an entity its changed attributes.
+fn World.tune(mut w: World, blocks: Blocks, one: Entity, move tuning: entity.Tuning) {
+    match one {
+        .Player { id } => if w.find_player(id) is .Some(i) {
+            w.players[i].tuning = tuning
+            w.players[i].changed = true
+        },
+        .Mob { id } => if w.herd.find(id) is .Some(i) {
+            w.herd.lives[i].tuning = tuning
+            w.herd.settle(blocks.entities, i)
+        },
+        .Item { .. } | .FallingBlock { .. } => (),
+    }
+}
