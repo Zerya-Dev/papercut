@@ -158,6 +158,28 @@ test.concurrent("another program can list tests, run one and stop a run", async 
   })
 })
 
+test.concurrent.each(["onTestRunStart", "onTestModuleQueued", "onTestCaseReady"])("a stop at %s ends the run, also in a worker that does not listen yet", async (moment) => {
+  const project = new Project()
+  project.workers = 2
+  const hook = join(project.folder, "hook.mjs")
+  writeFileSync(hook, `import { existsSync, mkdirSync } from "node:fs"
+const isFirst = () => { try { mkdirSync("first"); return true } catch { return false } }
+if (process.argv[1]?.endsWith("/workers/forks.js") && !isFirst()) while (!existsSync("stopped")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)`)
+  project.nodeOptions = `--import ${pathToFileURL(hook)}`
+  const { text } = await project.script(`
+    const { writeFileSync } = await import("node:fs")
+    const { runTests } = await import(${JSON.stringify(new URL("./start.ts", import.meta.url).href)})
+    const stop = new AbortController()
+    const finished = []
+    const reporter = {
+      onTestCaseResult: (test) => { if (test.meta().mpt) finished.push(test.name) },
+      ${moment}: () => { stop.abort(); writeFileSync("stopped", "") },
+    }
+    await runTests({ mode: "test", engines: ["hang"], from: process.cwd() + "/tests" }, reporter, stop.signal)
+    console.log(JSON.stringify({ stopped: stop.signal.aborted, finished }))`)
+  expect(JSON.parse(text)).toEqual({ stopped: true, finished: [] })
+})
+
 test.concurrent("a broken test file is an error, not an empty success", async () => {
   const project = new Project("empty")
   project.write("a.test.ts", "throw new Error('cannot load')")
