@@ -1,0 +1,219 @@
+namespace world
+
+/// Blocks that do something by themselves. As in vanilla they have their turn once in a tick, one after the other in the
+/// order in which they were placed, and each sees what those before it did. But one that could do nothing is left out until
+/// something around it changes, and then it is back at its place in the order.
+struct Workers {
+    /// By `BlockPos.pack`.
+    hired: Map<u64, Worker> = Map.new(),
+    by_chunk: Map<ChunkPos, Vec<u64>> = Map.new(),
+    calls: std.BinaryHeap<std.Reverse<WorkCall>> = std.BinaryHeap.new(),
+    turns: u64 = 0,
+    /// The last tick in which all had their turn.
+    clock: i64 = 0,
+    /// Who has the turn now.
+    acting: Option<(u64, u64)> = .None,
+    /// Chunks with workers that do not run, and the last tick in which they did.
+    stopped: Map<ChunkPos, i64> = Map.new(),
+    starting: Vec<ChunkPos> = [],
+    /// Asks all of them in every tick, as vanilla does. For tests: the world has to be the same.
+    asks_all: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+struct Worker {
+    trade: Trade,
+    turn: u64,
+    /// The tick in which it is asked next, or 0 while it sleeps.
+    call: i64 = 0,
+    /// A hopper does nothing before this tick, whatever happens around it.
+    ready: i64 = 0,
+    /// Where a hopper puts things, by `BlockPos.pack`.
+    target: u64 = 0,
+    /// Its place in the list of its chunk.
+    place: u64 = 0,
+}
+
+/// The field order is the order of the turns.
+@derive(Copy, Eq, Ord)
+struct WorkCall { tick: i64, turn: u64, key: u64 }
+
+fn Blocks.trade_of(blocks: Blocks, state: BlockState) -> Trade { match blocks.data_types.of(state) { .Some(type) => type.trade, .None => .None } }
+
+/// The tick up to which the workers of this place are done.
+fn World.time_at(w: World, pos: BlockPos) -> i64 {
+    if w.workers.stopped.is_empty() { w.workers.clock } else { w.workers.stopped.get_cloned(ChunkPos.of(pos)) ?? w.workers.clock }
+}
+
+/// The tick that is running, in the time of this place, which stands still while its chunk does.
+fn World.tick_at(w: World, pos: BlockPos) -> i64 { w.tick.to_i64() - (w.workers.clock - w.time_at(pos)) }
+
+fn World.time_at_chunk(w: World, chunk: ChunkPos) -> i64 { w.workers.stopped.get_cloned(chunk) ?? w.workers.clock }
+
+fn Workers.let_wait(mut all: Workers, key: u64, ready: i64) { if !all.hired.is_empty() { let _ = all.hired.modify(key, { mut one => one.ready = ready }) } }
+
+fn Workers.call(mut all: Workers, key: u64, tick: i64) {
+    let turn: Option<u64> = .None
+    let _ = all.hired.modify(key, { mut one =>
+        if one.call != 0 && one.call <= tick { return }
+        one.call = tick
+        turn = .Some(one.turn)
+    })
+    if turn is .Some(own) { all.calls.push(std.Reverse { value: WorkCall { tick, turn: own, key } }) }
+}
+
+/// Something changed that may give it work. It comes when it is its turn: in this tick, unless that is over.
+fn Workers.wake(mut all: Workers, key: u64) {
+    let .Some(one) = all.hired.get_cloned(key) else { return }
+    let soonest = all.clock + 1
+    if all.acting is .Some((turn, acting)) {
+        if key == acting { return }
+        if one.turn < turn { soonest += 1 }
+    }
+    all.call(key, std.num.max(soonest, one.ready))
+}
+
+fn World.hire(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let trade = blocks.trade_of(state)
+    if trade == .None { return }
+    let (key, chunk) = (pos.pack(), ChunkPos.of(pos))
+    w.workers.turns += 1
+    let place = match w.workers.by_chunk.get_view(chunk) { .Some(keys) => keys.len(), .None => 0 }
+    w.workers.hired.insert(key, Worker { trade, turn: w.workers.turns, target: blocks.target_of(pos, state), place })
+    w.workers.by_chunk.push_entry(chunk, key)
+    if !w.chunks.runs_blocks(chunk) && !w.workers.stopped.contains(chunk) { w.workers.stopped.insert(chunk, w.workers.clock) }
+    w.workers.wake(key)
+}
+
+fn World.dismiss(mut w: World, pos: BlockPos) {
+    let (key, chunk) = (pos.pack(), ChunkPos.of(pos))
+    let .Some(gone) = w.workers.hired.remove(key) else { return }
+    let keys = w.workers.by_chunk.remove(chunk) ?? []
+    // The last one takes its place in the list.
+    let last = keys.pop() ?? key
+    if last != key {
+        keys[gone.place] = last
+        let _ = w.workers.hired.modify(last, { mut one => one.place = gone.place })
+    }
+    if keys.is_empty() { let _ = w.workers.stopped.remove(chunk) } else { w.workers.by_chunk.insert(chunk, keys) }
+}
+
+fn Blocks.target_of(blocks: Blocks, pos: BlockPos, state: BlockState) -> u64 {
+    if blocks.trade_of(state) == .Hopper { pos.step(blocks.kind(state).face(state)).pack() } else { 0 }
+}
+
+/// A block changed. Its data is already gone if it is another one now.
+fn World.staff(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState, new: BlockState) {
+    let is_same = blocks.block_of(old) == blocks.block_of(new)
+    if !is_same {
+        if blocks.trade_of(old) != .None { w.dismiss(pos) }
+        w.hire(blocks, pos, new)
+    }
+    if w.workers.hired.is_empty() { return }
+    if is_same && blocks.trade_of(new) != .None {
+        let target = blocks.target_of(pos, new)
+        let _ = w.workers.hired.modify(pos.pack(), { mut one => one.target = target })
+        w.workers.wake(pos.pack())
+    }
+    if blocks.has_slots(old) || blocks.has_slots(new) { w.stir(blocks, pos) } else { w.workers.wake(pos.step(.Down).pack()) }
+}
+
+/// What lies in this block is new, or it is a new block with slots.
+fn World.stir(mut w: World, blocks: Blocks, pos: BlockPos) {
+    if w.workers.hired.is_empty() { return }
+    w.workers.wake(pos.pack())
+    w.workers.wake_hoppers_at(pos)
+    if w.other_half(blocks, pos) is .Some(half) { w.workers.wake_hoppers_at(half) }
+}
+
+/// Those that take from this block, or give to it.
+fn Workers.wake_hoppers_at(mut all: Workers, pos: BlockPos) {
+    all.wake(pos.step(.Down).pack())
+    let target = pos.pack()
+    for face in [Face.Up, .North, .South, .West, .East] {
+        let key = pos.step(face).pack()
+        if all.hired.get_cloned(key) is .Some(one) && one.trade == .Hopper && one.target == target { all.wake(key) }
+    }
+}
+
+fn Workers.wake_all(mut all: Workers) {
+    for key in all.hired.keys() { all.wake(key) }
+}
+
+/// The workers of a chunk that came, before their data.
+fn World.hire_chunk(mut w: World, blocks: Blocks, chunk: ChunkPos) {
+    for i in 0..w.chunks.heights.count.to_u64() {
+        let corner = w.chunks.heights.section_corner(chunk, i)
+        for cell in w.chunks.cells_with(chunk, i, { state => blocks.trade_of(state) != .None }) {
+            let c = cell.to_i32()
+            let pos = BlockPos { x: corner.x + (c & 15), y: corner.y + (c >> 8), z: corner.z + (c >> 4 & 15) }
+            w.hire(blocks, pos, w.chunks.get(pos))
+        }
+    }
+}
+
+fn World.dismiss_chunk(mut w: World, chunk: ChunkPos) {
+    for key in w.workers.by_chunk.remove(chunk) ?? [] { let _ = w.workers.hired.remove(key) }
+    let _ = w.workers.stopped.remove(chunk)
+}
+
+fn Workers.stop(mut all: Workers, chunk: ChunkPos) {
+    if all.by_chunk.contains(chunk) && !all.stopped.contains(chunk) { all.stopped.insert(chunk, all.clock) }
+}
+
+/// It happens before the next turns.
+fn Workers.start(mut all: Workers, chunk: ChunkPos) { if all.stopped.contains(chunk) { all.starting.push(chunk) } }
+
+/// Everything goes on where it stood.
+fn World.start_workers(mut w: World, blocks: Blocks, chunk: ChunkPos) {
+    if !w.chunks.runs_blocks(chunk) { return }
+    let since = w.workers.stopped.remove(chunk) ?? { return }
+    for key in w.workers.by_chunk.get_cloned(chunk) ?? [] {
+        let pos = BlockPos.unpack(key)
+        if w.chunks.kept_data(pos) is .Some(own) && own.job != Job.None {
+            let data = own.to_owned()
+            data.job = data.job.later(w.workers.clock - since)
+            let _ = w.keep_data(blocks, pos, data)
+        }
+        w.workers.wake(key)
+    }
+}
+
+/// Everybody's turn, after all else in this tick. As in vanilla players see at once what comes out of a block, and in the next tick what became of it.
+fn World.run_workers(mut w: World, blocks: Blocks) {
+    for chunk in std.mem.take(mut w.workers.starting) { w.start_workers(blocks, chunk) }
+    let now = w.tick.to_i64()
+    if now == w.workers.clock { return }
+    if w.workers.asks_all { for key in w.workers.hired.keys() { w.workers.call(key, now) } }
+    w.hold_windows(blocks, if w.workers.calls.peek_cloned() is .Some(top) { top.value.tick <= now } else { false })
+    while w.workers.calls.peek_cloned() is .Some(top) && top.value.tick <= now {
+        let _ = w.workers.calls.pop()
+        w.take_turn(blocks, top.value, now)
+    }
+    w.workers.acting = .None
+    w.workers.clock = now
+}
+
+fn World.take_turn(mut w: World, blocks: Blocks, call: WorkCall, now: i64) {
+    let .Some(one) = w.workers.hired.get_cloned(call.key) else { return }
+    if one.call != call.tick || one.turn != call.turn { return }
+    let _ = w.workers.hired.modify(call.key, { mut worker => worker.call = 0 })
+    let pos = BlockPos.unpack(call.key)
+    if !w.workers.stopped.is_empty() && w.workers.stopped.contains(ChunkPos.of(pos)) { return }
+    w.workers.acting = .Some((call.turn, call.key))
+    w.begin(blocks, .Turn, pos)
+    let next: Option<i64> = match one.trade {
+        .Furnace { station } => w.tend_fire(blocks, pos, station, now),
+        .Hopper => w.move_things(blocks, pos, now),
+        .Campfire | .None => .None,
+    }
+    w.meter.end()
+    if next is .Some(tick) { w.workers.call(call.key, tick) }
+}
+
+/// Whether numbers that people see change by themselves in this chunk.
+fn World.has_moving_numbers(w: World, chunk: ChunkPos) -> bool {
+    let .Some(keys) = w.workers.by_chunk.get_view(chunk) else { return false }
+    if w.workers.stopped.contains(chunk) { return false }
+    keys.any({ key => w.chunks.kept_data(BlockPos.unpack(key)) is .Some(own) && own.job.goes_on(w.workers.clock) })
+}

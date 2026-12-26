@@ -1,0 +1,227 @@
+/// What blocks do by themselves, and how far they are with it.
+namespace world
+
+@derive(Copy, Eq, Show)
+enum Trade { None, Hopper, Furnace { station: item.Station }, Campfire }
+
+/// It holds the ticks in which something ends and no counters, so that nobody has to count while nothing happens. All
+/// ticks here are those of `World.time_at`.
+@derive(Copy, Eq, Show)
+enum Job {
+    /// As in a new block.
+    None
+    /// From `ready` on it may move things again.
+    Hopper { ready: i64 }
+    Furnace { fire: Fire }
+    Campfire { grill: Grill }
+}
+
+/// How far something is cooked.
+@derive(Copy, Eq, Show)
+enum Heat {
+    None
+    /// The same in all ticks.
+    Stands { amount: i32 }
+    /// One more in each tick, and 0 in the tick `since`.
+    Grows { since: i64 }
+    /// Two less in each tick, and nothing is left in the tick `until`.
+    Shrinks { until: i64, is_odd: bool }
+}
+
+@derive(Copy, Eq, Show)
+struct Fire {
+    /// The first tick without fire, or 0 if there is none.
+    out_at: i64 = 0,
+    /// How long the last fuel burns.
+    burns_for: i32 = 0,
+    progress: Heat = .None,
+    needs: i32 = 0,
+    /// That of the last fuel.
+    speed: f32 = 1.0,
+}
+
+/// The four places of a campfire.
+@derive(Copy, Eq, Show)
+struct Grill { progress: [Heat; 4] = [.None; 4], needs: [i32; 4] = [0; 4] }
+
+/// So much is lost in a tick without fire.
+const COOLING: i32 = 2
+const COOLDOWN_FIELD: str = "TransferCooldown"
+const BURNS_FIELD: str = "lit_time_remaining"
+const BURNS_FOR_FIELD: str = "lit_total_time"
+const PROGRESS_FIELD: str = "cooking_time_spent"
+const NEEDS_FIELD: str = "cooking_total_time"
+const SPEED_FIELD: str = "speed_multiplier"
+const GRILL_PROGRESS_FIELD: str = "CookingTimes"
+const GRILL_NEEDS_FIELD: str = "CookingTotalTimes"
+
+fn read_trade(sheet: Sheet) -> Trade fails { pack.BadPack } {
+    match sheet.text("works", "")? {
+        "" => .None,
+        "hopper" => .Hopper,
+        "furnace" => .Furnace { station: .Furnace },
+        "blast_furnace" => .Furnace { station: .BlastFurnace },
+        "smoker" => .Furnace { station: .Smoker },
+        "campfire" => .Campfire,
+        _ => fail sheet.bad("works", "no block works like this"),
+    }
+}
+
+fn Heat.at(p: Heat, now: i64) -> i32 {
+    match p {
+        .None => 0,
+        .Stands { amount } => amount,
+        .Grows { since } => (now - since).to_i32(),
+        .Shrinks { until, is_odd } => if now >= until { 0 } else { (until - now).to_i32() * COOLING - (if is_odd { 1 } else { 0 }) },
+    }
+}
+
+fn growing(amount: i32, now: i64) -> Heat { .Grows { since: now - amount.to_i64() } }
+
+/// After the largest number comes the smallest, as in vanilla.
+fn one_more(count: i32) -> i32 { (count.to_i64() + 1).to_i32() }
+
+fn standing(amount: i32) -> Heat { if amount == 0 { .None } else { .Stands { amount } } }
+
+fn shrinking(amount: i32, now: i64) -> Heat {
+    if amount <= 0 { .None } else { .Shrinks { until: now + ((amount + 1) / COOLING).to_i64(), is_odd: amount % COOLING == 1 } }
+}
+
+/// A tick without fire. Nobody loses what is less than nothing.
+fn cooler(amount: i32, needs: i32, now: i64) -> Heat {
+    if amount <= 0 { standing(amount) } else { shrinking(std.num.max(std.num.min(amount - COOLING, needs), 0), now) }
+}
+
+fn Heat.later(p: Heat, by: i64) -> Heat {
+    match p { .None | .Stands { .. } => p, .Grows { since } => .Grows { since: since + by }, .Shrinks { until, is_odd } => .Shrinks { until: until + by, is_odd } }
+}
+
+fn Heat.goes_on(p: Heat) -> bool { p is .Grows { .. } | .Shrinks { .. } }
+
+fn Heat.code(p: Heat) -> u64 {
+    match p { .None => 0, .Stands { amount } => mix2(4, amount.to_u64()), .Grows { since } => mix2(1, since.to_u64()), .Shrinks { until, is_odd } => mix2(if is_odd { 3 } else { 2 }, until.to_u64()) }
+}
+
+fn Fire.is_lit(f: Fire, now: i64) -> bool { f.out_at > now }
+
+fn Fire.burns(f: Fire, now: i64) -> i32 { std.num.max(f.out_at - now, 0).to_i32() }
+
+/// Before this tick nothing happens around it that matters.
+fn Job.ready(job: Job) -> i64 { match job { .Hopper { ready } => ready, _ => 0 } }
+
+fn Job.fire(job: Job) -> Fire { match job { .Furnace { fire } => fire, _ => Fire {} } }
+
+fn Job.grill(job: Job) -> Grill { match job { .Campfire { grill } => grill, _ => Grill {} } }
+
+fn Fire.job(f: Fire) -> Job { if f == (Fire {}) { .None } else { .Furnace { fire: f } } }
+
+fn Grill.job(g: Grill) -> Job { if g == (Grill {}) { .None } else { .Campfire { grill: g } } }
+
+/// 0 for none.
+fn Job.code(job: Job) -> u64 {
+    match job {
+        .None => 0,
+        .Hopper { ready } => mix2(1, ready.to_u64()),
+        .Furnace { fire } => {
+            let times = mix2(mix2(2, fire.out_at.to_u64()), fire.burns_for.to_u64() << 32 ^ fire.needs.to_u64())
+            mix2(mix2(times, fire.progress.code()), fire.speed.to_bits().to_u64())
+        },
+        .Campfire { grill } => {
+            let hash: u64 = 3
+            for i in 0..grill.needs.len() { hash = mix2(mix2(hash, grill.progress[i].code()), grill.needs[i].to_u64()) }
+            hash
+        },
+    }
+}
+
+/// Whether the numbers that people see of it change by themselves.
+fn Job.goes_on(job: Job, now: i64) -> bool {
+    match job {
+        .None => false,
+        .Hopper { ready } => ready > now,
+        .Furnace { fire } => fire.is_lit(now) || fire.progress.goes_on(),
+        .Campfire { grill } => std.slice.any(grill.progress, { one => one.goes_on() }),
+    }
+}
+
+/// For a place whose time is ahead by so much.
+fn BlockData.later(move data: BlockData, by: i64) -> BlockData { if by == 0 { data } else { BlockData { job: data.job.later(by), ..data } } }
+
+fn Job.later(job: Job, by: i64) -> Job {
+    match job {
+        .None => .None,
+        .Hopper { ready } => .Hopper { ready: ready + by },
+        .Furnace { fire } => .Furnace { fire: Fire { out_at: if fire.out_at == 0 { 0 } else { fire.out_at + by }, progress: fire.progress.later(by), ..fire } },
+        .Campfire { grill } => {
+            let next = grill
+            for i in 0..next.progress.len() { next.progress[i] = next.progress[i].later(by) }
+            .Campfire { grill: next }
+        },
+    }
+}
+
+/// Takes its fields out of what a block keeps, as they are in the tick `now`.
+fn Trade.take_job(trade: Trade, mut fields: nbt.Compound, now: i64) -> Job {
+    match trade {
+        .None => .None,
+        .Hopper => {
+            let wait = take_count(mut fields, COOLDOWN_FIELD)
+            if wait > 0 { .Hopper { ready: now + wait.to_i64() } } else { .None }
+        },
+        .Furnace { .. } => {
+            let (burns, progress) = (take_count(mut fields, BURNS_FIELD), take_count(mut fields, PROGRESS_FIELD))
+            keep_below_nothing(mut fields, BURNS_FIELD, burns)
+            let fire = Fire {
+                out_at: if burns > 0 { now + burns.to_i64() } else { 0 }, burns_for: take_count(mut fields, BURNS_FOR_FIELD),
+                progress: if progress != 0 { growing(progress, now) } else { .None }, needs: take_count(mut fields, NEEDS_FIELD), speed: (fields.number(SPEED_FIELD) ?? 1.0).to_f32(),
+            }
+            fields.remove(SPEED_FIELD)
+            fire.job()
+        },
+        .Campfire => {
+            let grill = Grill {}
+            if fields.get(GRILL_PROGRESS_FIELD) is .Some(.Ints(times)) {
+                for i in 0..std.num.min(times.len(), 4) { if times[i] != 0 { grill.progress[i] = growing(times[i], now) } }
+            }
+            if fields.get(GRILL_NEEDS_FIELD) is .Some(.Ints(times)) { for i in 0..std.num.min(times.len(), 4) { grill.needs[i] = times[i] } }
+            fields.remove(GRILL_PROGRESS_FIELD)
+            fields.remove(GRILL_NEEDS_FIELD)
+            grill.job()
+        },
+    }
+}
+
+fn take_count(mut fields: nbt.Compound, name: str) -> i32 {
+    let count = fields.count(name) ?? 0
+    fields.remove(name)
+    count
+}
+
+/// Such a time stands still, so it stays among the other fields.
+fn keep_below_nothing(mut fields: nbt.Compound, name: str, count: i32) { if count < 0 { fields.set(name, .Int(count)) } }
+
+/// The other way. What is as in a new block stays out.
+fn Job.put_into(job: Job, mut fields: nbt.Compound, now: i64) {
+    for name in [COOLDOWN_FIELD, BURNS_FIELD, BURNS_FOR_FIELD, PROGRESS_FIELD, NEEDS_FIELD] {
+        if job.number(name, now) is .Some(value) && value != 0 { fields.set(name, .Int(value)) }
+    }
+    match job {
+        .Furnace { fire } => if fire.speed != 1.0 { fields.set(SPEED_FIELD, .Float(fire.speed)) },
+        .Campfire { grill } => {
+            let times = [one.at(now) for one in grill.progress]
+            if times.any({ time => time != 0 }) { fields.set(GRILL_PROGRESS_FIELD, .Ints(times)) }
+            if std.slice.any(grill.needs, { time => time != 0 }) { fields.set(GRILL_NEEDS_FIELD, .Ints(grill.needs.to_vec())) }
+        },
+        _ => (),
+    }
+}
+
+/// The value of one of its fields, if it is a whole number.
+fn Job.number(job: Job, field: str, now: i64) -> Option<i32> {
+    match job {
+        .Hopper { ready } => if field == COOLDOWN_FIELD { .Some(std.num.max(ready - now, 0).to_i32()) } else { .None },
+        .Furnace { fire } => if field == BURNS_FIELD { .Some(fire.burns(now)) } else if field == BURNS_FOR_FIELD { .Some(fire.burns_for) }
+            else if field == PROGRESS_FIELD { .Some(fire.progress.at(now)) } else if field == NEEDS_FIELD { .Some(fire.needs) } else { .None },
+        _ => .None,
+    }
+}

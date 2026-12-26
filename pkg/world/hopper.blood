@@ -1,0 +1,136 @@
+namespace world
+
+/// After it moved something.
+const HOPPER_WAIT: i64 = 8
+/// Where its funnel begins. It takes what lies from there up to a block above it.
+const FUNNEL: f64 = 0.6875
+const FUNNEL_TOP: f64 = 2.0
+/// Something that only reaches a cell with its edge is not in it.
+const EDGE: f64 = 0.0000001
+
+fn World.let_hopper_wait(mut w: World, blocks: Blocks, pos: BlockPos, until: i64) {
+    let _ = w.keep_data(blocks, pos, BlockData { job: .Hopper { ready: until }, ..w.chunks.data_of_block(pos) })
+}
+
+/// One turn: it gives one thing and takes one. If neither works it sleeps, because the next turn would end in the same way.
+fn World.move_things(mut w: World, blocks: Blocks, pos: BlockPos, now: i64) -> Option<i64> {
+    if w.chunks.kept_data(pos) is .Some(own) && own.job.ready() > now { return .Some(own.job.ready()) }
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    if !kind.is(kind.mark, state) || w.has_loot(pos) { return .None }
+    let stacks = w.stacks_at(blocks, pos)
+    let before = stacks.clone()
+    let facing = kind.face(state)
+    let has_moved = w.push_out(blocks, pos.step(facing), facing.opposite(), mut stacks)
+    if blocks.shelf(w.variants).has_room(stacks) && w.pull_in(blocks, pos, mut stacks) { has_moved = true }
+    if !has_moved && stacks == before { return .None }
+    let data = w.chunks.data_of_block(pos)
+    data.stacks = stacks
+    if has_moved { data.job = .Hopper { ready: now + HOPPER_WAIT } }
+    if w.keep_data(blocks, pos, data) { w.tell_data_readers(blocks, pos) }
+    .Some(if has_moved { now + HOPPER_WAIT } else { now + 1 })
+}
+
+fn World.push_out(mut w: World, blocks: Blocks, target: BlockPos, side: Face, mut stacks: Vec<item.Stack>) -> bool {
+    for i in 0..stacks.len() {
+        if stacks[i].is_empty() || !w.give_one(blocks, target, side, stacks[i].of(1)) { continue }
+        stacks[i] = stacks[i].of(stacks[i].count - 1)
+        return true
+    }
+    false
+}
+
+fn World.pull_in(mut w: World, blocks: Blocks, pos: BlockPos, mut stacks: Vec<item.Stack>) -> bool {
+    let above = pos.step(.Up)
+    let state = w.chunks.get(above)
+    if blocks.access_of(state) != .Nothing { return w.take_one(blocks, above, mut stacks) }
+    if w.drops.is_empty() || blocks.stops_things(state) { return false }
+    let is_whole = false
+    for k in w.drops.touching(funnel_of(pos)) {
+        is_whole = w.swallow(blocks, k.to_u64(), mut stacks)
+        if is_whole { break }
+    }
+    w.drops.sweep()
+    is_whole
+}
+
+/// Takes what fits of something that lies around. Whether that was all of it.
+fn World.swallow(mut w: World, blocks: Blocks, k: u64, mut stacks: Vec<item.Stack>) -> bool {
+    let left = blocks.shelf(w.variants).put_in(mut stacks, w.drops.list[k].stack)
+    w.drops.list[k].stack = left
+    w.drops.list[k].shown = left
+    if left.is_empty() { w.drops.end(k) }
+    left.is_empty()
+}
+
+fn funnel_of(pos: BlockPos) -> entity.Box {
+    let (x, y, z) = (pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+    entity.Box { low: entity.Spot { x, y: y + FUNNEL, z }, high: entity.Spot { x: x + 1.0, y: y + FUNNEL_TOP, z: z + 1.0 } }
+}
+
+/// Whether nothing falls through it into a hopper.
+fn Blocks.stops_things(blocks: Blocks, state: BlockState) -> bool {
+    blocks.facts(state).collision == CUBE_SHAPE && !blocks.over_hoppers[blocks.block_of(state).to_u64()]
+}
+
+/// Things fall into hoppers in their own turn, before the hoppers have theirs.
+fn World.drop_into_hoppers(mut w: World, blocks: Blocks) {
+    if w.workers.hired.is_empty() { return }
+    let has_gone = false
+    for i in 0..w.drops.list.len() {
+        let (box, has_moved) = (w.drops.list[i].body.box(), w.drops.list[i].has_moved)
+        if w.drops.list[i].is_out || !w.workers.are_near(box) || !w.chunks.runs_entities(chunk_at(w.drops.list[i].body.at)) { continue }
+        for pos in cells_of(box) {
+            if w.workers.hired.get_cloned(pos.pack()) is .Some(own) && own.trade == .Hopper {
+                if w.falls_into(blocks, pos, own, i, box, has_moved) {
+                    has_gone = true
+                    break
+                }
+            }
+            if has_moved { w.workers.wake(pos.step(.Down).pack()) }
+        }
+    }
+    if has_gone { w.drops.sweep() }
+}
+
+/// Whether some work in a chunk that the box reaches into.
+fn Workers.are_near(all: Workers, box: entity.Box) -> bool {
+    let (low, high) = (chunk_at(box.low), chunk_at(box.high))
+    if low == high { return all.by_chunk.contains(low) }
+    for x in low.x..=high.x { for z in low.z..=high.z { if all.by_chunk.contains(ChunkPos { x, z }) { return true } } }
+    false
+}
+
+/// Whether all of it is gone.
+fn World.falls_into(mut w: World, blocks: Blocks, pos: BlockPos, own: Worker, i: u64, box: entity.Box, has_moved: bool) -> bool {
+    let now = w.time_at(pos)
+    // It tried in vain already, and nothing is new. While the hopper waited nothing could try.
+    let is_known = own.call == 0 && !has_moved && own.ready < now && !w.workers.asks_all
+    if is_known || own.ready > now || !box.touches(funnel_of(pos)) { return false }
+    if w.drops.list[i].is_stuck {
+        w.workers.wake(pos.pack())
+        return false
+    }
+    let state = w.chunks.get(pos)
+    if !blocks.kind(state).is(blocks.kind(state).mark, state) || w.has_loot(pos) { return false }
+    let stacks = w.stacks_at(blocks, pos)
+    let before = w.drops.list[i].stack
+    let is_whole = w.swallow(blocks, i, mut stacks)
+    if w.drops.list[i].stack == before && !is_whole {
+        w.workers.wake(pos.pack())
+        return false
+    }
+    let data = w.chunks.data_of_block(pos)
+    data.stacks = stacks
+    if is_whole { data.job = .Hopper { ready: w.tick_at(pos) + GIVEN_WAIT } }
+    if w.keep_data(blocks, pos, data) { w.tell_data_readers(blocks, pos) }
+    is_whole
+}
+
+/// The cells that a box reaches into.
+fn cells_of(box: entity.Box) -> Vec<BlockPos> {
+    let (low, high) = (box.low.cell(), entity.Spot { x: box.high.x - EDGE, y: box.high.y - EDGE, z: box.high.z - EDGE }.cell())
+    let cells: Vec<BlockPos> = []
+    for x in low.x..=high.x { for y in low.y..=high.y { for z in low.z..=high.z { cells.push(BlockPos { x, y, z }) } } }
+    cells
+}

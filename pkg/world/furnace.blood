@@ -1,0 +1,118 @@
+namespace world
+
+const INPUT: u64 = 0
+const FUEL: u64 = 1
+const MADE: u64 = 2
+/// For something that no recipe wants.
+const USUAL_COOKING: i32 = 200
+const RECIPES_USED: str = "RecipesUsed"
+
+/// How long this takes to cook over a fuel with this speed.
+fn Blocks.cooking_time(blocks: Blocks, station: item.Station, input: item.Stack, speed: f32) -> i32 {
+    let speed = if speed > 0.0 { speed } else { 1.0 }
+    let .Some(recipe) = blocks.cooks(station, input) else { return USUAL_COOKING }
+    let .Cook { ticks, .. } = blocks.recipes.list[recipe.to_u64()].way else { return USUAL_COOKING }
+    std.num.max((ticks.to_f64() / speed.to_f64()).ceil().to_i32(), 1)
+}
+
+fn Blocks.cooks(blocks: Blocks, station: item.Station, input: item.Stack) -> Option<u32> {
+    if input.is_empty() { .None } else { blocks.recipes.cooks(station, input.item) }
+}
+
+/// The recipe for what lies in it, and the result with what lies there already. Nothing if it cannot go on.
+fn World.can_cook(mut w: World, blocks: Blocks, station: item.Station, stacks: [item.Stack]) -> Option<(u32, item.Stack)> {
+    let recipe = blocks.cooks(station, stacks[INPUT])?
+    let .Cook { result, .. } = blocks.recipes.list[recipe.to_u64()].way else { return .None }
+    let made = result.stack(blocks.items, mut w.variants)
+    let there = stacks[MADE]
+    if there.is_empty() { return .Some((recipe, made)) }
+    let count = there.count.to_u32() + made.count.to_u32()
+    if there.is_like(made) && count <= blocks.shelf(w.variants).most(made).to_u32() { .Some((recipe, made.of(count.to_u8()))) } else { .None }
+}
+
+/// One turn of a furnace. Returns when it has to come again if nobody touches it: until then a turn would change nothing.
+fn World.tend_fire(mut w: World, blocks: Blocks, pos: BlockPos, station: item.Station, now: i64) -> Option<i64> {
+    let data = w.chunks.data_of_block(pos)
+    let stacks = w.stacks_at(blocks, pos)
+    let before = data.job.fire()
+    let fire = before
+    let amount = fire.progress.at(now - 1)
+    let is_lit = fire.is_lit(now)
+    let work = w.can_cook(blocks, station, stacks)
+    let has_new_stacks = false
+    if !is_lit {
+        fire.out_at = 0
+        let fuel = blocks.shelf(w.variants).fuel(stacks[FUEL], station)
+        if work.is_some() && fuel.is_fuel {
+            fire.burns_for = fuel.ticks
+            data.fields.remove(BURNS_FIELD)
+            keep_below_nothing(mut data.fields, BURNS_FIELD, fuel.ticks)
+            fire.speed = fuel.speed
+            let needs = blocks.cooking_time(station, stacks[INPUT], fuel.speed)
+            // What has enough already, or needs nothing, keeps its numbers.
+            if fire.needs > 0 && amount < fire.needs && needs != fire.needs {
+                amount = (amount.to_f32() / fire.needs.to_f32() * needs.to_f32()).ceil().to_i32()
+                fire.needs = needs
+            }
+            if fuel.ticks > 0 {
+                is_lit = true
+                fire.out_at = now + fuel.ticks.to_i64()
+                stacks[FUEL] = blocks.without_one(stacks[FUEL])
+                has_new_stacks = true
+            }
+        }
+    }
+    if is_lit && work is .Some((recipe, made)) {
+        amount = one_more(amount)
+        fire.progress = growing(amount, now)
+        if amount >= fire.needs {
+            fire.needs = blocks.cooking_time(station, stacks[INPUT], fire.speed)
+            stacks[FUEL] = blocks.recipes.after_cooking(stacks[INPUT].item, stacks[FUEL])
+            stacks[MADE] = made
+            stacks[INPUT] = stacks[INPUT].of(stacks[INPUT].count - 1)
+            has_new_stacks = true
+            count_up(mut data.fields, RECIPES_USED, blocks.recipes.list[recipe.to_u64()].id)
+            fire.progress = if w.can_cook(blocks, station, stacks).is_some() { growing(0, now) } else { .None }
+        }
+    } else if is_lit || !stacks[INPUT].is_empty() && !stacks[FUEL].is_empty() {
+        let is_strange = !stacks[INPUT].is_empty() && blocks.cooks(station, stacks[INPUT]).is_none()
+        fire.progress = if is_strange { standing(amount) } else { .None }
+    } else { fire.progress = cooler(amount, fire.needs, now) }
+    if has_new_stacks || fire != before {
+        data.stacks = stacks
+        data.job = fire.job()
+        let _ = w.keep_data(blocks, pos, data)
+    }
+    if before.is_lit(now - 1) != is_lit {
+        let state = w.chunks.get(pos)
+        w.change(blocks, pos, blocks.kind(state).with_flag(state, blocks.kind(state).lit, is_lit), .Ordinary)
+    }
+    if has_new_stacks { w.tell_data_readers(blocks, pos) }
+    fire.next_event()
+}
+
+/// When a fire does something that is not only counting.
+fn Fire.next_event(f: Fire) -> Option<i64> {
+    let goal: Option<i64> = match f.progress {
+        .Grows { since } => .Some(since + f.needs.to_i64()),
+        .Shrinks { until, .. } => .Some(until),
+        .None | .Stands { .. } => .None,
+    }
+    if f.out_at == 0 { goal } else { .Some(std.num.min(f.out_at, goal ?? f.out_at)) }
+}
+
+/// One less of it, or what it leaves behind.
+fn Blocks.without_one(blocks: Blocks, stack: item.Stack) -> item.Stack {
+    let left = stack.of(stack.count - 1)
+    if !left.is_empty() { return left }
+    if blocks.recipes.left_of(stack.item) is .Some(rest) { item.Stack { item: rest, count: 1 } } else { left }
+}
+
+fn count_up(mut fields: nbt.Compound, of: str, name: str) {
+    fields.change(of, { mut counts => counts.set(name, .Int(one_more(counts.count(name) ?? 0))) })
+}
+
+/// Something else to cook starts anew.
+fn Blocks.with_new_input(blocks: Blocks, station: item.Station, fire: Fire, input: item.Stack) -> Fire {
+    Fire { progress: .None, needs: blocks.cooking_time(station, input, fire.speed), ..fire }
+}

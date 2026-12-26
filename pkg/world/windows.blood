@@ -73,6 +73,8 @@ pub struct Window {
     priv own_sum: u64 = 0,
     /// Stands for what the player was told last.
     priv told: u64 = 0,
+    /// How it was before the blocks had their turn, which its owner sees only after the next tick.
+    priv before: Option<(Vec<item.Stack>, Vec<i16>)> = .None,
 }
 
 fn Blocks.read_windows(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
@@ -162,7 +164,7 @@ fn World.open_window(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> boo
         .Block => {
             let slots: u8 = 0
             for half in halves { slots += w.slots_of(blocks, half).to_u8() }
-            if type.keeps_boxes_out { .Boxless { slots } } else { .Container { slots } }
+            if blocks.trade_of(state) is .Furnace { station } { .Furnace { station } } else if type.keeps_boxes_out { .Boxless { slots } } else { .Container { slots } }
         },
     }
     let own: Vec<item.Stack> = if type.contents == .Table { layout.empty_slots() } else { [] }
@@ -233,6 +235,27 @@ fn Blocks.reaches_into(blocks: Blocks, state: BlockState, side: Face, depth: f64
 }
 
 /// The stacks that belong to the window and not to the bag of the player who has it open.
+/// The stacks and numbers that a player sees after this tick.
+pub fn World.window_shown(w: World, blocks: Blocks, i: u64) -> (Vec<item.Stack>, Vec<i16>) {
+    if w.players[i].window is .Some(open) && open.before is .Some((stacks, values)) { return (stacks.clone(), values.clone()) }
+    (w.window_stacks(blocks, i), w.window_values(blocks, i))
+}
+
+/// The numbers of a furnace change without anybody's turn.
+fn World.hold_windows(mut w: World, blocks: Blocks, has_turns: bool) {
+    for i in 0..w.players.len() {
+        if w.players[i].window is .Some(open) && !open.halves.is_empty() && (has_turns || open.layout is .Furnace { .. }) { w.set_before(i, .Some((w.window_stacks(blocks, i), w.window_values(blocks, i)))) }
+    }
+}
+
+fn World.release_windows(mut w: World) { for i in 0..w.players.len() { w.set_before(i, .None) } }
+
+fn World.set_before(mut w: World, i: u64, move before: Option<(Vec<item.Stack>, Vec<i16>)>) {
+    let .Some(open) = std.mem.take(mut w.players[i].window) else { return }
+    open.before = before
+    w.players[i].window = .Some(move open)
+}
+
 pub fn World.window_stacks(w: World, blocks: Blocks, i: u64) -> Vec<item.Stack> {
     let .Some(open) = w.players[i].window else { return [] }
     let stacks: Vec<item.Stack> = match blocks.windows[open.type.to_u64()].contents {
@@ -281,7 +304,7 @@ fn World.put_window_stacks(mut w: World, blocks: Blocks, i: u64, move stacks: Ve
 fn World.leave_on_lectern(mut w: World, blocks: Blocks, pos: BlockPos, move stacks: Vec<item.Stack>) {
     let state = w.chunks.get(pos)
     if stacks.all({ stack => stack.is_empty() }) {
-        let _ = w.keep_field(pos, PAGE_FIELD, .Int(0))
+        let _ = w.keep_field(blocks, pos, PAGE_FIELD, .Int(0))
         state = blocks.with_text(state, "has_book=false")
     }
     w.put_stacks(blocks, pos, stacks, state)
@@ -311,7 +334,12 @@ fn World.click_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, click
         w.outputs.push(.Message { player: w.players[i].id, text: "$LACKS$lack yet" })
     } else if mode != .Spectator && w.players[i].health > 0.0 {
         let own = w.window_stacks(blocks, i)
-        if w.click_window(blocks, i, layout, mut own, click) { w.put_window_stacks(blocks, i, own) }
+        let made = if layout is .Furnace { .. } { own[MADE] } else { item.Stack {} }
+        if w.click_window(blocks, i, layout, mut own, click) {
+            let has_taken = !made.is_empty() && own[MADE].count < made.count
+            w.put_window_stacks(blocks, i, own)
+            if has_taken { w.learn_by_cooking(blocks, i) }
+        }
     }
     w.bag_changed(blocks, i)
 }
@@ -357,7 +385,7 @@ fn World.press_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, butto
     }
     wanted = std.num.clamp(wanted, 0, std.num.max(w.pages_of(blocks, book).to_i64() - 1, 0))
     if wanted == page { return }
-    let _ = w.keep_field(pos, PAGE_FIELD, .Int(wanted.to_i32()))
+    let _ = w.keep_field(blocks, pos, PAGE_FIELD, .Int(wanted.to_i32()))
     w.outputs.push(.Happened { pos, event: PAGE_TURNED, detail: 0 })
     let state = w.chunks.get(pos)
     w.set_switch(blocks, pos, state, true)
@@ -419,6 +447,7 @@ fn World.watch_windows(mut w: World, blocks: Blocks) {
         }
         let code = w.players[i].chest_sum
         for half in open.halves { if w.chunks.kept_cell(half) is .Some(own) { code = mix2(code, own.code) } else { code = mix2(code, 0) } }
+        for value in w.window_values(blocks, i) { code = mix2(code, value.to_u64()) }
         if code == open.told { continue }
         w.outputs.push(.BagChanged { player: w.players[i].id })
         if std.mem.take(mut w.players[i].window) is .Some(window) {
