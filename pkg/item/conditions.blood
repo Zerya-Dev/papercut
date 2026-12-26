@@ -1,0 +1,222 @@
+namespace item
+
+/// What has to be so for a part of a loot table or of an enchantment to count.
+enum Condition {
+    Always
+    /// Something that nobody can fulfil yet.
+    Never
+    Block { up: i32, blocks: Vec<str>, state: Vec<Wanted> }
+    AnyOf { terms: Vec<Condition> }
+    AllOf { terms: Vec<Condition> }
+    NoneOf { terms: Vec<Condition> }
+    Chance { chance: Amount }
+    /// By the level of an enchantment, which is given by its number.
+    ChanceByLevel { charm: u32, chances: Vec<f32> }
+    Tool { items: Vec<u16> }
+    /// See `Shelf.passes`.
+    ToolPasses { id: str, trial: nbt.Value }
+    Somebody
+    /// The damage is in all of these groups, or not in them.
+    Harm { groups: Vec<Group> }
+    /// The entity that it is about is of one of these kinds.
+    Kind { kinds: Vec<u32> }
+}
+
+/// A property that is as said, or for numbers in a range.
+pub struct Wanted { pub property: str, pub least: str, pub most: str }
+
+/// A tag of kinds of damage.
+struct Group { harms: Vec<u32>, is_in: bool }
+
+/// What a table can ask about.
+pub trait Around {
+    /// Whether the block so far above the broken one is one of these with these values. Names can be tags.
+    fn has_block(s: Self, up: i32, blocks: [str], state: [Wanted]) -> bool
+    fn tool(s: Self) -> u16
+    fn tool_passes(s: Self, id: str, trial: nbt.Value) -> bool
+    fn is_somebody(s: Self) -> bool
+    /// How high this enchantment is on the tool.
+    fn level_of(s: Self, enchantment: u32) -> i32
+    /// The number of the kind of damage.
+    fn harm(s: Self) -> Option<u32>
+    /// The number of the kind of entity.
+    fn kind_of_entity(s: Self) -> Option<u32>
+}
+
+/// Names that tables use, from the packs.
+pub struct Names { pub items: view Items, pub registries: view Registries }
+
+fn list(value: std.json.Value, field: str) -> Vec<std.json.Value> {
+    let found = value.get(field) ?? { return [] }
+    match found { .List { items } => [items[i].clone() for i in 0..items.len()], _ => [found.clone()] }
+}
+
+fn text(value: std.json.Value, field: str) -> Option<str> { match value.get_view(field) { .Some(found) => found.as_str(), .None => .None } }
+
+fn number(value: std.json.Value, field: str) -> Option<f64> { match value.get_view(field) { .Some(found) => found.as_f64(), .None => .None } }
+
+/// Its type without `minecraft:`.
+fn type_of(value: std.json.Value) -> str {
+    let name = text(value, "type") ?? ""
+    if name.starts_with("minecraft:") { name[10..].clone() } else { name }
+}
+
+fn read_conditions(value: std.json.Value, names: Names) -> Vec<Condition> fails { BadTable } { read_terms(value, "condition", names)? }
+
+fn read_terms(value: std.json.Value, field: str, names: Names) -> Vec<Condition> fails { BadTable } {
+    let terms: Vec<Condition> = []
+    for term in list(value, field) { terms.push(read_condition(term, names)?) }
+    terms
+}
+
+fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadTable } {
+    if value.as_str() is .Some(name) {
+        return match name {
+            "minecraft:tool/can_shear" => .Tool { items: names.items_of(["minecraft:shears"]) },
+            "minecraft:tool/can_silk_touch" => .ToolPasses { id: "minecraft:enchantments", trial: nbt.Value.parse("[{enchantments: silk_touch, levels: {min: 1}}]") ?? .Byte { number: 0 } },
+            _ => fail BadTable { message: "there is no predicate '$name'" },
+        }
+    }
+    match type_of(value) {
+        "survives_explosion" => .Always,
+        "match_block" => .Block { up: 0, blocks: texts(value, "blocks"), state: read_wanted(value) },
+        "location_check" => {
+            let up = (number(value, "offsetY") ?? 0.0).to_i32()
+            let block = value.get_view("predicate") ?? { return .Never }
+            let place = block.get_view("block") ?? { return .Never }
+            .Block { up, blocks: texts(place, "blocks"), state: read_wanted(place) }
+        },
+        "any_of" => .AnyOf { terms: read_terms(value, "terms", names)? },
+        "all_of" => .AllOf { terms: read_terms(value, "terms", names)? },
+        "inverted" => .NoneOf { terms: read_terms(value, "term", names)? },
+        "table_bonus" => {
+            let chances = list(value, "chances")
+            .ChanceByLevel { charm: names.enchantment(value)?, chances: [(chance.as_f64() ?? 0.0).to_f32() for chance in chances] }
+        },
+        "random_chance" => .Chance { chance: read_chance(value)? },
+        "damage_source_properties" => match value.get_view("predicate") {
+            .Some(.Object { keys, values }) => if keys.len() == 1 && keys[0] == "tags" { .Harm { groups: names.groups_of(values[0]) } } else { .Never },
+            _ => .Never,
+        },
+        "match_tool" => match value.get_view("predicate") {
+            .Some(predicate) => read_tool(predicate, names)?,
+            .None => .Never,
+        },
+        "entity_properties" => {
+            let .Object { keys, values } = value.get("predicate") ?? .Null else { return .Somebody }
+            if keys.len() == 0 { return .Somebody }
+            if text(value, "entity") != .Some("this") || keys.len() != 1 || pack.short_id(keys[0]) != "entity_type" { return .Never }
+            .Kind { kinds: names.numbers_in("entity_type", texts(value.get("predicate") ?? .Null, keys[0])) }
+        },
+        other => fail BadTable { message: "there is no condition of the type '$other'" },
+    }
+}
+
+fn read_tool(predicate: std.json.Value, names: Names) -> Condition fails { BadTable } {
+    let .Object { keys, values } = predicate else { return .Never }
+    let terms: Vec<Condition> = []
+    for i in 0..keys.len() {
+        match keys[i] {
+            "items" => terms.push(.Tool { items: names.items_of(texts(predicate, "items")) }),
+            "predicates" => if values[i] is .Object { keys: ids, values: trials } {
+                for k in 0..ids.len() {
+                    let (id, trial) = (pack.full_id(ids[k]), value_of(trials[k]) ?? fail BadTable { message: "a test of the tool is nothing" })
+                    try { check_test(id, trial)? } catch { Wrong { why } => fail BadTable { message: "${ids[k]}: $why" } }
+                    terms.push(.ToolPasses { id, trial })
+                }
+            },
+            _ => return .Never,
+        }
+    }
+    .AllOf { terms }
+}
+
+fn texts(value: std.json.Value, field: str) -> Vec<str> { [t.as_str() ?? "" for t in list(value, field)] }
+
+fn Names.items_of(names: Names, wanted: [str]) -> Vec<u16> { [number.to_u16() for number in names.numbers_in("item", wanted)] }
+
+/// The numbers of what these names and tags stand for.
+fn Names.numbers_in(names: Names, registry: str, wanted: [str]) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for name in wanted {
+        if name.starts_with("#") {
+            if names.registries.members(registry, pack.full_id(name[1..].clone())) is .Some(members) { for member in members { found.push(member) } }
+        } else if names.registries.number(registry, pack.full_id(name)) is .Some(one) { found.push(one) }
+    }
+    found
+}
+
+fn Names.enchantment(names: Names, value: std.json.Value) -> u32 fails { BadTable } {
+    let name = text(value, "enchantment") ?? ""
+    names.registries.number(ENCHANTMENTS, pack.full_id(name)) ?? fail BadTable { message: "there is no enchantment '$name'" }
+}
+
+fn Names.groups_of(names: Names, tags: std.json.Value) -> Vec<Group> {
+    let .List { items } = tags else { return [] }
+    let groups: Vec<Group> = []
+    for i in 0..items.len() {
+        let id = text(items[i], "id") ?? ""
+        let is_in = match items[i].get_view("expected") { .Some(expected) => expected.as_bool() ?? true, .None => true }
+        groups.push(Group { harms: names.numbers_in("damage_type", ["#${id.replace("#", "")}"]), is_in })
+    }
+    groups
+}
+
+fn read_wanted(value: std.json.Value) -> Vec<Wanted> {
+    let wanted: Vec<Wanted> = []
+    if value.get_view("state") is .Some(state) {
+        match state {
+            .Object { keys, values } => for i in 0..keys.len() {
+                let (least, most) = if values[i].as_str() is .Some(one) { (one.clone(), one) } else { (text(values[i], "min") ?? "", text(values[i], "max") ?? "") }
+                wanted.push(Wanted { property: keys[i].clone(), least, most })
+            },
+            _ => (),
+        }
+    }
+    wanted
+}
+
+fn holds_all<A: Around>(when: [Condition], around: A, level: i32, mut r: rng.Random) -> bool {
+    for condition in when { if !condition.holds(around, level, mut r) { return false } }
+    true
+}
+
+fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Random) -> bool {
+    match c {
+        .Always => true,
+        .Never => false,
+        .Block { up, blocks, state } => around.has_block(up, blocks, state),
+        .AnyOf { terms } => {
+            for term in terms { if term.holds(around, level, mut r) { return true } }
+            false
+        },
+        .AllOf { terms } => holds_all(terms, around, level, mut r),
+        .NoneOf { terms } => !holds_all(terms, around, level, mut r),
+        .Chance { chance } => r.float() < chance.at(level),
+        .ChanceByLevel { charm, chances } => {
+            if chances.is_empty() { return false }
+            r.float() < chances[std.num.min(around.level_of(charm).to_u64(), chances.len() - 1)]
+        },
+        .Tool { items } => items.contains(around.tool()),
+        .ToolPasses { id, trial } => around.tool_passes(id, trial),
+        .Somebody => around.is_somebody(),
+        .Harm { groups } => {
+            let .Some(harm) = around.harm() else { return false }
+            groups.all({ group => group.harms.contains(harm) == group.is_in })
+        },
+        .Kind { kinds } => if around.kind_of_entity() is .Some(kind) { kinds.contains(kind) } else { false },
+    }
+}
+
+
+/// Whether Papercut can tell if it is so.
+fn Condition.is_clear(c: Condition) -> bool {
+    match c {
+        .Never => false,
+        .AnyOf { terms } | .AllOf { terms } | .NoneOf { terms } => {
+            for term in terms { if !term.is_clear() { return false } }
+            true
+        },
+        _ => true,
+    }
+}

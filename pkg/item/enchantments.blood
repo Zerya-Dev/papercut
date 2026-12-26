@@ -1,0 +1,210 @@
+namespace item
+
+const ENCHANTMENTS: str = "enchantment"
+const DEEPEST_AMOUNT: u32 = 16
+
+/// An enchantment of an item and how high it is.
+@derive(Copy, Eq, Show)
+pub struct Charm { pub number: u32, pub level: u8 }
+
+/// What an enchantment does, as its file says it. What Papercut does not know yet is left out.
+pub struct Enchantment {
+    pub name: str = "",
+    /// Where it counts, a bit for each place of `Bag.outfit`.
+    pub places: u8 = 0,
+    pub boosts: Vec<BoostByLevel> = [],
+    priv damage: Vec<Effect> = [],
+    priv protection: Vec<Effect> = [],
+    priv knockback: Vec<Effect> = [],
+    priv wear: Vec<Effect> = [],
+    /// It cannot be taken off, or is gone when its owner dies.
+    pub stays_on: bool = false,
+    pub vanishes: bool = false,
+}
+
+/// What an enchantment adds to an attribute.
+pub struct BoostByLevel { boost: Boost, amount: Amount }
+
+/// Which number an enchantment changes.
+@derive(Copy, Eq, Show)
+pub enum Moment { Damage, Protection, Knockback, Wear }
+
+/// Conditions, and what happens to the number if they hold.
+struct Effect { when: Vec<Condition>, steps: Vec<Step> }
+
+enum Step {
+    Set { to: Amount }
+    Add { more: Amount }
+    Multiply { by: Amount }
+    /// Each point goes with this chance.
+    Spare { chance: Amount }
+}
+
+/// A number that goes by the level of the enchantment.
+enum Amount {
+    Fixed { value: f32 }
+    Linear { base: f32, step: f32 }
+    Squared { added: f32 }
+    /// The first one through the second one.
+    Fraction { parts: Vec<Amount> }
+    /// The first one to the power of the second one.
+    Power { parts: Vec<Amount> }
+    Limited { parts: Vec<Amount>, least: f32, most: f32 }
+    /// One number for each level, and an amount for all levels above.
+    Listed { values: Vec<f32>, above: Vec<Amount> }
+}
+
+fn Amount.at(a: Amount, level: i32) -> f32 {
+    match a {
+        .Fixed { value } => value,
+        .Linear { base, step } => base + step * (level - 1).to_f32(),
+        .Squared { added } => (level * level).to_f32() + added,
+        .Fraction { parts } => {
+            let below = parts[1].at(level)
+            if below == 0.0 { 0.0 } else { parts[0].at(level) / below }
+        },
+        .Power { parts } => std.f64.pow(parts[0].at(level).to_f64(), parts[1].at(level).to_f64()).to_f32(),
+        .Limited { parts, least, most } => std.num.clamp(parts[0].at(level), least, most),
+        .Listed { values, above } => if level >= 1 && level.to_u64() <= values.len() { values[(level - 1).to_u64()] } else { above[0].at(level) },
+    }
+}
+
+fn read_amount(value: std.json.Value, depth: u32 = 0) -> Amount fails { BadTable } {
+    if value.as_f64() is .Some(fixed) { return .Fixed { value: fixed.to_f32() } }
+    if depth > DEEPEST_AMOUNT { fail BadTable { message: "amounts are too deep in each other" } }
+    match type_of(value) {
+        "linear" => .Linear { base: plain_part(value, "base"), step: plain_part(value, "per_level_above_first") },
+        "levels_squared" => .Squared { added: plain_part(value, "added") },
+        "fraction" => .Fraction { parts: [read_part(value, "numerator", depth)?, read_part(value, "denominator", depth)?] },
+        "exponent" => .Power { parts: [read_part(value, "base", depth)?, read_part(value, "power", depth)?] },
+        "clamped" => .Limited { parts: [read_part(value, "value", depth)?], least: plain_part(value, "min"), most: plain_part(value, "max") },
+        "lookup" => .Listed { values: [(one.as_f64() ?? 0.0).to_f32() for one in list(value, "values")], above: [read_part(value, "fallback", depth)?] },
+        other => fail BadTable { message: "there is no amount of the type '$other'" },
+    }
+}
+
+fn plain_part(value: std.json.Value, field: str) -> f32 { (number(value, field) ?? 0.0).to_f32() }
+
+fn read_part(value: std.json.Value, field: str, depth: u32) -> Amount fails { BadTable } {
+    read_amount(value.get(field) ?? fail BadTable { message: "an amount has no $field" }, depth + 1)?
+}
+
+/// The chance of a condition, which can go by the level.
+fn read_chance(value: std.json.Value) -> Amount fails { BadTable } {
+    let chance = value.get("chance") ?? { return .Fixed { value: 0.0 } }
+    if chance.as_f64().is_none() && type_of(chance) == "enchantment_level" { read_part(chance, "amount", 0)? } else { read_amount(chance)? }
+}
+
+/// One that does nothing.
+pub fn Enchantment.nothing(name: str) -> Enchantment { Enchantment { name: name.clone() } }
+
+/// `name` with its namespace.
+pub fn Enchantment.read(name: str, value: std.json.Value, names: Names) -> Enchantment fails { BadTable } {
+    let e = Enchantment { name: name.clone() }
+    for place in texts(value, "slots") { e.places |= places_of(place) }
+    let .Object { keys, values } = value.get("effects") ?? .Null else { return e }
+    for i in 0..keys.len() {
+        let list_of = list(value.get("effects") ?? .Null, keys[i])
+        match pack.short_id(keys[i]) {
+            "attributes" => for one in list_of { e.boosts.push(BoostByLevel { boost: read_boost(one, "attribute"), amount: read_part(one, "amount", 0)? }) },
+            "damage" => e.damage = read_effects(list_of, names)?,
+            "damage_protection" => e.protection = read_effects(list_of, names)?,
+            "knockback" => e.knockback = read_effects(list_of, names)?,
+            "item_damage" => e.wear = read_effects(list_of, names)?,
+            "prevent_armor_change" => e.stays_on = true,
+            "prevent_equipment_drop" => e.vanishes = true,
+            _ => (),
+        }
+    }
+    e
+}
+
+fn read_effects(list_of: [std.json.Value], names: Names) -> Vec<Effect> fails { BadTable } {
+    let effects: Vec<Effect> = []
+    for one in list_of {
+        let when = read_terms(one, "requirements", names)?
+        if !when.all({ term => term.is_clear() }) { continue }
+        let steps: Vec<Step> = []
+        read_steps(one.get("effect") ?? .Null, 0, mut steps)?
+        effects.push(Effect { when, steps })
+    }
+    effects
+}
+
+fn read_steps(value: std.json.Value, depth: u32, mut steps: Vec<Step>) fails { BadTable } {
+    if depth > DEEPEST_AMOUNT { fail BadTable { message: "effects are too deep in each other" } }
+    match type_of(value) {
+        "set" => steps.push(.Set { to: read_part(value, "value", 0)? }),
+        "add" => steps.push(.Add { more: read_part(value, "value", 0)? }),
+        "multiply" => steps.push(.Multiply { by: read_part(value, "factor", 0)? }),
+        "remove_binomial" => steps.push(.Spare { chance: read_part(value, "chance", 0)? }),
+        "all_of" => for one in list(value, "effects") { read_steps(one, depth + 1, mut steps)? },
+        other => fail BadTable { message: "there is no effect of the type '$other'" },
+    }
+}
+
+fn Step.apply(s: Step, value: f32, level: i32, mut r: rng.Random) -> f32 {
+    match s {
+        .Set { to } => to.at(level),
+        .Add { more } => value + more.at(level),
+        .Multiply { by } => value * by.at(level),
+        .Spare { chance } => {
+            let (share, left) = (chance.at(level), value)
+            for _ in 0..counted(value.to_f64()) { if r.float() < share { left -= 1.0 } }
+            left
+        },
+    }
+}
+
+/// How high an enchantment is on this stack, or 0.
+pub fn Shelf.level_of(s: Shelf, stack: Stack, enchantment: u32) -> i32 {
+    for charm in s.get(stack).charms { if charm.number == enchantment { return charm.level.to_i32() } }
+    0
+}
+
+fn Shelf.enchantment(s: Shelf, charm: Charm) -> Option<view Enchantment> from { s } {
+    if charm.number.to_u64() < s.items.enchantments.len() { .Some(s.items.enchantments[charm.number.to_u64()]) } else { .None }
+}
+
+/// What the enchantments of a stack make of a number. `place` is where it is worn, for those that ask for that.
+pub fn Shelf.enchant<A: Around>(s: Shelf, stack: Stack, moment: Moment, place: Option<u8>, value: f32, around: A, mut r: rng.Random) -> f32 {
+    let sum = value
+    for charm in s.get(stack).charms {
+        let known = s.enchantment(charm) ?? continue
+        if place is .Some(at) && known.places >> at & 1 == 0 { continue }
+        let level = charm.level.to_i32()
+        let effects = match moment { .Damage => known.damage, .Protection => known.protection, .Knockback => known.knockback, .Wear => known.wear }
+        for effect in effects {
+            if !holds_all(effect.when, around, level, mut r) { continue }
+            for step in effect.steps { sum = step.apply(sum, level, mut r) }
+        }
+    }
+    sum
+}
+
+/// Whether it cannot be taken off.
+pub fn Shelf.stays_on(s: Shelf, stack: Stack) -> bool {
+    for charm in s.get(stack).charms { if s.enchantment(charm) is .Some(known) && known.stays_on { return true } }
+    false
+}
+
+/// Whether it is gone when its owner dies.
+pub fn Shelf.vanishes(s: Shelf, stack: Stack) -> bool {
+    for charm in s.get(stack).charms { if s.enchantment(charm) is .Some(known) && known.vanishes { return true } }
+    false
+}
+
+/// Everything that a stack adds to attributes at a place of `Bag.outfit`.
+pub fn Shelf.boosts(s: Shelf, stack: Stack, place: u8) -> Vec<Boost> {
+    if stack.is_empty() { return [] }
+    let own = s.get(stack)
+    let found = [boost.clone() for boost in own.boosts if boost.places >> place & 1 == 1]
+    for charm in own.charms {
+        let known = s.enchantment(charm) ?? continue
+        if known.places >> place & 1 == 0 { continue }
+        for one in known.boosts {
+            found.push(Boost { id: "${one.boost.id}/${PLACE_NAMES[place.to_u64()]}", amount: one.amount.at(charm.level.to_i32()).to_f64(), ..one.boost.clone() })
+        }
+    }
+    found
+}
