@@ -5,31 +5,52 @@ priv const OWN_WINDOW: i32 = 0
 priv const WINDOW_SLOTS: u64 = 46
 priv const MOST_PARTS: i32 = 128
 priv const STATES: i32 = 32767
+/// The rest of a frame is more than enough for everything around them.
+priv const MOST_IN_SLOTS: u64 = MAX_FRAME - 65536
 
-/// An item stack with the only component that Papercut keeps, how worn it is.
-@derive(Copy, Eq, Show)
-pub struct Slot { pub stack: item.Stack, pub worn_component: i32 = 0 }
+/// An item stack. Its components follow in `parts` as `item.sent_after` writes them, or nothing if it has none.
+@derive(Eq, Show)
+pub struct Slot { pub stack: item.Stack, pub parts: Vec<u8> = [] }
 
 impl Wire for Slot {
     fn put(x: Slot, mut out: std.bytes.Bytes) {
         put_varint(mut out, x.stack.count.to_i32())
         if x.stack.count == 0 { return }
         put_varint(mut out, x.stack.item.to_i32())
-        put_varint(mut out, if x.stack.worn > 0 { 1 } else { 0 })
-        put_varint(mut out, 0)
-        if x.stack.worn > 0 {
-            put_varint(mut out, x.worn_component)
-            put_varint(mut out, x.stack.worn.to_i32())
-        }
+        if x.parts.is_empty() { for _ in 0..2u8 { put_varint(mut out, 0) } } else { out.push_bytes(x.parts) }
     }
+    /// Only for tests: a client would know how long each component is. Here there can be one that is a number.
     fn read(bytes: [u8], mut at: u64) -> Slot fails { BadPacket } {
         let items = Wire.read<Items>(bytes, mut at)?
         if items.count == 0 { return Slot { stack: item.Stack {} } }
+        let from = at
         let added = read_varint(bytes, mut at)?
         if added > 1 || read_varint(bytes, mut at)? != 0 { fail BadPacket { why: "an item has other components" } }
-        let component = if added == 1 { read_varint(bytes, mut at)? } else { 0 }
-        let worn = if added == 1 { read_varint(bytes, mut at)? } else { 0 }
-        Slot { stack: item.Stack { item: items.item.to_u16(), count: items.count.to_u8(), worn: worn.to_u16() }, worn_component: component }
+        for _ in 0..added * 2 { let _ = read_varint(bytes, mut at)? }
+        Slot { stack: item.Stack { item: items.item.to_u16(), count: items.count.to_u8() }, parts: if added > 0 { bytes[from..at].to_vec() } else { [] } }
+    }
+}
+
+/// Places from the main hand, which is 0, and the other one to feet, legs, chest and head, at least one.
+@derive(Eq, Show)
+pub struct Outfit { pub places: Vec<(u8, Slot)> }
+
+const MORE_PLACES: u8 = 128
+
+impl Wire for Outfit {
+    fn put(x: Outfit, mut out: std.bytes.Bytes) {
+        for i in 0..x.places.len() {
+            out.push_byte(x.places[i].0 | if i + 1 < x.places.len() { MORE_PLACES } else { 0 })
+            Wire.put(x.places[i].1, mut out)
+        }
+    }
+    fn read(bytes: [u8], mut at: u64) -> Outfit fails { BadPacket } {
+        let places: Vec<(u8, Slot)> = []
+        loop {
+            let place = Wire.read<u8>(bytes, mut at)?
+            places.push((place & (MORE_PLACES - 1), Wire.read<Slot>(bytes, mut at)?))
+            if place < MORE_PLACES { return Outfit { places } }
+        }
     }
 }
 
@@ -121,20 +142,50 @@ pub fn Pockets.throw(mut p: Pockets, slot: i32, all: bool) {
     if p.slots[i] is .Some(stack) && !stack.is_empty() { p.slots[i] = .Some(stack.of(if all { 0 } else { stack.count - 1 })) }
 }
 
-fn put_bag(mut out: std.bytes.Bytes, data: GameData, news: BagNews) {
+fn put_bag(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, news: BagNews) {
     let c = data.packets.play_out
     let window = VarInt(OWN_WINDOW)
     let state = (news.state + 1) & STATES
     if !news.whole.is_empty() {
-        let items = [data.slot(stack) for stack in news.whole]
-        c.put(mut out, .ContainerSetContent { window, state: VarInt(state), items, carried: data.slot(news.carried ?? item.Stack {}) })
+        let stacks = news.whole.clone()
+        stacks.push(news.carried ?? item.Stack {})
+        let items = data.slots(looks, stacks)
+        let carried = items.pop() ?? Slot { stack: item.Stack {} }
+        c.put(mut out, .ContainerSetContent { window, state: VarInt(state), items, carried })
         return
     }
     for (slot, stack) in news.slots {
-        c.put(mut out, .ContainerSetSlot { window, state: VarInt(state), slot: slot.to_i16(), item: data.slot(stack) })
+        c.put(mut out, .ContainerSetSlot { window, state: VarInt(state), slot: slot.to_i16(), item: data.slot(looks, stack) })
         state = (state + 1) & STATES
     }
-    if news.carried is .Some(carried) { c.put(mut out, .SetCursorItem { item: data.slot(carried) }) }
+    if news.carried is .Some(carried) { c.put(mut out, .SetCursorItem { item: data.slot(looks, carried) }) }
 }
 
-fn GameData.slot(d: GameData, stack: item.Stack) -> Slot { Slot { stack, worn_component: d.worn_component } }
+/// What the variants look like that occur in a frame, by their numbers.
+struct ItemLooks { of: Map<u32, item.Look> = Map.new() }
+
+const MOST_LOOKS: u64 = 256
+
+/// `before` remembers looks over many frames.
+fn ItemLooks.add(mut l: ItemLooks, mut before: ItemLooks, engine: world.Engine, stack: item.Stack) {
+    if stack.extra == 0 || l.of.contains(stack.extra) { return }
+    if before.of.len() >= MOST_LOOKS { before.of.clear() }
+    let look = before.of.get_cloned(stack.extra) ?? engine.shelf().look(stack.extra)
+    before.of.insert(stack.extra, look.clone())
+    l.of.insert(stack.extra, look)
+}
+
+fn GameData.slot(d: GameData, looks: ItemLooks, stack: item.Stack) -> Slot { d.slots(looks, [stack])[0].clone() }
+
+/// The slots of one packet. Those whose components would make it too large for a client come without them.
+fn GameData.slots(d: GameData, looks: ItemLooks, stacks: [item.Stack]) -> Vec<Slot> {
+    let left = MOST_IN_SLOTS
+    let slots: Vec<Slot> = Vec.with_capacity(stacks.len())
+    for stack in stacks {
+        let parts: Vec<u8> = if stack.extra == 0 && stack.worn == 0 { [] } else { item.sent_after(stack, looks.of.get_view(stack.extra), d.worn_component) }
+        if parts.len() > left { parts = [] }
+        left -= parts.len()
+        slots.push(Slot { stack, parts })
+    }
+    slots
+}

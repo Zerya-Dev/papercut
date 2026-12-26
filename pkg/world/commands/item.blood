@@ -1,0 +1,126 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "item", level: 2, lacks: "modify block, <how> block")
+enum ItemCommand {
+    @Syntax(usage: "modify entity <target> <slots> <modifier>") Modify { target: Entities, slots: Places, modifier: ItemModifier }
+    @Syntax(usage: "<how> entity <target> <slots> <what>") Put { how: Filling, target: Entities, slots: Places, what: Offered }
+}
+
+/// What happens with fewer or more stacks than places.
+@derive(Copy, Eq, Show, Syntax)
+enum Filling {
+    /// The stacks are used again and again.
+    Fill
+    /// Places without a stack become empty.
+    Override
+    /// Places without a stack stay as they are.
+    Replace
+}
+
+@derive(Eq, Show, Syntax)
+@Syntax(lacks: "from block")
+enum Offered {
+    @Syntax(usage: "with <item> [<count>]") Given { item: GivenItem, count: StackSize = StackSize { number: 1 } }
+    @Syntax(usage: "from entity <source> <sourceSlots> [<modifier>]") Copied { source: Entities, sourceSlots: Places, modifier: Option<ItemModifier> }
+}
+
+@derive(Copy, Eq, Show)
+struct StackSize { number: u8 }
+
+impl Syntax for StackSize {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Integer { least: .Some(1), most: .Some(99) }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> StackSize fails { Confusion, Missing } { StackSize { number: line.whole_number_in(1, 99)?.to_u8() } }
+}
+
+impl Command for ItemCommand {
+    fn run(c: ItemCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Modify { target, slots, modifier } => {
+                let who = target.found(mut w, source)?
+                let count: i64 = 0
+                for (i, pocket) in w.pockets(who, slots, "target")? {
+                    let old = w.players[i].stack_in(pocket)
+                    let changed = w.modified(blocks, old, modifier)
+                    count += 1
+                    if changed != old { w.put_in_pocket(i, pocket, changed) }
+                }
+                w.show_bags(blocks, who)
+                w.answer(source, "commands.item.entity.modify.success.${ending(who)}", [number_word(count), w.words_for(blocks, who)])
+                count
+            },
+            .Put { how, target, slots, what } => {
+                let who = target.found(mut w, source)?
+                let stacks = w.offered(blocks, what, source)?
+                let count: i64 = 0
+                let at: u64 = 0
+                let last: Option<u64> = .None
+                for (i, pocket) in w.pockets(who, slots, "target")? {
+                    if last != .Some(i) { at = 0 }
+                    last = .Some(i)
+                    let stack = if at < stacks.len() { stacks[at] } else {
+                        match how { .Fill => stacks[at % stacks.len()], .Override => item.Stack {}, .Replace => { continue } }
+                    }
+                    at += 1
+                    if !pocket.takes(blocks.shelf(w.variants), stack) { continue }
+                    w.put_in_pocket(i, pocket, stack)
+                    count += 1
+                }
+                if count == 0 { fail refused(what) }
+                w.show_bags(blocks, who)
+                let words: Vec<Word> = [number_word(count), w.words_for(blocks, who)]
+                let key = "commands.item.entity.replace.success.${ending(who)}"
+                if what is .Given { item: given, .. } {
+                    key = "$key.known_item"
+                    words.push(blocks.item_word(given.number, given.parts))
+                }
+                w.answer(source, key, words)
+                count
+            },
+        }
+    }
+}
+
+fn refused(what: Offered) -> Failure {
+    match what {
+        .Given { item: given, count } => Failure { key: "commands.item.target.failed.known_item", words: [text_word("${count.number} ${given.id}")] },
+        .Copied { .. } => Failure { key: "commands.item.target.failed" },
+    }
+}
+
+/// The stacks that a command has to give, also those that are nothing.
+fn World.offered(mut w: World, blocks: Blocks, what: Offered, source: Source) -> Vec<item.Stack> fails { Failure, Missing } {
+    match what {
+        .Given { item: given, count } => {
+            let stack = w.variants.stack(blocks.items, given.number, count.number, given.parts.clone())
+            let most = blocks.shelf(w.variants).most(stack)
+            if count.number > most { fail Failure { key: "arguments.item.overstacked", words: [text_word(given.id), number_word(most.to_i64())] } }
+            [if given.number == 0 { item.Stack {} } else { stack }]
+        },
+        .Copied { source: whose, sourceSlots: slots, modifier } => {
+            let found: Vec<item.Stack> = []
+            let who = whose.found(mut w, source)?
+            for (i, pocket) in w.pockets(who, slots, "source")? {
+                let stack = w.players[i].stack_in(pocket)
+                found.push(if modifier is .Some(modifier) { w.modified(blocks, stack, modifier) } else { stack })
+            }
+            found
+        },
+    }
+}
+
+/// Where these slots are, player after player. Of a group only those that there are.
+fn World.pockets(w: World, who: Few<Found>, slots: Places, side: str) -> Vec<(u64, Pocket)> fails { Failure, Missing } {
+    let found: Vec<(u64, Pocket)> = []
+    for k in 0..who.len() {
+        let .Some(one) = who.at(k) else { continue }
+        let i = w.player_of(one.entity) ?? fail Missing { what: "/item for anything but players" }
+        for number in slots.numbers { if w.players[i].pocket(number) is .Some(pocket) { found.push((i, pocket)) } }
+    }
+    if found.is_empty() { fail Failure { key: "commands.item.$side.no_such_slot", words: [text_word(slots.name)] } }
+    found
+}
+
+fn World.show_bags(mut w: World, blocks: Blocks, who: Few<Found>) {
+    for k in 0..who.len() { if w.player_of((who.at(k) ?? continue).entity) is .Some(i) { w.bag_changed(blocks, i) } }
+}

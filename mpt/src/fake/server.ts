@@ -3,6 +3,7 @@
 import { appendFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { createServer, type AddressInfo, type Socket } from "node:net"
 import { createInterface } from "node:readline"
+import { setTimeout as sleep } from "node:timers/promises"
 import type { DriverErrorCode, DriverRequest, Hello } from "../protocol.ts"
 import type { FromPlayer, ToPlayer } from "./packets.ts"
 import { type Behaviour, World } from "./world.ts"
@@ -19,6 +20,8 @@ interface Client {
 const [behaviour = "correct", version = "26.4.1"] = process.argv.slice(2) as [Behaviour?, string?, ...string[]]
 // A stubborn server ignores its lost driver, so only the runner's supervision can stop it.
 const stubborn = process.argv.includes("--stubborn")
+
+const tickTime = Number(process.argv.find((argument) => argument.startsWith("--tick-time="))?.slice("--tick-time=".length) ?? 0)
 
 const compression = process.env.MPT_COMPRESSION
 
@@ -128,7 +131,10 @@ async function answer(request: DriverRequest): Promise<unknown> {
     case "step":
       await receive(params.received)
       const ticks = behaviour === "short" && params.ticks > 1 ? params.ticks - 1 : params.ticks
-      for (let count = 0; count < ticks; count++) runTick()
+      for (let count = 0; count < ticks; count++) {
+        if (tickTime) await sleep(tickTime)
+        runTick()
+      }
       return { tick }
     default:
       throw new Refused("unsupported", `no method ${method}`)
@@ -145,7 +151,7 @@ async function receive(counts: Record<string, number>): Promise<void> {
   for (const [name, count] of Object.entries(counts)) {
     const client = clients.get(name)
     if (!client) continue
-    while (client.handled + client.received.length < count) {
+    while (client.handled + client.received.length < count && clients.get(name) === client) {
       if (Date.now() > deadline) throw new Refused("timeout", `${name} sent fewer than ${count} packets`)
       await new Promise((resolve) => setTimeout(resolve, 1))
     }

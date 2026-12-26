@@ -76,6 +76,10 @@ gateway`), which passes everything on to the game port.
   for them too. What they did is therefore handled in exactly one known tick, and what they saw ends with the marker.
 - A chat message that starts with `!` is not passed on and not counted. The runner obeys it after the server has handled
   everything the person did before it.
+- Each click, broken block and command gets a tick of its own, so on a slow server they are handled one after the other.
+  That is why every event of the gateway says in `sent` how many packets came before it.
+- When a person leaves, the gateway stays connected to the server until the runner calls `release`, because the server may
+  not have handled everything yet.
 
 ## The world
 

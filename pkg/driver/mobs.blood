@@ -114,7 +114,8 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
     let mob = world.Spawn { kind: kind.clone(), x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
     if kind == "falling_block" { mob.state = engine.blocks.parse("sand") ?? world.BlockState.AIR }
     if wanted.data is .Some(text) {
-        let data = try { Tag.parse(text)? } catch { BadTag { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
+        let data = try { nbt.Value.parse(text)? } catch { nbt.BadText { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
+        let .Compound(data) = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
         match kind {
             "item" => take_item(engine.blocks, mut mob, data)?,
             "falling_block" => take_falling_block(engine.blocks, mut mob, data)?,
@@ -130,31 +131,23 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
 }
 
 /// What a test says about an item that lies around.
-fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Refusal } {
-    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
-    for (name, tag) in fields {
+fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: nbt.Compound) fails { Refusal } {
+    for nbt.Field { name, value: tag } in data.fields {
+        let name = name.to_str()
         let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
         match name {
             "Age" => thing.age = (tag.number() ?? fail wrong).to_i32(),
             "PickupDelay" => thing.wait = (tag.number() ?? fail wrong).to_i32(),
             "Motion" => {
-                let n = tag.numbers() ?? fail wrong
+                let n = numbers_in(tag) ?? fail wrong
                 if n.len() != 3 { fail wrong }
                 thing.speed_x = n[0]
                 thing.speed_y = n[1]
                 thing.speed_z = n[2]
             },
             "Item" => {
-                let .Compound { fields } = tag else { fail wrong }
-                let (id, count): (str, f64) = ("", 1.0)
-                for (key, value) in fields {
-                    match (key, value) {
-                        ("id", .Text { text }) => id = text.clone(),
-                        ("count", .Number { value }) => count = value,
-                        _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $key of an item" },
-                    }
-                }
-                thing.stack = stack_of(blocks, id, count.to_u64())?
+                let .Compound(given) = tag else { fail wrong }
+                thing.stack = blocks.items.read_saved(given, .Refuse)
             },
             _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an item" },
         }
@@ -162,11 +155,11 @@ fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Re
 }
 
 /// What a test says about a falling block, in the names of `/summon`.
-fn take_falling_block(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) fails { Refusal } {
-    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
+fn take_falling_block(blocks: world.Blocks, mut thing: world.Spawn, data: nbt.Compound) fails { Refusal } {
     let harm = entity.Blow { amount: 0.0, most: 40 }
     let hurts: Option<bool> = .None
-    for (name, tag) in fields {
+    for nbt.Field { name, value: tag } in data.fields {
+        let name = name.to_str()
         let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
         match name {
             "BlockState" => thing.state = state_of(blocks, tag)?,
@@ -179,7 +172,7 @@ fn take_falling_block(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) f
             "FallHurtAmount" => harm.amount = (tag.number() ?? fail wrong).to_f32(),
             "FallHurtMax" => harm.most = (tag.number() ?? fail wrong).to_i32(),
             "Motion" => {
-                let n = tag.numbers() ?? fail wrong
+                let n = numbers_in(tag) ?? fail wrong
                 if n.len() != 3 { fail wrong }
                 thing.speed_x = n[0]
                 thing.speed_y = n[1]
@@ -192,20 +185,19 @@ fn take_falling_block(blocks: world.Blocks, mut thing: world.Spawn, data: Tag) f
 }
 
 /// `"minecraft:sand"` or `{id:"anvil",properties:{facing:"east"}}`
-fn state_of(blocks: world.Blocks, tag: Tag) -> world.BlockState fails { Refusal } {
+fn state_of(blocks: world.Blocks, tag: nbt.Value) -> world.BlockState fails { Refusal } {
     let wrong = Refusal { code: .Invalid, message: "data: a block needs an id and may have properties" }
     let block: str = ""
     let properties: Vec<str> = []
     match tag {
-        .Text { text } => block = text.clone(),
-        .Compound { fields } => for (name, value) in fields {
-            match (name, value) {
-                ("id", .Text { text }) => block = text.clone(),
-                ("properties", .Compound { fields }) => for (key, given) in fields {
-                    let .Text { text } = given else { fail wrong }
-                    properties.push("$key=$text")
-                },
-                _ => (),
+        .Text(text) => block = text.to_str(),
+        .Compound(given) => {
+            block = given.text("id") ?? ""
+            if given.compound("properties") is .Some(all) {
+                for nbt.Field { name, value } in all.fields {
+                    let .Text(text) = value else { fail wrong }
+                    properties.push("${name.to_str()}=${text.to_str()}")
+                }
             }
         },
         _ => fail wrong,
@@ -215,24 +207,6 @@ fn state_of(blocks: world.Blocks, tag: Tag) -> world.BlockState fails { Refusal 
     if block.starts_with("minecraft:") { block = block["minecraft:".len()..].clone() }
     let text = if properties.is_empty() { block } else { "$block[${std.text.join(properties, ",")}]" }
     try { blocks.parse(text)? } catch { world.BadState { message } => fail Refusal { code: .Invalid, message } }
-}
-
-/// An item as in the command `give`. Of the components Papercut has only the wear.
-fn stack_of(blocks: world.Blocks, text: str, count: u64) -> item.Stack fails { Refusal } {
-    let at = text.find("[") ?? text.len()
-    let (name, parts) = (text[..at].clone(), text[at..].clone())
-    let thing = blocks.items.find(if name.contains(":") { name } else { "minecraft:$name" }) ?? {
-        fail Refusal { code: .Invalid, message: "there is no item $text" }
-    }
-    let worn: u16 = 0
-    if !parts.is_empty() {
-        let is_wear = parts.starts_with("[damage=") && parts.ends_with("]")
-        let number = if is_wear { std.num.parse_u64(parts[8..parts.len() - 1]) ?? 65536 } else { 65536u64 }
-        if number > 65535 { fail Refusal { code: .Unsupported, message: "Papercut does not know the components $parts" } }
-        worn = number.to_u16()
-    }
-    if count == 0 || count > blocks.items.most(thing).to_u64() { fail Refusal { code: .Invalid, message: "$count of $text do not fit into one slot" } }
-    item.Stack { item: thing, count: count.to_u8(), worn }
 }
 
 @derive(std.Json)
@@ -248,7 +222,7 @@ fn give(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journal
     }
     let (player, chosen) = (engine.world.players[place].id, engine.world.players[place].bag.chosen)
     let slot = slot_named(wanted.slot, chosen) ?? fail Refusal { code: .Invalid, message: "there is no slot ${wanted.slot}" }
-    let stack = stack_of(engine.blocks, wanted.item, wanted.count)?
+    let stack = engine.blocks.read_item(wanted.item, wanted.count) ?? fail Refusal { code: .Invalid, message: "there is no stack of ${wanted.count} ${wanted.item}" }
     engine.give(player, slot, stack)?
 }
 
@@ -266,23 +240,23 @@ fn slot_named(name: str, chosen: u8) -> Option<u8> {
 }
 
 /// Takes over what a test says about the mob. A key that means nothing here is refused, never ignored.
-fn take_data(mut mob: world.Spawn, data: Tag) fails { Refusal } {
-    let .Compound { fields } = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
-    for (name, tag) in fields {
+fn take_data(mut mob: world.Spawn, data: nbt.Compound) fails { Refusal } {
+    for nbt.Field { name, value: tag } in data.fields {
+        let name = name.to_str()
         let wrong = Refusal { code: .Invalid, message: "data: $name has another shape" }
         match name {
             "NoAI" => mob.has_ai = (tag.number() ?? fail wrong) == 0.0,
             "Silent" => mob.is_silent = (tag.number() ?? fail wrong) != 0.0,
             "Health" => mob.health = .Some((tag.number() ?? fail wrong).to_f32()),
             "Motion" => {
-                let n = tag.numbers() ?? fail wrong
+                let n = numbers_in(tag) ?? fail wrong
                 if n.len() != 3 { fail wrong }
                 mob.speed_x = n[0]
                 mob.speed_y = n[1]
                 mob.speed_z = n[2]
             },
             "Rotation" => {
-                let n = tag.numbers() ?? fail wrong
+                let n = numbers_in(tag) ?? fail wrong
                 if n.len() != 2 { fail wrong }
                 mob.yaw = n[0].to_f32()
                 mob.pitch = n[1].to_f32()
@@ -290,25 +264,27 @@ fn take_data(mut mob: world.Spawn, data: Tag) fails { Refusal } {
             "Age" => mob.growth = (tag.number() ?? fail wrong).to_i32(),
             "InLove" => mob.love = (tag.number() ?? fail wrong).to_i32(),
             "attributes" => {
-                let .List { items } = tag else { fail wrong }
-                for item in items { mob.attributes.push(read_attribute(item)?) }
+                let .List(list) = tag else { fail wrong }
+                for item in list.items() { mob.attributes.push(read_attribute(item)?) }
             },
             _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an entity" },
         }
     }
 }
 
-fn read_attribute(item: Tag) -> (str, f64) fails { Refusal } {
+fn numbers_in(value: nbt.Value) -> Option<Vec<f64>> {
+    let .List(list) = value else { return .None }
+    let numbers: Vec<f64> = []
+    for item in list.items() { numbers.push(item.number() ?? { return .None }) }
+    .Some(numbers)
+}
+
+fn read_attribute(item: nbt.Value) -> (str, f64) fails { Refusal } {
     let wrong = Refusal { code: .Invalid, message: "data: an attribute needs an id and a base" }
-    let .Compound { fields } = item else { fail wrong }
-    let (id, base): (str, Option<f64>) = ("", .None)
-    for (name, tag) in fields {
-        match (name, tag) {
-            ("id", .Text { text }) => id = if text.starts_with("minecraft:") { text[10..].clone() } else { text.clone() },
-            ("base", .Number { value }) => base = .Some(value),
-            _ => fail wrong,
-        }
-    }
+    let .Compound(given) = item else { fail wrong }
+    for field in given.fields { if !(field.name.to_str() is "id" | "base") { fail wrong } }
+    let (id, base) = (given.text("id") ?? "", given.number("base"))
+    if id.starts_with("minecraft:") { id = id[10..].clone() }
     if !(entity.place_of_attribute(id) is .Some(place)) || entity.use_of(place, false) != .Free { fail Refusal { code: .Unsupported, message: "Papercut has no attribute $id" } }
     (id, base ?? fail wrong)
 }

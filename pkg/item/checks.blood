@@ -1,0 +1,224 @@
+namespace item
+
+/// A number, or `{min, max}`. Without a range every number fits.
+fn fits_range(range: Option<view nbt.Value>, number: f64) -> bool {
+    match range {
+        .None => true,
+        .Some(.Compound(limits)) => number >= (limits.number("min") ?? number) && number <= (limits.number("max") ?? number),
+        .Some(only) => only.number() == .Some(number),
+    }
+}
+
+/// Whether the entry is this one, in this list or in this tag.
+fn Registries.is_in(r: Registries, registry: str, set: Option<view nbt.Value>, id: str) -> bool {
+    match set {
+        .None => true,
+        .Some(.Text(text)) => {
+            let name = text.to_str()
+            if !name.starts_with("#") { return pack.full_id(name) == id }
+            let (.Some(members), .Some(number)) = (r.members(registry, pack.full_id(name[1..].clone())), r.number(registry, id)) else { return false }
+            members.any({ member => member == number })
+        },
+        .Some(.List(list)) => {
+            for one in list.items() { if r.is_in(registry, .Some(one), id) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether the data has all of what is wanted. Of a list only that each wanted element is somewhere.
+fn has_all(data: nbt.Value, wanted: nbt.Value) -> bool {
+    match (data, wanted) {
+        (.Compound(own), .Compound(asked)) => {
+            for field in asked.fields {
+                let .Some(there) = own.get(field.name.to_str()) else { return false }
+                if !has_all(there, field.value) { return false }
+            }
+            true
+        },
+        (.List(own), .List(asked)) => {
+            if asked.items().is_empty() { return own.items().is_empty() }
+            for one in asked.items() { if !is_somewhere(one, own.items()) { return false } }
+            true
+        },
+        _ => data == wanted,
+    }
+}
+
+fn is_somewhere(wanted: nbt.Value, items: [nbt.Value]) -> bool {
+    for one in items { if has_all(one, wanted) { return true } }
+    false
+}
+
+const TESTED: [str; 15] = [
+    "attribute_modifiers", "bundle_contents", "container", "custom_data", "damage", "enchantments", "firework_explosion", "fireworks",
+    "jukebox_playable", "potion_contents", "stored_enchantments", "trim", "villager/variant", "writable_book_content", "written_book_content",
+]
+
+/// Whether a test of this kind can be like that. Every other component is only there or not.
+pub fn check_test(id: str, trial: nbt.Value) fails { Wrong } {
+    match pack.short_id(id) {
+        "enchantments" | "stored_enchantments" => { let _ = elements(trial)? },
+        "potion_contents" | "villager/variant" | "jukebox_playable" => (),
+        "custom_data" => { let _ = tag_in(trial)? },
+        _ => if !(trial is .Compound(_)) { fail not_a("map", trial) },
+    }
+}
+
+/// Whether the stack passes a test like `damage~{durability: {max: 5}}`.
+pub fn Shelf.passes(s: Shelf, stack: Stack, id: str, trial: nbt.Value) -> bool {
+    let .Some(value) = s.component(stack, id) else { return false }
+    let kind = pack.short_id(id)
+    if !std.slice.any(TESTED, { known => known == kind }) { return true }
+    let r = s.items.components.registries
+    let wanted = if trial is .Compound(fields) { fields.clone() } else { nbt.Compound.new() }
+    let own = if value is .Compound(fields) { fields.clone() } else { nbt.Compound.new() }
+    match kind {
+        "damage" => {
+            let worn = value.number() ?? 0.0
+            let most = if s.component(stack, "minecraft:max_damage") is .Some(most) { most.number() ?? 0.0 } else { 0.0 }
+            fits_range(wanted.get("damage"), worn) && fits_range(wanted.get("durability"), most - worn)
+        },
+        "enchantments" | "stored_enchantments" => {
+            let tests = try { elements(trial)? } catch { Wrong { .. } => { return false } }
+            tests.all({ one =>
+                if one is .Compound(asked) {
+                    own.fields.any({ e => r.is_in("enchantment", asked.get("enchantments"), e.name.to_str()) && fits_range(asked.get("levels"), e.value.number() ?? 0.0) })
+                } else { false }
+            })
+        },
+        "custom_data" => {
+            let asked = try { tag_in(trial)? } catch { Wrong { .. } => { return false } }
+            has_all(value, .Compound(asked))
+        },
+        "attribute_modifiers" => fits_all(wanted.get("modifiers"), items_of(.Some(value)), { one, asked =>
+            r.is_in("attribute", asked.get("attribute"), one.text("type") ?? "") && fits_range(asked.get("amount"), one.number("amount") ?? 0.0)
+                && is_same_id(asked.text("id"), one.text("id")) && is_same(asked.get("operation"), one.get("operation"))
+                && (asked.get("slot").is_none() || asked.text("slot") == .Some(one.text("slot") ?? "any"))
+        }),
+        "bundle_contents" => fits_all(wanted.get("items"), items_of(.Some(value)), { one, asked => s.is_wanted(one, asked) }),
+        "container" => {
+            let inside: Vec<nbt.Value> = []
+            for slot in items_of(.Some(value)) { if slot is .Compound(slot) && slot.get("item") is .Some(one) { inside.push(one.to_owned()) } }
+            fits_all(wanted.get("items"), inside, { one, asked => s.is_wanted(one, asked) })
+        },
+        "firework_explosion" => is_explosion(own, wanted),
+        "fireworks" => fits_range(wanted.get("flight_duration"), own.number("flight_duration") ?? 0.0)
+            && fits_all(wanted.get("explosions"), items_of(own.get("explosions")), { one, asked => is_explosion(one, asked) }),
+        "jukebox_playable" => r.is_in("jukebox_song", wanted.get("song"), name_in(value)),
+        "potion_contents" => r.is_in("potion", .Some(trial), own.text("potion") ?? ""),
+        "villager/variant" => r.is_in("villager_type", .Some(trial), name_in(value)),
+        "trim" => r.is_in("trim_material", wanted.get("material"), own.text("material") ?? "") && r.is_in("trim_pattern", wanted.get("pattern"), own.text("pattern") ?? ""),
+        _ => is_same(wanted.get("author"), own.get("author")) && is_same(wanted.get("resolved"), own.get("resolved"))
+            && fits_range(wanted.get("generation"), own.number("generation") ?? 0.0)
+            && (wanted.get("title").is_none() || wanted.text("title") == raw_text(own.get("title"))) && has_pages(wanted.get("pages"), items_of(own.get("pages"))),
+    }
+}
+
+fn name_in(value: nbt.Value) -> str { if value is .Text(text) { text.to_str() } else { "" } }
+
+fn items_of(value: Option<view nbt.Value>) -> Vec<nbt.Value> { if value is .Some(.List(list)) { list.items().to_vec() } else { [] } }
+
+fn is_same(wanted: Option<view nbt.Value>, own: Option<view nbt.Value>) -> bool {
+    match (wanted, own) {
+        (.None, _) => true,
+        // `true` and `1b` are one thing, a number of another kind too.
+        (.Some(a), .Some(b)) => a == b || a.number().is_some() && a.number() == b.number(),
+        (.Some(a), .None) => a.number() == .Some(0.0),
+    }
+}
+
+fn is_same_id(wanted: Option<str>, own: Option<str>) -> bool { if wanted is .Some(id) { own == .Some(pack.full_id(id)) } else { true } }
+
+fn raw_text(filtered: Option<view nbt.Value>) -> Option<str> { if filtered is .Some(.Compound(both)) { both.text("raw") } else { .None } }
+
+fn is_explosion(own: nbt.Compound, asked: nbt.Compound) -> bool {
+    is_same(asked.get("shape"), own.get("shape")) && is_same(asked.get("has_trail"), own.get("has_trail")) && is_same(asked.get("has_twinkle"), own.get("has_twinkle"))
+}
+
+/// `{contains: [test], count: [{test, count}], size: range}`
+fn fits_all(wanted: Option<view nbt.Value>, own: [nbt.Value], passes: (nbt.Compound, nbt.Compound) -> bool) -> bool {
+    let .Some(.Compound(asked)) = wanted else { return true }
+    if !fits_range(asked.get("size"), own.len().to_f64()) { return false }
+    for trial in items_of(asked.get("contains")) { if count_passing(own, trial, passes) == 0 { return false } }
+    for both in items_of(asked.get("count")) {
+        let .Compound(both) = both else { return false }
+        let .Some(trial) = both.get("test") else { return false }
+        if !fits_range(both.get("count"), count_passing(own, trial, passes).to_f64()) { return false }
+    }
+    true
+}
+
+fn count_passing(own: [nbt.Value], trial: nbt.Value, passes: (nbt.Compound, nbt.Compound) -> bool) -> u64 {
+    let .Compound(trial) = trial else { return 0 }
+    let count: u64 = 0
+    for one in own { if one is .Compound(one) && passes(one, trial) { count += 1 } }
+    count
+}
+
+fn has_pages(wanted: Option<view nbt.Value>, own: [nbt.Value]) -> bool {
+    let .Some(.Compound(asked)) = wanted else { return true }
+    if !fits_range(asked.get("size"), own.len().to_f64()) { return false }
+    let texts: Vec<nbt.Value> = []
+    for page in own { if page is .Compound(both) && both.get("raw") is .Some(raw) { texts.push(raw.to_owned()) } }
+    for trial in items_of(asked.get("contains")) { if !texts.contains(trial) { return false } }
+    true
+}
+
+/// A test for an item inside of another one: `{items, count, components, predicates}`.
+fn Shelf.is_wanted(s: Shelf, own: nbt.Compound, asked: nbt.Compound) -> bool {
+    let c = s.items.components
+    let id = own.text("id") ?? ""
+    if !c.registries.is_in("item", asked.get("items"), id) || !fits_range(asked.get("count"), own.number("count") ?? 1.0) { return false }
+    let .Some(components) = asked.compound("components") else { return true }
+    let item = (c.registries.number("item", id) ?? 0).to_u16()
+    let parts: Vec<Part> = []
+    if own.compound("components") is .Some(written) { parts = try { c.parts(item, written, .Drop)? } catch { Wrong { .. } => [] } }
+    let by_itself = c.own(item)
+    for field in components.fields {
+        let name = pack.full_id(field.name.to_str())
+        let .Some(number) = c.find(name) else { return false }
+        let value = try { c.tidy(number, field.value, .Refuse)? } catch { Wrong { .. } => { return false } }
+        let there: Option<nbt.Value> = if find_part(parts, number, name) is .Some(at) { parts[at].value.clone() }
+            else if find_part(by_itself, number, name) is .Some(at) { by_itself[at].value.clone() } else { .None }
+        if there != .Some(value) { return false }
+    }
+    true
+}
+
+/// Why no command makes such a stack although each component is right.
+pub fn Items.problem(items: Items, item: u16, parts: [Part]) -> Option<str> {
+    let c = items.components
+    let facts = items.facts(item, parts)
+    let life = c.number_in(item, parts, "minecraft:max_damage")
+    let worn = c.number_in(item, parts, "minecraft:damage")
+    if life.is_some() && facts.most > 1 { return .Some("Item cannot be both damageable and stackable") }
+    if life is .Some(life) && worn is .Some(worn) && worn >= life {
+        return .Some("Item stack damage $worn was equal to or greater than maximum: $life")
+    }
+    for part in parts {
+        let inside = pack.short_id(part.name)
+        if !(inside is "container" | "bundle_contents" | "charged_projectiles") { continue }
+        for one in items_of(if part.value is .Some(value) { .Some(value) } else { .None }) {
+            let .Compound(one) = one else { continue }
+            let held = if inside == "container" { (one.compound("item") ?? continue).to_owned() } else { one.clone() }
+            let number = items.find(held.text("id") ?? "") ?? continue
+            let own = if held.compound("components") is .Some(written) { try { c.parts(number, written, .Drop)? } catch { Wrong { .. } => [] } } else { [] }
+            let (count, most) = (held.whole("count") ?? 1, items.facts(number, own).most.to_i64())
+            if count > most { return .Some("Item stack with count of $count was larger than maximum: $most") }
+        }
+    }
+    .None
+}
+
+/// What the item becomes with these parts.
+pub fn Items.facts(items: Items, item: u16, parts: [Part]) -> Item { items.get(item).with(items.components.registries, parts) }
+
+/// The number in a component of an item with these parts.
+fn Components.number_in(c: Components, item: u16, parts: [Part], name: str) -> Option<i64> {
+    let number = c.find(name)?
+    if find_part(parts, number, name) is .Some(at) { return parts[at].value.clone()?.whole() }
+    let own = c.own(item)
+    own[find_part(own, number, name)?].value.clone()?.whole()
+}

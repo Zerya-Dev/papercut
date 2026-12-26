@@ -253,7 +253,7 @@ export class Session {
   /** Lets them all in at the same time, with `tick` for every tick that it takes, and returns what to call them here. */
   async invite(names: readonly string[], tick: () => Promise<void>): Promise<string[]> {
     const visitors = names.map((name) => ({ name, player: `visitor ${++visits}` }))
-    await this.#within(this.#comeIn(visitors, tick), `join of ${names.join(", ")}`)
+    await this.within(this.#comeIn(visitors, tick), `join of ${names.join(", ")}`)
     return visitors.map(({ player }) => player)
   }
 
@@ -448,7 +448,7 @@ export class Session {
       if (this.#socket === socket) void this.#serverLost()
     })
     await once(socket, "connect")
-    this.hello = await this.#within(this.#drive<Hello>("hello", { protocol: PROTOCOL_VERSION }), "hello")
+    this.hello = await this.within(this.#drive<Hello>("hello", { protocol: PROTOCOL_VERSION }), "hello")
     if (this.hello.protocol !== PROTOCOL_VERSION) {
       throw new Failure("error", `protocol mismatch: the driver uses version ${this.hello.protocol}, this runner version ${PROTOCOL_VERSION}`)
     }
@@ -480,7 +480,7 @@ export class Session {
       }
       return joining
     }
-    const { sent } = await this.#within(tickUntilAnswered(), `join of ${player}`)
+    const { sent } = await this.within(tickUntilAnswered(), `join of ${player}`)
     this.#sent.set(player, sent)
     this.#views.set(player, new Map())
     this.#knowledge.delete(player)
@@ -532,7 +532,8 @@ export class Session {
     return this.#driver!.request<T>(method, params)
   }
 
-  async #within<T>(work: Promise<T>, what: string): Promise<T> {
+  /** Gives up on a server that never answers. */
+  async within<T>(work: Promise<T>, what: string): Promise<T> {
     const timer = setTimeout(() => this.abort(`timeout: no answer to ${what} within ${START_TIMEOUT / 1000} s`), START_TIMEOUT)
     try {
       return await work

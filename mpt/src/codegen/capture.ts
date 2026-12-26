@@ -57,6 +57,11 @@ interface Person {
   touched: string
 }
 
+/** Whether this can change blocks. Moving can too, but it goes on all the time. */
+export function isDeed(event: Heard): boolean {
+  return event.kind === "command" || (event.kind === "use" && event.hand === "main_hand") || (event.kind === "dig" && event.action === "start_destroy_block")
+}
+
 /** Turns what the gateway hears into a play. Ticks here are the server's, minus those that were undone. */
 export class Capture {
   readonly #floor: ReadonlyMap<string, Block>
@@ -150,6 +155,12 @@ export class Capture {
       default:
         return
     }
+  }
+
+  /** The connection broke during the last tick. Without a change nobody knows whether that one was still seen. */
+  lost(): void {
+    if (!this.#changes.some(({ tick }) => tick === this.#now)) this.#now--
+    this.#deeds = this.#deeds.filter(({ tick }) => tick <= this.#now)
   }
 
   /** From now on everything is an action. */

@@ -409,3 +409,76 @@ for (const [floor, ticks] of [["redstone_lamp[lit=true]", 8], ["sand", 4]] as co
     for (let x = -14; x <= 18; x++) for (let z = -16; z <= 16; z++) if (player.block(`${x} 1 ${z}`) === "dragon_egg") check("below the new place", player.block(`${x} 0 ${z}`))
   })
 }
+
+for (const block of ["anvil", "damaged_anvil", "pointed_dripstone", "sulfur_spike", "icicle", "sand", "stone"]) {
+  test(`player: what the message says about a death below a falling block (${block})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 5 })
+    await player.command("gamemode survival")
+    await player.moveTo("0.5 1 0.5", { ground: true })
+    await step(1)
+    await player.command("damage @s 19 minecraft:generic")
+    await step(22)
+    await scene.spawn("falling_block", "0.5 6 0.5", falling(`{id:"minecraft:${block}"}`, "HurtEntities:1b,FallHurtAmount:2f,FallHurtMax:40"), { seed: "902766" })
+    await step(25)
+    check("messages", player.messageKeys())
+  })
+}
+
+/** Without the pitch, which is random. */
+const pains = (player: Player) => [
+  player.saw("entity").filter(({ change }) => change === "hurt"), player.saw("sound").flatMap(({ tick, sound }) => /fall$/.test(sound) ? [{ tick, sound }] : []),
+]
+
+const TIP = "vertical_direction=up,thickness=tip"
+
+for (const [name, spike, top, heights, attributes] of [
+  ["pointed_dripstone", `pointed_dripstone[${TIP}]`, 1.6875, [0.4, 0.6, 1.1, 2.3, 5, 6.9], {}], ["sulfur_spike", `sulfur_spike[${TIP}]`, 1.6875, [0.6, 5], {}],
+  ["icicle", `icicle[${TIP}]`, 1.6875, [0.6, 5], {}], ["a thick part", "pointed_dripstone[vertical_direction=up,thickness=frustum]", 2, [5], {}],
+  ["armor 20", `pointed_dripstone[${TIP}]`, 1.6875, [5], { armor: 20 }], ["safe_fall_distance 6", `pointed_dripstone[${TIP}]`, 1.6875, [5], { safe_fall_distance: 6 }],
+  ["fall_damage_multiplier 0.4", `pointed_dripstone[${TIP}]`, 1.6875, [5], { fall_damage_multiplier: 0.4 }],
+] as const) {
+  for (const height of heights) {
+    test(`player: falls onto a standing spike (${name}, ${height} blocks)`, async ({ scene, player, step, check }) => {
+      await scene.floor("stone", { size: 5 })
+      await scene.place({ "0 1 0": spike })
+      await player.command("gamemode survival")
+      await player.command("gamerule natural_health_regeneration false")
+      for (const [attribute, base] of Object.entries(attributes)) await player.command(`attribute @s ${attribute} base set ${base}`)
+      await player.command(`tp Tester 1.5 ${64 + top + height} 1.5`)
+      await step(1)
+      await player.moveTo(`0.5 ${top + height / 2} 0.5`, { ground: false })
+      await step(1)
+      await player.moveTo(`0.5 ${top} 0.5`, { ground: true })
+      await step(2)
+      check("health and spike", [player.health, player.block("0 1 0")])
+    })
+  }
+}
+
+test("player: dies on a standing spike", { players: ["Alice", "Bob"] }, async ({ scene, players: { Alice, Bob }, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await scene.place({ "0 1 0": `pointed_dripstone[${TIP}]` })
+  await Bob.moveTo("1.5 1 1.5")
+  await Alice.command("gamemode survival")
+  await Alice.command("tp Alice 1.5 77.6875 1.5")
+  await step(1)
+  for (const y of [9, 5]) {
+    await Alice.moveTo(`0.5 ${y} 0.5`, { ground: false })
+    await step(1)
+  }
+  await Alice.moveTo("0.5 1.6875 0.5", { ground: true })
+  await step(2)
+  check("what Bob learns", [Bob.messageKeys(), pains(Bob)])
+})
+
+for (const [block, height] of [["pointed_dripstone", 5], ["pointed_dripstone", 1], ["sulfur_spike", 5], ["icicle", 5]] as const) {
+  test(`entity: a cow falls onto a standing spike (${block}, ${height} blocks)`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 5 })
+    await scene.place({ "0 1 0": `${block}[${TIP}]` })
+    await player.moveTo("1.5 1 1.5")
+    await scene.spawn("cow", `0.5 ${1.6875 + height} 0.5`, "{Health:40f,attributes:[{id:max_health,base:40d},{id:movement_speed,base:0d}]}")
+    await step(22)
+    check("the cow", (await server.entities("cow")).map(({ health, pos }) => [health, pos]))
+    check("what the player learns", pains(player))
+  })
+}

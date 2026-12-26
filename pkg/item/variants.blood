@@ -1,0 +1,170 @@
+namespace item
+
+/// An item that differs from what it is by itself, apart from how worn it is.
+pub struct Variant {
+    pub item: u16,
+    /// With a `damage` of 0 if only this makes that it can be worn.
+    pub parts: Vec<Part>,
+    pub facts: Item,
+    /// The same for the same parts, in every run.
+    pub code: u64,
+    /// The memory that its parts need.
+    priv weight: u64,
+}
+
+/// All variants that a world has seen lately. Stacks name them by number, so that a stack stays small and can be copied, and
+/// equal parts always have the same number.
+///
+/// Which number it is depends on what happened before, so it must not reach files, packets, hashes or any order that
+/// somebody can see. Files and other threads take a `Kept`, clients a `Look`, hashes `Variants.code`: only the thread that
+/// runs the ticks has the variants. Whatever keeps stacks in a world has to be in `World.forget_variants`, or their
+/// variants go away.
+pub struct Variants {
+    priv known: Map<u32, Variant> = Map.new(),
+    priv by_code: Map<u64, Vec<u32>> = Map.new(),
+    priv last: u32 = 0,
+    /// How many there may be until those that nobody has any more go away.
+    priv limit: u64 = FEW,
+    /// The memory of all, and how much it may be until then.
+    priv weight: u64 = 0,
+    priv most_weight: u64 = LIGHT,
+}
+
+const FEW: u64 = 256
+const LIGHT: u64 = 67108864
+
+pub fn Variants.new() -> Variants { Variants {} }
+
+/// None of them, for a world that starts again. The old numbers do not come back, because others may remember them.
+pub fn Variants.start_anew(v: Variants) -> Variants { Variants { last: v.last } }
+
+pub fn Variants.len(v: Variants) -> u64 { v.known.len() }
+
+pub fn Variants.get(v: Variants, extra: u32) -> Option<view Variant> from { v } { v.known.get_view(extra) }
+
+/// A stack with these parts, which are as `Components.parts` gives them.
+pub fn Variants.stack(mut v: Variants, items: Items, item: u16, count: u8, move parts: Vec<Part>) -> Stack {
+    let s = Stack { item, count }
+    if parts.is_empty() || s.is_empty() { return s }
+    s.worn = items.take_wear(item, mut parts)
+    if !parts.is_empty() { s.extra = v.number_of(items, item, parts) }
+    s
+}
+
+/// Takes out how worn it is. A 0 stays among the parts of an item that cannot be worn by itself.
+fn Items.take_wear(items: Items, item: u16, mut parts: Vec<Part>) -> u32 {
+    let damage = items.components.find("minecraft:damage") ?? UNKNOWN
+    let .Some(at) = find_part(parts, damage, "minecraft:damage") else { return 0 }
+    let .Some(value) = parts[at].value.clone() else { return 0 }
+    if items.get(item).durability > 0 { let _ = parts.try_remove(at) } else { parts[at].value = .Some(.Int { number: 0 }) }
+    std.num.clamp(value.whole() ?? 0, 0, 2147483647).to_u32()
+}
+
+/// The same stack with these parts changed.
+pub fn Variants.changed(mut v: Variants, items: Items, stack: Stack, changes: [Part]) -> Stack {
+    let parts = Shelf { items, variants: v }.parts(stack)
+    for part in changes { put_part(mut parts, part) }
+    v.stack(items, stack.item, stack.count, items.components.real_parts(stack.item, parts))
+}
+
+fn Variants.number_of(mut v: Variants, items: Items, item: u16, move parts: Vec<Part>) -> u32 {
+    let code = code_of_parts(item, parts)
+    let same = v.by_code.get_cloned(code) ?? []
+    for number in same { if v.known.get_view(number) is .Some(known) && known.item == item && known.parts == parts { return number } }
+    v.last = v.free_number()
+    same.push(v.last)
+    v.by_code.insert(code, same)
+    let facts = items.get(item).with(items.components.registries, parts)
+    let weight = weight_of(parts)
+    v.weight += weight
+    v.known.insert(v.last, Variant { item, parts, facts, code, weight })
+    v.last
+}
+
+/// After four billion of them the numbers start anew.
+fn Variants.free_number(v: Variants) -> u32 {
+    let number = v.last.wrapping_add(1)
+    while number == 0 || v.known.contains(number) { number = number.wrapping_add(1) }
+    number
+}
+
+/// Whether it is time to look which variants are still there.
+pub fn Variants.are_many(v: Variants) -> bool { v.known.len() >= v.limit || v.weight >= v.most_weight }
+
+/// Whether so much came since then that players get no more before the next tick.
+pub fn Variants.are_too_many(v: Variants) -> bool { v.weight / 2 >= v.most_weight }
+
+fn weight_of(parts: [Part]) -> u64 {
+    let sum: u64 = 0
+    for part in parts { sum += part.name.len() + (if part.value is .Some(value) { value.weight() } else { 0 }) }
+    sum
+}
+
+/// Forgets all but those with these numbers.
+pub fn Variants.keep(mut v: Variants, alive: Set<u32>) {
+    let gone = [number for number in v.known.keys_view().to_vec() if !alive.contains(number)]
+    for number in gone {
+        let .Some(old) = v.known.remove(number) else { continue }
+        v.weight -= old.weight
+        let same = [n for n in v.by_code.get_cloned(old.code) ?? [] if n != number]
+        if same.is_empty() { v.by_code.remove(old.code) } else { v.by_code.insert(old.code, same) }
+    }
+    v.limit = std.num.max(FEW, v.known.len() * 2)
+    v.most_weight = std.num.max(LIGHT, v.weight * 2)
+}
+
+/// Works out again what the variants are, after a reload.
+pub fn Variants.refresh(mut v: Variants, items: Items) {
+    for number in v.known.keys_view().to_vec() {
+        let .Some(old) = v.known.remove(number) else { continue }
+        if !items.has(old.item) { v.known.insert(number, old) } else {
+            let facts = items.get(old.item).with(items.components.registries, old.parts)
+            v.known.insert(number, Variant { facts, ..old })
+        }
+    }
+}
+
+/// Everything that a stack has differently from its item, with how worn it is.
+pub fn Shelf.parts(s: Shelf, stack: Stack) -> Vec<Part> {
+    let parts: Vec<Part> = if s.variants.get(stack.extra) is .Some(variant) { variant.parts.clone() } else { [] }
+    let name = "minecraft:damage"
+    let number = s.items.components.find(name) ?? { return parts }
+    let worn: Part = Part { number, name: name.clone(), value: .Some(.Int { number: stack.worn.to_i32() }) }
+    if find_part(parts, number, name) is .Some(at) {
+        if parts[at].value.is_some() { parts[at] = worn }
+    } else if stack.worn > 0 {
+        parts.push(worn)
+        sort_parts(mut parts)
+    }
+    parts
+}
+
+/// The value of a component of this stack, its own or that of its item.
+pub fn Shelf.component(s: Shelf, stack: Stack, id: str) -> Option<nbt.Value> {
+    let number = s.items.components.find(id)?
+    for part in s.parts(stack) { if part.number == number { return part.value.clone() } }
+    for part in s.items.components.own(stack.item) { if part.number == number { return part.value.clone() } }
+    .None
+}
+
+fn Shelf.is_enchanted(s: Shelf, stack: Stack) -> bool {
+    if s.component(stack, "minecraft:enchantments") is .Some(.Compound(charms)) { !charms.fields.is_empty() } else { false }
+}
+
+/// Everything that decides how the game goes on. It is the same in every run.
+pub fn Variants.code(v: Variants, stack: Stack) -> u64 {
+    let plain = stack.item.to_u64() << 32 ^ stack.worn.to_u64() << 8 ^ stack.count.to_u64()
+    if stack.extra != 0 && v.get(stack.extra) is .Some(variant) { nbt.mix_codes(plain, variant.code) } else { plain }
+}
+
+pub fn Variants.code_of_all(v: Variants, stacks: [Stack]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..stacks.len() { if !stacks[i].is_empty() { sum = nbt.mix_codes(sum, i << 56 ^ v.code(stacks[i])) } }
+    sum
+}
+
+fn code_of_parts(item: u16, parts: [Part]) -> u64 {
+    let sum = item.to_u64()
+    for part in parts { sum = nbt.mix_codes(nbt.mix_codes(sum, std.hash.xxh64(part.name, 0)), if part.value is .Some(value) { value.code() } else { 1 }) }
+    sum
+}

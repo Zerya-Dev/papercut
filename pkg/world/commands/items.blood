@@ -1,0 +1,188 @@
+namespace world
+
+/// An item as text, `stone[rarity=epic,!lore]`. Number 0 is air, which vanilla gives like everything else.
+@derive(Eq, Show)
+struct GivenItem { id: str, number: u16, parts: Vec<item.Part> }
+
+/// Which stacks a command means, `*[damage|!enchantments,count=5]`.
+@derive(Eq, Show)
+struct ItemFilter {
+    /// Nothing for all.
+    items: Option<Vec<u16>>,
+    /// Of each group one has to be true.
+    groups: Vec<Vec<ItemTest>> = [],
+}
+
+@derive(Eq, Show)
+struct ItemTest { is_turned: bool, what: ItemCheck }
+
+@derive(Eq, Show)
+enum ItemCheck {
+    /// Vanilla counts this as a test too.
+    Always
+    Count { least: i64, most: i64 }
+    Has { id: str }
+    Is { id: str, value: nbt.Value }
+    Passes { id: str, value: nbt.Value }
+}
+
+impl Syntax for GivenItem {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ItemStack, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> GivenItem fails { Confusion, Missing } {
+        let at = line.at
+        let id = line.id()?
+        let number = blocks.items.find(id) ?? fail Confusion { key: "argument.item.id.invalid", words: [text_word(id)], at }
+        if !line.skip('[') || line.skip(']') { return GivenItem { id, number, parts: [] } }
+        let written: Vec<item.Part> = []
+        loop {
+            let part = line.component(blocks.items.components, written)?
+            written.push(part)
+            line.skip_spaces()
+            if line.skip(',') {
+                line.skip_spaces()
+                if line.skip(']') { break }
+            } else {
+                if !line.skip(']') { fail expected("]", line.at) }
+                break
+            }
+        }
+        let parts = blocks.items.components.real_parts(number, written)
+        if blocks.items.problem(number, parts) is .Some(why) { fail Confusion { key: "arguments.item.malformed", words: [text_word(why)], at: UNPLACED } }
+        GivenItem { id, number, parts }
+    }
+}
+
+/// So many of an item as commands have it, `stick[damage=1]`, if they are one stack.
+pub fn Blocks.read_item(blocks: Blocks, text: str, count: u64) -> Option<item.Kept> {
+    let line = Line { text: text.clone(), level: 0 }
+    let given = try { Syntax.read<GivenItem>(mut line, blocks)? } catch { Confusion { .. } | Missing { .. } => { return .None } }
+    if !line.is_done() || count == 0 || count > blocks.items.facts(given.number, given.parts).most.to_u64() { return .None }
+    .Some(blocks.items.kept(given.number, count.to_u8(), given.parts.clone()))
+}
+
+fn expected(mark: str, at: u64) -> Confusion { Confusion { key: "parsing.expected", words: [text_word(mark)], at } }
+
+fn Line.component(mut line: Line, known: item.Components, before: [item.Part]) -> item.Part fails { Confusion } {
+    line.skip_spaces()
+    if line.is_done() { fail if before.is_empty() { expected("]", line.at) } else { Confusion { key: "arguments.item.component.expected", at: line.at } } }
+    let is_gone = line.skip('!')
+    if line.is_done() { fail Confusion { key: "arguments.item.component.expected", at: line.at } }
+    let at = line.at
+    let id = line.id()?
+    let number = known.find(id) ?? fail Confusion { key: "arguments.item.component.unknown", words: [text_word(id)], at }
+    if before.any({ part => part.number == number }) { fail Confusion { key: "arguments.item.component.repeated", words: [text_word(id)], at: UNPLACED } }
+    if is_gone { return item.Part { number, name: id, value: .None } }
+    line.skip_spaces()
+    if !line.skip('=') { fail expected("=", line.at) }
+    line.skip_spaces()
+    let from = line.at
+    let value = line.nbt()?
+    let tidied = try { known.tidy(number, value, .Refuse)? } catch { item.Wrong { why } => fail malformed("component", id, why, from) }
+    item.Part { number, name: id, value: .Some(tidied) }
+}
+
+fn malformed(what: str, id: str, why: str, at: u64) -> Confusion { Confusion { key: "arguments.item.$what.malformed", words: [text_word(id), text_word(why)], at } }
+
+/// Data as text. All that is wrong in it has one name, vanilla has many.
+fn Line.nbt(mut line: Line) -> nbt.Value fails { Confusion } {
+    let at = line.at
+    let value = try { nbt.Value.parse_at(line.text, mut at)? } catch { nbt.BadText { at, .. } => fail Confusion { key: "snbt.parser.expected_unquoted_string", at } }
+    line.at = at
+    value
+}
+
+impl Syntax for ItemFilter {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ItemPredicate, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> ItemFilter fails { Confusion, Missing } {
+        line.skip_spaces()
+        let filter = ItemFilter { items: .None }
+        if !line.skip('*') {
+            let is_tag = line.skip('#')
+            let id = line.needed_id()?
+            if is_tag {
+                let members = blocks.items.components.registries.members("item", id) ?? fail Confusion { key: "arguments.item.tag.unknown", words: [text_word(id)], at: line.at }
+                filter.items = .Some([n.to_u16() for n in members])
+            } else { filter.items = .Some([blocks.items.find(id) ?? fail Confusion { key: "argument.item.id.invalid", words: [text_word(id)], at: line.at }]) }
+        }
+        if !line.skip('[') { return filter }
+        line.skip_spaces()
+        if line.skip(']') { return filter }
+        loop {
+            let group: Vec<ItemTest> = []
+            loop {
+                group.push(line.item_test(blocks.items.components)?)
+                line.skip_spaces()
+                if !line.skip('|') { break }
+            }
+            filter.groups.push(group)
+            if line.skip(',') { continue }
+            if !line.skip(']') { fail expected("]", line.at) }
+            return filter
+        }
+    }
+}
+
+/// An id that is not empty.
+fn Line.needed_id(mut line: Line) -> str fails { Confusion } {
+    let at = line.at
+    let id = line.id()?
+    if line.at == at { fail Confusion { key: "argument.id.invalid", at } }
+    id
+}
+
+fn Line.item_test(mut line: Line, known: item.Components) -> ItemTest fails { Confusion } {
+    line.skip_spaces()
+    let is_turned = line.skip('!')
+    line.skip_spaces()
+    let id = line.needed_id()?
+    line.skip_spaces()
+    if id == "minecraft:count" {
+        if !line.skip('=') && !line.skip('~') { return ItemTest { is_turned, what: .Always } }
+        line.skip_spaces()
+        let range = line.nbt()?
+        if range.whole() is .Some(only) { return ItemTest { is_turned, what: .Count { least: only, most: only } } }
+        let .Compound(limits) = range else { fail malformed("predicate", id, "Not a map: ${range.format()}", line.at) }
+        return ItemTest { is_turned, what: .Count { least: limits.whole("min") ?? 0, most: limits.whole("max") ?? 2147483647 } }
+    }
+    let number = known.find(id) ?? {
+        if known.registries.number("data_component_type", id).is_none() { fail Confusion { key: "arguments.item.component.unknown", words: [text_word(id)], at: line.at } }
+        fail Confusion { key: "argument.literal.incorrect", words: [text_word("~")], at: line.at }
+    }
+    if line.skip('=') {
+        line.skip_spaces()
+        let value = line.nbt()?
+        let tidied = try { known.tidy(number, value, .Refuse)? } catch { item.Wrong { why } => fail malformed("component", id, why, line.at) }
+        return ItemTest { is_turned, what: .Is { id, value: tidied } }
+    }
+    if line.skip('~') {
+        line.skip_spaces()
+        let value = line.nbt()?
+        try { item.check_test(id, value)? } catch { item.Wrong { why } => fail malformed("predicate", id, why, line.at) }
+        return ItemTest { is_turned, what: .Passes { id, value } }
+    }
+    ItemTest { is_turned, what: .Has { id } }
+}
+
+fn ItemFilter.fits(filter: ItemFilter, shelf: item.Shelf, stack: item.Stack) -> bool {
+    if stack.is_empty() { return false }
+    if filter.items is .Some(items) && !items.contains(stack.item) { return false }
+    filter.groups.all({ group => group.any({ one => one.what.holds(shelf, stack) != one.is_turned }) })
+}
+
+fn ItemCheck.holds(check: ItemCheck, shelf: item.Shelf, stack: item.Stack) -> bool {
+    match check {
+        .Always => true,
+        .Count { least, most } => stack.count.to_i64() >= least && stack.count.to_i64() <= most,
+        .Has { id } => shelf.component(stack, id).is_some(),
+        .Is { id, value } => shelf.component(stack, id) == .Some(value.clone()),
+        .Passes { id, value } => shelf.passes(stack, id, value),
+    }
+}
+
+/// What a stack is called in a message.
+fn Blocks.item_word(blocks: Blocks, number: u16, parts: [item.Part]) -> Word {
+    let (name, color) = blocks.items.called(number, parts)
+    .Item { name, color }
+}

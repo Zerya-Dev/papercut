@@ -149,6 +149,7 @@ Our own families are in `packs/papercut/`.
 | `falls_after` | 0 | ticks until it falls when nothing is below it |
 | `shatters` | false | it breaks where it lands |
 | `fall_hurts` | `[0, 0]` | the damage for each block that it fell, and the most |
+| `tip_hurts` | `[0, 1]` | for a fall onto a standing tip: blocks that are added to the height, and the part of the damage |
 | `wears_into` | | what a hard fall can make of it, `""` for nothing. Without this field no fall wears it |
 | `land_event`, `break_event` | 0 | the number of the event that clients play when it lands, or when it breaks instead |
 | `any_side` | false | looks at its support again when any neighbour changes, not only when the support does |

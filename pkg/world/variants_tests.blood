@@ -1,0 +1,330 @@
+namespace world
+
+fn compound_of(text: str) -> nbt.Compound fails { nbt.BadText } { if nbt.Value.parse(text)? is .Compound(fields) { fields.clone() } else { nbt.Compound.new() } }
+
+@tag("minecraft")
+test "a stack goes into a file and back, with what nobody knows" {
+    provide { std.sys.Host } {
+        let items = load_builtin()?.items
+        for text in [
+            "{id:'minecraft:diamond_sword',count:1,components:{'minecraft:damage':7,'minecraft:rarity':epic,'a:b':{c:1b},'minecraft:lore':5}}",
+            "{id:'minecraft:diamond_sword',count:1,components:{'minecraft:damage':7}}", "{id:'minecraft:stick',count:64}",
+            "{id:'minecraft:stick',count:3,components:{'minecraft:damage':7,'minecraft:max_damage':9}}",
+            "{id:'minecraft:diamond_sword',count:1,components:{'!minecraft:damage':{}}}",
+        ] {
+            let written = compound_of(text)?
+            let kept = items.read_saved(written, .Keep)
+            assert items.saved(kept) == written
+            let variants = item.Variants.new()
+            let stack = variants.take(items, kept)
+            assert item.Shelf { items, variants }.kept(stack) == kept
+        }
+        let odd = compound_of("{id:diamond_sword,count:1,components:{'minecraft:damage':7,'minecraft:rarity':epic,'a:b':{c:1b},'minecraft:lore':5}}")?
+        assert items.saved(items.read_saved(odd, .Drop)) == compound_of("{id:'minecraft:diamond_sword',count:1,components:{'minecraft:damage':7,'minecraft:rarity':epic}}")?
+        for count in ["200", "0", "-1", "x"] { assert items.read_saved(compound_of("{id:stone,count:$count}")?, .Keep).count == 1 }
+        assert items.read_saved(nbt.Compound.new(), .Keep).is_empty()
+    }
+}
+
+/// A stick with these components.
+fn stick(items: item.Items, mut variants: item.Variants, components: str) -> item.Stack fails { nbt.BadText } {
+    variants.take(items, items.read_saved(compound_of("{id:stick,count:5,components:{$components}}")?, .Keep))
+}
+
+@tag("minecraft")
+test "equal components are one variant, whatever was there before" {
+    provide { std.sys.Host } {
+        let items = load_builtin()?.items
+        let (here, there) = (item.Variants.new(), item.Variants.new())
+        let _ = stick(items, mut there, "custom_name:b")?
+        for (one, other) in [
+            ("custom_name:a,rarity:epic", "'minecraft:rarity':epic,custom_name:'a'"), ("enchantments:{sharpness:1,mending:1}", "enchantments:{mending:1b,sharpness:1}"),
+            ("'a:b':{x:0.0d,y:[]}", "'a:b':{y:[],x:-0.0d}"),
+        ] {
+            let stack = stick(items, mut here, one)?
+            assert stack.extra != 0 && stack == stick(items, mut here, other)?
+            let moved = there.take(items, item.Shelf { items, variants: here }.kept(stack))
+            assert moved.extra != stack.extra && there.code(moved) == here.code(stack)
+            assert item.Shelf { items, variants: there }.parts(moved) == item.Shelf { items, variants: here }.parts(stack)
+        }
+        assert here.len() == 3 && stick(items, mut here, "rarity:common,repair_cost:0,lore:[]")?.extra == 0
+        let named = stick(items, mut here, "custom_name:a")?
+        assert here.changed(items, named, items.components.read_changes(compound_of("{lore:[x]}")?)?) == stick(items, mut here, "custom_name:a,lore:[x]")?
+        here.keep(Set.new())
+        assert here.len() == 0
+    }
+}
+
+@tag("minecraft")
+test "what clients cannot read is kept and not shown" {
+    provide { std.sys.Host } {
+        let items = load_builtin()?.items
+        let many = std.text.join(["x" for _ in 0..40000u64], ",")
+        for (bad, is_name) in [
+            ("custom_name:{}", true), ("custom_name:{text:a,color:x}", true), ("custom_name:{text:a,hover_event:{action:show_item,id:stick,components:{'a:b':1}}}", true),
+            ("custom_data:{a:[$many]}", false), ("lock:{predicates:{damage:{}}}", false), ("lore:[a,{}]", false), ("max_stack_size:x", false),
+        ] {
+            let variants = item.Variants.new()
+            let stack = stick(items, mut variants, "$bad,rarity:epic")?
+            let shelf = item.Shelf { items, variants }
+            assert (items.saved(shelf.kept(stack)).compound("components") ?? nbt.Compound.new()).fields.len() == 2
+            let told = item.sent_after(stack, .Some(shelf.look(stack.extra)), 3)
+            assert told[0] == 1 && told.len() < 10
+            assert shelf.get(stack).most == 64
+            assert !is_name || items.called(stack.item, shelf.parts(stack)).0 == .Key { key: "item.minecraft.stick" }
+        }
+        // The same for an item inside of another one.
+        let told = ["", ""]
+        for (i, inside) in [(0u64, "components:{custom_name:{}}"), (1, "count:1")] {
+            let variants = item.Variants.new()
+            let stack = stick(items, mut variants, "bundle_contents:[{id:stick,$inside}]")?
+            told[i] = "${item.sent_after(stack, .Some(item.Shelf { items, variants }.look(stack.extra)), 3)}"
+        }
+        assert told[0] == told[1]
+    }
+}
+
+@tag("minecraft")
+test "a variant stays as long as somebody has it or it lies somewhere" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        for (slot, name) in [
+            ("hotbar.0", "a"), ("inventory.5", "b"), ("weapon.offhand", "c"), ("armor.head", "d"), ("enderchest.3", "e"), ("hotbar.1", "f"), ("hotbar.2", "g"), ("hotbar.3", "h"),
+        ] { let _ = after(mut e, "item replace entity @s $slot with stick[custom_name=$name]")? }
+        let _ = after(mut e, "clear @s stick[custom_name=h]")?
+        // One goes to the pointer, one to the ground.
+        e.tick([.ClickBag { player: CLICKER, click: item.Click { slot: 38, button: 1, kind: 4 } }])?
+        e.tick([.ClickBag { player: CLICKER, click: item.Click { slot: 37, button: 0, kind: 0 } }])?
+        assert e.world.variants.len() == 8
+        e.world.forget_variants()
+        let p = e.world.players[0]
+        let all = p.bag.slots.to_vec()
+        all.push(p.bag.carried)
+        for stack in p.ender_chest { all.push(stack) }
+        for drop in e.world.drops.list { all.push(drop.stack) }
+        let names = [e.shelf().component(stack, "minecraft:custom_name") for stack in all if !stack.is_empty()]
+        assert names.len() == 7 && e.world.variants.len() == 7
+        for name in ["a", "b", "c", "d", "e", "f", "g"] { assert names.contains(.Some(nbt.Value.of(name))) }
+    }
+}
+
+/// What a tool does to stone, dirt and glass.
+fn works(shelf: item.Shelf, blocks: Blocks, stack: item.Stack) -> str {
+    let numbers = [blocks.by_name.lookup_str(name) ?? 0 for name in ["stone", "dirt", "glass"]]
+    std.text.join(["${shelf.speed_on(stack, n)} ${shelf.is_right_for(stack, n)}" for n in numbers], ", ")
+}
+
+fn fact(it: item.Item, name: str) -> str {
+    let dish = it.dish ?? item.Dish { ticks: 9999 }
+    match name {
+        "most" => "${it.most}",
+        "durability" => "${it.durability}",
+        "wear" => "${it.hit_wear}",
+        "color" => it.color.clone(),
+        "damage" => "${it.hit_damage}",
+        "speed" => "${it.hit_speed}",
+        "place" => "${it.worn_on ?? 0}",
+        "sound" => it.meal_sound.clone(),
+        _ => "food ${dish.is_food} ${dish.nutrition} ${dish.saturation}, ticks ${dish.ticks}, drink ${dish.is_drink}",
+    }
+}
+
+fn made(blocks: Blocks, mut variants: item.Variants, text: str) -> item.Stack fails { Confusion, Missing } {
+    let given = read_item(blocks, text)?
+    variants.stack(blocks.items, given.number, 1, given.parts)
+}
+
+@tag("minecraft")
+test "what an item does follows its components" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let variants = item.Variants.new()
+        for (text, name, wanted) in [
+            ("stick[max_stack_size=16]", "most", "16"), ("stick[!max_stack_size]", "most", "1"),
+            ("stick[max_stack_size=1,max_damage=10]", "durability", "0"), ("stick[max_stack_size=1,max_damage=10,damage=0]", "durability", "10"),
+            ("iron_sword[max_damage=10]", "durability", "10"), ("iron_sword[unbreakable={}]", "durability", "0"), ("iron_sword[!damage]", "durability", "0"), ("iron_sword[!max_damage]", "durability", "0"),
+            ("iron_sword[weapon={item_damage_per_attack:3}]", "wear", "3"), ("iron_sword[!weapon]", "wear", "0"), ("stick[rarity=epic]", "color", "light_purple"),
+            ("stick[attribute_modifiers=[{type:attack_damage,id:a,amount:3,operation:add_value,slot:mainhand},{type:attack_damage,id:b,amount:2,operation:add_value,slot:head}]]", "damage", "3.0"),
+            ("stick[attribute_modifiers=[{type:attack_speed,id:a,amount:3,operation:add_value},{type:attack_speed,id:b,amount:2,operation:add_multiplied_total}]]", "speed", "3.0"),
+            ("iron_sword[!attribute_modifiers]", "damage", "0.0"), ("iron_sword[!attribute_modifiers]", "speed", "0.0"),
+            ("stick[equippable={slot:legs}]", "place", "${item.FEET + 1}"), ("iron_boots[!equippable]", "place", "0"),
+            ("stick[food={nutrition:3,saturation:1.5}]", "dish", "food false 0 0.0, ticks 9999, drink false"), ("bread[!consumable]", "dish", "food false 0 0.0, ticks 9999, drink false"),
+            ("stick[food={nutrition:3,saturation:1.5},consumable={consume_seconds:2.0}]", "dish", "food true 3 1.5, ticks 40, drink false"),
+            ("stick[consumable={consume_seconds:2.0,animation:drink},food={nutrition:3,saturation:1.5}]", "dish", "food true 3 1.5, ticks 40, drink true"),
+            ("bread[!food]", "dish", "food false 0 0.0, ticks 32, drink false"), ("stick[consumable={sound:\"entity.generic.drink\"}]", "sound", "minecraft:entity.generic.drink"),
+        ] {
+            let stack = made(blocks, mut variants, text)?
+            assert "$text ${fact(blocks.shelf(variants).get(stack), name)}" == "$text $wanted"
+        }
+        for (text, does) in [
+            ("stick", "1.0 false, 1.0 false, 1.0 false"), ("stick[tool={rules:[{blocks:stone,speed:5.0,correct_for_drops:true}],default_mining_speed:2.0}]", "5.0 true, 2.0 false, 2.0 false"),
+            ("stick[tool={rules:[{blocks:[stone,dirt],speed:5.0},{blocks:stone,speed:7.0,correct_for_drops:true},{blocks:\"#dirt\",correct_for_drops:false}]}]", "5.0 true, 5.0 false, 1.0 false"),
+            ("stick[tool={rules:[{blocks:\"#mineable/pickaxe\",correct_for_drops:true},{blocks:\"#mineable/pickaxe\",speed:3.0,correct_for_drops:false}]}]", "3.0 true, 1.0 false, 1.0 false"),
+        ] {
+            let stack = made(blocks, mut variants, text)?
+            assert works(blocks.shelf(variants), blocks, stack) == does
+        }
+        let stack = made(blocks, mut variants, "stick[tool={rules:[],damage_per_block:4,can_destroy_blocks_in_creative:false}]")?
+        assert if blocks.shelf(variants).get(stack).tool is .Some(tool) { tool.wear == 4 && !tool.breaks_in_creative } else { false }
+    }
+}
+
+@tag("minecraft")
+test "many rules for blocks need no more memory than one for each block" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let rules = std.text.join(["{blocks:\"#mineable/pickaxe\",speed:$i.0,correct_for_drops:true},{blocks:stone,speed:$i.0}" for i in 1..5000u64], ",")
+        let given = read_item(blocks, "stick[tool={rules:[$rules]}]")?
+        let variants = item.Variants.new()
+        let stack = variants.stack(blocks.items, given.number, 1, given.parts)
+        assert if blocks.shelf(variants).get(stack).tool is .Some(tool) { tool.rules.len() <= blocks.blocks.len() } else { false }
+        assert blocks.shelf(variants).speed_on(stack, blocks.by_name.lookup_str("stone") ?? 0) == 1.0
+    }
+}
+
+@tag("minecraft")
+test "large variants go away before there are many" {
+    provide { std.sys.Host } {
+        let items = load_builtin()?.items
+        let variants = item.Variants.new()
+        let long = std.text.join(["a" for _ in 0..25000u64], ",")
+        let kept = stick(items, mut variants, "custom_data:{a:[$long],n:0}")?
+        for n in 1..100u64 { if !variants.are_many() { let _ = stick(items, mut variants, "custom_data:{a:[$long],n:$n}")? } }
+        assert variants.are_many() && variants.len() < 100 && !variants.are_too_many()
+        let alive: Set<u32> = Set.new()
+        let _ = alive.insert(kept.extra)
+        variants.keep(alive)
+        assert !variants.are_many() && variants.len() == 1
+        assert item.Shelf { items, variants }.parts(kept).len() == 1
+        // Those that are gone weigh nothing, so each round is as long as the one before.
+        let rounds: Set<u64> = Set.new()
+        for round in 1..5u64 {
+            for n in 0..100u64 { if !variants.are_many() { let _ = stick(items, mut variants, "custom_data:{a:[$long],n:${round * 100 + n}}")? } }
+            let _ = rounds.insert(variants.len())
+            variants.keep(alive)
+        }
+        assert rounds.len() == 1
+    }
+}
+
+@tag("minecraft")
+test "what creative players make has a limit in each tick, and others make nothing" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        e.tick([wish_for_stick(e, "{custom_name:a}")?])?
+        assert e.world.players[0].bag.held().is_empty()
+        let _ = after(mut e, "gamemode creative")?
+        let long = std.text.join(["a" for _ in 0..25000u64], ",")
+        let made: Vec<Input> = []
+        for n in 0..100u64 { made.push(wish_for_stick(e, "{custom_data:{a:[$long],n:$n}}")?) }
+        made.push(wish_for_stick(e, "{custom_name:last}")?)
+        e.tick(made)?
+        assert e.world.variants.len() < 100 && e.shelf().component(e.world.players[0].bag.held(), "minecraft:custom_name").is_none()
+        e.tick([])?
+        e.tick([wish_for_stick(e, "{custom_name:next}")?])?
+        assert e.shelf().component(e.world.players[0].bag.held(), "minecraft:custom_name").is_some()
+    }
+}
+
+@tag("minecraft")
+test "an amount that is no number does no damage" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let given = read_item(blocks, "stick[attribute_modifiers=[{type:attack_damage,id:a,amount:1.0,operation:add_value,slot:mainhand}]]")?
+        let wish = as_wished(told_of(blocks, given.number, given.parts))
+        let one = 1.0f64.to_bits()
+        let at: u64 = 0
+        for i in 0..wish.len() - 8 { if std.bytes.load_u64_be(wish, i) == one { at = i } }
+        assert at > 0
+        for i in 0..8u64 { wish[at + i] = (std.f64.NAN.to_bits() >> (56 - i * 8)).to_u8() }
+        let variants = item.Variants.new()
+        let stack = variants.stack(blocks.items, given.number, 1, blocks.items.components.heard_parts(given.number, wish)?)
+        let p = Player.new(CLICKER, 0, 0, "Clicker", 0, BlockPos { x: 0, y: 64, z: 0 })
+        p.bag.slots[0] = stack
+        assert p.blow(blocks.shelf(variants)).0 == 0.0
+    }
+}
+
+@tag("minecraft")
+test "clients hear that something can wear before it does" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let given = read_item(blocks, "stick[damage=0]")?
+        let damage = (blocks.items.components.find("minecraft:damage") ?? 0).to_u8()
+        assert told_of(blocks, given.number, given.parts) == [1, 0, damage, 0]
+    }
+}
+
+@tag("minecraft")
+test "after a reload a changed item is the new one with its changes" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = eater(bread(5.0, 64))?
+        e.tick([.ClickBag { player: CLICKER, click: item.Click { slot: 36, button: 1, kind: 4 } }])?
+        let named = e.blocks.items.read_saved(compound_of("{id:bread,count:3,components:{'a:b':1}}")?, .Keep)
+        e.world.players[0].bag.slots[0] = e.world.variants.take(e.blocks.items, named)
+        change_packs(mut e, bread(5.0, 64), bread(0.5, 16))?
+        assert [drop.most for drop in e.world.drops.list] == [16]
+        let stack = e.world.players[0].bag.slots[0]
+        let it = e.shelf().get(stack)
+        assert stack.extra != 0 && it.most == 16 && if it.dish is .Some(dish) { dish.ticks == 10 } else { false }
+    }
+}
+
+@tag("minecraft")
+test "the hash of a world shows what is in its items" {
+    provide { std.sys.Host, Journal.Off } {
+        let hashes: Vec<Hashes> = []
+        for (slot, name) in [("hotbar.0", "a"), ("hotbar.0", "b"), ("hotbar.1", "a"), ("enderchest.0", "a"), ("enderchest.0", "b")] {
+            let e = beside("air")?
+            let _ = after(mut e, "item replace entity @s $slot with stick[custom_name=$name]")?
+            for old in hashes { assert old != e.hashes() }
+            hashes.push(e.hashes())
+        }
+    }
+}
+
+@tag("minecraft")
+test "a world that starts again gives its variants other numbers" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let _ = after(mut e, "item replace entity @s hotbar.0 with stick[custom_name=a]")?
+        let old = e.world.players[0].bag.held().extra
+        e.reset(5)?
+        let _ = after(mut e, "item replace entity @s hotbar.0 with stick[custom_name=b]")?
+        assert old != 0 && e.world.players[0].bag.held().extra > old && e.world.variants.len() == 1
+    }
+}
+
+/// Whatever somebody makes and throws away is forgotten, and the numbers show nowhere.
+@tag("minecraft")
+test "20,000 variants leave nothing behind" {
+    provide { std.sys.Host, Journal.Off } {
+        let (busy, calm) = (beside("air")?, beside("air")?)
+        let _ = after(mut busy, "gamemode creative")?
+        let _ = after(mut calm, "gamemode creative")?
+        let most: u64 = 0
+        for tick in 0..100u64 {
+            let made: Vec<Input> = []
+            for i in 0..200u64 { made.push(wish_for_stick(busy, "{custom_data:{n:${tick * 200 + i}}}")?) }
+            busy.tick(made)?
+            calm.tick([])?
+            most = std.num.max(most, busy.world.variants.len())
+            let _ = busy.take_outputs()
+        }
+        assert most <= 456
+        for text in ["{custom_name:a}", "{custom_data:{n:1},custom_name:b}"] {
+            busy.tick([wish_for_stick(busy, text)?])?
+            calm.tick([wish_for_stick(calm, text)?])?
+        }
+        let (one, other) = (busy.world.players[0].bag.held(), calm.world.players[0].bag.held())
+        assert one.count == 3 && one.extra != other.extra
+        assert busy.hashes() == calm.hashes()
+        assert busy.shelf().kept(one) == calm.shelf().kept(other)
+    }
+}
+
+/// What a creative player asks for.
+fn wish_for_stick(e: Engine, components: str) -> Input fails { item.Wrong, nbt.BadText } {
+    let parts = item.pack_parts(e.blocks.items.components.read_changes(compound_of(components)?)?)
+    .FillSlotWith { player: CLICKER, slot: 36, stack: item.Plain { item: e.blocks.items.find("minecraft:stick") ?? 0, count: 3 }, parts }
+}
