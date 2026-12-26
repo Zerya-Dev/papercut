@@ -47,6 +47,7 @@ pub struct Drop {
 pub struct Drops {
     pub list: Vec<Drop> = [],
     priv sections: Sections = Sections {},
+    priv kin: Kin = Kin {},
     priv solids: Vec<Box> = [],
     priv near: Vec<u32> = [],
     priv has_gone: bool = false,
@@ -86,6 +87,7 @@ pub fn Drops.add(mut d: Drops, id: i32, fall: Fall) {
     if fall.first_draw is .Some(seed) { random = Random.new(seed) }
     let body = Body { at: fall.at, velocity, yaw: fall.yaw ?? yaw, half: DROP_HALF, height: DROP_HEIGHT, is_thing: true }
     d.sections.add(d.list.len().to_u32(), fall.at)
+    d.kin.add(d.list.len().to_u32(), fall.stack, fall.at)
     d.sections.widen(DROP_HALF, DROP_HEIGHT)
     d.list.push(Drop {
         id, uuid, body, stack: fall.stack, shown: fall.stack, most: fall.most, withstands_lava: fall.withstands_lava,
@@ -119,6 +121,7 @@ pub fn Drops.act_before<T: Terrain>(mut d: Drops, s: Scene<T>, id: i32, mut even
         d.list[i].ticks += 1
         s.move_drop(mut d.list[i], mut d.solids, mut events)
         d.sections.moved(i.to_u32(), at, d.list[i].body.at)
+        d.kin.moved(i.to_u32(), d.list[i].stack, at, d.list[i].body.at)
         d.merge(i, d.list[i].body.at.cell() != at.cell())
         let drop = d.list[i]
         let (lowest, _) = s.heights()
@@ -133,6 +136,7 @@ pub fn Drops.act_before<T: Terrain>(mut d: Drops, s: Scene<T>, id: i32, mut even
 
 /// The place stays in the list until `sweep`.
 pub fn Drops.end(mut d: Drops, i: u64) {
+    if !d.list[i].is_out { d.kin.unlink(i.to_u32()) }
     d.list[i].is_out = true
     d.has_gone = true
 }
@@ -148,6 +152,7 @@ pub fn Drops.sweep(mut d: Drops) {
     }
     d.list.retain { drop => !drop.is_out }
     d.sections.compact(places)
+    d.kin.compact(places)
 }
 
 fn Scene.splash_honey<T: Terrain>(s: Scene<T>, d: Drop, mut events: Vec<Event>) {
@@ -230,18 +235,28 @@ fn pushed(own: f64, side: i32, speed: f64) -> f64 { if side == 0 { own * 0.75 } 
 
 fn Drop.can_merge(d: Drop) -> bool { !d.is_out && d.age < DROP_LIFE && d.stack.count < d.most }
 
+/// Whether another one goes into the same stack. Later joins of either one never change a no into a yes.
+fn Drop.joins(d: Drop, other: Drop, area: Box) -> bool {
+    let (a, b) = (d.stack, other.stack)
+    a.count.to_u32() + b.count.to_u32() <= d.most.to_u32() && a.is_like(b) && d.id != other.id && d.owner == other.owner && other.can_merge() && other.body.box().touches(area)
+}
+
 /// Joins this one with those of the same kind around it. The smaller stack goes into the larger one.
 fn Drops.merge(mut d: Drops, i: u64, has_moved: bool) {
     if d.list[i].ticks % (if has_moved { 2 } else { 40 }) != 0 || !d.list[i].can_merge() { return }
     let own = d.list[i].body.box()
     let area = Box { low: Spot { x: own.low.x - MERGE_WAY, z: own.low.z - MERGE_WAY, ..own.low }, high: Spot { x: own.high.x + MERGE_WAY, z: own.high.z + MERGE_WAY, ..own.high } }
     d.near.clear()
-    d.sections.gather(area, mut d.near)
+    d.kin.gather(d.list[i].stack, area, mut d.near)
+    let list = d.list
+    d.near.retain { j => list[i].joins(list[j.to_u64()], area) }
+    // Who joins whom depends on the order.
+    if d.near.len() > 1 { d.sections.put_in_order(mut d.near, d.list) }
     for k in 0..d.near.len() {
         let j = d.near[k].to_u64()
-        if j == i || !d.list[j].can_merge() || !d.list[j].body.box().touches(area) { continue }
+        // The first of them may have filled it up.
+        if !d.list[i].joins(d.list[j], area) { continue }
         let (a, b) = (d.list[i].stack, d.list[j].stack)
-        if d.list[i].owner != d.list[j].owner || !a.is_like(b) || a.count.to_u32() + b.count.to_u32() > d.list[i].most.to_u32() { continue }
         let (stays, goes) = if b.count < a.count { (i, j) } else { (j, i) }
         d.list[stays].stack = a.of(a.count + b.count)
         d.list[stays].shown = d.list[stays].stack

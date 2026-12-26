@@ -1,0 +1,91 @@
+namespace entity
+
+/// Cells of 2 blocks: smaller ones change more often than they save.
+const CELL_BITS: i32 = 1
+const LAST_OF_KIN: u32 = 0xffffffff
+
+/// Items by kind and by the cell that they are in, for those that look for others to join.
+struct Kin {
+    /// The first of each chain, by kind and cell. Two cells may share a chain by chance.
+    first: Map<u64, u32> = Map.new(),
+    links: Vec<Link> = [],
+}
+
+@derive(Copy)
+struct Link { chain: u64, next: u32 = LAST_OF_KIN, before: u32 = LAST_OF_KIN }
+
+fn kind_code(stack: item.Stack) -> u64 {
+    ((stack.extra.to_u64() << 32 | stack.worn.to_u64()).wrapping_mul(0x9e3779b97f4a7c15) ^ stack.item.to_u64()).wrapping_mul(0xbf58476d1ce4e5b9)
+}
+
+fn chain_of(kind: u64, x: i32, y: i32, z: i32) -> u64 {
+    let mixed = (kind ^ section_key(x, y, z)).wrapping_mul(0x94d049bb133111eb)
+    mixed ^ mixed >> 31
+}
+
+fn kin_cell(at: Spot) -> Cell {
+    let cell = at.cell()
+    Cell { x: cell.x >> CELL_BITS, y: cell.y >> CELL_BITS, z: cell.z >> CELL_BITS }
+}
+
+fn Kin.link(mut k: Kin, i: u32, chain: u64) {
+    let next = k.first.lookup(chain) ?? LAST_OF_KIN
+    if next != LAST_OF_KIN { k.links[next.to_u64()].before = i }
+    k.links[i.to_u64()] = Link { chain, next }
+    k.first.insert(chain, i)
+}
+
+fn Kin.unlink(mut k: Kin, i: u32) {
+    let Link { chain, next, before } = k.links[i.to_u64()]
+    if next != LAST_OF_KIN { k.links[next.to_u64()].before = before }
+    if before != LAST_OF_KIN { k.links[before.to_u64()].next = next } else if next != LAST_OF_KIN { k.first.insert(chain, next) } else { let _ = k.first.remove(chain) }
+}
+
+/// `i` has to be the next item.
+fn Kin.add(mut k: Kin, i: u32, stack: item.Stack, at: Spot) {
+    let cell = kin_cell(at)
+    k.links.push(Link { chain: 0 })
+    k.link(i, chain_of(kind_code(stack), cell.x, cell.y, cell.z))
+}
+
+fn Kin.moved(mut k: Kin, i: u32, stack: item.Stack, from: Spot, to: Spot) {
+    let cell = kin_cell(to)
+    if cell == kin_cell(from) { return }
+    k.unlink(i)
+    k.link(i, chain_of(kind_code(stack), cell.x, cell.y, cell.z))
+}
+
+/// Like `Sections.compact`. Those that went away are unlinked already.
+fn Kin.compact(mut k: Kin, places: [Option<u32>]) {
+    let count: u64 = 0
+    for old in 0..places.len() {
+        let .Some(new) = places[old] else { continue }
+        let Link { chain, next, before } = k.links[old]
+        if before == LAST_OF_KIN && new.to_u64() != old { k.first.insert(chain, new) }
+        k.links[new.to_u64()] = Link {
+            chain,
+            next: if next == LAST_OF_KIN { LAST_OF_KIN } else { places[next.to_u64()] ?? LAST_OF_KIN },
+            before: if before == LAST_OF_KIN { LAST_OF_KIN } else { places[before.to_u64()] ?? LAST_OF_KIN },
+        }
+        count += 1
+    }
+    k.links.truncate(count)
+}
+
+/// All of this kind that may touch `area`, in no order.
+fn Kin.gather(k: Kin, stack: item.Stack, area: Box, mut into: Vec<u32>) {
+    let low = kin_cell(Spot { x: area.low.x - DROP_HALF, y: area.low.y - DROP_HEIGHT, z: area.low.z - DROP_HALF })
+    let high = kin_cell(Spot { x: area.high.x + DROP_HALF, y: area.high.y, z: area.high.z + DROP_HALF })
+    let kind = kind_code(stack)
+    for x in low.x..=high.x {
+        for y in low.y..=high.y {
+            for z in low.z..=high.z {
+                let i = k.first.lookup(chain_of(kind, x, y, z)) ?? LAST_OF_KIN
+                while i != LAST_OF_KIN {
+                    into.push(i)
+                    i = k.links[i.to_u64()].next
+                }
+            }
+        }
+    }
+}
