@@ -13,7 +13,7 @@ import {
 import { strFromU8, unzipSync } from "fflate"
 import { glMatrix, mat4, quat } from "gl-matrix"
 import type { BlockState } from "../../../src/protocol.ts"
-import { parseBlock } from "../model/block.ts"
+import { parseBlock } from "../block.ts"
 import type { AnimationFile } from "./animation.ts"
 import { type Atlas, packTextures, type Texture } from "./atlas.ts"
 import { doubleChest } from "./chest.ts"

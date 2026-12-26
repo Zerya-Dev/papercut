@@ -1,5 +1,5 @@
+import type { Rgb } from "@mpt/scene"
 import type { PlacedFeature } from "../../../src/worldgen/generator.ts"
-import type { Rgb } from "../scene/faces.ts"
 import type { Store } from "../state.ts"
 import { h, render } from "../ui/dom.ts"
 import { count } from "../ui/words.ts"

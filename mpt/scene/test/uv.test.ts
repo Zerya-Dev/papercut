@@ -1,7 +1,7 @@
 import { BlockModel, Cull, Identifier } from "deepslate"
 import { describe, expect, test } from "vitest"
 import type { Face } from "../../src/protocol.ts"
-import { lockUv, type ModelElement, turning, withUv } from "../src/scene/uv.ts"
+import { lockUv, type ModelElement, turning, withUv } from "../src/draw/uv.ts"
 
 const SIDES: Face[] = ["up", "down", "north", "south", "west", "east"]
 const faces = Object.fromEntries(SIDES.map((side) => [side, { texture: "all" }]))

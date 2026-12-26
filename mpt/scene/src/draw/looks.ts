@@ -1,5 +1,5 @@
 import type { BlockState } from "../../../src/protocol.ts"
-import { parseBlock } from "../model/block.ts"
+import { parseBlock } from "../block.ts"
 import { type Atlas, plainAtlas } from "./atlas.ts"
 import { boxFaces, type Hidden } from "./faces.ts"
 import { pack, type Packed } from "./packed.ts"

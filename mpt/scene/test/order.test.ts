@@ -1,9 +1,9 @@
 import { expect, test } from "vitest"
 import type { Pos } from "../../src/protocol.ts"
-import { Camera } from "../src/scene/camera.ts"
-import { type Box, boxFaces, CORNERS, type Faces, FLOATS, type Hidden, type Region } from "../src/scene/faces.ts"
-import { farToNear, insideOut } from "../src/scene/order.ts"
-import { isWithin } from "../src/scene/resources.ts"
+import { Camera } from "../src/draw/camera.ts"
+import { type Box, boxFaces, CORNERS, type Faces, FLOATS, type Hidden, type Region } from "../src/draw/faces.ts"
+import { farToNear, insideOut } from "../src/draw/order.ts"
+import { isWithin } from "../src/draw/resources.ts"
 
 const QUAD = CORNERS * FLOATS
 const box = (from: Pos, to: Pos): Box => ({ from: from.map((value) => value / 16) as Pos, to: to.map((value) => value / 16) as Pos, color: [1, 1, 1] })

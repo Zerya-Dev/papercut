@@ -1,8 +1,8 @@
 import { describe, expect, test } from "vitest"
+import { timeline } from "@mpt/scene/time"
 import type { Event, RunFile } from "../../src/protocol.ts"
 import { currentStep, openRun, troubleOf } from "../src/model/opened.ts"
 import { partingTick, stepsOf, stepsOfBoth } from "../src/model/steps.ts"
-import { timeline } from "../src/model/world.ts"
 
 const LAMP: [number, number, number] = [1, 0, 0]
 const lamp = (tick: number, lit: boolean): Event => ({ tick, kind: "block", pos: LAMP, state: `redstone_lamp[lit=${lit}]` })

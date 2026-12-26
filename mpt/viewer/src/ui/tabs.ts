@@ -1,5 +1,5 @@
+import { blockName } from "@mpt/scene/block"
 import type { SceneActions } from "../actions.ts"
-import { blockName } from "../model/block.ts"
 import type { Opened } from "../model/opened.ts"
 import { effectTick } from "../model/world.ts"
 import { type AppState, pageServers, type Store, type View } from "../state.ts"

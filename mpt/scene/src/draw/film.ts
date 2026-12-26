@@ -1,4 +1,4 @@
-import type { Timeline } from "../model/world.ts"
+import type { Timeline } from "../time/timeline.ts"
 import { type Bounds, Camera } from "./camera.ts"
 import type { Rgb } from "./faces.ts"
 import { Looks } from "./looks.ts"

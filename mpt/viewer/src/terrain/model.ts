@@ -1,7 +1,7 @@
+import type { Bounds } from "@mpt/scene"
 import type { Pos } from "../../../src/protocol.ts"
 import type { Changes, SavedTerrain } from "../../../src/worldgen/saved.ts"
 import type { PlacedFeature } from "../../../src/worldgen/generator.ts"
-import type { Bounds } from "../scene/camera.ts"
 
 /** A box of values from both sides, in the order x, z, y. */
 export interface Volume {

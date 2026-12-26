@@ -1,5 +1,5 @@
 import type { BlockState, Pos } from "../../../src/protocol.ts"
-import { AIR, posOf, stateAt, type Timeline } from "../model/world.ts"
+import { AIR, posOf, stateAt, type Timeline } from "../time/timeline.ts"
 
 export const SECTION = 16
 /** One more block on each side, because neighbours hide faces. */

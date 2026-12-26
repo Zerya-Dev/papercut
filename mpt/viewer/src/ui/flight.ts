@@ -1,6 +1,6 @@
+import type { Camera } from "@mpt/scene"
 import type { Pos } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
-import type { Camera } from "../scene/camera.ts"
 import { FLIGHT_KEYS, glide, heading, nextSpeed, START_SPEED } from "../model/flight.ts"
 import type { Store } from "../state.ts"
 import { h, render } from "./dom.ts"

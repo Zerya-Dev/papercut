@@ -94,11 +94,11 @@ export function scenes(moved: (tick: number) => void): Scenes {
 /** Mojang's textures, only after the visitor agreed. We may not host them. */
 function texturesOf(store: Store, dress: (looks: () => Looks) => void): { element: HTMLElement; toggle(): void } {
   let version: string | undefined
-  let load: Promise<typeof import("@mpt/viewer/resources")> | undefined
+  let load: Promise<typeof import("@mpt/scene/resources")> | undefined
   store.set({ textures: localStorage.getItem("textures") !== "off", consentClosed: localStorage.getItem("consent") !== "open" })
 
   const use = async (pack: Uint8Array, wanted: string) => {
-    const { Resources } = await (load ??= import("@mpt/viewer/resources"))
+    const { Resources } = await (load ??= import("@mpt/scene/resources"))
     const resources = await Resources.load(pack)
     if (version !== wanted) return
     show = () => dress(() => new Looks(store.state.textures ? resources : undefined))
