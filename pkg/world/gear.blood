@@ -1,0 +1,177 @@
+namespace world
+
+/// Places of `Bag.outfit`.
+const MAIN_HAND: u8 = 0
+const FIRST_ARMOR: u8 = 2
+const HEAD_PLACE: u8 = 5
+const OUTFIT: u64 = 6
+/// Enchantments of all pieces together protect with at most so many points, each of them from a 25th of the damage.
+const MOST_PROTECTION: f32 = 20.0
+/// What a helmet takes of what falls on it.
+const HELMET_SHARE: f32 = 0.25
+
+/// What is known of something worn or held, to see whether it is still the same.
+@derive(Copy, Eq)
+struct Garment {
+    item: u16 = 0,
+    worn: u32 = 0,
+    extra: u32 = 0,
+    /// Other packs may say something else about it.
+    is_old: bool = false,
+}
+
+fn Garment.of(s: item.Stack) -> Garment { if s.is_empty() { Garment {} } else { Garment { item: s.item, worn: s.worn, extra: s.extra } } }
+
+/// What something at a place of the outfit added to an attribute.
+struct Added { at: u8, attribute: u8, id: str }
+
+@derive(std.Default)
+struct Alteration { gone: Set<str> = Set.new(), more: Vec<entity.Modifier> = [] }
+
+/// What the conditions of an enchantment can ask about: the item that has it, the kind of damage, and who is hurt by the number of
+/// his kind.
+@derive(Copy)
+struct Blow {
+    blocks: view Blocks,
+    variants: view item.Variants,
+    tool: item.Stack,
+    harm: Option<u32> = .None,
+    victim: Option<u32> = .None,
+}
+
+impl item.Around for Blow {
+    fn has_block(_b: Blow, _up: i32, _names: [str], _wanted: [item.Wanted]) -> bool { false }
+    fn tool(b: Blow) -> u16 { b.tool.item }
+    fn tool_passes(b: Blow, id: str, trial: nbt.Value) -> bool { !b.tool.is_empty() && b.blocks.shelf(b.variants).passes(b.tool, id, trial) }
+    fn is_somebody(_b: Blow) -> bool { true }
+    fn level_of(b: Blow, enchantment: u32) -> i32 { b.blocks.shelf(b.variants).level_of(b.tool, enchantment) }
+    fn harm(b: Blow) -> Option<u32> { b.harm }
+    fn kind_of_entity(b: Blow) -> Option<u32> { b.victim }
+}
+
+/// The number of a kind of entity among all of Minecraft's. `name` is without `minecraft:`.
+fn Blocks.number_of_kind(blocks: Blocks, name: str) -> Option<u32> { blocks.items.components.registries.number("entity_type", pack.full_id(name)) }
+
+/// The slot of the bag for a place of the outfit.
+fn Player.slot_at(p: Player, place: u8) -> u64 {
+    match place { 0 => p.bag.chosen.to_u64(), 1 => item.OFF_HAND.to_u64(), _ => (item.FEET + place - FIRST_ARMOR).to_u64() }
+}
+
+/// What a player wears and holds adds to his attributes, once in every tick and when something breaks.
+fn World.dress(mut w: World, blocks: Blocks, i: u64) {
+    let outfit = w.players[i].bag.outfit()
+    let before = w.players[i].dressed
+    let now = [Garment {}; 6]
+    for place in 0..OUTFIT { now[place] = Garment.of(outfit[place]) }
+    let is_silent = w.players[i].is_new || w.players[i].mode == .Spectator
+    w.players[i].is_new = false
+    if now == before { return }
+    let kept: Vec<Added> = []
+    let changes = [Alteration {} for _ in entity.ATTRIBUTES]
+    for added in move std.mem.take(mut w.players[i].added) {
+        let place = added.at.to_u64()
+        if now[place] == before[place] { kept.push(added) } else { changes[added.attribute.to_u64()].gone.insert(added.id) }
+    }
+    for place in 0..OUTFIT {
+        if now[place] == before[place] { continue }
+        w.players[i].dressed[place] = now[place]
+        for boost in blocks.shelf(w.variants).boosts(outfit[place], place.to_u8()) {
+            let attribute = entity.place_of_attribute(boost.attribute) ?? continue
+            if entity.use_of(attribute, true) == .None { continue }
+            let operation: entity.Operation = match boost.operation { 0 => .AddValue, 1 => .AddMultipliedBase, _ => .AddMultipliedTotal }
+            changes[attribute.to_u64()].more.push(entity.Modifier { id: boost.id.clone(), amount: boost.amount, operation, is_passing: true })
+            kept.push(Added { at: place.to_u8(), attribute, id: boost.id.clone() })
+        }
+        if place == MAIN_HAND.to_u64() || now[place].item == 0 || now[place] == (Garment { is_old: false, ..before[place] }) || is_silent { continue }
+        let thing = blocks.shelf(w.variants).get(outfit[place])
+        if thing.worn_on != .Some(w.players[i].slot_at(place.to_u8()).to_u8()) { continue }
+        if thing.equip_sound is .Some(sound) { w.outputs.push(.PutOn { player: w.players[i].id, sound: sound.clone() }) }
+    }
+    for attribute in 0..changes.len() {
+        let one = std.mem.take(mut changes[attribute])
+        w.players[i].tuning.swap_modifiers(attribute.to_u8(), entity.usual_of_player(attribute.to_u8()), one.gone, one.more)
+    }
+    w.players[i].added = kept
+    w.players[i].changed = true
+    if now[0].item != before[0].item { w.gather_strength(i) }
+}
+
+/// Wears what is at this place of the outfit, except in creative mode. What breaks does nothing any more.
+fn World.wear(mut w: World, blocks: Blocks, i: u64, place: u8, by: u32) {
+    let slot = w.players[i].slot_at(place)
+    let stack = w.players[i].bag.slots[slot]
+    let shelf = blocks.shelf(w.variants)
+    if w.players[i].mode == .Creative || stack.is_empty() || by == 0 || shelf.get(stack).durability == 0 { return }
+    let points = shelf.enchant(stack, .Wear, .None, by.to_f32(), Blow { blocks, variants: w.variants, tool: stack }, mut w.random.source)
+    let left = shelf.wear(stack, std.num.max(points, 0.0).to_u32())
+    if left == stack { return }
+    let seen = w.players[i].dressed[place.to_u64()]
+    if shelf.is_whole(left) && (Garment { is_old: false, ..seen }) == Garment.of(stack) { w.players[i].dressed[place.to_u64()] = Garment { is_old: seen.is_old, ..Garment.of(left) } }
+    w.players[i].bag.slots[slot] = left
+    w.bag_changed(blocks, i)
+    if left.is_empty() {
+        w.outputs.push(.GearBroke { player: w.players[i].id, place })
+        w.dress(blocks, i)
+    }
+}
+
+/// A blow wears a piece of armor by a quarter of its damage.
+fn World.wear_by_blow(mut w: World, blocks: Blocks, i: u64, place: u8, harm: entity.HarmFacts, damage: f32) {
+    let piece = blocks.shelf(w.variants).get(w.players[i].bag.slots[w.players[i].slot_at(place)])
+    if !piece.wears_when_hurt || piece.resists.contains(harm.number) { return }
+    w.wear(blocks, i, place, std.num.max(damage / 4.0, 1.0).to_u32())
+}
+
+/// What a helmet leaves of something that falls on the head.
+fn World.after_helmet(mut w: World, blocks: Blocks, i: u64, harm: entity.HarmFacts, damage: f32) -> f32 {
+    if !harm.hits_helmet || w.players[i].bag.slots[item.HEAD.to_u64()].is_empty() { return damage }
+    w.wear_by_blow(blocks, i, HEAD_PLACE, harm, damage)
+    damage * (1.0 - HELMET_SHARE)
+}
+
+/// What armor and everything after it leave of the damage.
+fn World.after_gear(mut w: World, blocks: Blocks, i: u64, harm: entity.HarmFacts, damage: f32) -> f32 {
+    if !harm.ignores_armor { for place in FIRST_ARMOR..=HEAD_PLACE { w.wear_by_blow(blocks, i, place, harm, damage) } }
+    let left = harm.after_armor(damage, w.players[i].value(.Armor), w.players[i].value(.ArmorToughness))
+    if harm.ignores_effects { return left }
+    if harm.ignores_enchantments { return left }
+    let points = std.num.clamp(w.protection(blocks, i, harm), 0.0, MOST_PROTECTION)
+    left * (1.0 - points / 25.0)
+}
+
+/// The points of the enchantments of everything worn against this kind of damage.
+fn World.protection(mut w: World, blocks: Blocks, i: u64, harm: entity.HarmFacts) -> f32 {
+    let points: f32 = 0.0
+    let outfit = w.players[i].bag.outfit()
+    let victim = blocks.number_of_kind("player")
+    for place in 0..OUTFIT {
+        if outfit[place].is_empty() { continue }
+        let blow = Blow { blocks, variants: w.variants, tool: outfit[place], harm: .Some(harm.number), victim }
+        points = blocks.shelf(w.variants).enchant(outfit[place], .Protection, .Some(place.to_u8()), points, blow, mut w.random.source)
+    }
+    points
+}
+
+/// A click with something that one can wear changes it for what is on that place.
+fn World.put_on(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) {
+    let p = w.players[i]
+    let shelf = blocks.shelf(w.variants)
+    let slot = p.slot_of(is_off_hand)
+    let stack = p.bag.slots[slot]
+    let thing = shelf.get(stack)
+    if !thing.goes_on || !thing.fits_players || thing.worn_on.is_none() && !thing.is_for_animals { return }
+    // Players have no slots of animals: what goes there is gone.
+    let goal: Option<u8> = if thing.worn_on == .Some(item.CHOSEN) { .Some(p.bag.chosen) } else { thing.worn_on }
+    let worn = if goal is .Some(goal) { p.bag.slots[goal.to_u64()] } else { item.Stack {} }
+    let is_creative = p.mode == .Creative
+    if goal == .Some(slot.to_u8()) || !worn.is_empty() && worn.is_like(stack) || shelf.stays_on(worn) && !is_creative { return }
+    let rest = if is_creative { stack } else { stack.of(stack.count - 1) }
+    if goal is .Some(goal) { w.players[i].bag.slots[goal.to_u64()] = stack.of(1) }
+    if stack.count == 1 && !worn.is_empty() { w.players[i].bag.slots[slot] = worn } else {
+        w.players[i].bag.slots[slot] = rest
+        if !worn.is_empty() { w.throw(blocks, i, w.players[i].bag.add(blocks.shelf(w.variants), worn)) }
+    }
+    w.outputs.push(.ArmMoved { player: w.players[i].id, is_off_hand, is_told: false })
+    w.gather_strength(i)
+    w.bag_changed(blocks, i)
+}
