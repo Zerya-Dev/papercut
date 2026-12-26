@@ -112,15 +112,17 @@ test("data pack: packs above packs, overlays and filters", async (context) => {
 const RECIPES = ["r:good", "r:other"]
 const NEW_SHAPE = { type: "crafting_shapeless", ingredients: ["dirt"], result: { id: "diamond" } }
 
-test("data pack: a reload with one broken file", async (context) => {
+const withRecipes = (block: string, recipes: Pack): Pack => ({
+  "data/r/tags/block/changing.json": tag([block]),
+  "data/r/function/say.mcfunction": `setblock 0 90 0 ${block}`,
+  "data/r/recipe/good.json": NEW_SHAPE,
+  ...recipes,
+})
+
+/** Reloads with each of these packs, and looks after each what counts. */
+async function reloads(context: Context, steps: Record<string, Pack>): Promise<void> {
   const { scene, player, server, step, check } = context
   await scene.place({ "0 0 0": "stone" })
-  const pack = (block: string, recipes: Pack): Pack => ({
-    "data/r/tags/block/changing.json": tag([block]),
-    "data/r/function/say.mcfunction": `setblock 0 90 0 ${block}`,
-    "data/r/recipe/good.json": NEW_SHAPE,
-    ...recipes,
-  })
   const look = async (name: string, reloaded: string) => {
     const before = player.messages().length
     await player.command("function r:say")
@@ -134,15 +136,22 @@ test("data pack: a reload with one broken file", async (context) => {
       recipes: RECIPES.filter((recipe) => !refused.includes(`Can't find element '${recipe}'`)).join(" "),
     })
   }
-  const steps: Record<string, Pack> = {
-    "at first": pack("stone", { "data/r/recipe/other.json": NEW_SHAPE }),
-    "with a broken recipe": pack("dirt", { "data/r/recipe/other.json": { type: "crafting_shapeless" } }),
-    "with a broken loot table": pack("bricks", { "data/r/loot_table/broken.json": { pools: 3 } }),
-    "with a broken function": pack("clay", { "data/r/function/broken.mcfunction": "no_such_command" }),
-    "with a broken damage type": pack("stone", { "data/r/damage_type/broken.json": {} }),
-  }
   for (const [name, files] of Object.entries(steps)) {
     await server.addPack("changing", files)
     await look(name, await reload(context))
   }
-})
+}
+
+test("data pack: a reload with one broken file", (context) =>
+  reloads(context, {
+    "at first": withRecipes("stone", { "data/r/recipe/other.json": NEW_SHAPE }),
+    "with a broken recipe": withRecipes("dirt", { "data/r/recipe/other.json": { type: "crafting_shapeless" } }),
+    "with a broken loot table": withRecipes("bricks", { "data/r/loot_table/broken.json": { pools: 3 } }),
+    "with a broken function": withRecipes("clay", { "data/r/function/broken.mcfunction": "no_such_command" }),
+  }))
+
+test("data pack: a reload with a broken damage type", (context) =>
+  reloads(context, {
+    "at first": withRecipes("clay", { "data/r/recipe/other.json": NEW_SHAPE }),
+    "with a broken damage type": withRecipes("stone", { "data/r/damage_type/broken.json": {} }),
+  }))
