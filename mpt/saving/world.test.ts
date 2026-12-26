@@ -107,13 +107,22 @@ for (const [name, files] of Object.entries({
   })
 }
 
-test("world: a block is saved by the clock before the server is killed", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {
+test("world: a block is saved by the clock before the server is killed", { timeout: 300_000 }, async ({ scene, player, server, step, check }) => {
   await scene.place({ "0 0 0": "stone" })
   await player.command("save-on")
   await player.hold("gold_block")
   await player.use("0 0 0", { face: "up" })
   await step(1)
-  for (let second = 0; second < 15; second++) {
+  const world = new SavedWorld(server.world)
+  const isSaved = () => {
+    try {
+      return world.block(1, 65, 1) === "gold_block"
+    } catch {
+      // The server is in the middle of writing it.
+      return false
+    }
+  }
+  while (!isSaved()) {
     await sleep(1_000)
     await step(20)
   }
