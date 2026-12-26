@@ -1,5 +1,6 @@
 import { existsSync, globSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { rm } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { Failure } from "../failure.ts"
@@ -82,7 +83,8 @@ async function assembleGame(target: string, { server }: Game): Promise<void> {
   await command("jar", ["--extract", "--file", server], content)
   rmSync(join(content, "META-INF"), { recursive: true })
   await command("jar", ["--create", "--no-compress", "--no-manifest", "--file", join(target, "server.jar"), "-C", content, "."])
-  rmSync(content, { recursive: true })
+  // Thousands of files, and meanwhile the lock has to show signs of life.
+  await rm(content, { recursive: true })
 }
 
 async function assembleDriver(target: string, { server, libraries }: Game): Promise<void> {
@@ -178,7 +180,7 @@ export async function buildVanilla(): Promise<string> {
 async function trainVanilla(build: string, cache: string): Promise<void> {
   const folder = mkdtempSync(join(tmpdir(), "mpt-train-"))
   const ready = join(folder, "ready.json")
-  const partial = `${cache}.partial`
+  const partial = join(build, `${basename(folder)}.aot`)
   const training = await vanillaWith(build, true, `-XX:AOTCacheOutput=${partial}`)
   prepareFolder(folder)
   const server = new Supervised({ command: training, cwd: folder, env: { MPT_READY: ready }, remove: folder })
