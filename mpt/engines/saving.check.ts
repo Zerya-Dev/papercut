@@ -11,7 +11,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { findEngine, prepare } from "../src/engines.ts"
 import { messageOf } from "../src/failure.ts"
 import type { Action, Pos } from "../src/protocol.ts"
-import { byte, type Compound, compound, find, get, int, list, SavedWorld, set, text } from "../src/saved/index.ts"
+import { byte, type Compound, compound, double, find, float, get, int, list, SavedWorld, set, short, type Tag, text } from "../src/saved/index.ts"
 import { Session, TestPlayers } from "../src/session.ts"
 
 const PLAYER = "Alice"
@@ -62,6 +62,13 @@ const changeChunk = (change: (chunk: Compound) => void) => (world: SavedWorld): 
   change(chunk)
   world.writeChunk(X, Z, chunk)
 }
+const entitiesOf = (world: SavedWorld, x: number, z: number): Compound[] => {
+  const chunk = world.has("dimensions/minecraft/overworld/entities") ? world.chunk(x, z, "entities") : undefined
+  return chunk ? get(chunk, "Entities", "list") as Compound[] : []
+}
+const entityAt = (kind: string, number: number, x: number, fields: Record<string, Tag>): Compound => compound({
+  id: text(`minecraft:${kind}`), UUID: { type: "ints", value: [1, 2, 3, number] }, Pos: list([double(16 * x + 12.5), double(64), double(16 * Z + 2.5 + 5 * number)]), ...fields,
+})
 const hole = (change: (world: SavedWorld) => void): Case => ({ break: change, sees: "air", keepsRecord: "region" })
 /** The section with the gold block. */
 const section = (chunk: Compound): string => `sections.${get(chunk, "sections", "list").findIndex((one) => get(one, "Y", "byte") === BROKEN[1] >> 4)}`
@@ -106,6 +113,25 @@ const CASES: Record<string, Case> = {
   },
   "an unknown structure": {
     break: changeChunk((chunk) => set(chunk, "structures", compound({ starts: compound({ "other:tower": compound({ id: text("INVALID") }) }), References: compound({}) }))),
+    vanilla: true,
+  },
+  // A chunk goes to the disk when it unloads, so a killed vanilla server leaves whoever walked away in his old chunk, too.
+  "the same cow and the same item in two chunks": {
+    break: (world) => {
+      const beside = world.chunk(X, Z)!
+      set(beside, "xPos", int(X + 1))
+      world.writeChunk(X + 1, Z, beside)
+      for (const x of [X, X + 1]) {
+        world.writeChunk(x, Z, compound({ DataVersion: int(5141), Position: { type: "ints", value: [x, Z] }, Entities: list([
+          entityAt("cow", 1, x, { Health: float(10), NoAI: byte(1) }),
+          entityAt("item", 2, x, { Item: compound({ id: text("minecraft:diamond"), count: int(1) }), PickupDelay: short(32767) }),
+        ]) }), { kind: "entities" })
+      }
+    },
+    check: (world) => {
+      const left = [X, X + 1].flatMap((x) => entitiesOf(world, x, Z).map((one) => get(one, "id", "text")))
+      deepStrictEqual(left.sort(), ["minecraft:cow", "minecraft:item"], "who is left in both chunks")
+    },
     vanilla: true,
   },
   "entities that cannot be read": {
@@ -345,10 +371,7 @@ async function newOnesNearOldOnes(): Promise<void> {
   const uuids = () => {
     const found: string[] = []
     for (let x = -3; x < 14; x++) {
-      for (let z = -3; z < 4; z++) {
-        const chunk = saved.has("dimensions/minecraft/overworld/entities") ? saved.chunk(x, z, "entities") : undefined
-        if (chunk) for (const one of get(chunk, "Entities", "list")) found.push(get(one, "UUID", "ints").join())
-      }
+      for (let z = -3; z < 4; z++) found.push(...entitiesOf(saved, x, z).map((one) => get(one, "UUID", "ints").join()))
     }
     return found
   }
@@ -375,6 +398,19 @@ async function newOnesNearOldOnes(): Promise<void> {
     strictEqual(all.length, 8, "entities after new ones came")
     strictEqual(new Set(all).size, 8, "different UUIDs")
     ok(old.every((uuid) => all.includes(uuid)), "somebody who was saved has another UUID")
+
+    const copy = saved.chunk(0, 0, "entities")!
+    set(copy, "Position", { type: "ints", value: [3, 0] })
+    for (const one of get(copy, "Entities", "list")) set(one, "Pos.0", double(56))
+    saved.writeChunk(3, 0, copy, { kind: "entities" })
+    ok(uuids().length > 8, "nobody is in two chunks")
+    const third = await start(...options)
+    await enter(third.port)
+    await command(`tp ${PLAYER} 24 66 8`)
+    await sleep(1500)
+    third.server.kill("SIGINT")
+    await third.ended
+    deepStrictEqual(uuids().sort(), all.sort(), "everybody is there once, also who was in two chunks")
   } finally {
     await players.process.stop()
     end()
