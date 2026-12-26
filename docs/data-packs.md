@@ -159,7 +159,7 @@ Our own families are in `packs/papercut/`.
 | `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |
 | `adds` | false | the same item goes into the same cell, for example a second candle |
-| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), or the block state that it becomes |
+| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf` and `lectern` (take the held item or give one back), or the block state that it becomes |
 | `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
 | `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
