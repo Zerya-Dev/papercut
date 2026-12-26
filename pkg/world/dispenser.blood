@@ -1,0 +1,288 @@
+/// What dispensers and droppers do with a thing.
+namespace world
+
+const WAYS: str = "dispense_behavior"
+const WAY_OF_ITEM: str = "minecraft:dispense_behavior"
+const USUAL_WAYS: str = "minecraft:default"
+const POTION: str = "minecraft:potion_contents"
+const MOST_CHARGES: u64 = 4
+const DISPENSER_DELAY: u32 = 4
+const DISPENSED: i32 = 1000
+const NOTHING_TO_DISPENSE: i32 = 1001
+const DISPENSER_SMOKE: i32 = 2000
+/// From the middle of the block to the thing that comes out.
+const MOUTH: f64 = 0.7
+const MOUTH_LOWER: f64 = 0.15625
+const MOUTH_LOWER_UPRIGHT: f64 = 0.125
+const PUFF: f64 = 0.2
+const MORE_PUFF: f64 = 0.1
+const PUFF_SPREAD: f64 = 0.103365
+
+/// The first one that works counts.
+@derive(Eq, Show)
+enum Deed {
+    IntoContainer, Thrown, Placed, Hatched, Worn, Lit, Charged, FillsBottle, FillsBucket, EmptiesBucket, MakesMud,
+    Transformed { by: str },
+    /// It would work, but Papercut has not got it.
+    Lacking { what: str },
+    /// It is for something that Papercut has not got, such as a golem, so it never works.
+    Unknown,
+}
+
+/// What players see and hear of it.
+@derive(Copy, Eq)
+enum Sign { Nothing, Smoke, SmokeAndSound, SmokeAndClick, ClickAndSmoke }
+
+/// What became of one thing: whether it is used up, and what came back for it.
+@derive(Copy)
+struct Outcome { sign: Sign, is_used: bool = false, left: item.Stack = item.Stack {} }
+
+fn read_way(id: str, transformer: str) -> Deed {
+    match pack.short_id(id) {
+        "insert_into_container" => .IntoContainer,
+        "drop_item" => .Thrown,
+        "place_block" => .Placed,
+        "spawn_mob" => .Hatched,
+        "equip" => .Worn,
+        "ignite" => .Lit,
+        "charge_respawn_anchor" => .Charged,
+        "fill_bottle" => .FillsBottle,
+        "convert_to_mud" => .MakesMud,
+        "transform_block" => .Transformed { by: pack.full_id(transformer) },
+        "shoot_projectile" => .Lacking { what: "dispensers that shoot" },
+        "spawn_tnt" => .Lacking { what: "TNT that burns" },
+        "place_minecart" => .Lacking { what: "minecarts" },
+        "place_boat" => .Lacking { what: "boats" },
+        "place_armor_stand" => .Lacking { what: "armor stands" },
+        "grow_plant" => .Lacking { what: "bone meal that lets plants grow" },
+        "fill_bucket" => .FillsBucket,
+        "empty_bucket" => .EmptiesBucket,
+        _ => .Unknown,
+    }
+}
+
+fn Blocks.read_ways(mut blocks: Blocks, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    for id in packs.list(WAYS) {
+        let file = packs.read(WAYS, id)?
+        blocks.sign_text(file.text)
+        let .List { items } = file.json()?.root().to_value() else { continue }
+        let ways: Vec<Deed> = []
+        for i in 0..items.len() { ways.push(read_way(json_text(items[i], "type"), json_text(items[i], "transformer"))) }
+        blocks.ways.insert(pack.full_id(id), ways)
+    }
+}
+
+fn json_text(value: std.json.Value, name: str) -> str { match value.get_view(name) { .Some(field) => field.as_str() ?? "", .None => "" } }
+
+/// What a dispenser may do with this stack.
+fn World.ways_for(w: World, blocks: Blocks, stack: item.Stack) -> Vec<Deed> {
+    match blocks.shelf(w.variants).component(stack, WAY_OF_ITEM) {
+        .Some(.List(ways)) => {
+            let own: Vec<Deed> = []
+            for way in ways.items() { if way is .Compound(fields) { own.push(read_way(fields.text("type") ?? "", fields.text("transformer") ?? "")) } }
+            own
+        },
+        .Some(.Text(name)) => blocks.ways.get_cloned(pack.full_id(name.to_str())) ?? [],
+        _ => blocks.ways.get_cloned_str(USUAL_WAYS) ?? [],
+    }
+}
+
+/// It listens also for the place above it, but it only looks there when something beside itself changes.
+fn World.look_at_trigger(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    let on = w.is_powered(blocks, pos) || kind.behavior == .Dispenser && w.is_powered(blocks, pos.step(.Up))
+    if on == kind.is(kind.powered, state) { return }
+    if on { w.schedule_tick(pos, kind.block, DISPENSER_DELAY, PRIORITY_NORMAL) }
+    if kind.behavior == .Crafter { let _ = w.keep_field(blocks, pos, TRIGGERED_FIELD, .Int(if on { 1 } else { 0 })) }
+    w.change(blocks, pos, kind.with_flag(state, kind.powered, on), .Quiet)
+}
+
+fn World.dispense(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let stacks = w.stacks_at(blocks, pos)
+    let used = [i for i in 0..stacks.len() if !stacks[i].is_empty()]
+    if used.is_empty() || w.has_loot(pos) {
+        w.outputs.push(.Happened { pos, event: NOTHING_TO_DISPENSE, detail: 0 })
+        return
+    }
+    let slot = used[w.random.below(used.len().to_i32()).to_u64()]
+    let ways = match blocks.data_types.of(state) { .Some(type) => if type.ways.is_empty() { w.ways_for(blocks, stacks[slot]) } else { blocks.ways.get_cloned_str(type.ways) ?? [] }, .None => [] }
+    let facing = blocks.kind(state).face(state)
+    let outcome = Outcome { sign: .ClickAndSmoke }
+    for way in ways {
+        if w.send_out(blocks, pos, facing, stacks[slot].of(1), way) is .Some(done) {
+            outcome = done
+            break
+        }
+    }
+    if outcome.is_used { w.put_back(blocks, pos, facing, slot, outcome.left) }
+    let events: [(i32, i32)] = match outcome.sign {
+        .Nothing => [],
+        .Smoke => [(DISPENSER_SMOKE, facing.index().to_i32())],
+        .SmokeAndSound => [(DISPENSER_SMOKE, facing.index().to_i32()), (DISPENSED, 0)],
+        .SmokeAndClick => [(DISPENSER_SMOKE, facing.index().to_i32()), (NOTHING_TO_DISPENSE, 0)],
+        .ClickAndSmoke => [(NOTHING_TO_DISPENSE, 0), (DISPENSER_SMOKE, facing.index().to_i32())],
+    }
+    for (event, detail) in events { w.outputs.push(.Happened { pos, event, detail }) }
+}
+
+/// One thing less in the slot, and what is left of it goes there, or beside it, or out.
+fn World.put_back(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, slot: u64, left: item.Stack) {
+    let stacks = w.stacks_at(blocks, pos)
+    stacks[slot] = stacks[slot].of(stacks[slot].count - 1)
+    let rest = left
+    if stacks[slot].is_empty() { stacks[slot] = std.mem.replace(mut rest, item.Stack {}) }
+    if !rest.is_empty() { rest = blocks.shelf(w.variants).put_in(mut stacks, rest) }
+    if w.set_stacks(blocks, pos, stacks) { w.tell_data_readers(blocks, pos) }
+    w.throw_out(blocks, pos, facing, rest)
+}
+
+/// Nothing if this way does not work here.
+fn World.send_out(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack, way: Deed) -> Option<Outcome> {
+    let front = pos.step(facing)
+    let there = if w.chunks.holds(front) { w.chunks.get(front) } else if way is .Thrown | .Hatched { BlockState.AIR } else { return .None }
+    let done = Outcome { sign: .SmokeAndSound, is_used: true }
+    match way {
+        .Unknown => .None,
+        .Lacking { what } => {
+            w.lack(what)
+            .Some(Outcome { sign: .Nothing })
+        },
+        .Thrown => {
+            w.throw_out(blocks, pos, facing, one)
+            .Some(done)
+        },
+        .IntoContainer => {
+            if blocks.access_of(there) == .Nothing { return .None }
+            .Some(Outcome { sign: .Nothing, is_used: w.give_one(blocks, front, facing.opposite(), one) })
+        },
+        .Placed => if w.place_box(blocks, front, facing, one) { .Some(done) } else { .None },
+        .Hatched => {
+            let kind = blocks.entities.kinds.find_index({ k => k.spawn_egg == blocks.bait(one) })?
+            let name = blocks.entities.kinds[kind].name.clone()
+            let yaw = (mix2(w.seed.to_u64(), w.herd.next_id.to_u64()) % 360).to_f32() - 180.0
+            let _ = w.spawn(blocks, Spawn { kind: name, x: front.x.to_f64() + 0.5, y: front.y.to_f64(), z: front.z.to_f64() + 0.5, yaw })
+            .Some(done)
+        },
+        .Worn => if w.put_on_somebody(blocks, front, one) { .Some(done) } else { .None },
+        .Lit => {
+            let lit = w.lit(blocks, front, there)?
+            w.change(blocks, front, lit, .Ordinary)
+            w.outputs.push(.BlockHeard { pos: front, sound: "item.flintandsteel.use", volume: 1.0, pitch: w.random.float() * 0.4 + 0.8 })
+            .Some(Outcome { sign: .Smoke, is_used: true, left: blocks.shelf(w.variants).wear(one, 1) })
+        },
+        .Charged => {
+            let charges = std.text.parse_u64(blocks.property(there, "charges")?) ?? { return .None }
+            if charges >= MOST_CHARGES { return .Some(Outcome { sign: .SmokeAndClick }) }
+            w.change(blocks, front, blocks.with_text(there, "charges=${charges + 1}"), .Ordinary)
+            w.outputs.push(.BlockHeard { pos: front, sound: "block.respawn_anchor.charge", volume: 1.0, pitch: 1.0 })
+            .Some(done)
+        },
+        .FillsBottle => {
+            if blocks.facts(there).flow().liquid != .Water { return .None }
+            w.outputs.push(.BlockHeard { pos, sound: "item.bottle.fill", volume: 1.0, pitch: 1.0, toward: .Some(facing) })
+            .Some(Outcome { sign: .Smoke, is_used: true, left: w.water_bottle(blocks)? })
+        },
+        .FillsBucket => {
+            let name = w.scoop(blocks, front, .Survival)?
+            w.outputs.push(.BlockHeard { pos: front, sound: if name == "minecraft:lava_bucket" { "item.bucket.fill_lava" } else { "item.bucket.fill" }, volume: 1.0, pitch: 1.0 })
+            .Some(Outcome { left: item.Stack { item: blocks.items.find(name)?, count: 1 }, ..done })
+        },
+        .EmptiesBucket => {
+            let .Some(liquid) = blocks.bucket(one) else {
+                w.lack("dispensers that empty this bucket")
+                return .Some(Outcome { sign: .Nothing })
+            }
+            if !w.pour(blocks, front, liquid, .Survival) { return .None }
+            let kind = blocks.kind(there)
+            if kind.behavior == .Campfire && kind.is(kind.lit, there) { w.outputs.push(.BlockHeard { pos: front, sound: "entity.generic.extinguish_fire", volume: 1.0, pitch: 1.0 }) }
+            w.outputs.push(.BlockHeard { pos: front, sound: if liquid == .Lava { "item.bucket.empty_lava" } else { "item.bucket.empty" }, volume: 1.0, pitch: 1.0 })
+            .Some(Outcome { left: item.Stack { item: blocks.items.find("minecraft:bucket")?, count: 1 }, ..done })
+        },
+        .MakesMud => {
+            if !w.is_water_bottle(blocks, one) || !blocks.in_tag("minecraft:convertible_to_mud")[blocks.block_of(there).to_u64()] { return .None }
+            w.change(blocks, front, blocks.kind_at(blocks.by_name.get_cloned_str("mud")?).default, .Ordinary)
+            w.outputs.push(.BlockHeard { pos: front, sound: "item.bottle.empty", volume: 1.0, pitch: 1.0 })
+            .Some(Outcome { left: item.Stack { item: blocks.items.find("minecraft:glass_bottle")?, count: 1 }, ..done })
+        },
+        .Transformed { by } => {
+            let next = blocks.transformed(by, there)?
+            w.change(blocks, front, next, .Ordinary)
+            if by == "minecraft:honeycomb" { w.outputs.push(.Happened { pos: front, event: WAX_PUT_ON, detail: 0 }) }
+            .Some(done)
+        },
+    }
+}
+
+/// It flies out of the front.
+fn World.throw_out(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, stack: item.Stack) {
+    if stack.is_empty() { return }
+    let (x, y, z) = step_of(facing)
+    let lower = if facing.is_horizontal() { MOUTH_LOWER } else { MOUTH_LOWER_UPRIGHT }
+    let at = entity.Spot {
+        x: pos.x.to_f64() + 0.5 + MOUTH * x, y: pos.y.to_f64() + 0.5 + MOUTH * y - lower, z: pos.z.to_f64() + 0.5 + MOUTH * z,
+    }
+    let speed = PUFF + w.random.double() * MORE_PUFF
+    let velocity = entity.Spot { x: w.around(x * speed), y: w.around(PUFF), z: w.around(z * speed) }
+    w.drop(blocks, at, stack, 0, .Some(velocity))
+}
+
+fn World.around(mut w: World, middle: f64) -> f64 { middle + PUFF_SPREAD * (w.random.double() - w.random.double()) }
+
+/// A shulker box with what is in it.
+fn World.place_box(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack) -> bool {
+    let box = BlockState { id: blocks.items.get(one.item).places }
+    if box == BlockState.AIR || !blocks.makes_room(w.chunks.get(pos), box) { return false }
+    let kind = blocks.kind(box)
+    let top = if w.chunks.get(pos.step(.Down)) == BlockState.AIR { facing } else { Face.Up }
+    let state = kind.with(box, kind.facing, top.index())
+    if w.is_blocked(blocks, pos, state) { return false }
+    w.change(blocks, pos, state, .Ordinary)
+    w.bring_from(blocks, pos, one, false)
+    w.outputs.push(.BlockHeard { pos, sound: "block.stone.place", volume: 1.0, pitch: 0.8 })
+    true
+}
+
+/// Puts something on the first player in this place who has room for it.
+fn World.put_on_somebody(mut w: World, blocks: Blocks, pos: BlockPos, one: item.Stack) -> bool {
+    let facts = blocks.shelf(w.variants).get(one)
+    let .Some(slot) = facts.worn_on else { return false }
+    if !facts.fits_players || slot == item.CHOSEN { return false }
+    let cell = Box {
+        low: Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }, high: Spot { x: pos.x.to_f64() + 1.0, y: pos.y.to_f64() + 1.0, z: pos.z.to_f64() + 1.0 },
+    }
+    for i in 0..w.players.len() {
+        if w.players[i].mode == .Spectator || !w.players[i].bag.slots[slot.to_u64()].is_empty() || !w.players[i].standing_box().touches(cell) { continue }
+        w.players[i].bag.slots[slot.to_u64()] = one
+        w.bag_changed(blocks, i)
+        return true
+    }
+    false
+}
+
+/// What flint and steel make of a place.
+fn World.lit(w: World, blocks: Blocks, pos: BlockPos, there: BlockState) -> Option<BlockState> {
+    let kind = blocks.kind(there)
+    if kind.lit.count > 1 && !kind.is(kind.lit, there) && (kind.behavior == .Campfire || kind.adds) {
+        return if kind.water.count > 1 && kind.is(kind.water, there) { .None } else { .Some(kind.with_flag(there, kind.lit, true)) }
+    }
+    if there != BlockState.AIR { return .None }
+    let below = w.chunks.get(pos.step(.Down))
+    if blocks.in_tag("minecraft:soul_fire_base_blocks")[blocks.block_of(below).to_u64()] { return .Some(blocks.kind_at(blocks.by_name.get_cloned_str("soul_fire")?).default) }
+    if !w.is_firm(blocks, pos.step(.Down), below, .Up) { return .None }
+    .Some(blocks.kind_at(blocks.by_name.get_cloned_str("fire")?).default)
+}
+
+fn World.is_water_bottle(w: World, blocks: Blocks, stack: item.Stack) -> bool {
+    if blocks.shelf(w.variants).component(stack, POTION) is .Some(.Compound(content)) { content.text("potion") == .Some("minecraft:water") } else { false }
+}
+
+fn World.water_bottle(mut w: World, blocks: Blocks) -> Option<item.Stack> {
+    let content = nbt.Compound.new()
+    content.set("potion", nbt.Value.of("minecraft:water"))
+    let part = item.Part { number: blocks.items.components.find(POTION)?, name: POTION, value: .Some(.Compound(content)) }
+    .Some(w.variants.stack(blocks.items, blocks.items.find("minecraft:potion")?, 1, [part]))
+}
+
+fn step_of(face: Face) -> (f64, f64, f64) {
+    match face { .Down => (0.0, -1.0, 0.0), .Up => (0.0, 1.0, 0.0), .North => (0.0, 0.0, -1.0), .South => (0.0, 0.0, 1.0), .West => (-1.0, 0.0, 0.0), .East => (1.0, 0.0, 0.0) }
+}
