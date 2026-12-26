@@ -159,7 +159,7 @@ Our own families are in `packs/papercut/`.
 | `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |
 | `adds` | false | the same item goes into the same cell, for example a second candle |
-| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf` and `lectern` (take the held item or give one back), or the block state that it becomes |
+| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf`, `lectern` and `campfire` (take the held item or give one back), or the block state that it becomes |
 | `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
 | `picked` | `[]` | components and properties that the item has when a player picks the block, `*` for all components |
 | `left_in_creative` | `[]` | the same for a block that breaks in creative mode. Without any of it nothing falls out |
@@ -204,6 +204,9 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | `slots` | 0 | how many stacks it holds, in `Items` or in its only field of the kind `item` |
 | `comparator` | `""` | what a comparator reads in it: `slots` (how full they are), `used slots`, `from behind` (which ones, only behind the block), `last slot`, `successes`, `song` or `page` |
 | `untold_slots` | `[]` | slots that `/item` changes without telling comparators, as in vanilla |
+| `works` | `""` | what it does by itself: `hopper`, `furnace`, `blast_furnace`, `smoker`, `campfire` or `crafter` |
+| `hoppers` | `""` | what hoppers and droppers can do with its slots: `all`, `no_boxes` (all, but no shulker boxes go in), `furnace`, `brewing`, `crafter`, `discs`, `books`, or nothing |
+| `dispenses` | `""` | the list in `dispense_behavior` that counts for every item. Without it each item has its own |
 | `spills` | `around` | where the stacks fall when the block breaks: `around`, `on_top`, `in_front` or `nowhere` |
 | `components` | | which component of an item becomes which field and back, like `{"custom_name": "CustomName"}`. `slots` and `loot` are fields of their own form |
 | `for_operators` | false | `block_entity_data` of an item counts only for operators in creative mode |
@@ -228,9 +231,10 @@ What opens when a player clicks a block.
 | `type`, `title` | | the client's names for the window and its title. The block's own name replaces the title |
 | `double_type`, `double_title` | | the same for a double chest |
 | `stacks` | `block` | whose items it shows: `block`, `lectern` (its only one), `ender_chest` (the player's own) or `table` (they lie there while the window is open) |
-| `slots` | 0 | how many a `table` has. For a `block` its data says it. A `table` without `lacks` is a crafting table |
+| `slots` | 0 | how many a `table` has. For a `block` its data says it. A `table` without `lacks` and `makes` is a crafting table |
+| `makes` | `""` | what is made on a `table`: `stonecutter`, `smithing` or `grindstone` |
 | `keeps_boxes_out` | false | shulker boxes do not go in |
-| `values` | `[]` | the numbers that the client draws, like a flame: each is a number or the name of a field of the block |
+| `values` | `[]` | the numbers that the client draws, like a flame: each is a number or the name of a field of the block. On a `table` it is `chosen` (the button of a stonecutter) or `refused` (1 if nothing can be made of a full smithing table) |
 | `room` | `""` | what must be free to open it: `above` for a chest, `lid` for a shulker box |
 | `lid` | `""` | its sounds without `.open` and `.close`. A block with a lid shows clients how many look into it |
 | `gives_power` | false | one level for each player who looks into it |
