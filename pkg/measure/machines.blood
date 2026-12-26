@@ -1,0 +1,72 @@
+namespace measure
+
+const MACHINES: i32 = 1000
+const MACHINES_IN_ROW: i32 = 32
+/// A hopper has eight of them until its next turn, so all of these are the same to it.
+const TICKS_OF_MACHINES: u64 = 800
+const THINGS_BESIDE: i32 = 10000
+const SCATTERER: world.PlayerId = world.PlayerId { raw: 0 }
+
+/// What a tick with a thousand hoppers or furnaces costs, as it is and when each of them is asked in every tick.
+fn measure_machines() needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack, world.BadState, std.sys.IoError } {
+    let blocks = load()?
+    for name in ["empty hoppers", "empty hoppers with things on the ground", "stones with things on the ground", "full hoppers", "working hoppers", "empty furnaces", "working furnaces"] {
+        for asks_all in [false, true] {
+            let e = provide { world.Journal.Off } { place_machines(blocks.clone(), name)? }
+            e.world.ask_all_workers(asks_all)
+            let took: Vec<u64> = []
+            for _ in 0..ROUNDS {
+                let start = std.perf.now_ns()
+                for _ in 0..TICKS_OF_MACHINES {
+                    provide { world.Journal.Off } { e.tick([])? }
+                    let _ = e.take_outputs()
+                }
+                took.push(std.perf.now_ns() - start)
+            }
+            show("$MACHINES $name${if asks_all { ", all asked" } else { "" }}", took, TICKS_OF_MACHINES, "us/tick", 1000)?
+        }
+    }
+}
+
+fn place_machines(move blocks: world.Blocks, name: str) -> world.Engine needs { world.Journal } fails { world.BadState, std.sys.IoError } {
+    let e = world.Engine.new(blocks, 0)?
+    let places = [at(i % MACHINES_IN_ROW * 2, GROUND, i / MACHINES_IN_ROW * 2) for i in 0..MACHINES]
+    let (machine, above, below) = match name {
+        "working hoppers" => ("hopper", "barrel", "barrel"),
+        "full hoppers" => ("hopper", "barrel", "stone"),
+        "empty hoppers" | "empty hoppers with things on the ground" => ("hopper", "air", "barrel"),
+        "stones with things on the ground" => ("stone", "air", "barrel"),
+        _ => ("furnace", "air", "stone"),
+    }
+    let changes: Vec<(world.BlockPos, world.BlockState)> = []
+    for pos in places {
+        for (y, block) in [(1i32, above.clone()), (0, machine.clone()), (-1, below.clone())] { changes.push((at(pos.x, pos.y + y, pos.z), e.blocks.parse(block)?)) }
+    }
+    e.place(changes)?
+    let stones = Vec.filled(27, full_stack(e.blocks, "minecraft:stone"))
+    for pos in places {
+        if above == "barrel" { let _ = e.world.set_stacks(e.blocks, at(pos.x, pos.y + 1, pos.z), stones.clone()) }
+        if name == "full hoppers" { let _ = e.world.set_stacks(e.blocks, pos, stones[..5].to_vec()) }
+        if name == "working furnaces" { let _ = e.world.set_stacks(e.blocks, pos, [full_stack(e.blocks, "minecraft:raw_iron"), full_stack(e.blocks, "minecraft:coal"), item.Stack {}]) }
+    }
+    if name.ends_with("things on the ground") { scatter(mut e)? }
+    for _ in 0..20 { e.tick([])? }
+    let _ = e.take_outputs()
+    e
+}
+
+fn full_stack(blocks: world.Blocks, name: str) -> item.Stack { item.Stack { item: blocks.items.find(name) ?? 1, count: 64 } }
+
+/// Full stacks, so that none of them join, on a floor between the machines.
+fn scatter(mut e: world.Engine) needs { world.Journal } fails { world.BadState, std.sys.IoError } {
+    let stone = e.blocks.parse("stone")?
+    let side = MACHINES_IN_ROW * 2
+    e.place([(at(i % side, GROUND - 2, i / side), stone) for i in 0..side * side])?
+    e.tick([.Join { player: SCATTERER, uuid_high: 0, uuid_low: 1, name: "Scatterer", level: 4 }, said_by(SCATTERER, "gamemode spectator")])?
+    let commands: Vec<world.Input> = []
+    for i in 0..THINGS_BESIDE {
+        let (x, z) = (i % side, i * 2 / side % (MACHINES / MACHINES_IN_ROW) * 2 + 1)
+        commands.push(said_by(SCATTERER, "summon item $x.5 ${GROUND - 1} $z.5 {Item:{id:stone,count:64}}"))
+    }
+    e.tick(commands)?
+}
