@@ -47,6 +47,10 @@ pub struct Seat {
     pub aura: world.Aura = world.Aura {},
     /// What the client has in its slots.
     pub pockets: Pockets,
+    /// The same for a window that is open besides the own one.
+    priv open: Option<Pockets> = .None,
+    /// Windows that the world has closed and the client does not know of.
+    pub closed: Vec<u8> = [],
     priv outfit: [item.Stack; 6],
     priv uses: world.UsedHand,
     priv selected: i32,
@@ -143,7 +147,7 @@ pub fn Seat.ignore_until_teleport(mut s: Seat) {
     s.ignoring = true
     s.sneaking = false
     s.sprinting = false
-    s.pockets.is_lost = true
+    s.distrust()
     s.touched = true
 }
 
@@ -156,9 +160,24 @@ fn Seat.take_up(mut s: Seat, engine: world.Engine) {
     }
 }
 
+/// Changes what the server believes of the window that the client looks at.
+fn Seat.in_open(mut s: Seat, change: (mut Pockets) -> ()) {
+    if move std.mem.take(mut s.open) is .Some(open) {
+        change(mut open)
+        s.open = .Some(move open)
+    } else { change(mut s.pockets) }
+}
+
+/// Everything has to be sent again.
+fn Seat.distrust(mut s: Seat) {
+    s.pockets.is_lost = true
+    s.open = .None
+}
+
 /// What the client has to learn about its bag.
 pub fn Seat.look_into_bag(mut s: Seat, engine: world.Engine) -> Option<BagNews> {
-    for p in engine.world.players {
+    for i in 0..engine.world.players.len() {
+        let p = engine.world.players[i]
         if p.id != s.player { continue }
         s.selected = p.bag.chosen.to_i32()
         let outfit = p.bag.outfit()
@@ -166,9 +185,33 @@ pub fn Seat.look_into_bag(mut s: Seat, engine: world.Engine) -> Option<BagNews> 
             s.outfit = outfit
             s.touched = true
         }
-        return s.pockets.compare(p.bag)
+        return s.look_into_window(engine, i)
     }
     .None
+}
+
+/// `i` is the place of the player. While something else is open, the client hears nothing of its own window.
+fn Seat.look_into_window(mut s: Seat, engine: world.Engine, i: u64) -> Option<BagNews> {
+    let p = engine.world.players[i]
+    let number: u8 = if p.window is .Some(window) { window.number } else { 0 }
+    let open = std.mem.take(mut s.open)
+    if open is .Some(old) && old.window != number {
+        s.pockets.learn_from(old)
+        open = .None
+    }
+    let closed = std.mem.take(mut s.closed)
+    let news: Option<BagNews> = if p.window is .Some(window) {
+        let is_new = open.is_none()
+        let pockets = move open ?? Pockets.of(number, window.layout)
+        let found = pockets.compare(p.bag, engine.world.window_stacks(engine.blocks, i), engine.world.window_values(engine.blocks, i))
+        s.open = .Some(move pockets)
+        // A new one always has something to tell.
+        if is_new { .Some(BagNews { opened: .Some((window.look.clone(), window.title.clone())), ..move found ?? BagNews { state: 0 } }) } else { move found }
+    } else { s.pockets.compare_bag(p.bag) }
+    if closed.is_empty() { return news }
+    let all = move news ?? BagNews { state: 0 }
+    all.closed = closed
+    .Some(move all)
 }
 
 /// Others see at once what is left after a meal, but the client itself hears of it with its bag.
@@ -189,7 +232,7 @@ pub fn Seat.start_anew(mut s: Seat) {
     s.seen = Set.new()
     s.center = .None
     s.radius = 0
-    s.pockets.is_lost = true
+    s.distrust()
     s.sneaking = false
     s.sprinting = false
     s.vanished = false
@@ -260,16 +303,18 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         .LetGo => if !s.ignoring { rest.push(.LetGo { player }) },
         .OtherAction { sequence } => s.acknowledge(sequence),
         .Throw { all } => if !s.ignoring {
-            s.pockets.throw(HOTBAR_START + s.selected, all)
+            let slot = HOTBAR_START + s.selected
+            s.in_open({ mut pockets => pockets.throw(slot, all) })
             rest.push(.ThrowHeld { player, all })
         },
         .SwapHands => if !s.ignoring { rest.push(.SwapHands { player }) },
-        .Click { click, state, changes, carried } => if !s.ignoring {
-            s.pockets.hear_click(state, changes, carried)
-            rest.push(.ClickBag { player, click })
+        .Click { window, click, state, changes, carried } => if !s.ignoring {
+            s.in_open({ mut pockets => if pockets.window == window { pockets.hear_click(state, changes, carried) } })
+            rest.push(.ClickBag { player, window, click })
         },
+        .PressInWindow { window, button } => if !s.ignoring { rest.push(.PressInWindow { player, window, button }) },
         .CloseWindow => if !s.ignoring { rest.push(.CloseBag { player }) },
-        .LayRecipe { recipe, all } => if !s.ignoring { rest.push(.LayRecipe { player, recipe, all }) },
+        .LayRecipe { window, recipe, all } => if !s.ignoring { rest.push(.LayRecipe { player, window, recipe, all }) },
         .SeeRecipe { recipe } => if !s.ignoring { rest.push(.SeeRecipe { player, recipe }) },
         .ArrangeBook { book, look } => if !s.ignoring { rest.push(.ArrangeBook { player, book, look }) },
         .Respawn => if !s.ignoring { rest.push(.Respawn { player }) },
