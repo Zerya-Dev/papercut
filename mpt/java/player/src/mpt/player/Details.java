@@ -9,16 +9,19 @@ import java.util.Map;
 import net.minecraft.core.Holder;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LivingEntity;
 
-/** Reads health, age, variant and the points of an orb out of the numbered values that a server sends about an entity. */
+/** Reads health, age, variant, air, frost and the points of an orb out of the numbered values that a server sends about an entity. */
 final class Details {
     private static final Map<EntityType<?>, Class<?>> CLASSES = classes();
     private static final int HEALTH = idOf(LivingEntity.class, "DATA_HEALTH_ID");
     private static final int POINTS = idOf(ExperienceOrb.class, "DATA_VALUE");
+    private static final int AIR = idOf(Entity.class, "DATA_AIR_SUPPLY_ID");
+    private static final int FROST = idOf(Entity.class, "DATA_TICKS_FROZEN");
 
     private Details() {}
 
@@ -29,6 +32,8 @@ final class Details {
             case Float health when value.id() == HEALTH && LivingEntity.class.isAssignableFrom(entity) ->
                 state.addProperty("health", Entities.rounded(health));
             case Integer points when value.id() == POINTS && entity == ExperienceOrb.class -> state.addProperty("points", points);
+            case Integer air when value.id() == AIR -> state.addProperty("air", air);
+            case Integer frost when value.id() == FROST -> state.addProperty("frost", frost);
             case Boolean baby when value.id() == idOf(entity, "DATA_BABY_ID") -> state.addProperty("baby", baby);
             case Holder<?> variant -> variant.unwrapKey()
                 .filter(key -> key.registry().getPath().endsWith("_variant") && !key.registry().getPath().contains("sound"))

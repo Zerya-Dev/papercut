@@ -650,6 +650,9 @@ final class TestPlayer {
             case ClientboundRespawnPacket p -> {
                 sneaking = false;
                 sprinting = false;
+                if (!p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA)) {
+                    probes.entities.selfAgain(entityId);
+                }
                 probes.gameMode(p.commonPlayerSpawnInfo().gameType());
                 enterWorld(p.commonPlayerSpawnInfo().dimensionType().value());
             }

@@ -39,3 +39,24 @@ test("reset: the next scene starts after that copy", async ({ scene, player, ste
   await player.use("0 1 1")
   await step(2)
 })
+
+test("reset: a biome and a burning player are left behind", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await scene.place({ "1 1 0": "lava" })
+  await player.command("gamemode survival")
+  await player.command("fillbiome ~-10 60 ~-10 ~10 80 ~10 desert")
+  await player.moveTo("0.8 1 0.5", { ground: true })
+  await step(3)
+  check("answers", player.messageKeys())
+  check("flags", player.saw("entity").filter((probe) => probe.change === "flags"))
+})
+
+test("reset: the next scene has neither", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await scene.place({ "1 1 0": "lava" })
+  await player.command("gamemode survival")
+  check("biomes", (await player.received()).biomes)
+  await player.moveTo("0.8 1 0.5", { ground: true })
+  await step(3)
+  check("flags", player.saw("entity").filter((probe) => probe.change === "flags"))
+})

@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.lang.reflect.Field;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -81,6 +82,14 @@ final class Entities {
 
     void self(int id, String name) {
         known.put(id, new Known(name, EntityTypes.PLAYER));
+    }
+
+    /** A respawned player is a new entity, and nobody says what is as usual about it. */
+    void selfAgain(int id) {
+        Known self = known.get(id);
+        self.flags = 0;
+        self.pose = Pose.STANDING;
+        List.of("air", "frost").forEach(self.state::remove);
     }
 
     /** After a reset only players are left, and counting starts again. */
@@ -218,7 +227,7 @@ final class Entities {
         }
     }
 
-    /** Health, age, variant and points, when they are different now. */
+    /** Health, age, variant, air, frost and points, when they are different now. */
     private void learn(Known entity, ClientboundSetEntityDataPacket packet) {
         var told = new JsonObject();
         packet.packedItems().forEach(value -> Details.read(entity.type, value, told));

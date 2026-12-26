@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,6 +33,7 @@ import mpt.driver.mixin.ServerGamePacketListenerImplAccessor;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
@@ -55,6 +57,8 @@ import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ImposterProtoChunk;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.gamerules.GameRules;
@@ -417,6 +421,10 @@ public final class World {
         overworld.getBlockTicks().clearArea(box);
         overworld.getFluidTicks().clearArea(box);
         chunk.setInhabitedTime(0);
+        if (!chunk.collectBiomesInPalette(new HashSet<>()).stream().allMatch(biome -> biome.is(Biomes.PLAINS))) {
+            Holder<Biome> plains = overworld.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS);
+            chunk.fillBiomes((x, y, z) -> plains);
+        }
     }
 
     private static void resetBorder(WorldBorder border) {

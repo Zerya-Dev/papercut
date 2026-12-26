@@ -157,7 +157,7 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - An entity that moves is told every few ticks. `steps` in such a `move` are the places in between, when the server sent
   them. `ground` is only there when it changed, and `velocity` is what the server said last, not what one could work out.
 - `experience` tells the bar, the level and the points in all when one of them changed.
-- `state` tells health, age, variant and the points of an experience orb when they change. What nobody told has its usual value.
+- `state` tells health, age, variant, `air`, `frost` and the points of an experience orb when they change. What nobody told has its usual value.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.
 
