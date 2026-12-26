@@ -153,10 +153,10 @@ net-check: extract mpt-install
 world-check *options: extract mpt-install
     @node mpt/engines/generated-world.check.ts {{ options }}
 
-# Does a world survive a change between Papercut and vanilla? Takes many minutes: `just saving-check player`
+# Does a world survive a change between Papercut and vanilla? Takes many minutes: `just saving-check player`. For new tests, `-e vanilla` adds vanilla alone
 [group("check one part")]
-saving-check *files: extract mpt-install
-    @node mpt/src/cli.ts test {{ files }} --dir mpt/saving -e vanilla -e vanilla+papercut -e papercut+vanilla -e vanilla+papercut+vanilla
+saving-check *arguments: extract mpt-install
+    @node mpt/src/cli.ts test {{ arguments }} --dir mpt/saving -e vanilla+papercut -e papercut+vanilla -e vanilla+papercut+vanilla
 
 # The same with Papercut alone, and broken worlds. Starts no Minecraft server. `just saving-check-alone 100` kills it more often
 [group("check one part"), parallel]

@@ -245,7 +245,7 @@ async function start(mode: Mode, engines: string[], runs: number, from = values.
   const files = mode === "explore" ? [] : targets.map((target) => (existsSync(target) ? resolve(target) : target))
   // A recording starts fresh servers and players for every run, so it has no use for early ones.
   const isWarm = mode === "test" || mode === "explore"
-  const pool = isWarm ? await startEarly(engines[0]!, resolve(from), files) : undefined
+  const pool = isWarm ? await startEarly(engines, resolve(from), files) : undefined
   const { runTests } = await import("./start.ts")
   try {
     await runTests({ mode, engines, runs, from: resolve(from), files, name: values.name, confirm: values.confirm ?? false, ...pool }, reporter)
@@ -255,12 +255,12 @@ async function start(mode: Mode, engines: string[], runs: number, from = values.
   return reporter
 }
 
-async function startEarly(engine: string, from: string, files: string[]): Promise<{ pool: WarmPool; workers: number }> {
+async function startEarly(engines: string[], from: string, files: string[]): Promise<{ pool: WarmPool; workers: number }> {
   const { WarmPool } = await import("./watch/pool.ts")
   // One name is mostly in one file, and then only one worker needs its players.
-  const workers = values.name === undefined ? workersFor(testFiles(from, files).length) : 1
+  const workers = values.name === undefined ? workersFor(testFiles(from, files).length, engines) : 1
   const pool = new WarmPool(workers)
-  pool.startEarly(findEngine(engine))
+  pool.startEarly(findEngine(engines[0]!))
   return { pool, workers }
 }
 
