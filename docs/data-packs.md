@@ -118,7 +118,6 @@ Every item has one. The fields of blocks are only there if the item places one.
 | `food`, `consumable` | | how much it feeds, and how long one eats it, as in the game's components of these names. What `on_consume_effects` says is missing |
 | `resists` | | the tag with the kinds of damage that do nothing to it while it lies around |
 | `leaves` | | the item that stays after a meal, like a bowl |
-| `attack_damage`, `attack_speed` | 0 | what it adds to the player's own |
 | `places` | | the block |
 | `wall` | | the block that goes to a wall, or for a hanging sign the one at a side |
 | `kind` | `plain` | `standing_or_wall`, `banner`, `player_head`, `hanging_sign`, `two_high`, `operator`, `on_fluid`, `scaffolding`, `bucket` |
