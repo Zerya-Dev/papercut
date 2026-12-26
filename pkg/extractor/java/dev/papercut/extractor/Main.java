@@ -7,6 +7,7 @@ import dev.papercut.extractor.pack.BiomeLists;
 import dev.papercut.extractor.pack.BlockFacts;
 import dev.papercut.extractor.pack.BlockItems;
 import dev.papercut.extractor.pack.BlockShapes;
+import dev.papercut.extractor.pack.EffectColors;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,7 +38,7 @@ public final class Main {
         }
         Files.writeString(folder.resolve("pack.mcmeta"), JsonText.of(packMetadata()));
         var shapes = new BlockShapes();
-        for (var kind : List.of(shapes, new BlockFacts(shapes), new BlockItems(), new BiomeLists())) {
+        for (var kind : List.of(shapes, new BlockFacts(shapes), new BlockItems(), new BiomeLists(), new EffectColors())) {
             for (var entry : kind.extract().entrySet()) {
                 var path = folder.resolve("data/minecraft/papercut").resolve(entry.getKey() + ".json");
                 var output = marked();

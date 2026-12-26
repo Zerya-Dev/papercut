@@ -126,6 +126,15 @@ Every item has one. The fields of blocks are only there if the item places one.
 
 `values` lists the names of all kinds of entities and of all effects, so that commands can tell when one is wrong.
 
+## `diving_gear/<name>.json`
+
+What gives Water Breathing to whoever wears it with the eyes above water. Ours are in `packs/papercut/`.
+
+| field | default | meaning |
+| --- | --- | --- |
+| `item` | | its name |
+| `ticks` | 0 | how long the effect lasts after diving |
+
 ## `block_family/<name>.json`
 
 What the blocks do. The code has a list of behaviours, and a family gives one of them to blocks, with its numbers.
