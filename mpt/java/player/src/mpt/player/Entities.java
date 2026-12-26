@@ -33,6 +33,7 @@ import net.minecraft.world.entity.PositionPath;
 import net.minecraft.world.entity.PositionStep;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.phys.Vec3;
 
 /** The entities around one player, by names that do not depend on the server. */
@@ -221,6 +222,9 @@ final class Entities {
         appeared.addProperty("yaw", rounded(entity.yaw));
         appeared.addProperty("pitch", rounded(entity.pitch));
         appeared.addProperty("head", rounded(entity.head));
+        if (p.getType() == EntityTypes.FALLING_BLOCK) {
+            appeared.addProperty("block", Chunks.describe(Block.stateById(p.getData())));
+        }
         entity.velocity = p.getMovement();
         if (!place(entity.velocity).equals(place(Vec3.ZERO))) {
             appeared.add("velocity", place(entity.velocity));
