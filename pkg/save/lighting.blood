@@ -1,0 +1,249 @@
+// The light of saved chunks. It is worked out from what the moment writes and what the disk has around it. The network thread
+// knows light too, but that of another moment.
+namespace save
+
+const TILE_BITS: i32 = 3
+
+/// What a moment writes, and where its light may be another one.
+struct Lighting {
+    table: light.Table,
+    has_sky: bool,
+    /// Whether chunks that the disk does not have are empty, and not only missing.
+    is_endless: bool,
+    /// The files on the disk belong to a world that ends with this moment.
+    is_new: bool,
+    seconds: u32,
+    puts: Vec<Put>,
+    places: Map<world.ChunkPos, u64> = Map.new(),
+    changed: Set<world.ChunkPos> = Set.new(),
+}
+
+fn around(pos: world.ChunkPos) -> Vec<world.ChunkPos> {
+    let found: Vec<world.ChunkPos> = []
+    for x in pos.x - 1..=pos.x + 1 { for z in pos.z - 1..=pos.z + 1 { found.push(world.ChunkPos { x, z }) } }
+    found
+}
+
+/// Gives the chunks with changed blocks their light, and also those beside them, which light may reach from there.
+fn Store.light_up(s: Store, mut making: Making) needs { std.sys.Fs } {
+    if making.changed.is_empty() { return }
+    let l = Lighting {
+        table: s.with_names { n => n.lighting.clone() }, has_sky: s.has_sky, is_endless: making.cut.is_endless, is_new: making.cut.level.is_some(),
+        seconds: (making.cut.clock_ms / 1000).to_u32(), puts: std.mem.take(mut making.blocks),
+    }
+    for i in 0..l.puts.len() { l.places.insert(l.puts[i].pos, i) }
+    let tiles: Map<(i32, i32), Set<world.ChunkPos>> = Map.new()
+    for pos in making.changed {
+        let _ = l.changed.insert(pos)
+        for other in around(pos) {
+            let tile = (other.x >> TILE_BITS, other.z >> TILE_BITS)
+            if !tiles.contains(tile) { tiles.insert(tile, Set.new()) }
+            let _ = tiles.modify(tile, { mut chunks => let _ = chunks.insert(other) })
+        }
+    }
+    // One tile after the other, so that no record is in memory twice.
+    for (_, chunks) in tiles.entries() {
+        for put in move s.light_tile(l, chunks.items()) { if l.places.lookup(put.pos) is .Some(i) { l.puts[i] = move put } else { l.puts.push(move put) } }
+    }
+    making.blocks = std.mem.take(mut l.puts)
+}
+
+/// The records of these chunks that get other light.
+fn Store.light_tile(s: Store, l: Lighting, chunks: Vec<world.ChunkPos>) -> Vec<Put> needs { std.sys.Fs } {
+    let lights = light.Lights.new(l.table.clone(), l.has_sky)
+    let near: Set<world.ChunkPos> = Set.new()
+    for pos in chunks { for other in around(pos) { let _ = near.insert(other) } }
+    for pos in near.items() { if s.blocks_for_light(l, pos) is .Some(blocks) { lights.arrive(pos.x, pos.z, move blocks) } }
+    let _ = lights.settle()
+    let lit: Vec<Put> = []
+    for pos in chunks {
+        // What nobody can read stays as it is, down to the last byte.
+        if s.is_shut(pos) || !lights.has(pos.x, pos.z) { continue }
+        // Only right if everything beside the chunk is there. If not, whoever loads the chunk works it out.
+        let is_whole = std.slice.all(around(pos), { other => lights.has(other.x, other.z) })
+        let levels: Option<light.ChunkLight> = if is_whole { lights.chunk(pos.x, pos.z) } else { .None }
+        if s.relight(l, pos, levels) is .Some(put) { lit.push(move put) }
+    }
+    lit
+}
+
+/// The bytes of the chunk as the moment has them, or nothing if there are none or nobody can read them.
+fn Store.bytes_now(s: Store, l: Lighting, pos: world.ChunkPos) -> Result<Option<Vec<u8>>, ()> needs { std.sys.Fs } {
+    try {
+        if l.places.lookup(pos) is .Some(i) {
+            if l.puts[i].data is .Some(data) { return .Ok(.Some(unpack_record(l.puts[i].form, data)?)) }
+        } else if !l.is_new && s.record("region", pos)? is .Some((form, data)) { return .Ok(.Some(unpack_record(form, data)?)) }
+        .Ok(.None)
+    } catch {
+        Unreadable { .. } => .Err(()),
+        std.sys.IoError { .. } => .Err(()),
+    }
+}
+
+fn Store.blocks_for_light(s: Store, l: Lighting, pos: world.ChunkPos) -> Option<light.Blocks> needs { std.sys.Fs } {
+    let .Ok(found) = s.bytes_now(l, pos) else { return .None }
+    let sections: Vec<world.SectionCopy> = Vec.filled(s.heights.count.to_u64(), world.SectionCopy.Air)
+    if found is .Some(bytes) {
+        let read = s.with_names { n => try { Result.Ok(n.read_chunk(bytes, pos, s.heights)?) } catch { bad => Result.Err(bad) } }
+        let .Ok(.Finished(chunk)) = read else { return .None }
+        sections = [.Packed(section.blocks.clone()) for section in chunk.sections]
+    } else if !l.is_endless { return .None }
+    .Some(world.ChunkCopy { pos, sections, biomes: [] }.for_light(l.table))
+}
+
+/// A record with this light, if that is not what the chunk has. Nobody believes the light of a chunk that has none, so it may
+/// stay without.
+fn Store.relight(s: Store, l: Lighting, pos: world.ChunkPos, levels: Option<light.ChunkLight>) -> Option<Put> needs { std.sys.Fs } {
+    let .Ok(.Some(bytes)) = s.bytes_now(l, pos) else { return .None }
+    try {
+        if !l.changed.contains(pos) || levels.is_none() {
+            let .Some(old) = read_light(bytes, s.heights)? else { return .None }
+            if levels is .Some(new) && has_same_light(new, old) { return .None }
+        }
+        .Some(Put { pos, form: .Zlib, data: .Some(nbt.pack(with_light(bytes, levels, s.heights)?.view_of(), .Zlib)), seconds: l.seconds })
+    } catch { nbt.BadNbt { .. } => .None }
+}
+
+fn has_same_light(new: light.ChunkLight, old: [light.LitSection]) -> bool {
+    let has_sky_above = false
+    let i = new.sections.len()
+    while i > 0 {
+        i -= 1
+        let now = new.sections[i]
+        let before = old[i]
+        if !is_same(now.lamps, before.lamps) { return false }
+        if before.is_stored {
+            has_sky_above = true
+            if !is_same(new.sky_in(i), before.sky) { return false }
+        } else if now.is_stored && !is_dark(now.sky) && (has_sky_above || !is_same(now.sky, .Even { level: light.FULL })) { return false }
+    }
+    true
+}
+
+fn is_light(r: nbt.Reader) -> bool fails { nbt.BadNbt } { r.name_is(LIGHT_ON) || r.name_is(SKY) || r.name_is(LAMPS) || r.name()?.starts_with(LIGHT_MARK) }
+
+/// The same chunk with this light, or with none.
+fn with_light(bytes: [u8], levels: Option<light.ChunkLight>, heights: world.Heights) -> std.bytes.Bytes fails { nbt.BadNbt } {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    nbt.begin_file(mut out)
+    let fields: Vec<Vec<(str, Vec<u8>)>> = if levels is .Some(new) { light_fields(new) } else { Vec.filled(heights.count.to_u64() + 2, []) }
+    if levels.is_some() { nbt.put_bool(mut out, LIGHT_ON, true) }
+    let r = nbt.Reader.of_file(bytes)?
+    loop {
+        let from = r.position()
+        let .Some(kind) = r.next()? else { break }
+        if kind == .List && r.name_is("sections") {
+            let sections = dark_sections(mut r, heights)?
+            let count: u64 = 0
+            for i in 0..sections.len() { if !sections[i].is_empty() || !fields[i].is_empty() { count += 1 } }
+            nbt.begin_list(mut out, "sections", .Compound, count)
+            for i in 0..sections.len() {
+                if sections[i].is_empty() && fields[i].is_empty() { continue }
+                nbt.put_byte(mut out, "Y", (heights.lowest + i.to_i32() - 1).to_i8())
+                for (start, end) in sections[i] { out.push_bytes(bytes[start..end]) }
+                for (name, layer) in fields[i] { nbt.put_bytes(mut out, name, layer) }
+                nbt.end_compound(mut out)
+            }
+            continue
+        }
+        let is_over = is_light(r)?
+        let _ = r.skip(kind)?
+        if !is_over { out.push_bytes(bytes[from..r.position()]) }
+    }
+    nbt.end_compound(mut out)
+    out
+}
+
+/// Where everything but light and `Y` lies in each section, from the one below the world to the one above.
+fn dark_sections(mut r: nbt.Reader, heights: world.Heights) -> Vec<Vec<(u64, u64)>> fails { nbt.BadNbt } {
+    let sections: Vec<Vec<(u64, u64)>> = Vec.filled(heights.count.to_u64() + 2, [])
+    for _ in 0..r.list(.Compound)? {
+        let (y, fields): (i32, Vec<(u64, u64)>) = (0, [])
+        loop {
+            let from = r.position()
+            let .Some(kind) = r.next()? else { break }
+            if kind == .Byte && r.name_is("Y") {
+                y = r.byte()?.to_i32()
+                continue
+            }
+            let is_over = is_light(r)?
+            let _ = r.skip(kind)?
+            if !is_over { fields.push((from, r.position())) }
+        }
+        let place = y - heights.lowest + 1
+        if place >= 0 && place.to_u64() < sections.len() { sections[place.to_u64()] = fields }
+    }
+    sections
+}
+
+/// The light in a file, if it is said to be right. A section counts as stored when it has light of the sky. Where vanilla finds
+/// none it is dark in a section with blocks, and bright above all of them.
+fn read_light(bytes: [u8], heights: world.Heights) -> Option<Vec<light.LitSection>> fails { nbt.BadNbt } {
+    let r = nbt.Reader.of_file(bytes)?
+    let is_lit = false
+    let sections = Vec.filled(heights.count.to_u64() + 2, light.LitSection { is_stored: false, sky: DARK, lamps: DARK })
+    while r.next()? is .Some(kind) {
+        if r.name_is(LIGHT_ON) && kind == .Byte { is_lit = r.bool()? }
+        else if r.name_is("sections") && kind == .List {
+            for _ in 0..r.list(.Compound)? {
+                let y: i32 = 0
+                let section = light.LitSection { is_stored: false, sky: DARK, lamps: DARK }
+                while r.next()? is .Some(field) {
+                    if field == .Byte && r.name_is("Y") { y = r.byte()?.to_i32() }
+                    else if field == .Bytes && r.name_is(SKY) { section.sky = .Levels(read_layer(mut r)?); section.is_stored = true }
+                    else if field == .Bytes && r.name_is(LAMPS) { section.lamps = .Levels(read_layer(mut r)?) }
+                    else { let _ = r.skip(field)? }
+                }
+                let place = y - heights.lowest + 1
+                if place >= 0 && place.to_u64() < sections.len() { sections[place.to_u64()] = section }
+            }
+        } else { let _ = r.skip(kind)? }
+    }
+    if is_lit { .Some(sections) } else { .None }
+}
+
+fn read_layer(mut r: nbt.Reader) -> Vec<u8> fails { nbt.BadNbt } {
+    let bytes = r.byte_array()?.to_vec()
+    if bytes.len() != light.LAYER_BYTES { fail r.bad("${bytes.len()} bytes of light") }
+    bytes
+}
+
+const DARK: light.Layer = .Even { level: 0 }
+
+fn is_dark(layer: light.Layer) -> bool { is_same(layer, DARK) }
+
+fn is_same(a: light.Layer, b: light.Layer) -> bool {
+    if a is .Even { level: one } && b is .Even { level: other } { return one == other }
+    std.bytes.eq(layer_bytes(a), layer_bytes(b))
+}
+
+fn layer_bytes(layer: light.Layer) -> Vec<u8> {
+    match layer {
+        .Even { level } => Vec.filled(light.LAYER_BYTES, level << 4 | level),
+        .Levels { bytes } => bytes.clone(),
+    }
+}
+
+const LIGHT_ON: str = "isLightOn"
+const SKY: str = "SkyLight"
+const LAMPS: str = "BlockLight"
+/// Paper and others mark with such fields which light they have worked out.
+const LIGHT_MARK: str = "starlight."
+
+/// The light fields of each section, without dark layers. But one below light of the sky is written: not every reader takes it
+/// for dark.
+fn light_fields(levels: light.ChunkLight) -> Vec<Vec<(str, Vec<u8>)>> {
+    let fields: Vec<Vec<(str, Vec<u8>)>> = [[] for _ in levels.sections]
+    let is_dark_above = !levels.has_sky
+    let i = levels.sections.len()
+    while i > 0 {
+        i -= 1
+        let section = levels.sections[i]
+        if !is_dark(section.lamps) { fields[i].push((LAMPS, layer_bytes(section.lamps))) }
+        if !section.is_stored || is_dark_above && is_dark(section.sky) { continue }
+        let bytes = layer_bytes(section.sky)
+        is_dark_above = std.slice.all(bytes[0..light.LAYER_BYTES / 16], { byte => byte == 0 })
+        fields[i].push((SKY, move bytes))
+    }
+    fields
+}

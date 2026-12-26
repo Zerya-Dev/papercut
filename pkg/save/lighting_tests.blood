@@ -1,0 +1,145 @@
+namespace save
+
+const EVERYWHERE: u64 = 4096
+
+/// A layer of stone, and air over it.
+fn plain_chunk(pos: world.ChunkPos) -> world.ChunkCopy {
+    world.ChunkCopy { pos, sections: [.Packed(world.Cells.filled(1)), .Air], biomes: [world.Cells.filled(0), world.Cells.filled(0)] }
+}
+
+/// The changes of one moment: whole new chunks, or one block in a chunk that is there.
+fn plain_sketch(pos: world.ChunkPos, changed: [(u32, u16)]) -> Sketch {
+    Sketch { copy: plain_chunk(pos), undone: changed.to_vec(), marks: world.Marks.new(), business: world.Business.new(), replaced: [], has_same_blocks: false, parts: Parts { blocks: true, entities: false } }
+}
+
+fn write_sketches(s: Store, chunks: [Sketch]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let level = some_level()
+    let w = Writer { state: level.state(), level }
+    s.begin_moment(Cut { state: w.state.clone(), clock_ms: 5000, is_endless: false })
+    // Neighbours may come one after the other.
+    for sketch in chunks {
+        s.add_to_moment([sketch.clone()], false)
+        if !w.receive(s, false) { return false }
+    }
+    s.add_to_moment([], true)
+    w.receive(s, false) && s.saved_count() > 0
+}
+
+fn light_on_disk(s: Store, x: i32, z: i32) -> Option<light.ChunkLight> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable, nbt.BadNbt } {
+    let .Some((form, data)) = read_record(s.region_folder(), world.ChunkPos { x, z })? else { return .None }
+    let .Some(sections) = read_light(unpack_record(form, data)?, s.heights)? else { return .None }
+    .Some(light.ChunkLight { has_sky: s.has_sky, sections })
+}
+
+fn lamp_store(has_sky: bool) -> Store fails { pack.BadPack } {
+    let blocks = world.Blocks.sample_with([("block/redstone_block", r#"{"light_emission":15}"#), ("block/air", r#"{"light_dampening":0}"#)])?
+    Store.new("w", OVERWORLD, LOW, world.Climate { has_sky, ..world.Climate {} }, Names.new(blocks, ["plains"]), world.SPAWN)
+}
+
+const LAMP: u16 = 4
+
+fn square(from: i32, to: i32) -> Vec<world.ChunkPos> {
+    let found: Vec<world.ChunkPos> = []
+    for x in from..=to { for z in from..=to { found.push(world.ChunkPos { x, z }) } }
+    found
+}
+
+test "a lamp at a border lights the file of the chunk beside it, and goes out in both" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = lamp_store(false)?
+        defer Store.release(move s)
+        assert write_sketches(s, [plain_sketch(pos, []) for pos in square(-3, 3)])
+        // x 15, y 0, z 15 of the upper section.
+        let corner = EVERYWHERE.to_u32() + 255
+        assert write_sketches(s, [plain_sketch(world.ChunkPos { x: 0, z: 0 }, [(corner, LAMP)])])
+        let levels = [light_on_disk(s, 0, 0)?.get()?.lamps_at(15, 16, 15), light_on_disk(s, 1, 0)?.get()?.lamps_at(0, 16, 15), light_on_disk(s, 1, 1)?.get()?.lamps_at(0, 16, 0)]
+        assert levels == [15, 14, 13]
+        assert write_sketches(s, [plain_sketch(world.ChunkPos { x: 0, z: 0 }, [])])
+        for (x, z) in [(0i32, 0i32), (1i32, 0i32), (1i32, 1i32)] {
+            let sections = light_on_disk(s, x, z)?.get()?.sections
+            // No sky either, there is none in this world.
+            assert std.slice.all(sections, { section => section.lamps == DARK && !section.is_stored })
+        }
+    } }
+}
+
+test "a chunk that lacks one beside it leaves its light to whoever loads it" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = lamp_store(true)?
+        defer Store.release(move s)
+        assert write_sketches(s, [plain_sketch(pos, []) for pos in square(-1, 1)])
+        assert light_on_disk(s, 0, 0)? is .Some(_)
+        assert light_on_disk(s, 1, 0)?.is_none()
+    } }
+}
+
+test "a chunk that loses one beside it loses its light, whether it changed or the one on the other side" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = lamp_store(true)?
+        defer Store.release(move s)
+        for changed in [at_chunk(0, 0), at_chunk(1, 0)] {
+            assert write_sketches(s, [plain_sketch(pos, []) for pos in square(-2, 2)])
+            assert light_on_disk(s, 0, 0)? is .Some(_)
+            write_region(s.region_folder(), [Put { pos: at_chunk(-1, 0), form: .Zlib, data: .None, seconds: 0 }])?
+            assert write_sketches(s, [plain_sketch(changed, [(5, LAMP)])])
+            assert light_on_disk(s, 0, 0)?.is_none()
+        }
+    } }
+}
+
+/// The file of a chunk with one text in it replaced.
+fn write_other(s: Store, pos: world.ChunkPos, old: str, new: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable, nbt.BadNbt, nbt.BadText } {
+    let .Some((form, data)) = read_record(s.region_folder(), pos)? else { return [] }
+    let text = nbt.Value.Compound(nbt.read_file(unpack_record(form, data)?, ENOUGH)?.fields).format()
+    let bytes = nbt.write_file(nbt.Root { fields: compound(text.replace(old, new))? })
+    write_region(s.region_folder(), [Put { pos, form: .Bare, data: .Some(bytes.clone()), seconds: 0 }])?
+    bytes
+}
+
+test "light never touches a chunk that Papercut cannot read, and none that is shut" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = lamp_store(true)?
+        defer Store.release(move s)
+        let others = [
+            ("DataVersion: $DATA_VERSION", "DataVersion: 9999"), ("minecraft:full", "minecraft:spawn"), ("minecraft:full", "my:status"),
+            ("minecraft:stone", "my:stone"), ("minecraft:plains", "my:plains"), ("isLightOn", "isLightOn"),
+        ]
+        for i in 0..others.len() {
+            assert write_sketches(s, [plain_sketch(pos, []) for pos in square(-2, 2)])
+            let beside = at_chunk(1, 0)
+            let before = write_other(s, beside, others[i].0, others[i].1)?
+            // The last one can be read, but its entities cannot.
+            assert (s.find(beside) is .Chunk(_)) == (i == others.len() - 1)
+            if i == others.len() - 1 { s.shut.with { mut shut => let _ = shut.insert(beside) } }
+            assert write_sketches(s, [plain_sketch(at_chunk(0, 0), [(EVERYWHERE.to_u32() + 255, LAMP)])])
+            assert read_record(s.region_folder(), beside)? == .Some((.Bare, before))
+            assert light_on_disk(s, 0, 1)? is .Some(_) || i < others.len() - 1
+        }
+    } }
+}
+
+test "a dark section below a bright one is dark in the file, too" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = lamp_store(true)?
+        defer Store.release(move s)
+        assert write_sketches(s, [plain_sketch(pos, []) for pos in square(-1, 1)])
+        let found = light_on_disk(s, 0, 0)?.get()?
+        assert found.sky_at(3, 16, 3) == 15 && found.sky_at(3, 15, 3) == 0 && found.sky_at(3, 0, 3) == 0
+        // The one below that has no blocks: whoever reads it takes the dark above.
+        assert [section.is_stored for section in found.sections] == [false, true, true, false]
+    } }
+}
+
+test "new light leaves everything else in a chunk as it was" {
+    let file = compound("{DataVersion: $DATA_VERSION, isLightOn: 1b, \"starlight.light_version\": 10, \"my:field\": {a: 1b}, sections: [{Y: -1b, SkyLight: [B; 1b]}, {Y: 0b, block_states: {palette: []}, BlockLight: [B; 1b], \"starlight.sky\": 3, \"my:other\": 2}, {Y: 1b}]}")?
+    let bytes = nbt.write_file(nbt.Root { fields: file })
+    let without = nbt.read_file(with_light(bytes, .None, LOW)?.view_of(), ENOUGH)?.fields
+    assert nbt.Value.Compound(without).format() == "{DataVersion: $DATA_VERSION, \"my:field\": {a: 1b}, sections: [{Y: 0b, block_states: {palette: []}, \"my:other\": 2}]}"
+    let bright: light.Layer = .Levels { bytes: Vec.filled(light.LAYER_BYTES, 7u8) }
+    let sections = [light.LitSection { is_stored: false, sky: DARK, lamps: if i == 3 { bright.clone() } else { DARK } } for i in 0..LOW.count.to_u64() + 2]
+    let lit = nbt.read_file(with_light(bytes, .Some(light.ChunkLight { has_sky: false, sections }), LOW)?.view_of(), ENOUGH)?.fields
+    assert lit.whole("isLightOn") == .Some(1)
+    let heights: Vec<i64> = []
+    for one in lit.list("sections").get()?.items() { if one is .Compound(c) { heights.push(c.whole("Y").get()?) } }
+    assert heights == [0, 1]
+}
