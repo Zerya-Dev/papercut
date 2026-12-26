@@ -1,5 +1,6 @@
 import { test, type Context, type Player } from "mpt"
 import { answers } from "./data/answers.ts"
+import { MISFITS } from "./data/misfits.ts"
 
 const players = ["Alice", "Bob"] as const
 
@@ -58,6 +59,28 @@ test("block data: changed with /data", async (context) => {
     remove("Items[0]"), remove('Items[{id:"minecraft:apple"}]'), remove("nothing"), remove("CustomName"), remove("Items"), remove("id"),
   ]
   context.check("answers", await answers(context, [setblock(FULL_CHEST), ...changes.flatMap((change) => [change, get])]))
+})
+
+test("block data: what does not fit", async (context) => {
+  await context.scene.floor("stone", { size: 5 })
+  const left: Record<string, string[]> = {}
+  for (const block of MISFITS) {
+    const got = await answers(context, [`setblock 1 65 1 ${block}`, "data get block 1 65 1", "setblock 1 65 1 air"])
+    left[block] = got.slice(0, 2).map((answer) => answer.split(" -> ")[1]!)
+  }
+  context.check("left", left)
+})
+
+test("commands: which blocks take items", async (context) => {
+  const { scene, check } = context
+  await scene.floor("stone", { size: 5 })
+  const put = (item: string, slot = 0) => `item replace block 1 65 1 container.${slot} with ${item}`
+  for (const [block, commands] of Object.entries({
+    campfire: [put("beef")], lectern: [put("writable_book")], suspicious_sand: [put("stone")], jukebox: [put("stone"), put("air"), put("music_disc_cat")],
+    chiseled_bookshelf: [put("stone"), put("book", 2), put("stone", 2), put("air", 2), put("book", 5)], "chiseled_bookshelf[facing=south]": [put("air"), put("book"), put("air", 1)], decorated_pot: [put("stone")], oak_shelf: [put("stone", 1)],
+  })) {
+    check(block, await answers(context, [`setblock 1 65 1 ${block}`, ...commands].flatMap((command) => [command, "data get block 1 65 1"])).then((read) => read.map((text) => text.replace(/ticks_since_song_started: \d+L, /, ""))))
+  }
 })
 
 test("block data: fields that nobody knows", async (context) => {
@@ -207,6 +230,51 @@ for (const [name, how, rule] of [["destroy", "destroy", true], ["destroy without
     check("drops", drops)
   })
 }
+
+test("block data: what stays of a block that breaks in creative mode", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await player.moveTo("0.5 1 0.5", { ground: true })
+  const told = new Set<string>()
+  const drops: Record<string, string[]> = {}
+  for (const rule of [true, false]) {
+    await player.command(`gamerule block_drops ${rule}`)
+    for (const state of [
+      "beehive", "beehive[honey_level=3]", "beehive{bees:[{entity_data:{id:bee},ticks_in_hive:0,min_ticks_in_hive:600}]}",
+      "bee_nest[honey_level=5]{bees:[{entity_data:{id:bee},ticks_in_hive:0,min_ticks_in_hive:600}]}", "beehive{components:{custom_name:Home}}",
+      "shulker_box", "shulker_box{CustomName:Box}", "shulker_box{components:{custom_data:{a:1}}}", "shulker_box{Items:[{Slot:0b,id:stone}],CustomName:Box}",
+      "decorated_pot{sherds:{front:angler_pottery_sherd}}", "banner{CustomName:Flag}".replace("banner", "red_banner"), "chest{CustomName:Box}",
+    ]) {
+      await player.command(setblock(state))
+      await step()
+      await player.break(POS)
+      await step(2)
+      // Bees count the ticks inside only in vanilla.
+      drops[`${state} ${rule}`] = itemsOf(player, told).map((item) => item.replace(/,ticks_in_hive:\d+/, ""))
+      await player.command("kill @e[type=item]")
+      await step(2)
+    }
+  }
+  check("drops", drops)
+})
+
+test("block data: a picked block", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 5 })
+  await player.moveTo("0.5 1 0.5", { ground: true })
+  for (const state of [
+    "red_banner{patterns:[{pattern:creeper,color:lime}],CustomName:Flag}", "white_wall_banner{CustomName:Wall}", "red_banner{components:{custom_data:{a:1}}}",
+    "decorated_pot{sherds:{front:angler_pottery_sherd}}", "decorated_pot", "decorated_pot{item:{id:stone}}", "copper_golem_statue[copper_golem_pose=star]", "copper_golem_statue",
+    "copper_golem_statue{components:{custom_name:Statue}}", "chest{CustomName:Box}", "shulker_box{Items:[{Slot:0b,id:stone}],CustomName:Box}", "beehive[honey_level=3]",
+    "beehive{bees:[{entity_data:{id:bee},ticks_in_hive:0,min_ticks_in_hive:600}]}", "player_head{profile:Notch}", "oak_sign{front_text:{messages:[a,b,c,d]}}",
+    "beacon{CustomName:Light}", "enchanting_table{CustomName:Books}", "light[level=3]", "candle[candles=3]",
+  ]) {
+    await player.command("clear")
+    await player.command(setblock(state))
+    await step()
+    await player.pick(POS)
+    await step(2)
+    check(state, player.inventory)
+  }
+})
 
 const signal = `data get block 4 65 1 OutputSignal`
 

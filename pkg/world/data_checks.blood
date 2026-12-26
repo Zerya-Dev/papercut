@@ -1,0 +1,159 @@
+/// What becomes of data that does not fit. Clients refuse components with a wrong form, and what a block keeps becomes one
+/// when it breaks.
+namespace world
+
+const DYE_OF_ITEM: str = "minecraft:dye"
+const LOCK_OF_ITEM: str = "minecraft:lock"
+const UUID_NUMBERS: u64 = 4
+const PLACE_NUMBERS: u64 = 3
+const BEACON_EFFECTS: [str; 6] = ["minecraft:speed", "minecraft:haste", "minecraft:resistance", "minecraft:jump_boost", "minecraft:strength", "minecraft:regeneration"]
+
+/// Whether the items of a block still wait for somebody who looks.
+fn DataType.has_loot(t: DataType, given: nbt.Compound) -> bool {
+    t.owns(LOOT_FIELD) && given.text(LOOT_FIELD) is .Some(name) && pack.is_id(pack.full_id(name))
+}
+
+/// Nothing counts as missing.
+fn DataField.read(field: DataField, type: DataType, given: nbt.Compound, value: nbt.Value, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    if field.name == LOOT_FIELD { return if type.has_loot(given) { .Some(nbt.Value.of(pack.full_id(given.text(LOOT_FIELD) ?? ""))) } else { .None } }
+    if field.name == LOOT_SEED_FIELD && (!type.has_loot(given) || value.whole() == .Some(0)) { return .None }
+    let read = field.kind.read(value, type.slots)?
+    if field.kind == .SignText && read is .Compound(side) { return checked_side(side, items) }
+    let number = items.components.find(field.component) ?? { return .Some(read) }
+    match read {
+        .List(list) if field.kind == .List => field.good_entries(list, number, items, care),
+        .Compound(own) if field.kind == .Compound => field.good_fields(own, number, items, care),
+        _ if field.kind == .Message => tidy_text(read, number, items),
+        _ => try { .Some(items.components.tidy(number, read, care)?) } catch { item.Wrong { .. } => if care == .Keep { .Some(read) } else { .None } },
+    }
+}
+
+/// Without the parts that are wrong, if anything is left then. Every client can read it.
+fn tidy_text(text: nbt.Value, number: u32, items: item.Items) -> Option<nbt.Value> { try { .Some(items.components.tidy(number, text, .Drop)?) } catch { item.Wrong { .. } => .None } }
+
+/// Each entry stands for itself.
+fn DataField.good_entries(field: DataField, list: nbt.List, number: u32, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    let good: Vec<nbt.Value> = []
+    for entry in list.items() {
+        try {
+            if items.components.tidy(number, .List(nbt.List.of([entry.clone()])), care)? is .List(tidy) { good.append_move(tidy.items().to_vec()) }
+        } catch { item.Wrong { .. } => if care == .Keep { good.push(entry.clone()) } }
+    }
+    if good.is_empty() && field.new.is_none() { .None } else { .Some(.List(nbt.List.of(good))) }
+}
+
+/// Each field stands for itself. A lock that asks for nothing is still one.
+fn DataField.good_fields(field: DataField, own: nbt.Compound, number: u32, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    let good = nbt.Compound.new()
+    for one in own.fields {
+        let alone = nbt.Compound.new()
+        alone.fields.push(one.clone())
+        if field.component == LOCK_OF_ITEM && one.name.to_str() == "count" && !is_range(one.value) { continue }
+        try {
+            if items.components.tidy(number, .Compound(alone), care)? is .Compound(tidy) { good.merge(tidy) }
+        } catch { item.Wrong { .. } => if care == .Keep { good.fields.push(one.clone()) } }
+    }
+    if good.fields.is_empty() && field.component != LOCK_OF_ITEM { .None } else { .Some(.Compound(good)) }
+}
+
+/// A number, or limits of which the lower one is not above the other.
+fn is_range(value: nbt.Value) -> bool {
+    let .Compound(limits) = value else { return value.whole().is_some() }
+    let (least, most) = (limits.whole("min"), limits.whole("max"))
+    let is_wrong = limits.has("min") && least.is_none() || limits.has("max") && most.is_none()
+    !is_wrong && (least.is_none() || most.is_none() || (least ?? 0) <= (most ?? 0))
+}
+
+/// One side of a sign: four lines, a color and whether it glows. Without four good lines there is nothing, and
+/// filtered ones count only if they differ.
+fn checked_side(given: nbt.Compound, items: item.Items) -> Option<nbt.Value> {
+    let side = nbt.Compound.new()
+    let lines = good_lines(given, "messages", items)?
+    side.set("messages", .List(lines.clone()))
+    if good_lines(given, "filtered_messages", items) is .Some(filtered) && nbt.Value.List(filtered.clone()) != nbt.Value.List(lines) { side.set("filtered_messages", .List(filtered)) }
+    let color = given.text("color") ?? ""
+    side.set("color", nbt.Value.of(if is_dye(color, items) { color } else { "black" }))
+    side.set("has_glowing_text", .Byte(if (given.whole("has_glowing_text") ?? 0) != 0 { 1 } else { 0 }))
+    .Some(.Compound(side))
+}
+
+fn good_lines(side: nbt.Compound, name: str, items: item.Items) -> Option<nbt.List> {
+    let lines = side.list(name)?
+    if lines.items().len() < SIGN_LINES { return .None }
+    let number = items.components.find(NAME_OF_ITEM)
+    let good: Vec<nbt.Value> = []
+    for line in lines.items()[..SIGN_LINES] {
+        good.push(match number {
+            .Some(number) => tidy_text(line, number, items)?,
+            .None => line.clone(),
+        })
+    }
+    .Some(nbt.List.of(good))
+}
+
+fn is_dye(color: str, items: item.Items) -> bool {
+    let number = items.components.find(DYE_OF_ITEM) ?? { return !color.is_empty() }
+    try {
+        let _ = items.components.tidy(number, nbt.Value.of(color), .Refuse)?
+        true
+    } catch { item.Wrong { .. } => false }
+}
+
+fn DataKind.read(kind: DataKind, value: nbt.Value, slots: u64) -> Option<nbt.Value> {
+    match kind {
+        // All of them are switches.
+        .Byte => .Some(.Byte(if value.whole()?.to_i8() != 0 { 1 } else { 0 })),
+        .Short => .Some(.Short(value.whole()?.to_i16())),
+        .Int => .Some(.Int(value.whole()?.to_i32())),
+        .Long => .Some(.Long(value.whole()?)),
+        .Float => .Some(.Float(value.number()?.to_f32())),
+        .Double => .Some(.Double(value.number()?)),
+        .Text => if value.kind() == .Text { .Some(value.clone()) } else { .None },
+        .Message => if value.kind() is .Text | .Compound | .List { .Some(value.clone()) } else { .None },
+        .Ints => if value.kind() == .Ints { .Some(value.clone()) } else { .None },
+        .Uuid => read_numbers(value, UUID_NUMBERS),
+        .Place => read_numbers(value, PLACE_NUMBERS),
+        .Slots => read_slots(value, slots),
+        .List => if value.kind() == .List { .Some(value.clone()) } else { .None },
+        .Counts => if value is .Compound(own) { .Some(read_counts(own)) } else { .None },
+        .Compound | .Components | .Item | .SignText => if value.kind() == .Compound { .Some(value.clone()) } else { .None },
+        .BeaconEffect => {
+            let .Text(name) = value else { return .None }
+            let id = pack.full_id(name.to_str())
+            if std.slice.any(BEACON_EFFECTS, { one => one == id }) { .Some(nbt.Value.of(id)) } else { .None }
+        },
+        .Any => .Some(value.clone()),
+    }
+}
+
+fn read_numbers(value: nbt.Value, count: u64) -> Option<nbt.Value> {
+    let numbers: Vec<i32> = match value {
+        .Ints(numbers) => numbers.clone(),
+        .List(list) => [(one.whole()?).to_i32() for one in list.items()],
+        _ => return .None,
+    }
+    if numbers.len() == count { .Some(.Ints(numbers)) } else { .None }
+}
+
+/// Each slot once, and only those that there are.
+fn read_slots(value: nbt.Value, slots: u64) -> Option<nbt.Value> {
+    let .Ints(numbers) = value else { return .None }
+    let known: Vec<i32> = []
+    for slot in numbers { if slot >= 0 && slot.to_u64() < slots && !known.contains(slot) { known.push(slot) } }
+    .Some(.Ints(known))
+}
+
+fn read_components(value: nbt.Value, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    let .Compound(own) = value else { return .None }
+    .Some(.Compound(item.written_parts(items.components.parts(0, own, if care == .Refuse { .Drop } else { care }) ?? [])))
+}
+
+/// Numbers by ids.
+fn read_counts(given: nbt.Compound) -> nbt.Value {
+    let counts = nbt.Compound.new()
+    for field in given.fields {
+        let id = pack.full_id(field.name.to_str())
+        if pack.is_id(id) && field.value.whole() is .Some(count) { counts.set(id, .Int(count.to_i32())) }
+    }
+    .Compound(counts)
+}
