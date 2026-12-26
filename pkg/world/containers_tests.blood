@@ -123,3 +123,88 @@ test "a chest that breaks after a moment is saved as it was" {
         assert e.world.awaited_data(e.blocks, chunk).is_empty()
     }
 }
+
+/// A player in survival mode clicks on the south side of a new block with a new stack.
+fn Engine.clicked_with(mut e: Engine, block: str, stack: str) needs { Journal } fails { std.sys.IoError } {
+    for command in ["gamemode survival", "tp @s 2.5 64 3.5 180 0", "clear", "kill @e[type=item]", "setblock 2 64 0 air", "setblock 2 64 0 $block", "item replace entity @s weapon.mainhand with $stack"] { e.told(command.clone())? }
+    e.tick([.UseBlock { player: CLICKER, pos: PLACE, face: .South, point: Face.South.middle(), sequence: 0 }])?
+}
+
+@tag("minecraft")
+test "a block takes only the items that belong into it" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        for (block, item, count, left) in [
+            ("jukebox", "music_disc_cat", 1u8, 0u8), ("jukebox", "stick", 1, 1), ("jukebox{RecordItem:{id:music_disc_far}}", "music_disc_cat", 1, 1),
+            ("lectern[facing=south]", "written_book", 3, 2), ("lectern[facing=south]", "book", 3, 3),
+            ("chiseled_bookshelf[facing=south]", "book", 3, 2), ("chiseled_bookshelf[facing=south]", "stick", 3, 3), ("chiseled_bookshelf[facing=north]", "book", 3, 3),
+            ("oak_shelf[facing=south]", "stick", 3, 0), ("oak_shelf[facing=north]", "stick", 3, 3),
+            ("decorated_pot", "stick", 5, 4), ("decorated_pot{item:{id:stick,count:63}}", "stick", 5, 4), ("decorated_pot{item:{id:stick,count:64}}", "stick", 5, 5),
+            ("decorated_pot{item:{id:stone,count:1}}", "stick", 5, 5),
+        ] {
+            e.clicked_with(block, "$item $count")?
+            assert "$count $item on $block: ${e.world.players[0].bag.held().count}" == "$count $item on $block: $left"
+        }
+    }
+}
+
+@tag("minecraft")
+test "a book falls if there is no room for it" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        e.clicked_with("chiseled_bookshelf[facing=south]", "book")?
+        e.told("give @s stone 2304")?
+        e.told("kill @e[type=item]")?
+        e.tick([.UseBlock { player: CLICKER, pos: PLACE, face: .South, point: Face.South.middle(), sequence: 0 }])?
+        assert e.count_of("book") == 1 && e.world.stacks_at(e.blocks, PLACE).all({ stack => stack.is_empty() })
+    }
+}
+
+@tag("minecraft")
+test "only operators break blocks that run commands" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        e.tick([.Join { player: OTHER, uuid_high: 1, uuid_low: 2, name: "Other", level: 1 }])?
+        for command in ["gamemode creative @a", "tp @a 2.5 64 3.5", "setblock 2 64 0 command_block{Command:say}"] { e.told(command.clone())? }
+        e.tick([.BreakBlock { player: OTHER, pos: PLACE, face: .South, sequence: 0 }])?
+        assert text_at(e, PLACE).starts_with("command_block")
+        e.tick([.BreakBlock { player: CLICKER, pos: PLACE, face: .South, sequence: 0 }])?
+        assert text_at(e, PLACE) == "air"
+    }
+}
+
+@tag("minecraft")
+test "a pot goes to pieces under a sword, and a sign says that it has wax" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        for (stack, whole, sherds) in [("iron_sword", 0u64, 1u64), ("stick", 1, 0), ("iron_sword[enchantments={silk_touch:1}]", 1, 0)] {
+            e.clicked_with("stone", stack)?
+            e.told("gamerule block_drops true")?
+            e.told("setblock 2 64 0 decorated_pot{sherds:{front:angler_pottery_sherd}}")?
+            e.tick([.BreakBlock { player: CLICKER, pos: PLACE, face: .South, sequence: 0 }])?
+            assert "$stack ${e.count_of("decorated_pot")} ${e.count_of("angler_pottery_sherd")}" == "$stack $whole $sherds"
+        }
+        e.told("setblock 2 64 0 oak_sign")?
+        let type = e.blocks.data_types.of(e.world.chunks.get(PLACE)).get()?
+        assert type.given_back(compound("{is_waxed:1b}")?).has("minecraft:waxed") && !type.given_back(compound("{is_waxed:0b}")?).has("minecraft:waxed")
+    }
+}
+
+@tag("minecraft")
+test "a comparator reads both halves of a chest, closed slots, and nothing through a block with full power" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        for command in ["setblock 2 64 0 crafter{disabled_slots:[I;0,4],Items:[{Slot:1b,id:stone,count:1}]}", "setblock 5 64 0 chest[type=left,facing=north]", "setblock 6 64 0 chest[type=right,facing=north]{Items:[{Slot:0b,id:stone,count:1}]}"] { e.told(command.clone())? }
+        assert e.world.strength_of(e.blocks, PLACE, .North) == .Some(3)
+        assert e.world.strength_of(e.blocks, at(5, 64, 0), .North) == .Some(1) && e.world.strength_of(e.blocks, at(6, 64, 0), .North) == .Some(1)
+
+        for (power, output) in [("air", 1u8), ("lever[face=floor,powered=true]", 15)] {
+            for command in ["setblock 2 64 0 air", "setblock 3 64 0 stone", "setblock 3 65 0 $power", "setblock 4 63 0 stone", "setblock 4 64 0 comparator[facing=west]", "setblock 2 64 0 barrel{Items:[{Slot:0b,id:stone,count:1}]}"] { e.told(command.clone())? }
+            for _ in 0..4 { e.tick([])? }
+            assert "$power ${e.world.chunks.output(at(4, 64, 0))}" == "$power $output"
+        }
+        // The copy gives the same before it looks for itself.
+        e.told("clone 4 64 0 4 64 0 4 64 3")?
+        assert e.world.chunks.output(at(4, 64, 3)) == 15
+    }
+}
