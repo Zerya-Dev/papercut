@@ -5,7 +5,8 @@ pub struct BadTable { pub message: str }
 
 const MOST_AT_ONCE: f64 = 100000.0
 
-/// What falls out of a block or a mob, as a file in `loot_table` says it. Explosions and enchantments do not exist yet.
+/// What falls out of a block or a mob, as a file in `loot_table` says it. Explosions do not exist yet, and of the enchantments only
+/// those that a condition asks about.
 pub struct Table {
     pools: Vec<Pool> = [],
     changes: Vec<Change> = [],
@@ -36,6 +37,8 @@ enum Condition {
     NoneOf { terms: Vec<Condition> }
     Chance { chance: f32 }
     Tool { items: Vec<u16> }
+    /// See `Shelf.passes`.
+    ToolPasses { id: str, trial: nbt.Value }
     Somebody
 }
 
@@ -61,6 +64,7 @@ pub trait Around {
     /// Whether the block so far above the broken one is one of these with these values. Names can be tags.
     fn has_block(s: Self, up: i32, blocks: [str], state: [Wanted]) -> bool
     fn tool(s: Self) -> u16
+    fn tool_passes(s: Self, id: str, trial: nbt.Value) -> bool
     fn is_somebody(s: Self) -> bool
 }
 
@@ -138,7 +142,7 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
     if value.as_str() is .Some(name) {
         return match name {
             "minecraft:tool/can_shear" => .Tool { items: names.items_of(["minecraft:shears"]) },
-            "minecraft:tool/can_silk_touch" => .Never,
+            "minecraft:tool/can_silk_touch" => .ToolPasses { id: "minecraft:enchantments", trial: nbt.Value.parse("[{enchantments: silk_touch, levels: {min: 1}}]") ?? .Byte { number: 0 } },
             _ => fail BadTable { message: "there is no predicate '$name'" },
         }
     }
@@ -160,7 +164,7 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
         },
         "random_chance" => .Chance { chance: (number(value, "chance") ?? 0.0).to_f32() },
         "match_tool" => match value.get_view("predicate") {
-            .Some(predicate) => if predicate.get_view("items").is_some() { .Tool { items: names.items_of(texts(predicate, "items")) } } else { .Never },
+            .Some(predicate) => read_tool(predicate, names)?,
             .None => .Never,
         },
         "entity_properties" => {
@@ -169,6 +173,25 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
         },
         other => fail BadTable { message: "there is no condition of the type '$other'" },
     }
+}
+
+fn read_tool(predicate: std.json.Value, names: Names) -> Condition fails { BadTable } {
+    let .Object { keys, values } = predicate else { return .Never }
+    let terms: Vec<Condition> = []
+    for i in 0..keys.len() {
+        match keys[i] {
+            "items" => terms.push(.Tool { items: names.items_of(texts(predicate, "items")) }),
+            "predicates" => if values[i] is .Object { keys: ids, values: trials } {
+                for k in 0..ids.len() {
+                    let (id, trial) = (pack.full_id(ids[k]), value_of(trials[k]) ?? fail BadTable { message: "a test of the tool is nothing" })
+                    try { check_test(id, trial)? } catch { Wrong { why } => fail BadTable { message: "${ids[k]}: $why" } }
+                    terms.push(.ToolPasses { id, trial })
+                }
+            },
+            _ => return .Never,
+        }
+    }
+    .AllOf { terms }
 }
 
 fn texts(value: std.json.Value, field: str) -> Vec<str> { [t.as_str() ?? "" for t in list(value, field)] }
@@ -325,6 +348,7 @@ fn Condition.holds<A: Around>(c: Condition, around: A, mut r: rng.Random) -> boo
         .NoneOf { terms } => !holds_all(terms, around, mut r),
         .Chance { chance } => r.float() < chance,
         .Tool { items } => items.contains(around.tool()),
+        .ToolPasses { id, trial } => around.tool_passes(id, trial),
         .Somebody => around.is_somebody(),
     }
 }
