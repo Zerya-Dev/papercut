@@ -1,10 +1,11 @@
 import { existsSync, readFileSync } from "node:fs"
-import { basename, join, relative } from "node:path"
+import { basename, dirname, join, relative } from "node:path"
 import { loadEngines } from "./engines.ts"
 import { DEFAULT_TESTS } from "./paths.ts"
 import type { Outcome } from "./protocol.ts"
 import type { Finished } from "./reporter.ts"
 
+const MPT = dirname(DEFAULT_TESTS)
 const SUPPORTED: Outcome[] = ["pass", "fail", "flaky"]
 
 /** The tests that an engine is known not to support, one `file > test` in each line. The list may only get shorter. */
@@ -41,13 +42,20 @@ export class Gaps {
     })
   }
 
-  /** Another folder with a few scenes, given with `--dir`, says nothing about the rest of the list. */
+  /** A run of one folder says nothing about the tests of another. */
   #belongsHere(test: string): boolean {
-    return this.#folder === DEFAULT_TESTS || existsSync(join(this.#folder, test.split(" > ")[0]!))
+    const file = test.split(" > ")[0]!
+    if (this.#folder === DEFAULT_TESTS) return existsSync(join(DEFAULT_TESTS, file)) || !existsSync(join(MPT, file))
+    return existsSync(join(this.#isBesideTests ? MPT : this.#folder, file))
+  }
+
+  /** The tests in `mpt/saving` are on the list as `saving/world.test.ts > ...`. */
+  get #isBesideTests(): boolean {
+    return dirname(this.#folder) === MPT && this.#folder !== DEFAULT_TESTS
   }
 
   #key(file: string, name: string, engine: string): string {
     const suffix = ` [${engine}]`
-    return `${relative(this.#folder, file)} > ${name.endsWith(suffix) ? name.slice(0, -suffix.length) : name}`
+    return `${relative(this.#isBesideTests ? MPT : this.#folder, file)} > ${name.endsWith(suffix) ? name.slice(0, -suffix.length) : name}`
   }
 }
