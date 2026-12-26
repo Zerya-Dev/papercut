@@ -1,4 +1,5 @@
 import { test } from "mpt"
+import { answers } from "./data/answers.ts"
 import { before, fill, opens } from "./data/windows.ts"
 
 type Stack = readonly [item: string, count?: number]
@@ -48,6 +49,28 @@ test("grindstone: experience", async (context) => {
   check("orbs", points > 0)
   await player.command("kill @e[type=experience_orb]")
 })
+
+/** The first level of Sharpness is worth 1 point, so there is no chance in it. */
+const WORTH_ONE = {
+  "a sword": "iron_sword[enchantments={sharpness:1}]",
+  "a sword with a curse": "iron_sword[enchantments={sharpness:1,vanishing_curse:1}]",
+  "a book": "enchanted_book[stored_enchantments={sharpness:1}]",
+  "only a curse": "iron_sword[damage=20,enchantments={vanishing_curse:1}]",
+}
+
+for (const [name, item] of Object.entries(WORTH_ONE)) {
+  test(`grindstone: experience of one point (${name})`, async (context) => {
+    const { player, step, check } = context
+    await before(context, "grindstone[facing=west,face=floor]", { "hotbar.0": [item] })
+    await opens(context)
+    const window = player.window()!
+    await window.click("hotbar.0", { input: "quick_move" })
+    await step()
+    await window.click(2)
+    await step(40)
+    check("points", await answers(context, ["experience query @s points"], true))
+  })
+}
 
 const SMITHING: Record<string, readonly [string, string, string]> = {
   "netherite": ["netherite_upgrade_smithing_template", "diamond_sword[damage=5,enchantments={sharpness:3},custom_name=A]", "netherite_ingot"],
