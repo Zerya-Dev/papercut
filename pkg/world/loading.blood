@@ -292,9 +292,11 @@ fn World.take_guests_of(mut w: World, blocks: Blocks, gone: Set<ChunkPos>, mut k
     if !w.has_entities() { return }
     for mob in w.herd.keep(blocks.entities) { let _ = kept.modify(chunk_at(mob.at), { mut k => k.business.mobs.push(mob.clone()) }) }
     for drop in w.drops.keep(blocks.shelf(w.variants)) { let _ = kept.modify(chunk_at(drop.at), { mut k => k.business.drops.push(drop.clone()) }) }
+    for orb in w.orbs.keep() { let _ = kept.modify(chunk_at(orb.at), { mut k => k.business.orbs.push(orb.clone()) }) }
     for one in w.falling.keep() { let _ = kept.modify(chunk_at(one.at), { mut k => k.business.falling.push(one.clone()) }) }
     w.herd.take_out({ at => gone.contains(chunk_at(at)) })
     w.drops.take_out({ at => gone.contains(chunk_at(at)) })
+    w.orbs.take_out({ at => gone.contains(chunk_at(at)) })
     w.falling.take_out({ at => gone.contains(chunk_at(at)) })
     w.collect_events()
 }
@@ -305,6 +307,7 @@ fn chunk_at(at: entity.Spot) -> ChunkPos { ChunkPos { x: at.x.floor().to_i32() >
 fn World.mark_guests_of(mut w: World, gone: Set<ChunkPos>) {
     for body in w.herd.bodies { if gone.contains(chunk_at(body.at)) { let _ = w.chunks.columns.modify(chunk_at(body.at), { mut c => c.is_changed = true }) } }
     for drop in w.drops.list { if gone.contains(chunk_at(drop.body.at)) { let _ = w.chunks.columns.modify(chunk_at(drop.body.at), { mut c => c.is_changed = true }) } }
+    for orb in w.orbs.list { if gone.contains(chunk_at(orb.body.at)) { let _ = w.chunks.columns.modify(chunk_at(orb.body.at), { mut c => c.is_changed = true }) } }
     for one in w.falling.list { if gone.contains(chunk_at(one.body.at)) { let _ = w.chunks.columns.modify(chunk_at(one.body.at), { mut c => c.is_changed = true }) } }
 }
 
@@ -344,7 +347,7 @@ fn World.bring_back(mut w: World, blocks: Blocks, move kept: KeptChunk, move chu
 }
 
 fn World.take_over(mut w: World, blocks: Blocks, pos: ChunkPos, move business: Business) {
-    let Business { outputs, data, resting, moving, strokes, mobs, drops, falling } = move business
+    let Business { outputs, data, resting, moving, strokes, mobs, drops, falling, orbs } = move business
     let _ = w.chunks.columns.modify(pos, { mut c => c.resting = std.mem.take(mut resting) })
     for (key, strength) in outputs { w.chunks.set_output(BlockPos.unpack(key), strength) }
     w.hire_chunk(blocks, pos)
@@ -353,12 +356,12 @@ fn World.take_over(mut w: World, blocks: Blocks, pos: ChunkPos, move business: B
     if last > 0 && w.loading.passages[last - 1].pos == pos { w.loading.passages[last - 1].data = w.chunks.data_mark(pos) }
     w.pistons.moving.append_move(moving)
     w.pistons.strokes.append_move(strokes)
-    w.bring_guests(blocks, pos, mobs, drops, falling)
+    w.bring_guests(blocks, pos, mobs, drops, falling, orbs)
 }
 
 /// A server that was killed may leave somebody in two chunks. Whoever is here already does not come a second time, as in vanilla.
-fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity.KeptMob], drops: [entity.KeptDrop], falling: [entity.KeptFall]) {
-    if mobs.is_empty() && drops.is_empty() && falling.is_empty() { return }
+fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity.KeptMob], drops: [entity.KeptDrop], falling: [entity.KeptFall], orbs: [entity.KeptOrb]) {
+    if mobs.is_empty() && drops.is_empty() && falling.is_empty() && orbs.is_empty() { return }
     let doubles: Vec<Double> = []
     for mob in mobs {
         if w.has_uuid(mob.uuid) { doubles.push(Double { uuid: mob.uuid, at: mob.at }) } else { w.herd.bring(blocks.entities, mob) }
@@ -373,6 +376,15 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
         w.herd.next_id += 1
         let stack = w.variants.take(blocks.items, drop.stack)
         w.drops.bring(id, drop, stack, blocks.shelf(w.variants), mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64())
+    }
+    for orb in orbs {
+        if w.has_uuid(orb.uuid) {
+            doubles.push(Double { uuid: orb.uuid, at: orb.at })
+            continue
+        }
+        let id = w.herd.next_id
+        w.herd.next_id += 1
+        w.orbs.bring(id, orb, w.orb_seed(id))
     }
     for one in falling {
         if one.state.to_u64() >= blocks.len() { continue }
@@ -391,6 +403,7 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
 fn World.has_uuid(w: World, uuid: (u64, u64)) -> bool {
     std.slice.any(w.players, { p => p.uuid() == uuid }) || std.slice.any(w.herd.lives, { l => l.uuid == uuid })
         || std.slice.any(w.drops.list, { d => d.uuid == uuid }) || std.slice.any(w.falling.list, { f => f.uuid == uuid })
+        || std.slice.any(w.orbs.list, { o => o.uuid == uuid })
 }
 
 /// Takes in a chunk that was ordered, unless nobody wants it any more. Between two ticks.
@@ -435,14 +448,14 @@ fn World.close(mut w: World, pos: ChunkPos) {
 fn World.accept_anywhere(mut w: World, blocks: Blocks, move delivery: Delivery) {
     let Delivery { chunk, hash, .. } = move delivery
     let (pos, marks) = (chunk.pos, std.mem.take(mut chunk.marks))
-    let Business { outputs, data, resting, moving, mobs, drops, falling, .. } = std.mem.take(mut chunk.business)
+    let Business { outputs, data, resting, moving, mobs, drops, falling, orbs, .. } = std.mem.take(mut chunk.business)
     w.chunks.load(move chunk, hash)
     for (key, strength) in outputs { w.chunks.set_output(BlockPos.unpack(key), strength) }
     w.hire_chunk(blocks, pos)
     w.bring_data(blocks, data)
     w.pistons.moving.append_move(moving)
     if marks.count() > 0 || !resting.is_empty() { w.unsettled.push(Unsettled { pos, marks, resting }) }
-    w.bring_guests(blocks, pos, mobs, drops, falling)
+    w.bring_guests(blocks, pos, mobs, drops, falling, orbs)
 }
 
 /// Tells the 3 x 3 chunks that `pos` came or went.

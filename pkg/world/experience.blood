@@ -1,0 +1,177 @@
+namespace world
+
+/// Ticks between two sounds of a new level.
+const CHIME_PAUSE: u64 = 100
+const LEVELS_PER_CHIME: i32 = 5
+const POINTS_PER_LEVEL_LOST: i32 = 7
+const MOST_POINTS_LOST: i32 = 100
+const ORB_PAUSE: u64 = 2
+const ORB_SALT: u64 = 0x6f7262
+/// The orbs around a place take in a new one with the chance of one in so many for each.
+/// Only strange data packs come near it.
+const MOST_GROUND: i64 = 1000000000
+const ORB_CHANCES: i32 = 40
+
+/// What a player has gathered. `bar` is a part of the way to the next level and no number of points, so it is rounded, and
+/// everybody can see that.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Experience {
+    pub level: i32 = 0,
+    pub bar: f32 = 0.0,
+    /// All points of this life.
+    pub total: i32 = 0,
+    /// What the next offers of an enchanting table follow from, or 0 as long as nobody asked.
+    pub seed: i32 = 0,
+}
+
+/// The points from this level to the next one. As in vanilla they wrap at levels that only commands reach.
+fn points_after(level: i32) -> i32 {
+    if level >= 30 { level.wrapping_sub(30).wrapping_mul(9).wrapping_add(112) }
+    else if level >= 15 { 37 + (level - 15) * 5 }
+    else { 7 + level * 2 }
+}
+
+fn Experience.need(e: Experience) -> f32 { points_after(e.level).to_f32() }
+
+/// The points in the bar.
+fn Experience.points(e: Experience) -> i32 {
+    let points = (e.bar * e.need()).to_f64()
+    if points.is_finite() { std.num.clamp(points, 0.0, std.i32.MAX.to_f64()).to_i32() } else { 0 }
+}
+
+fn Experience.empty(mut e: Experience) { e = Experience { seed: e.seed } }
+
+fn Experience.add_levels(mut e: Experience, count: i32) {
+    let level = e.level.to_i64() + count.to_i64()
+    if level < 0 { e.empty() } else { e.level = std.num.min(level, std.i32.MAX.to_i64()).to_i32() }
+}
+
+/// Every step is rounded to a float as in vanilla. `at_level` hears of each level that is reached.
+fn Experience.add_points(mut e: Experience, count: i32, at_level: (i32) -> ()) {
+    if count == 0 { return }
+    e.bar += count.to_f32() / e.need()
+    e.total = std.num.max(e.total.wrapping_add(count), 0)
+    while e.bar < 0.0 {
+        let rest = e.bar * e.need()
+        if e.level == 0 {
+            e.empty()
+            return
+        }
+        e.level -= 1
+        e.bar = 1.0 + rest / e.need()
+    }
+    while e.bar >= 1.0 && e.level < std.i32.MAX {
+        let rest = (e.bar - 1.0) * e.need()
+        e.level += 1
+        e.bar = rest / e.need()
+        at_level(e.level)
+    }
+    if !e.bar.is_finite() { e.bar = 0.0 }
+}
+
+fn Experience.code(e: Experience) -> u64 {
+    mix2(e.level.to_u64() << 32 | e.bar.to_bits().to_u64(), e.total.to_u64() << 32 | e.seed.to_u32().to_u64())
+}
+
+fn World.give_points(mut w: World, i: u64, count: i32) {
+    if count == 0 { return }
+    let reached: Vec<i32> = []
+    w.players[i].experience.add_points(count, { level => if level % LEVELS_PER_CHIME == 0 { reached.push(level) } })
+    for level in reached { w.chime(i, level) }
+    w.players[i].experience_changed()
+}
+
+fn World.give_levels(mut w: World, i: u64, count: i32) {
+    w.players[i].experience.add_levels(count)
+    if count > 0 { w.chime(i, w.players[i].experience.level) }
+    w.players[i].experience_changed()
+}
+
+fn Player.experience_changed(mut p: Player) {
+    p.knows_experience = false
+    p.changed = true
+}
+
+fn World.chime(mut w: World, i: u64, level: i32) {
+    let lived = w.tick - w.players[i].born
+    if level % LEVELS_PER_CHIME != 0 || lived <= w.players[i].chimed + CHIME_PAUSE { return }
+    w.players[i].chimed = lived
+    w.outputs.push(.LevelReached { player: w.players[i].id, level })
+}
+
+/// At the end of the player's tick.
+fn World.tell_experience(mut w: World, i: u64) {
+    if w.players[i].knows_experience { return }
+    w.players[i].knows_experience = true
+    let Experience { level, bar, total, .. } = w.players[i].experience
+    w.outputs.push(.ExperienceChanged { player: w.players[i].id, bar, level, total })
+}
+
+/// Whether his things and his levels stay with him when he dies.
+fn Player.keeps_all(p: Player, is_rule: bool) -> bool { is_rule || p.mode == .Spectator }
+
+/// What somebody leaves who dies now. The bar does not count.
+fn Player.points_lost(p: Player) -> i32 {
+    std.num.min(std.num.min(p.experience.level, MOST_POINTS_LOST) * POINTS_PER_LEVEL_LOST, MOST_POINTS_LOST)
+}
+
+/// So many points come into the world as orbs.
+fn World.give_orbs(mut w: World, blocks: Blocks, at: entity.Spot, points: i32) {
+    let left = points
+    while left > 0 {
+        let value = entity.largest_orb(left)
+        left -= value
+        let number = w.random.below(ORB_CHANCES)
+        if w.orbs.join_one(at, value, number) { continue }
+        let now = w.moment()
+        let place = w.orbs.free_place(blocks.scene(w.chunks, w.people, w.pistons.solids, now), at)
+        let id = w.herd.next_id
+        w.herd.next_id += 1
+        w.add_orb(id, place, value, .None)
+    }
+}
+
+fn World.give_orbs_at_block(mut w: World, blocks: Blocks, pos: BlockPos, points: i32) {
+    w.give_orbs(blocks, entity.Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5 }, points)
+}
+
+/// Between half of what the enchantments were worth and all of it.
+fn World.give_for_grinding(mut w: World, blocks: Blocks, i: u64, worth: i64) {
+    let .Some(window) = w.players[i].window else { return }
+    let half = std.num.min((worth + 1) / 2, MOST_GROUND).to_i32()
+    let more = w.random.below(half)
+    w.give_orbs_at_block(blocks, window.pos, half + more)
+}
+
+fn World.orb_seed(w: World, id: i32) -> i64 { mix2(mix2(w.seed.to_u64(), ORB_SALT), id.to_u64()).to_i64() }
+
+fn World.add_orb(mut w: World, id: i32, at: entity.Spot, value: i32, velocity: Option<entity.Spot>) {
+    w.orbs.add(id, entity.Glow { uuid: w.herd.uuid_of(id), at, value, velocity, seed: w.orb_seed(id) })
+}
+
+fn World.spawn_orb(mut w: World, spawn: Spawn) -> i32 {
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    w.orbs.add(id, entity.Glow {
+        uuid: w.herd.uuid_of(id), at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, value: spawn.points, count: spawn.count, age: spawn.age, yaw: spawn.yaw,
+        velocity: .Some(entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }), seed: w.orb_seed(id), first_draw: spawn.seed,
+    })
+    id
+}
+
+/// One of those that he touches, in every second tick.
+fn World.pick_up_orb(mut w: World, blocks: Blocks, i: u64, area: entity.Box) {
+    let near = w.orbs.touching(area)
+    if near.is_empty() { return }
+    let k = near[w.random.below(near.len().to_i32()).to_u64()].to_u64()
+    if w.tick < w.players[i].next_orb { return }
+    w.players[i].next_orb = w.tick + ORB_PAUSE
+    w.players[i].changed = true
+    w.outputs.push(.ItemTaken { player: w.players[i].id, drop: w.orbs.list[k].id, count: 1 })
+    // Files and commands can give an orb a value below nothing.
+    let points = std.num.max(w.orbs.list[k].value, 0)
+    w.orbs.take_one(k)
+    w.orbs.sweep()
+    for thing in w.players[i].bag.outfit() { if thing.worn > 0 && blocks.has_charm(w.variants, thing, "minecraft:mending") { w.lack("mending") } }
+    w.give_points(i, points)
+}

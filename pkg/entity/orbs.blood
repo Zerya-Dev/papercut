@@ -1,0 +1,332 @@
+namespace entity
+
+const ORB_HALF: f64 = 0.25
+const ORB_HEIGHT: f64 = 0.5
+const ORB_EYES: f64 = 0.425
+const ORB_GRAVITY: f64 = 0.03
+const ORB_DRAG: f32 = 0.98
+const ORB_LIFE: i32 = 6000
+const ORB_HEALTH: i32 = 5
+/// It jumps back with this part of the speed with which it fell on something.
+const ORB_REBOUND: f64 = 0.4
+/// Orbs join in one of so many ticks.
+const JOIN_PAUSE: i32 = 20
+const JOIN_WAY: f64 = 0.5
+/// Of those of one value so many are left in a pile, because only numbers that differ by a multiple of it join.
+const ORB_KINDS: i32 = 40
+const LAVA_THROW: f32 = 0.2
+const FOLLOW_RANGE: f64 = 8.0
+const FOLLOW_PULL: f64 = 0.1
+/// A new one in a block looks so far for a free place.
+const ORB_REACH: f64 = 0.25
+
+const ORB_VALUES: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1]
+
+/// The value of the first orb of those that so many points become.
+pub fn largest_orb(points: i32) -> i32 {
+    for value in ORB_VALUES { if points >= value { return value } }
+    0
+}
+
+/// Points of experience that fly to players.
+pub struct Orb {
+    pub id: i32,
+    pub uuid: (u64, u64),
+    pub body: Body,
+    pub value: i32,
+    /// How many orbs of this value it stands for.
+    pub count: i32 = 1,
+    pub age: i32 = 0,
+    priv health: i32 = ORB_HEALTH,
+    pub ticks: i32 = 0,
+    /// The place and the velocity with which it came into the world, which is what players see first.
+    pub born: (Spot, Spot),
+    /// The number of the player whom it follows.
+    priv leader: Option<i32> = .None,
+    pub is_out: bool = false,
+    /// Fields of a file that Papercut does not know.
+    extra: Vec<u8> = [],
+    priv random: Random,
+}
+
+/// In the order of their numbers.
+pub struct Orbs {
+    pub list: Vec<Orb> = [],
+    priv sections: Sections = Sections {},
+    priv solids: Vec<Box> = [],
+    priv near: Vec<u32> = [],
+    priv has_gone: bool = false,
+    priv next_turn: u64 = 0,
+    priv turns: u64 = 0,
+}
+
+pub fn Orbs.new() -> Orbs { Orbs {} }
+
+pub fn Orbs.is_empty(o: Orbs) -> bool { o.list.is_empty() }
+
+pub fn Orbs.len(o: Orbs) -> u64 { o.list.len() }
+
+pub fn Orbs.find(o: Orbs, id: i32) -> Option<u64> { o.list.find_index({ orb => orb.id == id && !orb.is_out }) }
+
+/// One that somebody asks for. Without a `velocity` it jumps up.
+pub struct Glow {
+    pub uuid: (u64, u64), pub at: Spot, pub value: i32, pub count: i32 = 1, pub age: i32 = 0, pub velocity: Option<Spot> = .None, pub yaw: f32 = 0.0, pub seed: i64,
+    /// Starts its random numbers anew after it appeared.
+    pub first_draw: Option<i64> = .None,
+}
+
+/// `id` has to be higher than all others.
+pub fn Orbs.add(mut o: Orbs, id: i32, glow: Glow) {
+    let random = Random.new(glow.seed)
+    skip_uuid(mut random)
+    let (yaw, velocity) = (glow.yaw, glow.velocity ?? Spot {})
+    if glow.velocity.is_none() {
+        yaw = random.float() * 360.0
+        let x = (random.double() * 0.2 - 0.1) * 2.0
+        let y = random.double() * 0.2 * 2.0
+        velocity = Spot { x, y, z: (random.double() * 0.2 - 0.1) * 2.0 }
+    }
+    if glow.first_draw is .Some(seed) { random = Random.new(seed) }
+    let body = Body { at: glow.at, velocity, yaw, half: ORB_HALF, height: ORB_HEIGHT, is_thing: true }
+    o.sections.add(o.list.len().to_u32(), glow.at)
+    o.sections.widen(ORB_HALF, ORB_HEIGHT)
+    o.list.push(Orb { id, uuid: glow.uuid, body, value: glow.value, count: std.num.max(glow.count, 1), age: glow.age, born: (glow.at, velocity), random })
+}
+
+/// The nearest place for a new orb that no block takes.
+pub fn Orbs.free_place<T: Terrain>(mut o: Orbs, s: Scene<T>, at: Spot) -> Spot {
+    if s.is_free(Box.around(at, ORB_HALF, ORB_HEIGHT).shrunk(), mut o.solids) { return at }
+    let half = ORB_HEIGHT / 2.0
+    let reach = Spot { x: ORB_REACH, y: ORB_REACH, z: ORB_REACH }
+    match s.free_middle(Spot { y: at.y + half, ..at }, reach, ORB_HALF, ORB_HEIGHT, mut o.solids) { .Some(middle) => Spot { y: middle.y - half, ..middle }, .None => at }
+}
+
+/// Puts an orb of this value into one around the place whose number fits. False if there is none.
+pub fn Orbs.join_one(mut o: Orbs, at: Spot, value: i32, number: i32) -> bool {
+    let area = Box { low: Spot { x: at.x - 0.5, y: at.y - 0.5, z: at.z - 0.5 }, high: Spot { x: at.x + 0.5, y: at.y + 0.5, z: at.z + 0.5 } }
+    o.near.clear()
+    o.sections.gather(area, mut o.near)
+    for k in o.near {
+        let i = k.to_u64()
+        let orb = o.list[i]
+        if orb.is_out || orb.value != value || (orb.id - number) % ORB_KINDS != 0 || !orb.body.box().touches(area) { continue }
+        o.list[i].count = added_up(o.list[i].count, 1)
+        o.list[i].age = 0
+        return true
+    }
+    false
+}
+
+fn added_up(a: i32, b: i32) -> i32 { if a > std.i32.MAX - b { std.i32.MAX } else { a + b } }
+
+pub fn Orbs.start_turns(mut o: Orbs) {
+    o.next_turn = 0
+    o.turns = o.list.len()
+}
+
+/// Lets all with a number below `id` move that did not move yet.
+pub fn Orbs.act_before<T: Terrain>(mut o: Orbs, s: Scene<T>, id: i32, mut events: Vec<Event>) {
+    while o.next_turn < o.turns && o.list[o.next_turn].id < id {
+        let i = o.next_turn
+        o.next_turn += 1
+        let at = o.list[i].body.at
+        if o.list[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
+        o.list[i].ticks += 1
+        if o.list[i].ticks % JOIN_PAUSE == 1 { o.take_in_others(i) }
+        s.move_orb(mut o.list[i], mut o.solids, mut events)
+        // There is no pause between two wounds as with mobs.
+        if o.list[i].body.is_hurt { o.list[i].health -= 1 }
+        o.sections.moved(i.to_u32(), at, o.list[i].body.at)
+        o.list[i].age += 1
+        let (lowest, _) = s.heights()
+        if o.list[i].age >= ORB_LIFE || o.list[i].health <= 0 || o.list[i].body.at.y < lowest.to_f64() - VOID_DEPTH { o.end(i) }
+    }
+}
+
+fn Orbs.take_in_others(mut o: Orbs, i: u64) {
+    let own = o.list[i].body.box()
+    let area = Box {
+        low: Spot { x: own.low.x - JOIN_WAY, y: own.low.y - JOIN_WAY, z: own.low.z - JOIN_WAY },
+        high: Spot { x: own.high.x + JOIN_WAY, y: own.high.y + JOIN_WAY, z: own.high.z + JOIN_WAY },
+    }
+    o.near.clear()
+    o.sections.gather(area, mut o.near)
+    for k in 0..o.near.len() {
+        let j = o.near[k].to_u64()
+        if j == i || !o.list[i].is_like(o.list[j]) || !o.list[j].body.box().touches(area) { continue }
+        o.list[i].count = added_up(o.list[i].count, o.list[j].count)
+        o.list[i].age = std.num.min(o.list[i].age, o.list[j].age)
+        o.end(j)
+    }
+}
+
+/// Whether they can be one orb, wherever they are. Their numbers decide, so a pile never becomes a single orb.
+fn Orb.is_like(orb: Orb, other: Orb) -> bool { !other.is_out && other.value == orb.value && (other.id - orb.id) % ORB_KINDS == 0 }
+
+fn Scene.move_orb<T: Terrain>(s: Scene<T>, mut orb: Orb, mut solids: Vec<Box>, mut events: Vec<Event>) {
+    orb.body.is_marked = false
+    orb.body.has_bounced = false
+    orb.leader = s.leader_of(orb)
+    if orb.leader.is_none() && s.is_resting(orb.body) {
+        s.lie_still(mut orb.body)
+        return
+    }
+    let before = orb.body.velocity
+    let around = s.surroundings(orb.body, ORB_EYES)
+    s.drift(mut orb.body, around)
+    let is_stuck = !s.is_free(orb.body.box().shrunk(), mut solids)
+    if around.eyes_in_water {
+        let v = orb.body.velocity
+        orb.body.velocity = Spot { x: v.x * 0.9900000095367432, y: std.num.min(v.y + DROP_RISE, DROP_RISES_BELOW), z: v.z * 0.9900000095367432 }
+    } else if !is_stuck { orb.body.velocity.y -= ORB_GRAVITY }
+    if s.facts_at(orb.body.at.cell()).lava > 0 { orb.leap_from_lava(s.tick) }
+    if orb.leader is .Some(id) {
+        for p in s.everybody() { if p.id == id { orb.body.velocity = orb.body.velocity.plus(pull_to(p, orb.body.at)) } }
+    } else if is_stuck && !s.is_free(orb.body.box().shrunk().moved(orb.body.velocity), mut solids) {
+        s.push_out(mut orb.body, mut orb.random)
+        orb.body.is_marked = true
+    }
+    let (from, falls) = (orb.body.at, orb.body.velocity.y)
+    let _ = s.move_body(mut orb.body, ORB_GRAVITY, mut solids)
+    s.carry(mut orb.body, from)
+    let drag = if orb.body.on_ground { s.orb_drag(orb.body) } else { ORB_DRAG.to_f64() }
+    let v = orb.body.velocity
+    orb.body.velocity = Spot { x: v.x * drag, y: v.y * drag, z: v.z * drag }
+    if orb.body.on_ground && falls < -ORB_GRAVITY { orb.body.velocity.y = -falls * ORB_REBOUND }
+    if s.surroundings(orb.body, ORB_EYES).lava > 0.0 {
+        orb.health -= LAVA_DAMAGE.to_i32()
+        events.push(.Sound { sound: BURN, by_player: false, at: orb.body.at, volume: BURN_LOUDNESS, pitch: 2.0f32 + orb.random.float() * 0.4 })
+    }
+    let is_dry = around.water == 0.0 && around.lava == 0.0
+    let was_free = !is_stuck && orb.body.velocity == Spot { x: before.x * drag, y: before.y, z: before.z * drag }
+    if orb.leader.is_none() && is_dry && was_free && orb.body.on_ground && !orb.body.is_hurt && orb.body.at == from { orb.body.rest = Rest { version: s.version, at: from, velocity: orb.body.velocity } }
+}
+
+/// Always the same way in the same tick, whatever it drew before.
+fn Orb.leap_from_lava(mut orb: Orb, tick: i64) {
+    let random = Random.new(std.rand.splitmix_word(orb.id.to_u64(), tick.to_u64()).to_i64())
+    let x = (random.float() - random.float()) * LAVA_THROW
+    orb.body.velocity = Spot { x: x.to_f64(), y: LAVA_THROW.to_f64(), z: ((random.float() - random.float()) * LAVA_THROW).to_f64() }
+    orb.body.is_marked = true
+}
+
+fn Scene.orb_drag<T: Terrain>(s: Scene<T>, body: Body) -> f64 { (s.facts_at(s.cell_below(body, THING_BRAKING_DEPTH)).matter.friction * ORB_DRAG).to_f64() }
+
+/// A slide too slow to change the place goes on getting slower.
+fn Scene.lie_still<T: Terrain>(s: Scene<T>, mut body: Body) {
+    let drag = s.orb_drag(body)
+    body.velocity = Spot { x: body.velocity.x * drag, y: body.velocity.y, z: body.velocity.z * drag }
+    body.rest.velocity = body.velocity
+}
+
+/// The player whom it followed before, as long as he is near enough, or else the nearest one.
+fn Scene.leader_of<T: Terrain>(s: Scene<T>, orb: Orb) -> Option<i32> {
+    let farthest = FOLLOW_RANGE * FOLLOW_RANGE
+    let (nearest, best): (Option<Person>, f64) = (.None, farthest)
+    for p in s.everybody() {
+        if p.is_spectator { continue }
+        let square = p.at.minus(orb.body.at).square()
+        if orb.leader == .Some(p.id) && square <= farthest { return orb.leader }
+        if square < best {
+            best = square
+            nearest = .Some(p)
+        }
+    }
+    if nearest is .Some(p) && !p.is_dead { .Some(p.id) } else { .None }
+}
+
+/// What a player adds to the velocity of an orb in one tick. Clients work out the same.
+fn pull_to(p: Person, at: Spot) -> Spot {
+    let way = Spot { x: p.at.x - at.x, y: p.at.y + p.eye_height / 2.0 - at.y, z: p.at.z - at.z }
+    let length = way.square().sqrt()
+    if length < 0.00001 { return Spot {} }
+    let part = 1.0 - length / FOLLOW_RANGE
+    let pull = part * part * FOLLOW_PULL
+    Spot { x: way.x / length * pull, y: way.y / length * pull, z: way.z / length * pull }
+}
+
+/// The place stays in the list until `sweep`.
+pub fn Orbs.end(mut o: Orbs, i: u64) {
+    o.list[i].is_out = true
+    o.has_gone = true
+}
+
+/// Takes one of those for which it stands.
+pub fn Orbs.take_one(mut o: Orbs, i: u64) {
+    o.list[i].count -= 1
+    if o.list[i].count <= 0 { o.end(i) }
+}
+
+pub fn Orbs.sweep(mut o: Orbs) {
+    if !o.has_gone { return }
+    o.has_gone = false
+    let places: Vec<Option<u32>> = []
+    let count: u32 = 0
+    for orb in o.list {
+        places.push(if orb.is_out { .None } else { .Some(count) })
+        if !orb.is_out { count += 1 }
+    }
+    o.list.retain { orb => !orb.is_out }
+    o.sections.compact(places)
+}
+
+pub fn Orbs.touching(mut o: Orbs, area: Box) -> Vec<u32> {
+    o.near.clear()
+    o.sections.gather(area, mut o.near)
+    [i for i in o.near if !o.list[i.to_u64()].is_out && o.list[i.to_u64()].body.box().touches(area)]
+}
+
+pub fn Orb.random_state(orb: Orb) -> u64 { orb.random.state() }
+
+pub fn Orbs.hash(o: Orbs) -> u64 {
+    let sum = Digest { sum: o.list.len() }
+    for orb in o.list {
+        sum.add_two(orb.id, orb.ticks)
+        sum.add_two(orb.value, orb.count)
+        orb.body.digest(mut sum)
+        sum.add_two(orb.age, orb.leader ?? 0)
+        sum.add_two(orb.health, 0)
+        sum.add(orb.random.state())
+    }
+    sum.sum
+}
+
+/// An orb as it waits in a chunk or in a file. As in vanilla it forgets whom it followed.
+@derive(Eq, Show, bind.Pack)
+pub struct KeptOrb {
+    pub uuid: (u64, u64),
+    pub at: Spot,
+    pub velocity: Spot = Spot {},
+    pub yaw: f32 = 0.0,
+    pub on_ground: bool = false,
+    pub fall: f64 = 0.0,
+    pub value: i32,
+    pub count: i32 = 1,
+    pub age: i32 = 0,
+    pub health: i32 = ORB_HEALTH,
+    pub extra: Vec<u8> = [],
+}
+
+pub fn Orbs.keep(o: Orbs) -> Vec<KeptOrb> { [orb.kept() for orb in o.list if !orb.is_out] }
+
+fn Orb.kept(orb: Orb) -> KeptOrb {
+    let body = orb.body
+    KeptOrb {
+        uuid: orb.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, on_ground: body.on_ground, fall: body.fall, value: orb.value, count: orb.count,
+        age: orb.age, health: orb.health, extra: orb.extra.clone(),
+    }
+}
+
+pub fn Orbs.take_out(mut o: Orbs, leaves: (Spot) -> bool) {
+    for i in 0..o.list.len() { if !o.list[i].is_out && leaves(o.list[i].body.at) { o.end(i) } }
+    o.sweep()
+}
+
+pub fn Orbs.bring(mut o: Orbs, id: i32, k: KeptOrb, seed: i64) {
+    o.add(id, Glow { uuid: k.uuid, at: k.at, value: k.value, count: k.count, age: k.age, velocity: .Some(k.velocity), yaw: k.yaw, seed })
+    let i = o.list.len() - 1
+    o.list[i].health = k.health
+    o.list[i].body.on_ground = k.on_ground
+    o.list[i].body.fall = k.fall
+    o.list[i].extra = k.extra.clone()
+}
