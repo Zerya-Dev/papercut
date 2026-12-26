@@ -109,36 +109,44 @@ fn first_wrong_step(mut e: world.Engine, place: FlowingPlace) -> Option<str>
     .None
 }
 
+/// What does not go as recorded in this place.
+fn mistakes_in(place: FlowingPlace, packs: pack.Packs, blocks: world.Blocks) -> Vec<str>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let (notes, wrong): (Vec<str>, Vec<str>) = ([], [])
+    let opened = Source.open(kind_of(packs, place.dimension)?, 42, blocks, packs, mut notes)?
+    // The recorded worlds have no structures.
+    if move std.mem.replace(mut opened.rules, .None) is .Some(found) {
+        let rules = move found
+        rules.generator.use_sets([])
+        opened.rules = .Some(move rules)
+    }
+    let source = std.sync.Shared.new(move opened)
+    defer release(move source)
+    let chunks = source.with { s => s.make_place(place) }
+    let marks = chunks.fold(0u64, { n, c => n + c.marks.count() })
+    let wakeups = chunks.fold(0u64, { n, c => n + c.wakeups.len() })
+    if marks != place.marks || wakeups != place.wakeups { wrong.push("${place.x} ${place.z}: $marks marks and $wakeups wakeups") }
+    provide { world.Journal.Off, world.ChunkSource.Framed(chunks, source.with { s => s.heights }, source.with { s => s.climate.clone() }) } {
+        let near = world.Distances { view: 0, simulation: 0 }
+        let middle = world.BlockPos { x: place.x * 16 + 8, y: 300, z: place.z * 16 + 8 }
+        let e = world.Engine.streamed(world.Blocks.load(packs, mut notes)?, 42, near, middle)?
+        if first_wrong_step(mut e, place)? is .Some(mistake) { wrong.push(mistake) }
+    }
+    wrong
+}
+
 @tag("minecraft") @tag("slow")
 test "water and lava in new chunks begin to flow as in vanilla" {
-    provide { std.sys.Host, std.tasks.PoolTasks, world.Journal.Off } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let notes: Vec<str> = []
         let packs = pack.Packs.open_builtin(".", mut notes)?
         let blocks = world.Blocks.load(packs, mut notes)?
         let FlowingPlaces { places } = move std.json.decode<FlowingPlaces>(std.sys.Fs.read_text("pkg/terrain/recorded/flowing.json")?)?
-        let wrong: Vec<str> = []
-        for place in places {
-            let opened = Source.open(kind_of(packs, place.dimension)?, 42, blocks, packs, mut notes)?
-            // The recorded worlds have no structures.
-            if move std.mem.replace(mut opened.rules, .None) is .Some(found) {
-                let rules = move found
-                rules.generator.use_sets([])
-                opened.rules = .Some(move rules)
-            }
-            let source = std.sync.Shared.new(move opened)
-            defer release(move source)
-            let chunks = source.with { s => s.make_place(place) }
-            let marks = chunks.fold(0u64, { n, c => n + c.marks.count() })
-            let wakeups = chunks.fold(0u64, { n, c => n + c.wakeups.len() })
-            if marks != place.marks || wakeups != place.wakeups { wrong.push("${place.x} ${place.z}: $marks marks and $wakeups wakeups") }
-            provide { world.ChunkSource.Framed(chunks, source.with { s => s.heights }, source.with { s => s.climate.clone() }) } {
-                let near = world.Distances { view: 0, simulation: 0 }
-                let middle = world.BlockPos { x: place.x * 16 + 8, y: 300, z: place.z * 16 + 8 }
-                let e = world.Engine.streamed(world.Blocks.load(packs, mut notes)?, 42, near, middle)?
-                if first_wrong_step(mut e, place)? is .Some(mistake) { wrong.push(mistake) }
-            }
-        }
-        for mistake in wrong { std.sys.Stdio.eprintln(mistake) }
-        assert wrong.is_empty()
+        let wrong = std.tasks.par_map_dynamic(places, 1, { place =>
+            mistakes_in(place, packs, blocks) ?? ["${place.x} ${place.z}: it cannot be made"]
+        })
+        for mistakes in wrong { for mistake in mistakes { std.sys.Stdio.eprintln(mistake) } }
+        assert wrong.all({ mistakes => mistakes.is_empty() })
     }
 }
