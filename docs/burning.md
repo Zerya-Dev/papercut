@@ -12,6 +12,10 @@
 - `Sight` is what clients know of it.
 - `pkg/world/lighting.blood`: what flint and steel, fire charges, shovels and buckets of powder snow do to a block.
 
+## Measure
+
+`blood run --release measure.main -- fire 100` burns 10,000 fires, and a pile of 100,000 planks.
+
 ## Tests
 
 `pkg/world/recorded/burning.json` holds small scenes from vanilla, with every block that changed in every tick. The seed of
