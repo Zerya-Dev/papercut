@@ -32,6 +32,12 @@ for (const [name, first, change] of [
   })
 }
 
+const itemsOf = (player: Player) => {
+  const seen = new Map<string, string>()
+  for (const probe of player.saw("entity")) if (probe.change === "equip" && probe.slot === "item" && probe.item && !seen.has(probe.entity)) seen.set(probe.entity, `${probe.count ?? 1} ${probe.item}`)
+  return [...seen.values()].sort()
+}
+
 const goes = (player: Player, pos: string) => player.block(pos) === "air"
 
 for (const [name, spread, grounds] of [
@@ -67,6 +73,55 @@ test("fire: ticks until it goes out, and until a block beside it burns away", { 
   }
   for (const name of ["on stone", ...Object.keys(BESIDE)]) check(name, last[name] ?? 0)
 })
+
+// Every kind of block that holds stacks, each with an item of its own. A Blood test counts those that burn.
+const WOODS = ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak", "poplar", "mangrove", "bamboo", "crimson", "warped"]
+const slot = (id: string) => `{Items:[{Slot:0b,id:${id},count:5}]}`
+const STORES: [string, string][] = [
+  ...WOODS.map((wood): [string, string] => [`${wood}_shelf`, slot(`${wood}_button`)]),
+  ["lectern[has_book=true]", "{Book:{id:writable_book}}"], ["chiseled_bookshelf[slot_0_occupied=true]", slot("book")], ["chest", slot("stick")], ["barrel", slot("bowl")],
+  ["crafter", slot("brick")], ["dispenser", slot("clay_ball")], ["furnace", slot("flint")], ["jukebox[has_record=true]", "{RecordItem:{id:music_disc_cat}}"],
+  ["decorated_pot", "{item:{id:feather,count:5}}"], ["red_shulker_box", slot("leather")], ["suspicious_sand", "{item:{id:emerald}}"],
+]
+
+test("fire: what lies in a block that it eats", { timeout: 120_000 }, async ({ scene, player, step, check }) => {
+  await scene.floor("netherrack", { size: 21 })
+  await player.moveTo("0.5 6 0.5")
+  await player.moveTo("0.5 12 0.5")
+  const places = STORES.map(([state, data], i) => ({ state, data, x: 4 * (i % 5) - 8, z: 4 * Math.floor(i / 5) - 8 }))
+  for (const { state, data, x, z } of places) await player.command(`setblock ${x + 1} 65 ${z + 1} ${state}${data}`)
+  const isThere = ({ state, x, z }: (typeof places)[number]) => player.block(`${x} 1 ${z}`).startsWith(state.split("[")[0]!)
+  for (let ticks = 0; ticks < 1000; ticks += 40) {
+    for (const place of places.filter(isThere)) await player.command(`fill ${place.x} 65 ${place.z} ${place.x + 2} 66 ${place.z + 2} fire keep`)
+    await step(40)
+  }
+  check("still there", places.filter(isThere).map(({ state }) => state))
+  check("fell out", itemsOf(player))
+})
+
+for (const [name, how] of [["a command breaks it", "setblock 3 65 1 air destroy"], ["it falls", "setblock 3 64 1 air"], ["a command replaces it", "setblock 3 65 1 sand"]] as const) {
+  test(`what lies in suspicious sand (${name})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 7 })
+    await player.command("setblock 3 65 1 suspicious_sand{item:{id:emerald}}")
+    await step()
+    await player.command(how)
+    await step(4)
+    check("fell out", itemsOf(player))
+  })
+}
+
+for (const state of ["decorated_pot{item:{id:feather,count:5}}", "red_shulker_box{Items:[{Slot:0b,id:leather,count:5}]}"]) {
+  test(`what lies in a block that a piston breaks (${state.split("{")[0]})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 7 })
+    await scene.place({ "1 1 0": "piston[facing=east]" })
+    await player.command(`setblock 3 65 1 ${state}`)
+    await step()
+    await player.command("setblock 2 66 1 redstone_block")
+    await step(4)
+    check("the block", player.block("2 1 0"))
+    check("fell out", itemsOf(player))
+  })
+}
 
 test("fire: TNT beside it is primed", { timeout: 120_000 }, async ({ scene, player, step, check }) => {
   await scene.place({ "2 0 0": "netherrack", "3 1 0": "tnt" })
