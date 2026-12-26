@@ -5,8 +5,11 @@ import type { Heard, Taken } from "../codegen/gateway.ts"
 import type { Action } from "../protocol.ts"
 import type { FromPlayer, ToPlayer } from "./packets.ts"
 
-/** What a fake person sends: things done, words, and things that only a gateway notices. */
-export type FromPerson = { type: "login"; name: string } | { type: "act"; action: Action } | { type: "chat"; text: string } | { type: "heard"; event: Heard }
+/**
+ * What a fake person sends: things done, words, and things that only a gateway notices. A `ping` is answered, and `cut` breaks the
+ * connection between the gateway and the server.
+ */
+export type FromPerson = { type: "ping" } | { type: "cut" } | { type: "login"; name: string } | { type: "act"; action: Action } | { type: "chat"; text: string } | { type: "heard"; event: Heard }
 
 interface Link {
   client: Socket
@@ -15,6 +18,7 @@ interface Link {
   sent: number
   tick: number
   open: { pos: [number, number, number]; state: string }[]
+  hasLeft: boolean
 }
 
 const links = new Set<Link>()
@@ -39,19 +43,21 @@ function heardIn(action: Action): Heard[] {
 }
 
 function serve(client: Socket, server: number): void {
-  const link: Link = { client, upstream: connect(server, "127.0.0.1"), player: "", sent: 0, tick: -1, open: [] }
-  const add = (event: Heard) => events.push({ ...event, player: link.player })
+  const link: Link = { client, upstream: connect(server, "127.0.0.1"), player: "", sent: 0, tick: -1, open: [], hasLeft: false }
+  const add = (event: Heard, sent = link.sent) => events.push({ ...event, player: link.player, sent })
   const pass = (packet: FromPlayer) => link.upstream.write(`${JSON.stringify(packet)}\n`)
   links.add(link)
   for (const socket of [client, link.upstream]) socket.on("error", () => {})
   createInterface({ input: client }).on("error", () => {}).on("line", (line) => {
     const packet = JSON.parse(line) as FromPerson
+    if (packet.type === "ping") return void client.write(`${JSON.stringify({ type: "pong" })}\n`)
+    if (packet.type === "cut") return void link.upstream.destroy()
     if (packet.type === "heard") return void add(packet.event)
-    if (packet.type === "chat") return void add({ kind: "chat", text: packet.text, sent: link.sent })
+    if (packet.type === "chat") return void add({ kind: "chat", text: packet.text })
     if (packet.type === "login") link.player = packet.name
     else {
-      link.sent++
-      heardIn(packet.action).forEach(add)
+      const before = link.sent++
+      for (const event of heardIn(packet.action)) add(event, before)
     }
     pass(packet)
   })
@@ -65,10 +71,15 @@ function serve(client: Socket, server: number): void {
     link.tick = packet.tick
     wake()
   })
-  client.on("close", () => {
-    link.upstream.end()
+  link.upstream.on("close", () => {
+    client.end()
     links.delete(link)
+    wake()
+  })
+  client.on("close", () => {
+    link.hasLeft = true
     if (link.tick >= 0) add({ kind: "left" })
+    else link.upstream.end()
     wake()
   })
 }
@@ -76,6 +87,7 @@ function serve(client: Socket, server: number): void {
 type Request =
   | { method: "open"; params: { server: number; host: string; port: number } }
   | { method: "take"; params: { tick: number } }
+  | { method: "release"; params: { player: string } }
   | { method: "say" | "kick"; params: { player: string; text: string } }
 
 async function answer({ method, params }: Request): Promise<unknown> {
@@ -89,9 +101,13 @@ async function answer({ method, params }: Request): Promise<unknown> {
     const sent = Object.fromEntries([...links].filter(({ tick }) => tick >= 0).map(({ player, sent }) => [player, sent]))
     return { sent, events: events.splice(0) } satisfies Taken
   }
-  const { client } = [...links].find(({ player }) => player === params.player)!
+  if (method === "release") {
+    for (const { player, hasLeft, upstream } of links) if (hasLeft && player === params.player) upstream.end()
+    return {}
+  }
+  const { client, upstream } = [...links].find(({ player }) => player === params.player)!
   client.write(`${JSON.stringify({ type: method === "say" ? "message" : "kick", ...(method === "say" ? { text: params.text } : { reason: params.text }) })}\n`)
-  if (method === "kick") client.end()
+  if (method === "kick") upstream.end()
   return {}
 }
 

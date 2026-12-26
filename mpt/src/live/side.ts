@@ -9,6 +9,9 @@ import type { Session } from "../session.ts"
 import { Sessions } from "../sessions.ts"
 import type { Script, Step } from "./script.ts"
 
+/** A slow server is no broken one, so a long wait may take this long for every tick. */
+const SLOWEST_TICK = 2_000
+
 /** One engine that plays a script, all of it or step by step. */
 export class Side {
   readonly engine: Engine
@@ -93,7 +96,8 @@ export class Side {
   async #apply(run: Run, step: Step): Promise<boolean> {
     let met = true
     if (this.trouble) return met
-    await run.limit(DEFAULT_TIMEOUT, async () => {
+    const patience = step.kind === "step" ? Math.max(DEFAULT_TIMEOUT, step.ticks * SLOWEST_TICK) : DEFAULT_TIMEOUT
+    await run.limit(patience, async () => {
       if (step.kind === "act") await run.act(step.player, step.action)
       else if (step.kind === "step") await run.step(step.ticks)
       else met = await run.tryUntil(step.blocks, step.max)
