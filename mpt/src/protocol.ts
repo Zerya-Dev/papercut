@@ -221,6 +221,8 @@ export type Probe =
   /** Only slots that changed. An empty slot has no `item`. */
   | { tick: number; kind: "inventory"; slot: string; item?: string; count?: number }
   | { tick: number; kind: "health"; health: number; food: number }
+  /** How full the bar is, from 0 to 1, the level beside it, and the points of the player's whole life. */
+  | { tick: number; kind: "experience"; bar: number; level: number; points: number }
   | { tick: number; kind: "gamemode"; mode: string }
   | { tick: number; kind: "window"; window: string; change: "open"; type: string; title: string }
   | { tick: number; kind: "window"; window: string; change: "slot"; slot: number; item?: string; count?: number }
@@ -248,8 +250,8 @@ export type EntityChange =
    */
   | { change: "move"; pos?: Place; yaw?: number; pitch?: number; head?: number; ground?: boolean; steps?: MoveStep[] }
   | { change: "velocity"; velocity: Place }
-  /** Only what changed. Without a word about it, an entity is grown up, and its variant and health are not known. */
-  | { change: "state"; health?: number; baby?: boolean; variant?: string }
+  /** Only what changed. Without a word about it, an entity is grown up, and its variant and health are not known. `points` are those of an orb. */
+  | { change: "state"; health?: number; baby?: boolean; variant?: string; points?: number }
   /** The slot `item` is what a dropped item or a frame holds. */
   | { change: "equip"; slot: string; item?: string; count?: number }
   | { change: "hurt"; by?: string; damage: string }

@@ -12,6 +12,8 @@ export interface Entity {
   health?: number
   baby?: boolean
   variant?: string
+  /** What an experience orb is worth. */
+  points?: number
   /** By slot, such as `mainhand`, or `item` for what a dropped item is. */
   equipment: Record<string, string>
   pose: string
@@ -83,8 +85,8 @@ export class View {
       if (probe.ground !== undefined) entity.ground = probe.ground
     }
     if (probe.change === "state") {
-      const { health, baby, variant } = probe
-      Object.assign(entity, { ...(health !== undefined && { health }), ...(baby !== undefined && { baby }), ...(variant !== undefined && { variant }) })
+      const { health, baby, variant, points } = probe
+      Object.assign(entity, { ...(health !== undefined && { health }), ...(baby !== undefined && { baby }), ...(variant !== undefined && { variant }), ...(points !== undefined && { points }) })
     }
     if (probe.change === "pose") entity.pose = probe.pose
     if (probe.change === "flags") entity.flags = probe.flags
