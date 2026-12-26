@@ -94,6 +94,7 @@ different shapes. All fields are facts:
 | `interaction` | `[]` | a further shape to aim at |
 | `sturdy_full` | the sides that `support` covers completely | sides with full support |
 | `sturdy_center`, `sturdy_rigid` | `sturdy_full` | sides with support in the middle, or at the rim |
+| `follows_offset` | false | the shapes move with `random_offset`, always in all states |
 
 The vanilla pack writes `closed_faces` and `sturdy_full` also where the rule gives the same, except for no side in
 the first and all sides in the second.

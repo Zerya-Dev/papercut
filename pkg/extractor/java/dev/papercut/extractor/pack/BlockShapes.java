@@ -35,6 +35,7 @@ public final class BlockShapes implements PackKind {
         new Fact("support", BlockShapes::support, BlockShapes::collision),
         new Fact("occlusion", BlockShapes::occlusion, BlockShapes::outline),
         new Fact("interaction", BlockShapes::interaction, state -> new JsonArray()),
+        Fact.flag("follows_offset", state -> followsOffset(state, outlineAt(state))),
         new Fact("sturdy_full", state -> sturdy(state, SupportType.FULL), state -> ALL_SIDES),
         new Fact("sturdy_center", state -> sturdy(state, SupportType.CENTER), state -> sturdy(state, SupportType.FULL)),
         new Fact("sturdy_rigid", state -> sturdy(state, SupportType.RIGID), state -> sturdy(state, SupportType.FULL)));
@@ -64,7 +65,11 @@ public final class BlockShapes implements PackKind {
     }
 
     private static JsonElement outline(BlockState state) {
-        return still(state, pos -> state.getShape(EmptyBlockGetter.INSTANCE, pos, CollisionContext.empty()));
+        return still(state, outlineAt(state));
+    }
+
+    private static Function<BlockPos, VoxelShape> outlineAt(BlockState state) {
+        return pos -> state.getShape(EmptyBlockGetter.INSTANCE, pos, CollisionContext.empty());
     }
 
     private static JsonElement collision(BlockState state) {
@@ -93,11 +98,15 @@ public final class BlockShapes implements PackKind {
     /** The shape without the random offset, where it follows that offset. */
     private static JsonElement still(BlockState state, Function<BlockPos, VoxelShape> shapeAt) {
         var here = shapeAt.apply(HERE);
-        if (!state.hasOffsetFunction() || boxes(here).equals(boxes(shapeAt.apply(ELSEWHERE)))) {
+        if (!followsOffset(state, shapeAt)) {
             return boxes(here);
         }
         var offset = state.getOffset(HERE);
         return boxes(here.move(-offset.x, -offset.y, -offset.z));
+    }
+
+    private static boolean followsOffset(BlockState state, Function<BlockPos, VoxelShape> shapeAt) {
+        return state.hasOffsetFunction() && !boxes(shapeAt.apply(HERE)).equals(boxes(shapeAt.apply(ELSEWHERE)));
     }
 
     static JsonElement boxes(VoxelShape shape) {
