@@ -15,6 +15,8 @@ export interface FakeOptions {
   unsupported?: string
   /** How many milliseconds each tick takes. */
   tickTime?: number
+  /** From the second test on, the server waits until this file exists. */
+  gate?: string
   /** Shows up in the command line of both processes, so that a test can find them. */
   marker?: string
   /** Where the runner shall write the names of the tests. */
@@ -29,10 +31,11 @@ export function fakeEngine(behaviour: Behaviour, options: FakeOptions = {}): Eng
   const extra = [...(options.stubborn ? ["--stubborn"] : []), ...(options.marker ? [`--marker=${options.marker}`] : [])]
   const starts = options.starts ? [`--starts=${options.starts}`] : []
   const tickTime = options.tickTime ? [`--tick-time=${options.tickTime}`] : []
+  const gate = options.gate ? [`--gate=${options.gate}`] : []
   const tests = options.tests ? [`--tests=${options.tests}`] : []
   return {
     name: behaviour,
-    server: [process.execPath, script("server.ts"), behaviour, options.minecraft ?? "26.4.1", ...extra, ...starts, ...tickTime, ...tests],
+    server: [process.execPath, script("server.ts"), behaviour, options.minecraft ?? "26.4.1", ...extra, ...starts, ...tickTime, ...gate, ...tests],
     player: [process.execPath, script("player.ts"), ...extra],
     gateway: [process.execPath, script("gateway.ts"), ...extra],
     cwd: process.cwd(),

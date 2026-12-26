@@ -12,14 +12,14 @@ const RECORDING = {
   more: [["cat", "{recording}"]],
 }
 
-let project: Project
+let recorded: Project
 
 beforeAll(async () => {
-  project = new Project()
-  project.engine("recording", "wrong", { recording: RECORDING })
-  project.engine("silent", "wrong", { recording: { file: "{workdir}/nothing", questions: [] } })
-  await project.mpt("record", "-e", "reference")
-}, 60_000)
+  recorded = new Project()
+  recorded.engine("recording", "wrong", { recording: RECORDING })
+  recorded.engine("silent", "wrong", { recording: { file: "{workdir}/nothing", questions: [] } })
+  await recorded.mpt("record", "-e", "reference")
+})
 
 afterAll(removeProjects)
 
@@ -32,8 +32,8 @@ const section = (text: string, title: string): string[] => {
 }
 
 test("says what differs, what came before it, what the server did, and what else fails like this", async () => {
-  await project.mpt("test", "redstone", "-e", "recording")
-  const { code, text } = await why(project, "a lever turns", "recording")
+  await recorded.mpt("test", "redstone", "-e", "recording")
+  const { code, text } = await why(recorded, "a lever turns", "recording")
   expect(code).toBe(0)
   expect(text).toMatch(/^fail: a lever turns a lamp on and off \(tests\/redstone\.test\.ts\) on recording\n/)
   expect(section(text, "first difference")).toEqual([
@@ -53,7 +53,7 @@ test("says what differs, what came before it, what the server did, and what else
     "  7     0 1 0         lever powered true -> false      the same",
     "  9     1 0 0 itself  -                                redstone_lamp lit true -> false",
   ])
-  const recording = join(project.folder, ".mpt/runs/tests/redstone/a-lever-turns-a-lamp-on-and-off.recording.rec")
+  const recording = join(recorded.folder, ".mpt/runs/tests/redstone/a-lever-turns-a-lamp-on-and-off.recording.rec")
   expect(section(text, "what recording did there")).toEqual([
     "what recording did there, from a recording of the same actions",
     "  asked about 1 0 0 at 1 64 1 so 2 64 1 in 9",
@@ -69,10 +69,10 @@ test("says what differs, what came before it, what the server did, and what else
   expect(text).toContain("mpt replay .mpt/runs/tests/redstone/a-lever-turns-a-lamp-on-and-off.recording.json -e ")
   expect(text.split("\n").length).toBeLessThanOrEqual(42)
   expect(readFileSync(recording, "utf8")).toMatch(/^hello\n/)
-}, 60_000)
+})
 
 test.concurrent("runs a test first if there is no run of it, and gives data with --json", async () => {
-  const { code, text } = await why(project, "a lever turns", "wrong", "--json")
+  const { code, text } = await why(recorded, "a lever turns", "wrong", "--json")
   expect(code).toBe(0)
   const answer = JSON.parse(text) as Answer
   expect(answer).toMatchObject({
@@ -88,7 +88,7 @@ test.concurrent("a run that is older than the server's code or the test does not
   const project = new Project()
   writeFileSync(join(project.folder, "server.src"), "")
   project.engine("watched", "wrong", { watch: [join(project.folder, "*.src")] })
-  await project.mpt("record", "redstone", "-e", "reference", "-t", "a lever turns")
+  project.takeResults(recorded)
   const ranBecause = async () => (JSON.parse((await why(project, "a lever turns", "watched", "--json")).text) as Answer).ranBecause
   expect(await ranBecause()).toBe("there was no run of it")
   expect(await ranBecause()).toBeUndefined()
@@ -96,17 +96,17 @@ test.concurrent("a run that is older than the server's code or the test does not
     utimesSync(join(project.folder, changed), new Date(), new Date())
     expect(await ranBecause(), changed).toBe("the last run was older than the code or the test")
   }
-}, 60_000)
+})
 
 test.concurrent("a test that passes is one line", async () => {
-  await project.mpt("test", "blocks", "-e", "correct")
-  const { code, text } = await why(project, "a player places a block", "correct")
+  await recorded.mpt("test", "blocks", "-e", "correct")
+  const { code, text } = await why(recorded, "a player places a block", "correct")
   expect({ code, text: text.trim() }).toEqual({ code: 0, text: "pass: a player places a block and breaks it (tests/blocks.test.ts) on correct" })
 })
 
 test.concurrent("says what an outcome without a comparison means", async () => {
   const project = new Project()
-  await project.mpt("record", "blocks", "-e", "reference")
+  project.takeResults(recorded)
   writeFileSync(join(project.folder, "gaps.txt"), "blocks.test.ts > a player places a block and breaks it\n")
   project.engine("inexact", "unsupported", { unsupported: "gaps.txt" })
   const name = "a player places"
@@ -116,11 +116,11 @@ test.concurrent("says what an outcome without a comparison means", async () => {
   const crash = (await why(project, name, "crash")).text
   expect(crash).toMatch(/error: .*\n.*no result: the run stopped with an error/)
   expect(section(crash, "the last output")).toContain("  fake server: segmentation fault")
-}, 60_000)
+})
 
 test.concurrent("a flaky test is explained by one of its failing runs", async () => {
   const project = new Project()
-  await project.mpt("record", "redstone", "-e", "reference", "-t", "a lever turns")
+  project.takeResults(recorded)
   await project.mpt("test", "redstone", "-e", "wrong", "-t", "a lever turns")
   const path = join(project.folder, ".mpt/runs/tests/redstone/a-lever-turns-a-lamp-on-and-off.wrong.json")
   const file = JSON.parse(readFileSync(path, "utf8")) as RunFile
@@ -129,18 +129,18 @@ test.concurrent("a flaky test is explained by one of its failing runs", async ()
   expect(text).toMatch(/^flaky: .*\n.*different results on one running server.*\n {2}1 pass, 1 fail in 2 runs\n/)
   expect(text).toContain("first difference: tick 9, 1 0 0")
   expect(text).toContain("--repeat 20")
-}, 60_000)
+})
 
 test.concurrent("goes on without a recording that cannot be read", async () => {
-  const { code, text } = await why(project, "a lever turns", "silent")
+  const { code, text } = await why(recorded, "a lever turns", "silent")
   expect(code).toBe(0)
   expect(text).toMatch(/note: there is no recording: ENOENT/)
   expect(text).toContain("next\n")
 })
 
 test.concurrent("a name that fits nothing, or no name, is an error", async () => {
-  expect(await why(project, "no such test", "correct")).toMatchObject({ code: 2, text: expect.stringContaining('no test in tests has "no such test" in its name') })
-  expect(await project.mpt("why")).toMatchObject({ code: 2, text: expect.stringContaining("name a test") })
+  expect(await why(recorded, "no such test", "correct")).toMatchObject({ code: 2, text: expect.stringContaining('no test in tests has "no such test" in its name') })
+  expect(await recorded.mpt("why")).toMatchObject({ code: 2, text: expect.stringContaining("name a test") })
 })
 
 const lamp = (lit: boolean) => `redstone_lamp[lit=${lit}]`

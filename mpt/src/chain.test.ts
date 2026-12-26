@@ -27,7 +27,7 @@ async function play(behaviours: Behaviour[], body: Body) {
 const LAMP = { "0 0 0": "stone", "0 1 0": "lever[face=floor]", "1 0 0": "redstone_lamp" }
 const saved = (world: string) => join(world, "blocks.json")
 
-test("each restart goes on to the next server with the same world, and the last one stays", async () => {
+test.concurrent("each restart goes on to the next server with the same world, and the last one stays", async () => {
   const { stopped, checks, session } = await play(["correct", "static", "wrong"], async ({ scene, player, server, step, check }) => {
     await scene.place(LAMP)
     await player.use("0 1 0")
@@ -54,7 +54,7 @@ test("each restart goes on to the next server with the same world, and the last 
   expect(session.hello.engine).toBe("fake-wrong")
 })
 
-test("a server that does not say where its world is cannot give it away or take one", async () => {
+test.concurrent("a server that does not say where its world is cannot give it away or take one", async () => {
   const body: Body = async ({ server }) => server.restart()
   expect((await play(["own-format"], body)).stopped).toBeUndefined()
   expect((await play(["own-format", "correct"], body)).stopped).toMatchObject({
@@ -68,7 +68,7 @@ test("a server that does not say where its world is cannot give it away or take 
   expect((await play(["own-format"], ({ server, check }) => check("world", server.world))).stopped).toMatchObject({ outcome: "unsupported" })
 })
 
-test("the test may change the world while no server runs", async () => {
+test.concurrent("the test may change the world while no server runs", async () => {
   const { checks, operations } = await play(["correct"], async ({ scene, player, server, check }) => {
     await scene.place(LAMP)
     await server.stop()
@@ -81,7 +81,7 @@ test("the test may change the world while no server runs", async () => {
   expect(operations.filter((kind) => kind !== "step")).toEqual(["join", "stop", "start", "join"])
 })
 
-test("a killed server saves nothing", async () => {
+test.concurrent("a killed server saves nothing", async () => {
   const { stopped, checks } = await play(["correct"], async ({ scene, player, server, step, check }) => {
     await scene.place(LAMP)
     await server.restart()
@@ -98,7 +98,7 @@ test("a killed server saves nothing", async () => {
   expect(checks).toEqual({ before: "redstone_lamp[lit=true]", after: "redstone_lamp[lit=false]" })
 })
 
-test("a server may refuse a world, and the test goes on", async () => {
+test.concurrent("a server may refuse a world, and the test goes on", async () => {
   const { stopped, checks } = await play(["correct"], async ({ scene, player, server, check }) => {
     await scene.place(LAMP)
     await server.stop()
@@ -121,7 +121,7 @@ test("a server may refuse a world, and the test goes on", async () => {
   })
 })
 
-test.each<[string, string, Body]>([
+test.concurrent.each<[string, string, Body]>([
   ["stop twice", "does not run", async ({ server }) => (await server.stop(), await server.stop())],
   ["start twice", "runs already", async ({ server }) => server.start()],
   ["step while no server runs", "the server is stopped", async ({ server, step }) => (await server.stop(), await step(1))],
@@ -129,7 +129,7 @@ test.each<[string, string, Body]>([
   expect((await play(["correct"], body)).stopped?.message).toContain(message)
 })
 
-test("the engines of a chain are named with a plus", async () => {
+test.concurrent("the engines of a chain are named with a plus", async () => {
   const project = new Project("empty")
   project.write("chain.test.ts", `
 test("lamp: goes on after a restart", async ({ scene, player, server, step }) => {

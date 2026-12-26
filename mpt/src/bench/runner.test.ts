@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { Benches } from "../../viewer/server/benches.ts"
 import { Jobs } from "../../viewer/server/jobs.ts"
 import type { ServerEvent } from "../../viewer/shared/api.ts"
+import { until } from "../fake/project.ts"
 import { type BenchProgress, BenchRunner, type BenchWish } from "./runner.ts"
 
 let folder: string
@@ -45,7 +46,7 @@ test("a problem is one sentence", async () => {
 test("a stopped benchmark ends soon and is no problem", async () => {
   const stop = new AbortController()
   const { heard, ended } = run(`console.log(JSON.stringify({ kind: "phase", name: "Round 1 of 8" })); setInterval(() => {}, 1000)`, WISH, stop.signal)
-  await vi.waitFor(() => expect(heard).toContainEqual({ kind: "phase", name: "Round 1 of 8" }), { timeout: 10_000 })
+  expect(await until(() => heard.some((progress) => progress.kind === "phase" && progress.name === "Round 1 of 8"))).toBe(true)
   stop.abort()
   await ended
 })
@@ -77,17 +78,16 @@ test.each(Object.entries(STAGES))("stopping %s ends the job once and leaves no p
   benches.start(WISH)
   let pids: number[] = []
   if (code) {
-    await vi.waitFor(() => {
+    expect(await until(() => {
       pids = [...(benches.current?.phases.at(-1)?.name.matchAll(/ (\d{2,})\b/g) ?? [])].map(([, pid]) => Number(pid))
-      expect(pids.length).toBeGreaterThan(0)
-    }, { timeout: 10_000 })
+      return pids.length > 0
+    })).toBe(true)
   }
   benches.stop()
   benches.stop()
-  await vi.waitFor(() => expect(benches.current?.status).toBe("stopped"), { timeout: 5000 })
-  await vi.waitFor(() => expect(pids.filter(isAlive)).toEqual([]), { timeout: 5000 })
+  expect(await until(() => benches.current?.status === "stopped" && !pids.some(isAlive))).toBe(true)
   expect(sent.filter((event) => event.kind === "bench" && event.job?.status !== "running")).toHaveLength(1)
-}, 20_000)
+})
 
 function isAlive(pid: number): boolean {
   try {

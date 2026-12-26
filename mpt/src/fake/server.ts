@@ -1,6 +1,7 @@
 // A stand-in for a Minecraft server that follows docs/protocol.md, for testing the runner. Between it and the fake player
 // the Minecraft protocol is replaced by JSON lines.
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { flushCompileCache } from "node:module"
 import { createServer, type AddressInfo, type Socket } from "node:net"
 import { join } from "node:path"
 import { createInterface } from "node:readline"
@@ -23,6 +24,9 @@ const [behaviour = "correct", version = "26.4.1"] = process.argv.slice(2) as [Be
 const stubborn = process.argv.includes("--stubborn")
 
 const tickTime = Number(process.argv.find((argument) => argument.startsWith("--tick-time="))?.slice("--tick-time=".length) ?? 0)
+
+const gate = process.argv.find((argument) => argument.startsWith("--gate="))?.slice("--gate=".length)
+let resets = 0
 
 const compression = process.env.MPT_COMPRESSION
 
@@ -116,6 +120,8 @@ async function answer(request: DriverRequest): Promise<unknown> {
         extensions: [],
       } satisfies Hello
     case "reset":
+      while (gate && resets > 0 && !existsSync(gate)) await sleep(10)
+      resets++
       tick = 0
       world.reset()
       for (const client of clients.values()) {
@@ -232,5 +238,6 @@ game.listen(0, "127.0.0.1", () =>
     const tests = process.argv.find((argument) => argument.startsWith("--tests="))?.slice("--tests=".length)
     writeFileSync(`${file}.partial`, JSON.stringify({ game: port(game), driver: port(driver), tests }))
     renameSync(`${file}.partial`, file)
+    flushCompileCache()
   }),
 )

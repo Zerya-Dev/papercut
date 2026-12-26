@@ -1,4 +1,5 @@
 // Where a worker of `WarmPool` begins. Vitest takes a while to load, and test players take longer, so they start first.
+import { flushCompileCache } from "node:module"
 import type { StartedEarly } from "../session.ts"
 import { Supervised } from "../process.ts"
 
@@ -18,3 +19,5 @@ if (early) {
 }
 
 await import("./worker.ts")
+// Node does it at the end of a process, but this one is killed.
+flushCompileCache()

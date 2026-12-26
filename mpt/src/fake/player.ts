@@ -1,4 +1,5 @@
 // The test player that belongs to the fake server.
+import { flushCompileCache } from "node:module"
 import { connect, type Socket } from "node:net"
 import { createInterface } from "node:readline"
 import type { Event, LostSight, PlayerRequest, Pos, Received, Status, Welcome } from "../protocol.ts"
@@ -125,3 +126,4 @@ createInterface({ input: process.stdin })
     if (!stubborn) process.exit(0)
   })
 if (stubborn) setInterval(() => {}, 1000)
+flushCompileCache()

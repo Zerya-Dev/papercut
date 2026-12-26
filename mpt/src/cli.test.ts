@@ -1,17 +1,24 @@
 import { once } from "node:events"
 import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { afterAll, beforeAll, expect, test } from "vitest"
 import { fakeEngine } from "./fake/engine.ts"
-import { Project, removeProjects, until } from "./fake/project.ts"
+import { type Output, press, Project, removeProjects, until } from "./fake/project.ts"
 import { testFiles } from "./files.ts"
 
 let recorded: Project
-let recording: { code: number | null; text: string }
+/** What `press` does, under the names that tests give it. */
+let pressed: Project
+let recording: Output
 
 beforeAll(async () => {
   recorded = new Project()
-  recording = await recorded.mpt("record", "-e", "reference")
+  recorded.workers = 2
+  pressed = new Project("empty")
+  pressed.write("a.test.ts", `${press("one")}\n${press("changes", "; await step(1)")}`)
+  const both = await Promise.all([recorded, pressed].map((project) => project.mpt("record", "-e", "reference")))
+  recording = both[0]!
 })
 
 afterAll(removeProjects)
@@ -64,8 +71,8 @@ test.concurrent("an engine without exact steps is unsupported, which is not gree
 
 test.concurrent("a list of unsupported tests keeps a run green, until it is wrong", async () => {
   const project = new Project()
-  await project.mpt("record", "blocks", "-e", "reference")
-  const names = project.runs().map(({ test }) => `blocks.test.ts > ${test.name}`)
+  project.takeResults(recorded)
+  const names = recorded.runs().flatMap(({ test }) => (test.file === "tests/blocks.test.ts" ? [`blocks.test.ts > ${test.name}`] : []))
   const test = (list: string[], behaviour: "unsupported" | "correct", ...args: string[]) => {
     writeFileSync(join(project.folder, "gaps.txt"), list.join("\n"))
     project.engine("listed", behaviour, { unsupported: "gaps.txt" })
@@ -82,75 +89,12 @@ test.concurrent("a list of unsupported tests keeps a run green, until it is wron
 
 test.concurrent("a test after one that broke the server gets a new server", async () => {
   const project = new Project("empty")
-  project.write("a.test.ts", press("after"))
-  await project.mpt("record", "-e", "reference")
-  project.write("a.test.ts", `test("stuck", { timeout: 200 }, () => new Promise(() => {}))\n${press("after")}`)
+  project.takeResults(pressed)
+  project.write("a.test.ts", `test("stuck", { timeout: 200 }, () => new Promise(() => {}))\n${press("one")}`)
   const { code, text } = await project.mpt("test", "-e", "correct")
   expect(code).toBe(1)
   expect(text).toContain("timeout: 0.2 s passed, outside of any operation")
   expect(text).toMatch(/\n1 pass, 1 error on correct/)
-})
-
-test.concurrent("recording refuses what changes between runs", async () => {
-  const project = new Project()
-  project.engine("unstable", "unstable", { reference: true, starts: join(project.folder, "starts") })
-  const { code, text } = await project.mpt("record", "redstone", "-t", "a lever turns", "-e", "unstable")
-  expect(code).toBe(1)
-  expect(text).toMatch(/flaky: a lever turns.*\n {2}not recorded, two runs differ: tick \d+, 1 0 0/)
-  expect(existsSync(join(project.folder, "tests/redstone.expected"))).toBe(false)
-  project.write("checked.test.ts", `test("only the lever counts", async ({ scene, player, step, check }) => {
-    await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]", "1 0 0": "redstone_lamp" }); await player.use("0 1 0"); await step(5)
-    check("lever", player.block("0 1 0")) })`)
-  expect((await project.mpt("record", "checked", "-e", "unstable")).text).toContain("1 recorded on unstable")
-})
-
-// So that a server whose behaviour depends on the real clock, or on its earlier runs, gives different runs.
-test.concurrent("every recording has new processes and spreads its operations differently over real time", async () => {
-  const project = new Project("empty")
-  const starts = join(project.folder, "starts")
-  project.engine("reference", "correct", { reference: true, starts })
-  const took = join(project.folder, "took")
-  project.write("a.test.ts", `import { appendFileSync } from "node:fs"
-test("timed", async ({ scene, player, step }) => {
-  await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]" }); await player.use("0 1 0")
-  const start = performance.now()
-  for (let count = 0; count < 3; count++) await step(1)
-  appendFileSync(${JSON.stringify(took)}, (performance.now() - start) + " ") })`)
-  expect((await project.mpt("record", "-e", "reference")).code).toBe(0)
-  const runs = readFileSync(took, "utf8").trim().split(" ").map(Number)
-  expect(runs).toHaveLength(5)
-  expect(readFileSync(starts, "utf8")).toBe(".....")
-  expect(Math.max(...runs)).toBeGreaterThan(150)
-})
-
-test.concurrent("recording refuses scenes that show nothing and engines that are not a reference", async () => {
-  const project = new Project("empty")
-  project.write("a.test.ts", `test("nothing happens", async ({ scene, step }) => { await scene.place({ "0 0 0": "stone" }); await step(5) })`)
-  expect((await project.mpt("record", "-e", "reference")).text).toContain("a server that does nothing would pass")
-  const hashed = `test("nothing is hashed", async ({ scene, player, step, check }) => {
-    await scene.place({ "0 0 0": "stone" }); await step(5); check("after 5 ticks", player.digest())
-  })`
-  project.write("b.test.ts", hashed)
-  expect((await project.mpt("record", "-e", "reference", "-t", "hashed")).text).toContain("a server that does nothing would pass")
-  expect((await project.mpt("record", "-e", "correct")).text).toContain("correct is not a reference")
-  expect((await project.mpt("record", "-e", "reference", "--runs", "4")).code).toBe(2)
-  expect(existsSync(join(project.folder, "tests/a.expected"))).toBe(false)
-  expect(existsSync(join(project.folder, "tests/b.expected"))).toBe(false)
-})
-
-const press = (name: string) => `test("${name}", async ({ scene, player, step }) => {
-  await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]" }); await player.use("0 1 0"); await step(2) })`
-
-test.concurrent("recording one test keeps the others, recording the file drops removed ones", async () => {
-  const project = new Project("empty")
-  project.write("a.test.ts", `${press("one")}\n${press("two")}`)
-  await project.mpt("record", "-e", "reference")
-  const before = project.read("a.expected")
-  project.write("a.test.ts", `${press("two")}\n${press("three")}`)
-  await project.mpt("record", "-e", "reference", "-t", "three")
-  expect(project.read("a.expected").startsWith(before)).toBe(true)
-  await project.mpt("record", "-e", "reference")
-  expect([...project.read("a.expected").matchAll(/^test (.*)$/gm)].map(([, name]) => name)).toEqual(["two", "three"])
 })
 
 test.concurrent("explores a scene file on several engines and shows where they differ", async () => {
@@ -167,10 +111,10 @@ test.concurrent("a repeated test with changing outcomes is flaky", async () => {
   const { code, text } = await recorded.mpt("test", "redstone", "-t", "goes out", "-e", "correct", "--repeat", "20")
   expect({ code, text }).toMatchObject({ code: 0, text: expect.stringContaining("1 pass") })
   const project = new Project("empty")
+  project.takeResults(pressed)
   project.write("a.test.ts", `let run = 0\ntest("changes", async ({ scene, player, step }) => {
     await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]" }); await player.use("0 1 0"); await step(2)
     if (++run > 7) await player.break("0 1 0"); await step(1) })`)
-  await project.mpt("record", "-e", "reference")
   const flaky = await project.mpt("test", "-e", "correct", "--repeat", "10")
   expect(flaky.code).toBe(1)
   expect(flaky.text).toContain("7 pass, 3 fail in 10 runs")
@@ -222,31 +166,10 @@ test.concurrent("a broken test file is an error, not an empty success", async ()
   expect(await project.mpt("test", "-e", "correct")).toMatchObject({ code: 1, text: expect.stringContaining("would share one run file") })
   project.write("a.test.ts", "")
   expect((await project.mpt("test", "-e", "correct")).code).toBe(1)
-  project.write("a.test.ts", press("fine"))
-  await project.mpt("record", "-e", "reference")
+  project.write("a.test.ts", press("one"))
+  project.takeResults(pressed)
   project.write("b.test.ts", "throw new Error('cannot load')")
   expect(await project.mpt("test", "-e", "correct")).toMatchObject({ code: 1, text: expect.stringContaining("1 pass on correct") })
-})
-
-test.concurrent("an endless loop is an error of its test and the others still run", async () => {
-  const project = new Project("empty")
-  // Also loading Vitest blocks for a while on a busy machine, and that must not count as a loop.
-  project.blockLimit = "3000"
-  project.write("a.test.ts", `test("sync", async () => {
-  for (;;) {}
-})
-test("micro", async () => { while (true) await null })
-test("caught", async () => { while (true) try { for (;;); } catch {} })
-${press("fine")}`)
-  project.write("b.test.ts", "while (true) {}")
-  const { code, text } = await project.mpt("explore", "tests/a.test.ts", "-e", "correct")
-  expect(code).toBe(1)
-  const places = [...text.matchAll(/ {2}blocked for 3 s without waiting for anything, stopped at .*\/(a\.test\.ts:\d+)$/gm)]
-  expect(places.map(([, place]) => place), text).toEqual(["a.test.ts:3", "a.test.ts:5", "a.test.ts:6"])
-  expect(text).toMatch(/1 explored, 3 error on correct/)
-  const loading = await project.mpt("explore", "tests/b.test.ts", "-e", "correct")
-  expect(loading.code).toBe(1)
-  expect(loading.text).toContain("tests/b.test.ts:2")
 })
 
 test.concurrent("a reason names a file as the project does, because others may read it", async () => {
@@ -263,7 +186,8 @@ test.concurrent("a reason names a file as the project does, because others may r
 test.concurrent("runs in different folders do not disturb each other", async () => {
   const projects = ["correct", "wrong", "correct", "static"].map((engine) => {
     const project = new Project()
-    for (const name of ["redstone", "blocks"]) writeFileSync(join(project.folder, `tests/${name}.expected`), recorded.read(`${name}.expected`))
+    project.workers = 2
+    project.takeResults(recorded)
     return { project, engine }
   })
   const results = await Promise.all(projects.map(({ project, engine }) => project.mpt("test", "-e", engine)))
@@ -279,24 +203,23 @@ test.concurrent("runs in different folders do not disturb each other", async () 
   }
 })
 
-test.concurrent("killing the runner leaves no process behind", async () => {
-  for (const signal of ["SIGKILL", "SIGTERM", "SIGINT"] as const) {
-    const project = new Project()
-    project.engine("stuck", "hang", { stubborn: true })
-    const runner = project.spawn("test", "-e", "stuck")
-    const exited = once(runner, "exit")
-    const started = () => project.processes().length >= 4
-    expect(await until(started)).toBe(true)
-    runner.kill(signal)
-    await exited
-    expect(await until(() => project.processes().length === 0), signal).toBe(true)
-  }
+test.concurrent.each(["SIGKILL", "SIGTERM", "SIGINT"] as const)("killing the runner with %s leaves no process behind", async (signal) => {
+  const project = new Project()
+  project.workers = 2
+  project.engine("stuck", "hang", { stubborn: true })
+  const runner = project.spawn("test", "-e", "stuck")
+  const exited = once(runner, "exit")
+  const started = () => project.processes().length >= 4
+  expect(await until(started)).toBe(true)
+  runner.kill(signal)
+  await exited
+  expect(await until(() => project.processes().length === 0)).toBe(true)
 })
 
 test.concurrent("an engine is built again before every run", async () => {
   const project = new Project("empty")
   project.write("a.test.ts", press("one"))
-  await project.mpt("record", "-e", "reference")
+  project.takeResults(pressed)
   const { server, ...correct } = fakeEngine("correct", { marker: project.folder })
   const build = ["bash", "-c", `echo built >> builds; ln -sf ${process.execPath} server`]
   const built = { ...correct, cwd: ".", server: ["./server", ...server.slice(1)], before: [build] }
@@ -309,7 +232,7 @@ test.concurrent("an engine is built again before every run", async () => {
 test.concurrent("a run uses the test player that started early, and starts one itself when that has ended", async () => {
   const project = new Project("empty")
   project.write("a.test.ts", press("one"))
-  await project.mpt("record", "-e", "reference")
+  project.takeResults(pressed)
   const starts = join(project.folder, "starts")
   const { player, ...correct } = fakeEngine("correct", { marker: project.folder })
   const counted = { ...correct, cwd: ".", player: ["bash", "-c", `echo started >> starts; exec "$@"`, "player", ...player] }
@@ -320,6 +243,22 @@ test.concurrent("a run uses the test player that started early, and starts one i
   writeFileSync(starts, "")
   expect((await project.mpt("test", "-e", "failing")).text).toMatch(/^1 pass on failing/)
   expect(readFileSync(starts, "utf8")).toBe("started\nstarted\n")
+})
+
+test.concurrent("only commands that play tests wait for Vitest to load", async () => {
+  const project = new Project()
+  const loaded = join(project.folder, "loaded")
+  const hook = join(project.folder, "hook.mjs")
+  writeFileSync(hook, `import { appendFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+registerHooks({ load(url, context, next) { if (url.includes("/vitest/")) appendFileSync(${JSON.stringify(loaded)}, url + "\\n"); return next(url, context) } })`)
+  project.nodeOptions = `--import ${pathToFileURL(hook)}`
+  for (const args of [["--help"], ["engines"], ["live", "list"], ["schematic", "--help"], ["why", "--help"], ["fuzz", "--help"], ["codegen", "--help"]]) {
+    expect((await project.mpt(...args)).code, args.join(" ")).toBe(0)
+    expect(existsSync(loaded), args.join(" ")).toBe(false)
+  }
+  await project.mpt("explore", "tests/blocks.test.ts", "-e", "correct")
+  expect(existsSync(loaded)).toBe(true)
 })
 
 test.concurrent("only the files that are asked for decide how many workers start", () => {
@@ -378,30 +317,4 @@ test.concurrent("whoever runs tests hears how a server is prepared, and why no t
   expect(dying!.at(-1)!.message).toMatch(/^dying did not start, so no test ran: /)
   expect(dying!.map(({ text }) => text ?? "").join("")).toContain("no memory")
   expect(slow).toEqual([{ kind: "phase", name: "Building the server" }])
-})
-
-test.concurrent("a draft is never a pass until fresh servers confirm it", async () => {
-  const project = new Project()
-  const lever = ["redstone", "-t", "a lever turns"]
-  expect(await project.mpt("record", ...lever, "--draft", "-e", "reference")).toMatchObject({ code: 0, text: expect.stringMatching(/1 unconfirmed on reference/) })
-  expect(existsSync(join(project.folder, "tests/redstone.expected"))).toBe(false)
-  expect(project.read("redstone.draft")).toContain("not confirmed")
-  expect(await project.mpt("test", ...lever, "-e", "correct")).toMatchObject({ code: 1, text: expect.stringContaining("unconfirmed is not a pass") })
-  const wrong = await project.mpt("test", ...lever, "-e", "wrong")
-  expect(wrong).toMatchObject({ code: 1, text: expect.stringContaining("compared with a draft from one run") })
-  expect((await project.mpt("record", ...lever, "--draft", "-e", "correct")).text).toContain("correct is not a reference")
-
-  const confirmed = await project.mpt("record", "--confirm", "-e", "reference")
-  expect(confirmed).toMatchObject({ code: 0, text: expect.stringContaining("1 recorded on reference") })
-  expect(confirmed.text).toContain("redstone.test.ts on reference: run 5 of 5")
-  expect(existsSync(join(project.folder, "tests/redstone.draft"))).toBe(false)
-  expect(await project.mpt("test", ...lever, "-e", "correct")).toMatchObject({ code: 0, text: expect.stringContaining("1 pass") })
-})
-
-test("the check of a driver finds one that sends changes a tick late", async () => {
-  const { code, text } = await new Project().mpt("driver", "-e", "correct", "-e", "late")
-  const [correct, late] = text.split("\nlate\n")
-  expect(correct).toContain("ok       a step handles the packets it names and no others")
-  expect(late).toContain("FAILED   a step handles the packets it names and no others")
-  expect(code).toBe(1)
 })

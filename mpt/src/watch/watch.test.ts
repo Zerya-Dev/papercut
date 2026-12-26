@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process"
 import { once } from "node:events"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { afterAll, expect, test } from "vitest"
+import { afterAll, beforeAll, expect, test } from "vitest"
 import { fakeEngine } from "../fake/engine.ts"
 import { Project, removeProjects, until } from "../fake/project.ts"
 import type { RunStep } from "../protocol.ts"
@@ -72,18 +72,30 @@ class Watching {
   }
 }
 
-async function recorded(behaviour = "correct"): Promise<Built> {
+function built(behaviour = "correct"): Built {
   const project = new Built(behaviour)
   project.write("a.test.ts", `${press("one")}\n${press("two")}`)
   project.write("b.test.ts", press("three"))
-  expect((await project.mpt("record", "-e", "reference")).code).toBe(0)
   return project
 }
+
+function recorded(behaviour?: string): Built {
+  const project = built(behaviour)
+  project.takeResults(reference)
+  return project
+}
+
+let reference: Built
+
+beforeAll(async () => {
+  reference = built()
+  expect((await reference.mpt("record", "-e", "reference")).code).toBe(0)
+})
 
 const ENDED = /\d played\n/
 
 test.concurrent("a saved test runs only its file, on the server that is already there", async () => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project)
   expect(await watching.says("waiting for a change")).toMatch(/built built in .*\n3 pass after .*, 3 played/)
   const text = await watching.does(() => project.write("a.test.ts", `${press("one", 1)}\n${press("two")}`), ENDED)
@@ -97,7 +109,7 @@ test.concurrent("a saved test runs only its file, on the server that is already 
 })
 
 test.concurrent("empty lines above a test move the places in it", async () => {
-  const project = await recorded()
+  const project = recorded()
   const source = (...above: string[]) => [...above, `test("one", async ({ player, step }) => {`, `  await player.attack("cow")`, "  await step()", "})"].join("\n")
   project.write("a.test.ts", source())
   const watching = new Watching(project)
@@ -108,7 +120,7 @@ test.concurrent("empty lines above a test move the places in it", async () => {
 })
 
 test.concurrent("a file that tests import runs all of them, as it is now", async () => {
-  const project = await recorded()
+  const project = recorded()
   writeFileSync(join(project.folder, "tests/steps.ts"), "export const steps = 2")
   project.write("a.test.ts", `import { steps } from "./steps.ts"\n${press("one").replace("step(2)", "step(steps)")}`)
   project.write("b.test.ts", press("three"))
@@ -121,7 +133,7 @@ test.concurrent("a file that tests import runs all of them, as it is now", async
 })
 
 test.concurrent("saved code is built, and tests that failed before run first", async () => {
-  const project = await recorded("static")
+  const project = recorded("static")
   const watching = new Watching(project)
   expect(await watching.says("waiting for a change")).toMatch(/3 fail after/)
   const fixed = await watching.does(() => project.save("correct"), ENDED)
@@ -158,7 +170,7 @@ test.concurrent("saved code is built, and tests that failed before run first", a
 })
 
 test.concurrent("many saves are one round, and a save stops the build or the test that is going on", async () => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project)
   await watching.says("waiting for a change")
   const text = await watching.does(() => {
@@ -193,7 +205,7 @@ test("one", async ({ step }) => { for (;;) { await step(); writeFileSync(${JSON.
 })
 
 test.concurrent("--once-changed ends with the result of the next change", async () => {
-  const project = await recorded()
+  const project = recorded()
   for (const [behaviour, code] of [["static", 1], ["broken", 1], ["correct", 0]] as const) {
     const watching = new Watching(project, "--once-changed")
     await watching.says("waiting for a change")
@@ -205,7 +217,7 @@ test.concurrent("--once-changed ends with the result of the next change", async 
 })
 
 test.concurrent("a listed unsupported test is no failure, until the list is wrong", async () => {
-  const project = await recorded()
+  const project = recorded()
   const engines = JSON.parse(project.read("../engines.json"))
   engines.built.unsupported = "gaps.txt"
   writeFileSync(join(project.folder, "engines.json"), JSON.stringify(engines))
@@ -231,7 +243,7 @@ test.concurrent("a listed unsupported test is no failure, until the list is wron
 })
 
 test.concurrent("the watch goes on when its worker dies while a round is stopped", async () => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project)
   await watching.says("waiting for a change")
   const steps = join(project.folder, "steps")
@@ -250,7 +262,7 @@ test("one", async ({ step }) => { for (;;) { await step(); writeFileSync(${JSON.
 })
 
 test.concurrent.each(["SIGKILL", "SIGHUP", "SIGINT"] as const)("after %s no process stays", async (signal) => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project)
   await watching.says("waiting for a change")
   expect(project.processes().length).toBeGreaterThan(2)
@@ -261,7 +273,7 @@ test.concurrent.each(["SIGKILL", "SIGHUP", "SIGINT"] as const)("after %s no proc
 })
 
 test.concurrent("a removed test file loses its results", async () => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project)
   await watching.says("waiting for a change")
   expect(await watching.does(() => rmSync(join(project.folder, "tests/a.test.ts")), /waiting|played|no test ran/)).toContain("no test ran")
@@ -270,7 +282,7 @@ test.concurrent("a removed test file loses its results", async () => {
 })
 
 test.concurrent("the viewer shows what the watch plays and can ask it for more", async () => {
-  const project = await recorded()
+  const project = recorded()
   const watching = new Watching(project, "--view")
   await watching.says("waiting for a change")
   const url = /viewer: (\S+)/.exec(watching.text)![1]!

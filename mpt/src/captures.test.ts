@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, test } from "vitest"
 import { Captures } from "./captures.ts"
+import { until } from "./fake/project.ts"
 import type { RunProgress } from "./runner.ts"
 
 const TEST = "a lever"
@@ -10,7 +11,7 @@ const request = { file: "lever.test.ts", name: TEST, engine: "papercut", player:
 
 /** Answers like `mpt/proxy`, and writes down what it was asked. */
 const PROXY = `
-import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs"
 const [command, ...args] = process.argv.slice(2)
 const home = process.env.MPT_CAPTURES
 appendFileSync(home + "/asked", JSON.stringify([command, ...args]) + "\\n")
@@ -28,7 +29,8 @@ if (command === "explore") {
     mkdirSync(folder)
     writeFileSync(folder + "/1.raw", "")
     writeFileSync(folder + "/tests", JSON.stringify({ at: Date.now(), test: "slow" }) + "\\n")
-    setTimeout(() => {}, 700)
+    // It plays until the test has heard of it.
+    const playing = setInterval(() => existsSync(folder + "/heard") && clearInterval(playing), 10)
   } else if (args.includes("hangs")) setInterval(() => {}, 1000)
   else if (args.includes("breaks")) { console.error("the server did not start"); process.exit(2) }
 }
@@ -166,7 +168,10 @@ test("a recording of vanilla in another version is not used", async () => {
 test("the packets of the engine can be read while vanilla is recorded", async () => {
   const seen: unknown[] = []
   for await (const progress of captures.record({ ...request, name: "slow" }, new AbortController().signal)) {
-    if (progress.kind === "phase") seen.push([progress.name, (await captures.network({ ...request, name: "slow" })).state])
+    if (progress.kind !== "phase") continue
+    seen.push([progress.name, (await captures.network({ ...request, name: "slow" })).state])
+    const playing = /^Running the test on (.*)/.exec(progress.name)
+    if (playing) writeFileSync(join(home, playing[1]!, "heard"), "")
   }
   expect(seen).toEqual([
     ["Starting papercut behind the proxy", "none"], ["Running the test on papercut", "none"], ["Reading the packets of papercut", "ready"],
@@ -181,7 +186,7 @@ test("a recording that breaks says why, and one that hangs can be stopped", asyn
   await expect(Array.fromAsync(captures.record({ ...request, engine: "paper" }, new AbortController().signal))).rejects.toThrow("nothing records")
   const stop = new AbortController()
   const hanging = recordAll("hangs", stop.signal)
-  await expect.poll(() => asked().length).toBe(2)
+  expect(await until(() => asked().length === 2)).toBe(true)
   stop.abort()
   expect((await hanging).map(({ kind }) => kind)).toEqual(["started", "phase"])
 })
