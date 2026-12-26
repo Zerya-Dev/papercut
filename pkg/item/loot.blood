@@ -5,27 +5,40 @@ pub struct BadTable { pub message: str }
 
 const MOST_AT_ONCE: f64 = 100000.0
 
-/// What falls out of a block or a mob, as a file in `loot_table` says it. Explosions do not exist yet.
+/// What falls out of a block or a mob or lies in a chest, as a file in `loot_table` says it. Explosions do not exist yet.
 pub struct Table {
     pools: Vec<Pool> = [],
     changes: Vec<Change> = [],
     /// The changes of the entries, see `Choice.Item`.
     edits: Vec<Vec<Change>> = [],
+    others: Vec<str> = [],
     sequence: str = "",
+    /// Whether it asks about the tool or the broken block, which not everything that rolls a table has.
+    pub asks_tool: bool = false,
+    pub asks_block: bool = false,
 }
 
 pub fn Table.nothing() -> Table { Table {} }
 
-struct Pool { when: Vec<Condition>, rolls: Number, entries: Vec<Entry>, changes: Vec<Change> }
+/// `size` counts its entries with their conditions, also those inside of others.
+struct Pool { when: Vec<Condition>, rolls: Number, entries: Vec<Entry>, size: i64, changes: Vec<Change> }
 
 struct Entry { what: Choice, when: Vec<Condition>, weight: i32 }
 
-/// Item 0 is something that only the block knows, like the sherds of a pot.
-enum Choice { Item { item: u16, edits: u32 }, FirstOf { entries: Vec<Entry> }, Nothing }
+enum Choice { Taken { what: Taken, edits: u32 }, FirstOf { entries: Vec<Entry> } }
+
+@derive(Copy)
+enum Taken {
+    /// Item 0 is something that only the block knows, like the sherds of a pot.
+    Item { item: u16 }
+    /// Everything of another table, by its place in `Table.others`.
+    Table { other: u32 }
+    Nothing
+}
 
 /// What an entry stands for in one roll.
 @derive(Copy)
-struct Found { item: u16, edits: u32, weight: i32 }
+struct Found { what: Taken, edits: u32, weight: i32 }
 
 struct Change { when: Vec<Condition>, what: Edit }
 
@@ -39,6 +52,17 @@ enum Edit {
     /// The item gets these components of the block.
     Copy { names: Vec<str> }
     CopyState { names: Vec<str> }
+    /// How much of its durability is left.
+    Left { share: Number }
+    Put { parts: Vec<Part> }
+    EnchantRandomly { charms: Vec<u32> }
+    EnchantFor { levels: Number, charms: Vec<u32> }
+    /// One of these effects, and for how many ticks.
+    Stew { effects: Vec<(str, Number, i32)> }
+    Ominous { amplifier: Number }
+    Instrument { names: Vec<str> }
+    Enchant { charms: Vec<(u32, i32)> }
+    Discard
 }
 
 @derive(Copy)
@@ -46,95 +70,6 @@ enum Formula { Ore, Even { step: i32 }, Chances { extra: i32, chance: f32 } }
 
 @derive(Copy)
 enum Number { Fixed { value: f32 }, Between { least: f32, most: f32 }, Chances { count: i32, chance: f32 } }
-
-pub fn Table.read(value: std.json.Value, names: Names) -> Table fails { BadTable } {
-    let table = Table { changes: read_changes(value, names)?, sequence: text(value, "random_sequence") ?? "" }
-    for pool in list(value, "pools") {
-        let entries: Vec<Entry> = []
-        for entry in list(pool, "entries") { entries.push(read_entry(entry, names, mut table.edits)?) }
-        let rolls = if pool.get_view("rolls") is .Some(rolls) { read_number(rolls)? } else { Number.Fixed { value: 1.0 } }
-        table.pools.push(Pool { when: read_conditions(pool, names)?, rolls, entries, changes: read_changes(pool, names)? })
-    }
-    table
-}
-
-/// Sums of such numbers cannot overflow, whatever a pack says.
-fn counted(value: f64) -> i32 { std.num.clamp(value, -MOST_AT_ONCE, MOST_AT_ONCE).to_i32() }
-
-fn read_number(value: std.json.Value) -> Number fails { BadTable } {
-    if value.as_f64() is .Some(fixed) { return .Fixed { value: fixed.to_f32() } }
-    match type_of(value) {
-        "uniform" => .Between { least: (number(value, "min") ?? 0.0).to_f32(), most: (number(value, "max") ?? 0.0).to_f32() },
-        "binomial" => .Chances { count: counted(number(value, "n") ?? 0.0), chance: (number(value, "p") ?? 0.0).to_f32() },
-        other => fail BadTable { message: "there is no number of the type '$other'" },
-    }
-}
-
-fn read_entry(value: std.json.Value, names: Names, mut edits: Vec<Vec<Change>>) -> Entry fails { BadTable } {
-    let what: Choice = match type_of(value) {
-        "item" => {
-            let name = text(value, "name") ?? ""
-            let item = names.items.find(name) ?? fail BadTable { message: "there is no item '$name'" }
-            edits.push(read_changes(value, names)?)
-            .Item { item, edits: (edits.len() - 1).to_u32() }
-        },
-        "alternatives" => {
-            let entries: Vec<Entry> = []
-            for child in list(value, "children") { entries.push(read_entry(child, names, mut edits)?) }
-            .FirstOf { entries }
-        },
-        "dynamic" => {
-            edits.push([Change { when: [], what: .Copy { names: [pack.full_id(text(value, "name") ?? "")] } }])
-            .Item { item: 0, edits: (edits.len() - 1).to_u32() }
-        },
-        "empty" => .Nothing,
-        other => fail BadTable { message: "there is no entry of the type '$other'" },
-    }
-    let weight = counted(number(value, "weight") ?? 1.0)
-    Entry { what: move what, when: read_conditions(value, names)?, weight }
-}
-
-fn read_changes(value: std.json.Value, names: Names) -> Vec<Change> fails { BadTable } {
-    let changes: Vec<Change> = []
-    for change in list(value, "modifier") {
-        let what: Edit = match type_of(change) {
-            "set_count" => {
-                let count = change.get_view("count") ?? fail BadTable { message: "set_count has no count" }
-                let adds = match change.get_view("add") { .Some(add) => add.as_bool() ?? false, .None => false }
-                .Count { number: read_number(count)?, adds }
-            },
-            "limit_count" => {
-                let limit = change.get_view("limit") ?? fail BadTable { message: "limit_count has no limit" }
-                if limit.as_f64() is .Some(only) { .Limit { least: counted(only), most: counted(only) } }
-                else {
-                    let least = counted(number(limit, "min") ?? 0.0)
-                    .Limit { least, most: std.num.max(least, counted(number(limit, "max") ?? MOST_AT_ONCE)) }
-                }
-            },
-            "apply_bonus" => {
-                let numbers = change.get("parameters") ?? .Null
-                let formula: Formula = match text(change, "formula") ?? "" {
-                    "minecraft:ore_drops" => .Ore,
-                    "minecraft:uniform_bonus_count" => .Even { step: counted(number(numbers, "bonusMultiplier") ?? 1.0) },
-                    "minecraft:binomial_with_bonus_count" => .Chances { extra: counted(number(numbers, "extra") ?? 0.0), chance: (number(numbers, "probability") ?? 0.0).to_f32() },
-                    other => fail BadTable { message: "there is no formula '$other'" },
-                }
-                .Bonus { charm: names.enchantment(change)?, formula }
-            },
-            "enchanted_count_increase" => {
-                let count = change.get_view("count") ?? fail BadTable { message: "enchanted_count_increase has no count" }
-                .PerLevel { charm: names.enchantment(change)?, most: counted(number(change, "limit") ?? 0.0), count: read_number(count)? }
-            },
-            "copy_components" => .Copy { names: [pack.full_id(name) for name in texts(change, "include")] },
-            "copy_state" => .CopyState { names: texts(change, "properties") },
-            // Nothing burns or explodes yet.
-            "explosion_decay" | "furnace_smelt" => .Nothing,
-            other => fail BadTable { message: "there is no function '$other'" },
-        }
-        if !(what is .Nothing) { changes.push(Change { when: read_conditions(change, names)?, what: move what }) }
-    }
-    changes
-}
 
 /// The sources of random numbers of the tables. Each goes on for the whole life of a world.
 pub struct Sequences { sources: Map<str, rng.Random> = Map.new(), pub hash: u64 = 0 }
@@ -171,49 +106,157 @@ pub fn Sequences.start_again(mut s: Sequences, name: str, seed: i64) {
 
 /// A stack that falls out. It gets the components with these names from the broken block, and with `states` its properties.
 /// Without a stack it stands for what the block calls by its name in `copies`.
-pub struct Loot { pub stack: Stack, pub copies: Vec<str> = [], pub states: Vec<str> = [] }
+pub struct Loot { pub stack: Stack, pub parts: Vec<Part> = [], pub copies: Vec<str> = [], pub states: Vec<str> = [] }
 
-/// Rolls a table once.
-pub fn Table.roll<A: Around>(table: Table, items: Items, around: A, seed: i64, mut sequences: Sequences) -> Vec<Loot> {
+/// What a table gives, before it is cut into stacks.
+struct Gift { item: u16, count: i32 = 1, parts: Vec<Part> = [], copies: Vec<str> = [], states: Vec<str> = [] }
+
+/// All tables by their names. Number 0 gives nothing.
+pub struct Tables {
+    priv list: Vec<Table> = [Table {}],
+    priv numbers: Map<str, u32> = Map.new(),
+    priv unread: Set<str> = Set.new(),
+}
+
+pub fn Tables.new() -> Tables { Tables {} }
+
+pub fn Tables.put(mut t: Tables, name: str, move table: Table) {
+    t.numbers.insert(name.clone(), t.list.len().to_u32())
+    t.list.push(table)
+}
+
+/// From now on `is_unread` says that Papercut does not understand this table, or one that it calls.
+pub fn Tables.mark_unread(mut t: Tables, name: str) { let _ = t.unread.insert(name.clone()) }
+
+pub fn Tables.is_unread(t: Tables, name: str) -> bool { t.unread.contains_str(name) }
+
+/// Nothing if there is no such table, or if we do not understand it.
+pub fn Tables.find(t: Tables, name: str) -> Option<u32> { t.numbers.get_cloned_str(name) }
+
+pub fn Tables.get(t: Tables, number: u32) -> view Table from { t } { t.list[number.to_u64()] }
+
+/// What one roll may cost, in entries, conditions, changes and stacks. It ends there with what it has, or a table that calls others many times
+/// would stop the server.
+const MOST_WORK: i64 = 20000
+/// So many draws cost as much as one entry.
+const CHEAP_DRAWS: i32 = 50
+
+/// Where the draws for a table come from. With a `seed` that is not 0 this alone decides, otherwise its sequence goes on, and
+/// `give_back` has to follow.
+pub fn Table.source(table: Table, seed: i64, world_seed: i64, sequences: Sequences) -> rng.Random {
+    if seed != 0 { return rng.Random.legacy(seed) }
+    sequences.sources.get_cloned_str(table.sequence) ?? rng.Random.of_sequence(world_seed, table.sequence)
+}
+
+pub fn Table.give_back(table: Table, seed: i64, source: rng.Random, mut sequences: Sequences) {
+    if seed != 0 { return }
+    let next = source
+    sequences.sources.insert(table.sequence.clone(), source)
+    sequences.hash = sequences.hash.rotate_left(1) ^ next.long().to_u64()
+}
+
+/// Rolls a table once in its sequence.
+pub fn Tables.roll<A: Around>(t: Tables, number: u32, items: Items, around: A, world_seed: i64, mut sequences: Sequences) -> Vec<Loot> {
+    let table = t.list[number.to_u64()]
     if table.pools.is_empty() { return [] }
-    let r = sequences.sources.get_cloned_str(table.sequence) ?? rng.Random.of_sequence(seed, table.sequence)
-    let found: Vec<Loot> = []
-    for pool in table.pools {
-        if !holds_all(pool.when, around, 0, mut r) { continue }
-        for _ in 0..pool.rolls.draw(mut r) {
-            if pool.pick(around, mut r) is .Some(one) {
-                let item = one.item
-                let count: i32 = 1
-                let whole = Loot { stack: Stack {} }
-                for changes in [table.edits[one.edits.to_u64()].view_of(), pool.changes.view_of(), table.changes.view_of()] {
-                    apply_changes(changes, around, mut r, mut count, mut whole)
-                }
-                if item == 0 {
-                    found.push(move whole)
-                    continue
-                }
-                let most = items.most(item).to_i32()
-                while count > 0 {
-                    found.push(Loot { stack: Stack { item, count: std.num.min(count, most).to_u8() }, ..whole.clone() })
-                    count -= most
-                }
-            }
-        }
-    }
-    sequences.sources.insert(table.sequence.clone(), r)
-    sequences.hash = sequences.hash.rotate_left(1) ^ r.long().to_u64()
+    let r = table.source(0, world_seed, sequences)
+    let found = t.roll_from(table, items, around, mut r)
+    table.give_back(0, r, mut sequences)
     found
 }
 
-fn apply_changes<A: Around>(changes: [Change], around: A, mut r: rng.Random, mut count: i32, mut loot: Loot) {
-    for change in changes {
-        if !holds_all(change.when, around, 0, mut r) { continue }
-        match change.what {
-            .Copy { names } => for name in names { loot.copies.push(name.clone()) },
-            .CopyState { names } => for name in names { loot.states.push(name.clone()) },
-            _ => count = change.what.apply(count, around, mut r),
+/// Rolls a table once with this source.
+pub fn Tables.roll_from<A: Around>(t: Tables, table: Table, items: Items, around: A, mut r: rng.Random) -> Vec<Loot> {
+    let found: Vec<Loot> = []
+    let left = MOST_WORK
+    for gift in move t.gifts(table, items, around, mut r, mut left) {
+        let Gift { item, count, parts, copies, states } = move gift
+        if item == 0 {
+            if !copies.is_empty() { found.push(Loot { stack: Stack {}, copies, states }) }
+            continue
+        }
+        let most = items.most(item).to_i32()
+        while count > 0 && found.len().to_i64() < MOST_WORK {
+            found.push(Loot { stack: Stack { item, count: std.num.min(count, most).to_u8() }, parts: parts.clone(), copies: copies.clone(), states: states.clone() })
+            count -= most
         }
     }
+    found
+}
+
+fn Tables.gifts<A: Around>(t: Tables, table: Table, items: Items, around: A, mut r: rng.Random, mut left: i64) -> Vec<Gift> {
+    let gifts: Vec<Gift> = []
+    for pool in table.pools {
+        left -= count_all(pool.when)
+        if left <= 0 { return gifts }
+        if !holds_all(pool.when, around, 0, mut r) { continue }
+        left -= pool.rolls.work()
+        for _ in 0..pool.rolls.draw(mut r) {
+            left -= pool.size + 1
+            if left <= 0 { return gifts }
+            let .Some(one) = pool.pick(around, mut r) else { continue }
+            let taken: Vec<Gift> = match one.what {
+                .Nothing => [],
+                .Item { item } => [Gift { item }],
+                .Table { other } => if t.find(table.others[other.to_u64()]) is .Some(inner) { t.gifts(t.list[inner.to_u64()], items, around, mut r, mut left) } else { [] },
+            }
+            for gift in move taken {
+                let is_whole = true
+                for changes in [table.edits[one.edits.to_u64()].view_of(), pool.changes.view_of(), table.changes.view_of()] {
+                    is_whole = is_whole && gift.apply(changes, items, around, mut r, mut left)
+                }
+                if is_whole { gifts.push(gift) }
+            }
+        }
+    }
+    gifts
+}
+
+/// False if it had to stop in between, because no work is `left`.
+fn Gift.apply<A: Around>(mut g: Gift, changes: [Change], items: Items, around: A, mut r: rng.Random, mut left: i64) -> bool {
+    for change in changes {
+        left -= change.what.work() + count_all(change.when)
+        if left <= 0 { return false }
+        if !holds_all(change.when, around, 0, mut r) { continue }
+        match change.what {
+            .Copy { names } => for name in names { g.copies.push(name.clone()) },
+            .CopyState { names } => for name in names { g.states.push(name.clone()) },
+            .Left { share } => {
+                let most = items.get(g.item).durability
+                // Of something that cannot wear out nothing is drawn.
+                if most > 0 {
+                    let whole = std.num.clamp(share.draw_part(mut r), 0.0f32, 1.0f32)
+                    g.put(items, "minecraft:damage", .Int(((1.0f32 - whole) * most.to_f32()).floor().to_i32()))
+                }
+            },
+            .Put { parts } => for part in parts { put_part(mut g.parts, part) },
+            .EnchantRandomly { charms } => g.enchant_randomly(items, charms, mut r),
+            .EnchantFor { levels, charms } => {
+                let cost = levels.draw(mut r)
+                g.enchant_for(items, charms, cost, mut r)
+            },
+            .Enchant { charms } => g.enchant(items, charms),
+            .Stew { effects } => if !effects.is_empty() {
+                let (id, duration, scale) = effects[r.below(effects.len().to_i32()).to_u64()].clone()
+                let effect = nbt.Compound.new()
+                effect.set("id", nbt.Value.of(id))
+                effect.set("duration", .Int(duration.draw(mut r) * scale))
+                g.put(items, "minecraft:suspicious_stew_effects", .List(nbt.List.of([.Compound(effect)])))
+            },
+            .Ominous { amplifier } => g.put(items, "minecraft:ominous_bottle_amplifier", .Int(std.num.clamp(amplifier.draw(mut r), 0, 4))),
+            .Instrument { names } => if !names.is_empty() { g.put(items, "minecraft:instrument", nbt.Value.of(names[r.below(names.len().to_i32()).to_u64()])) },
+            .Discard => g.count = 0,
+            _ => g.count = std.num.clamp(change.what.apply(g.count, around, mut r), -MOST_AT_ONCE.to_i64(), MOST_AT_ONCE.to_i64()).to_i32(),
+        }
+    }
+    true
+}
+
+/// What no item can have stays out.
+fn Gift.put(mut g: Gift, items: Items, name: str, value: nbt.Value) {
+    let number = items.components.find(name) ?? { return }
+    let tidied = items.components.tidy(number, value, .Drop) ?? { return }
+    put_part(mut g.parts, Part { number, name: name.clone(), value: .Some(tidied) })
 }
 
 fn Pool.pick<A: Around>(pool: Pool, around: A, mut r: rng.Random) -> Option<Found> {
@@ -240,12 +283,11 @@ fn Pool.pick<A: Around>(pool: Pool, around: A, mut r: rng.Random) -> Option<Foun
 fn Entry.open<A: Around>(entry: Entry, around: A, mut r: rng.Random) -> Option<Found> {
     if !holds_all(entry.when, around, 0, mut r) { return .None }
     match entry.what {
-        .Item { item, edits } => .Some(Found { item, edits, weight: entry.weight }),
+        .Taken { what, edits } => .Some(Found { what, edits, weight: entry.weight }),
         .FirstOf { entries } => {
             for child in entries { if child.open(around, mut r) is .Some(found) { return .Some(found) } }
             .None
         },
-        .Nothing => .None,
     }
 }
 
@@ -260,40 +302,58 @@ fn Number.draw(n: Number, mut r: rng.Random) -> i32 {
     }
 }
 
-fn successes(count: i32, chance: f32, mut r: rng.Random) -> i32 {
-    let sum: i32 = 0
-    for _ in 0..count { if r.float() < chance { sum += 1 } }
-    sum
-}
-
-fn Edit.apply<A: Around>(e: Edit, count: i32, around: A, mut r: rng.Random) -> i32 {
-    match e {
-        .Nothing | .Copy { .. } | .CopyState { .. } => count,
-        .Count { number, adds } => number.draw(mut r) + (if adds { count } else { 0 }),
-        .Limit { least, most } => std.num.clamp(count, least, most),
-        .Bonus { charm, formula } => formula.apply(count, around.level_of(charm), mut r),
-        .PerLevel { charm, most, count: each } => {
-            let level = around.level_of(charm)
-            if level == 0 { return count }
-            let sum = count + counted((level.to_f32() * each.draw_part(mut r)).to_f64().round())
-            if most > 0 { std.num.min(sum, most) } else { sum }
-        },
-    }
-}
-
-fn Formula.apply(f: Formula, count: i32, level: i32, mut r: rng.Random) -> i32 {
-    match f {
-        .Ore => if level == 0 { count } else { count * (std.num.max(r.below(level + 2) - 1, 0) + 1) },
-        .Even { step } => count + r.below(std.num.max(step * level, 0) + 1),
-        .Chances { extra, chance } => count + successes(level + extra, chance, mut r),
-    }
-}
-
 /// Without rounding.
 fn Number.draw_part(n: Number, mut r: rng.Random) -> f32 {
     match n {
         .Fixed { value } => value,
         .Between { least, most } => if least >= most { least } else { least + r.float() * (most - least) },
         .Chances { count, chance } => successes(count, chance, mut r).to_f32(),
+    }
+}
+
+fn successes(count: i32, chance: f32, mut r: rng.Random) -> i32 {
+    let sum: i32 = 0
+    for _ in 0..count { if r.float() < chance { sum += 1 } }
+    sum
+}
+
+fn Number.work(n: Number) -> i64 { match n { .Chances { count, .. } => 1 + (std.num.max(count, 0) / CHEAP_DRAWS).to_i64(), _ => 1 } }
+
+fn Edit.work(e: Edit) -> i64 {
+    match e {
+        .Count { number, .. } => number.work(),
+        .PerLevel { count, .. } => count.work(),
+        .Bonus { formula: .Chances { extra, .. }, .. } => 1 + (std.num.max(extra, 0) / CHEAP_DRAWS).to_i64(),
+        .Left { share } => share.work(),
+        // These look at each of them.
+        .EnchantFor { levels, charms } => levels.work() + charms.len().to_i64(),
+        .EnchantRandomly { charms } => 1 + charms.len().to_i64(),
+        .Ominous { amplifier } => amplifier.work(),
+        _ => 1,
+    }
+}
+
+/// The new count, which can be more than a stack of anything may have.
+fn Edit.apply<A: Around>(e: Edit, count: i32, around: A, mut r: rng.Random) -> i64 {
+    let count = count.to_i64()
+    match e {
+        .Count { number, adds } => number.draw(mut r).to_i64() + (if adds { count } else { 0 }),
+        .Limit { least, most } => std.num.clamp(count, least.to_i64(), most.to_i64()),
+        .Bonus { charm, formula } => formula.apply(count, around.level_of(charm), mut r),
+        .PerLevel { charm, most, count: each } => {
+            let level = around.level_of(charm)
+            if level == 0 { return count }
+            let sum = count + counted((level.to_f32() * each.draw_part(mut r)).to_f64().round()).to_i64()
+            if most > 0 { std.num.min(sum, most.to_i64()) } else { sum }
+        },
+        _ => count,
+    }
+}
+
+fn Formula.apply(f: Formula, count: i64, level: i32, mut r: rng.Random) -> i64 {
+    match f {
+        .Ore => if level == 0 { count } else { count * (std.num.max(r.below(level + 2) - 1, 0) + 1).to_i64() },
+        .Even { step } => count + r.below(std.num.max(step * level, 0) + 1).to_i64(),
+        .Chances { extra, chance } => count + successes(level + extra, chance, mut r).to_i64(),
     }
 }

@@ -1,0 +1,183 @@
+namespace world
+
+const DUNGEON: str = "{LootTable:\"minecraft:chests/simple_dungeon\",LootTableSeed:5L}"
+
+fn Engine.is_waiting(e: Engine, pos: BlockPos) -> bool {
+    e.world.data_at(e.blocks, pos) is .Some(own) && own.text(LOOT_FIELD) == .Some("minecraft:chests/simple_dungeon") && own.whole(LOOT_SEED_FIELD) == .Some(5)
+}
+
+fn Engine.contents(e: Engine, pos: BlockPos) -> Vec<(u16, u8)> { [(stack.item, stack.count) for stack in e.world.stacks_at(e.blocks, pos) if !stack.is_empty()] }
+
+@tag("minecraft")
+test "a chest keeps its table until somebody wants its stacks, and a copy gets the same" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        let (other, third) = (BlockPos { z: 3, ..PLACE }, BlockPos { z: 6, ..PLACE })
+        e.told("gamerule block_drops true")?
+        e.told("setblock 2 64 0 chest$DUNGEON")?
+        e.told("clone 2 64 0 2 64 0 2 64 3")?
+        e.told("clone 2 64 0 2 64 0 2 64 6")?
+        e.told("data get block 2 64 0")?
+        assert e.is_waiting(PLACE) && e.is_waiting(other) && e.contents(PLACE).is_empty()
+
+        e.told("item replace block 2 64 0 container.0 with stone")?
+        e.world.unpack_loot(e.blocks, other, true)
+        assert !e.is_waiting(PLACE) && !e.is_waiting(other)
+        let found = e.contents(other)
+        let more: Vec<(u16, u8)> = [(e.blocks.items.find("minecraft:stone") ?? 0, 1u8)]
+        for one in found { more.push(one) }
+        assert found.len() > 3 && e.contents(PLACE) == more
+
+        e.told("setblock 2 64 6 air destroy")?
+        let (kept, fallen) = (0u64, 0u64)
+        for (_, count) in found { kept += count.to_u64() }
+        for drop in e.world.drops.list { fallen += drop.stack.count.to_u64() }
+        assert fallen == kept + 1
+    }
+}
+
+/// A server whose highest pack has these loot tables, and what it notes about them.
+fn with_tables(tables: [(str, str)], mut notes: Vec<str>) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, std.sys.IoError } {
+    let builtin = pack.Packs.open_builtin(".", mut notes)?.keep(REGISTRIES)?
+    let files = [pack.ChangedFile { pack: "file/mine", name: "t/loot_table/$name.json", text: [text.byte(i) for i in 0..text.len()] } for (name, text) in tables]
+    let packs = builtin.with_change(pack.Change { packs: ["vanilla", "papercut", "file/mine"], gone: [], files })
+    let e = Engine.new(Blocks.load(packs, mut notes)?, 7)?
+    e.tick([joining(CLICKER)])?
+    e
+}
+
+/// A table that rolls one entry so many times.
+fn rolling(times: u32, entry: str) -> str { "{\"pools\":[{\"rolls\":$times,\"entries\":[$entry]}]}" }
+
+fn calling(table: str) -> str { "{\"type\":\"minecraft:loot_table\",\"value\":\"$table\"}" }
+
+const STICK: str = "{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\"}"
+
+@tag("minecraft")
+test "the first click makes the loot of a pot, and takes what fits to it" {
+    provide { std.sys.Host, Journal.Off } {
+        for (held, in_pot, left) in [("stick", "arrow 6", 9u8), ("arrow", "arrow 9", 6)] {
+            let e = with_everything()?
+            e.told("gamemode survival")?
+            e.told("setblock 1 66 0 decorated_pot{LootTable:\"minecraft:pots/trial_chambers/corridor\",LootTableSeed:1L}")?
+            e.told("item replace entity @s hotbar.0 with $held 9")?
+            for _ in 0..3u8 { e.tick([clicks_on(CLICKER, AT)])? }
+            let own = e.world.stacks_at(e.blocks, AT)[0]
+            assert "$held ${short_name(e.blocks.items.get(own.item).name)} ${own.count}" == "$held $in_pot"
+            assert e.world.players[0].bag.held().count == left
+        }
+    }
+}
+
+@tag("minecraft")
+test "a block keeps a table that Papercut does not understand, and nobody loses anything in it" {
+    provide { std.sys.Host, Journal.Off } {
+        let notes: Vec<str> = []
+        let e = with_tables([("strange", rolling(1, "{\"type\":\"minecraft:group\",\"children\":[$STICK]}")), ("outer", rolling(1, calling("t:strange")))], mut notes)?
+        assert notes.len() == 1 && notes[0].contains("t/loot_table/strange.json") && notes[0].contains("group")
+        for table in ["t:strange", "t:outer"] {
+            for block in ["chest", "decorated_pot"] {
+                e.told("setblock 1 66 0 air")?
+                e.told("setblock 1 66 0 $block{LootTable:\"$table\",LootTableSeed:5L}")?
+                e.told("gamemode survival")?
+                e.told("item replace entity @s hotbar.0 with stick 9")?
+                e.tick([clicks_on(CLICKER, AT)])?
+                e.told("item replace block 1 66 0 container.0 with dirt")?
+                assert e.world.players[0].window.is_none() && e.world.players[0].bag.count() == 9
+                assert e.contents(AT).is_empty() && e.world.data_at(e.blocks, AT) is .Some(own) && own.text(LOOT_FIELD) == .Some(table.clone()) && own.whole(LOOT_SEED_FIELD) == .Some(5)
+            }
+        }
+        // A command puts such a table into a chest that is open.
+        e.told("setblock 1 66 0 chest")?
+        e.told("item replace entity @s hotbar.0 with air")?
+        e.tick([clicks_on(CLICKER, AT)])?
+        e.told("data merge block 1 66 0 {LootTable:\"t:strange\"}")?
+        e.told("item replace entity @s hotbar.0 with stick 9")?
+        let window = e.world.players[0].windows
+        e.tick([takes(CLICKER, window, 54), takes(CLICKER, window, 0)])?
+        assert e.world.players[0].window.is_some() && e.world.players[0].bag.count() == 9 && e.contents(AT).is_empty()
+    }
+}
+
+fn Engine.keeps(e: Engine, pos: BlockPos, table: str) -> bool { e.world.data_at(e.blocks, pos) is .Some(own) && own.text(LOOT_FIELD) == .Some(table.clone()) }
+
+@tag("minecraft")
+test "a table with too many conditions ends, wherever they are" {
+    provide { std.sys.Host, Journal.Off } {
+        let always = "{\"type\":\"minecraft:random_chance\",\"chance\":1.0}"
+        let many = "\"condition\":[{\"type\":\"minecraft:all_of\",\"terms\":[${std.text.join([always.clone() for _ in 0..100], ",")}]}]"
+        let stick = "{\"type\":\"minecraft:item\",\"name\":\"minecraft:stick\""
+        let change = "\"modifier\":[{\"type\":\"minecraft:set_count\",\"count\":1,$many}]"
+        for (name, entry) in [("entry", "$stick,$many}"), ("change", "$stick,$change}"), ("pool", calling("t:inner"))] {
+            let notes: Vec<str> = []
+            let inner = "{\"pools\":[{\"rolls\":1,\"entries\":[$STICK],$many}]}"
+            let e = with_tables([("inner", inner), ("outer", rolling(1000, entry))], mut notes)?
+            let number = e.blocks.loot.tables.find("t:outer") ?? 0
+            let r = rng.Random.legacy(5)
+            let sticks = e.world.rolled(e.blocks, e.blocks.loot.tables.get(number), middle_of(AT), item.Stack {}, false, mut r).len()
+            assert notes.is_empty() && number != 0
+            assert "$name ${sticks > 50 && sticks < 250} $sticks" == "$name true $sticks"
+        }
+    }
+}
+
+/// How many slots of a hopper are filled after a while under this block.
+fn Engine.takes_from(mut e: Engine, block: str) -> str needs { Journal } fails { std.sys.IoError } {
+    e.told("setblock 1 66 0 air")?
+    e.told("setblock 1 65 0 hopper")?
+    e.told("setblock 1 66 0 $block")?
+    for _ in 0..20u8 { e.tick([])? }
+    let own = e.contents(BlockPos { y: 65, ..AT })
+    e.told("setblock 1 65 0 air")?
+    "${own.len()}"
+}
+
+@tag("minecraft")
+test "hoppers, droppers and dispensers make the loot, but leave a table alone that Papercut does not understand" {
+    provide { std.sys.Host, Journal.Off } {
+        let notes: Vec<str> = []
+        let e = with_tables([("strange", rolling(1, "{\"type\":\"minecraft:group\",\"children\":[$STICK]}")), ("sticks", rolling(2, STICK))], mut notes)?
+        for (table, taken) in [("t:sticks", "1"), ("t:strange", "0")] {
+            for block in ["chest", "barrel", "dispenser", "decorated_pot"] {
+                let found = e.takes_from("$block{LootTable:\"$table\",LootTableSeed:5L}")?
+                assert "$block $table $found ${e.keeps(AT, table)}" == "$block $table $taken ${taken == "0"}"
+            }
+            // Into it, from a hopper and from a dropper.
+            for (source, block) in [("hopper[facing=west]", "chest"), ("dropper[facing=west]", "chest"), ("hopper[facing=west]", "hopper[enabled=false]"), ("dropper[facing=west]", "crafter")] {
+                for place in ["2 66 0", "3 66 0", "1 66 0"] { e.told("setblock $place air")? }
+                e.told("setblock 1 66 0 $block{LootTable:\"$table\",LootTableSeed:5L}")?
+                e.told("setblock 2 66 0 $source{Items:[{Slot:0b,id:dirt,count:1}]}")?
+                e.told("setblock 3 66 0 redstone_block")?
+                if source.starts_with("hopper") { e.told("setblock 3 66 0 air")? }
+                for _ in 0..20u8 { e.tick([])? }
+                let is_left = !e.contents(BlockPos { x: 2, ..AT }).is_empty()
+                assert "$source $block $table $is_left ${e.keeps(AT, table)}" == "$source $block $table ${taken == "0"} ${taken == "0"}"
+            }
+            for place in ["2 66 0", "3 66 0"] { e.told("setblock $place air")? }
+            // What has the table itself does nothing with it either.
+            for block in ["dispenser", "dropper", "crafter", "hopper"] {
+                e.told("setblock 1 66 0 air")?
+                e.told("setblock 1 66 0 $block{LootTable:\"$table\",LootTableSeed:5L}")?
+                if block != "hopper" { e.told("setblock 1 67 0 redstone_block")? }
+                for _ in 0..20u8 { e.tick([])? }
+                if table == "t:strange" { assert "$block ${e.keeps(AT, table)}" == "$block true" }
+                e.told("setblock 1 67 0 air")?
+            }
+        }
+    }
+}
+
+@tag("minecraft")
+test "tables that call themselves refuse the packs" {
+    provide { std.sys.Host, Journal.Off } {
+        let circles = [[("a", rolling(1, calling("t:a")))].to_vec(), [("a", rolling(1, calling("t:b"))), ("b", rolling(1, calling("t:a")))].to_vec()]
+        for tables in circles {
+            let notes: Vec<str> = []
+            let why = try {
+                let _ = with_tables(tables, mut notes)?
+                "nothing"
+            } catch { pack.BadPack { why, .. } => why, _ => ? }
+            assert why == "this loot table calls itself"
+        }
+    }
+}
