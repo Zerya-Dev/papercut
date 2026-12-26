@@ -69,9 +69,14 @@ export function sidebar(store: Store, actions: Actions, benches: HTMLElement): S
     run(key) {
       const { state } = store
       const all = catalog(state.tests, state.runs)
-      const section = listed(all, state.filter, state.main, state.others).find(({ id }) => sectionKey(id) === key)
-      const tests = section?.tests.filter((test) => test.listed).map(({ file, name }) => ({ file, name }))
-      if (tests?.length) actions.run({ tests }, pageServers(state).filter((name) => isRunnable(state, name)))
+      const shown = listed(all, state.filter, state.main, state.others)
+      const family = shown.flatMap((section) => families(section.tests).filter((tests) => familyKey(section, tests) === key))[0]
+      const inside = family ?? shown.find(({ id }) => sectionKey(id) === key)?.tests ?? []
+      const tests = inside.filter((test) => test.listed).map(({ file, name }) => ({ file, name }))
+      const [first] = tests
+      if (!first) return
+      if (family && !state.test) actions.openTest(first)
+      actions.run({ tests }, pageServers(state).filter((name) => isRunnable(state, name)))
     },
   }, { withSum: false })
 
@@ -202,6 +207,10 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
       areOld: ofColumns.map((one, index) => states.some((each, test) => each[index] === one && old[test]![index]!)),
     }
   }
+  const runOf = (inside: readonly TestNode[]): Pick<TreeRow, "run"> => {
+    const amount = inside.filter((test) => test.listed).length
+    return canRun.length > 0 && amount > 0 ? { run: `Run ${count(amount, "test")} on ${canRun.join(", then ")}` } : {}
+  }
   const row = (test: TestNode, level: number, name: string): TreeRow => {
     const runs = engines.flatMap((name) => latestRun(test, name) ?? [])
     const before = runs.find((run) => run.before !== undefined)?.before
@@ -216,10 +225,8 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
     const { id, kind, subject, tests: inside } = section
     const key = sectionKey(id)
     const expanded = turned.get(key) ?? (kind === "failed" || kind === "changed" || (isNarrow(filter) && ((kind !== "unsupported" && kind !== "gone") || shown.length === 1)))
-    const listedHere = inside.filter((test) => test.listed).length
     const top: TreeRow = {
-      key, level: 0, name: subject ?? SECTION_NAMES[kind as keyof typeof SECTION_NAMES], note: String(inside.length), ...statesOf(inside), expanded,
-      ...(canRun.length > 0 && listedHere > 0 && { run: `Run ${count(listedHere, "test")} on ${canRun.join(", then ")}` }),
+      key, level: 0, name: subject ?? SECTION_NAMES[kind as keyof typeof SECTION_NAMES], note: String(inside.length), ...statesOf(inside), expanded, ...runOf(inside),
     }
     if (!expanded) return [top]
     const label = ({ name, statement }: TestNode) => (subject === undefined ? name : statement)
@@ -230,7 +237,7 @@ function treeRows(all: Catalog, shown: readonly Section[], state: AppState, turn
       const expanded = turned.get(key) ?? false
       const name = subject === undefined ? first.name.replace(/ *\([^()]*\)$/, "") : first.statement
       return [
-        { key, level: 1, name, note: String(family.length), ...statesOf(family), expanded },
+        { key, level: 1, name, note: String(family.length), ...statesOf(family), expanded, ...runOf(family) },
         ...(expanded ? family.map((test) => row(test, 2, test.variant!)) : []),
       ]
     })]

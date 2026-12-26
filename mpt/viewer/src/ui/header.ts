@@ -18,13 +18,13 @@ export function testHeader(store: Store, actions: Actions): HTMLElement {
     const title = state.test?.name ?? state.runId
     render(name, title !== undefined && [backButton(() => actions.close()), h("h2", { title }, title)],
       state.test && h("p", { class: "place position one-line" }, test?.line ? `${state.test.file}:${test.line}` : state.test.file))
-    render(run, test?.listed && runButton(state, actions))
+    render(run, runButton(state, actions))
     const [main] = pageServers(state)
     const reason = test && main !== undefined && !state.awaited && !state.server ? insteadOf(test, main, serverShown(state)) : undefined
     instead.hidden = reason === undefined
     instead.textContent = reason ?? ""
   })
-  const more = runMenu(store, "Run this test", (state) => (state.test && catalog(state.tests, state.runs).find(state.test)?.listed ? serverChoices(serversToRun(state)) : []),
+  const more = runMenu(store, "Run this test", (state) => serverChoices(serversToRun(state)),
     ({ servers }) => store.state.test && actions.run(store.state.test, servers))
   return h("div", { class: "test-top" }, h("header", { class: "test-header" }, name, compareSwitch(store, actions), h("div", { class: "split" }, run, more)), instead)
 }
@@ -44,8 +44,10 @@ export function runButton(state: AppState, actions: Actions): HTMLElement | fals
   if (first === undefined || !state.test) return false
   const { test } = state
   const need = names.length === 1 ? needOf(state, first)?.text : names.join(", then ")
-  return h("button", { class: "main-action", "data-key": "run-test", "data-run": [test.file, test.name, ...names].join("\n"), disabled: isBusy(state), title: `Run this test (R)${need ? `\n${need}` : ""}`, onclick: () => actions.run(test, names) },
-    icon("play"), names.length === 1 ? `Run on ${first}` : names.length === 2 ? "Run on both" : `Run on ${names.length} servers`)
+  const ran = catalog(state.tests, state.runs).find(test)
+  const isAgain = names.length === 1 && ran && latestRun(ran, first)
+  return h("button", { class: "main-action", "data-key": "run-test", "data-run": [test.file, test.name, ...names].join("\n"), disabled: isBusy(state), title: `Run this test on ${names.length === 1 ? first : "these servers"} (R)${need ? `\n${need}` : ""}`, onclick: () => actions.run(test, names) },
+    icon("play"), isAgain ? "Run again" : names.length === 1 ? `Run on ${first}` : names.length === 2 ? "Run on both" : `Run on ${names.length} servers`)
 }
 
 export function backButton(back: () => void): HTMLElement {

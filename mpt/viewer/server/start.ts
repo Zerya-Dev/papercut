@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path"
 import { createServer as createVite } from "vite"
 import type { About, ServerEvent, Tests } from "../shared/api.ts"
 import { type BenchRunner, type BenchWish, ROUNDS, SCENE } from "../shared/bench.ts"
-import { sameTest } from "../shared/job.ts"
+import { covers, sameTest } from "../shared/job.ts"
 import { type Network, type NetworkRequest, type PacketSource, RECORDED } from "../shared/network.ts"
 import type { JobRequest, RunRequest, TestList, TestRef, TestRunner } from "../shared/runner.ts"
 import { Assets } from "./assets.ts"
@@ -300,11 +300,6 @@ function allowed({ engine, file, name, tests: chosen }: RunRequest, { engines, t
   if (!engines.includes(engine)) return false
   if (chosen) return chosen.every((each) => tests.some((test) => sameTest(test, each)))
   return file === undefined || tests.some((test) => covers({ engine, file, ...(name !== undefined && { name }) }, test))
-}
-
-function covers({ file, name, tests }: RunRequest, test: TestRef): boolean {
-  if (tests) return tests.some((each) => sameTest(each, test))
-  return (file === undefined || test.file === file) && (name === undefined || test.name === name)
 }
 
 function json(response: ServerResponse, value: unknown) {

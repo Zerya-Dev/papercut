@@ -135,11 +135,13 @@ export const isBusy = ({ job, benchJob }: AppState): boolean => job?.status === 
 /** The server of the page, and those that it is compared with. */
 export const pageServers = ({ tests, runs, main, others }: AppState): string[] => serversOn(catalog(tests, runs).engines, main, others)
 
-/** Where the open test runs when a person asks for it. */
+/** Where the open test runs when a person asks for it. Without a run, that is the server of the page. */
 export function serversToRun(state: AppState): string[] {
+  const { test, tests, runs } = state
+  if (!test || !catalog(tests, runs).find(test)?.listed) return []
   const servers = pageServers(state)
   const shown = serverShown(state)
-  return (servers.length > 1 ? servers : shown === undefined ? [] : [shown]).filter((name) => isRunnable(state, name))
+  return (servers.length > 1 || shown === undefined ? servers : [shown]).filter((name) => isRunnable(state, name))
 }
 
 /** The server that the first scene is about, also before it has run the test. */

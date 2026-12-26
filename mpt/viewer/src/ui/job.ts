@@ -1,4 +1,4 @@
-import { hasEnded, type Job, type Phase, sameTest } from "../../shared/job.ts"
+import { covers, hasEnded, type Job, type Phase } from "../../shared/job.ts"
 import type { Actions } from "../actions.ts"
 import type { State } from "../model/catalog.ts"
 import { durationOf, endsOf, lastLines, progressOf, type ServerEnd, serverOf } from "../model/job.ts"
@@ -58,8 +58,8 @@ function endRow({ server, counts, words }: ServerEnd, isBroken: boolean, chosen:
 /** Whether the open test is part of what runs, or was asked for. */
 export function isAbout({ job, awaited, test }: AppState): boolean {
   if (!job || !test) return false
-  if (awaited) return job.request.engine === awaited.engine && job.request.name === test.name && job.began >= awaited.since
-  return job.status === "running" && job.tests.some((each) => !hasEnded(each) && sameTest(each, test))
+  if (awaited) return job.request.engine === awaited.engine && covers(job.request, test) && job.began >= awaited.since
+  return job.status === "running" && covers(job.request, test)
 }
 
 /** In the place of the scene until there is one: what happens, for how long, and what a program says meanwhile. */
