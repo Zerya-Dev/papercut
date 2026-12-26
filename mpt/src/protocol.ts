@@ -243,7 +243,8 @@ export type Probe =
 export type Place = [x: number, y: number, z: number]
 
 export type EntityChange =
-  | { change: "appear"; type: string; pos: Place; yaw: number; pitch: number; head?: number; velocity?: Place }
+  /** `block` is what a falling block is made of. Recordings from before 2026-12-26 do not have it. */
+  | { change: "appear"; type: string; pos: Place; yaw: number; pitch: number; head?: number; velocity?: Place; block?: BlockState }
   /**
    * Only what changed. For the player itself, only when the server moved it. `steps` is the way since the last one, when
    * the server told it: places with the ticks from one to the next. The last of them is `pos`.
