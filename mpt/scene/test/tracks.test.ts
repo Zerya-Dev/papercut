@@ -31,6 +31,21 @@ test("a block falls between two places that were told", () => {
   expect([2, 3, 21, 22].map((tick) => at(tick)!.isRecorded)).toEqual([true, false, false, true])
 })
 
+// The way that vanilla's server had inside, while it told only these.
+test("an item without gravity hangs in the air, or flies on without falling", () => {
+  const ITEM = { change: "appear", type: "item", yaw: 0, pitch: 0 } as const
+  const hanging = seen("item", [{ tick: 2, ...ITEM, pos: [2.5, 2.5, 0.5] }, { tick: 2, change: "move", ground: false }])
+  expect(heights(hanging, [2, 10, 60])).toEqual([2.5, 2.5, 2.5])
+  const thrown = seen("item", [
+    { tick: 2, ...ITEM, pos: [0.5, 2.5, 0.5], velocity: [0.3, 0.2, 0.1] },
+    { tick: 2, change: "velocity", velocity: [0.294, 0.196, 0.098] },
+    { tick: 2, change: "move", pos: [0.8, 2.7, 0.6001], ground: false },
+    { tick: 22, change: "velocity", velocity: [0.1963, 0.1309, 0.0654] },
+    { tick: 22, change: "move", pos: [5.6863, 5.9575, 2.2288] },
+  ])
+  for (const [tick, height] of [[3, 2.896], [7, 3.6416], [12, 4.4927], [42, 8.1321]] as const) expect(thrown(tick)!.pos[1]).toBeCloseTo(height, 2)
+})
+
 test("a moment between two ticks lies between their places, in any order of asking", () => {
   const at = seen("falling_block", LONG_FALL)
   const late = at(41.35)!.pos

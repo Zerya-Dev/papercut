@@ -1,7 +1,7 @@
 import type { BlockState, EntityChange, EntityState, Place, Probe } from "../../../src/protocol.ts"
 import { blockName } from "../block.ts"
 import type { Entity, HeldItem } from "./entity.ts"
-import { between, type Fix, forward, motionOf } from "./motion.ts"
+import { between, type Fix, forward, type Motion, motionOf } from "./motion.ts"
 import { AIR, keyOf, stateAt, type Timeline } from "./timeline.ts"
 
 type EntityProbe = Extract<Probe, { kind: "entity" }>
@@ -87,6 +87,7 @@ class Track {
   readonly to: number
   private readonly life: Life
   private readonly block: BlockState | undefined
+  private readonly motion: Motion
   readonly fixes: readonly Fix[]
   private readonly timeline: Timeline
   private made: Frame[] | undefined
@@ -97,6 +98,7 @@ class Track {
     this.from = life.appear.tick
     this.to = life.gone ?? lastTick + 1
     this.fixes = fixesOf(life)
+    this.motion = this.floats() ? { ...motionOf(life.appear.type), gravity: 0 } : motionOf(life.appear.type)
     this.block = life.appear.type === "falling_block" ? life.appear.block ?? this.fallingBlock() : undefined
   }
 
@@ -153,10 +155,9 @@ class Track {
   }
 
   private places(): { pos: Place; isRecorded: boolean }[] {
-    const { type } = this.life.appear
     const places = this.fixes.flatMap((fix, index) => {
       const next = this.fixes[index + 1]
-      const way = next ? between(type, fix, next, this.floorBelow(fix, Math.min(fix.pos[1], next.pos[1]))) : this.ending(fix)
+      const way = next ? between(this.motion, fix, next, this.floorBelow(fix, Math.min(fix.pos[1], next.pos[1]))) : this.ending(fix)
       return [{ pos: fix.pos, isRecorded: true }, ...way.map((pos) => ({ pos, isRecorded: pos.every((value, axis) => value === fix.pos[axis]) }))]
     })
     return places
@@ -164,11 +165,23 @@ class Track {
 
   /** After the last recorded place. */
   private ending(fix: Fix): Place[] {
-    const { appear, gone } = this.life
+    const { gone } = this.life
     const ticks = this.to - 1 - fix.tick
     if (fix.ground || ticks < 1) return Array.from({ length: Math.max(0, ticks) }, () => fix.pos)
     const landed = this.block !== undefined && gone !== undefined ? this.landing(fix, gone) : undefined
-    return forward(motionOf(appear.type), fix, ticks, landed ?? this.floorBelow(fix, fix.pos[1]))
+    return forward(this.motion, fix, ticks, landed ?? this.floorBelow(fix, fix.pos[1]))
+  }
+
+  /** Recordings do not say that a thing has no gravity, but then nothing pulls it down in its first tick. */
+  private floats(): boolean {
+    const { appear, probes } = this.life
+    const { gravity, movesFirst } = motionOf(appear.type)
+    const first = probes.find((probe): probe is Of<"move"> => probe.change === "move")
+    if (movesFirst || first?.ground !== false || first.tick > appear.tick + 1) return false
+    const cell = keyOf(appear.pos.map(Math.floor) as Place)
+    if (FLUID.test(blockName(stateAt(this.timeline, cell, appear.tick)))) return false
+    const pull = (appear.velocity?.[1] ?? 0) - ((first.pos ?? appear.pos)[1] - appear.pos[1])
+    return Math.abs(pull) < gravity / 4
   }
 
   /** A falling block that ends becomes a block in the same tick. */
