@@ -13,6 +13,7 @@ import net.minecraft.network.protocol.game.ClientboundExplodePacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelEventPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelParticlesPacket;
+import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
@@ -37,6 +38,9 @@ final class Probes {
     private final Consumer<JsonObject> probes;
     private float health = Float.NaN;
     private int food;
+    private float bar = Float.NaN;
+    private int level;
+    private int points;
     private GameType mode;
     private Vec3 leftFrom;
     private Vec3 wanted;
@@ -132,6 +136,14 @@ final class Probes {
                     JsonObject probe = add("health");
                     probe.addProperty("health", Entities.rounded(health = p.getHealth()));
                     probe.addProperty("food", food = p.getFood());
+                }
+            }
+            case ClientboundSetExperiencePacket p -> {
+                if (p.getExperienceProgress() != bar || p.getExperienceLevel() != level || p.getTotalExperience() != points) {
+                    JsonObject probe = add("experience");
+                    probe.addProperty("bar", Entities.rounded(bar = p.getExperienceProgress()));
+                    probe.addProperty("level", level = p.getExperienceLevel());
+                    probe.addProperty("points", points = p.getTotalExperience());
                 }
             }
             case ClientboundGameEventPacket p when p.getEvent() == ClientboundGameEventPacket.CHANGE_GAME_MODE ->

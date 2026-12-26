@@ -218,7 +218,7 @@ final class Entities {
         }
     }
 
-    /** Health, age and variant, when they are different now. */
+    /** Health, age, variant and points, when they are different now. */
     private void learn(Known entity, ClientboundSetEntityDataPacket packet) {
         var told = new JsonObject();
         packet.packedItems().forEach(value -> Details.read(entity.type, value, told));
