@@ -1,5 +1,7 @@
 import type { ChildProcess } from "node:child_process"
+import { writeFileSync } from "node:fs"
 import { connect, type Socket } from "node:net"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 import { afterAll, expect, test } from "vitest"
 import type { FromPerson } from "../fake/gateway.ts"
@@ -172,15 +174,19 @@ test.concurrent("Ctrl+C keeps what was played, and ends at once when nothing was
 })
 
 test.concurrent("Ctrl+C after leaving does not lose the test", async () => {
-  const project = slowProject()
-  const person = new Person(project, ["my-lamp", "-e", "slow", "--draft"])
+  const project = new Project("empty")
+  project.engine("gated", "correct", { tickTime: 300, gate: join(project.folder, "gate") })
+  const person = new Person(project, ["my-lamp", "-e", "gated", "--draft"])
   await person.join()
   await buildLamp(person)
   await person.click([4, 65, 3])
   person.leave()
+  // Playing it again waits for the gate, so that it cannot end before the Ctrl+C.
   await until(() => person.text.includes("Visitor left"))
   person.interrupt()
-  expect([await person.ended(), person.text]).toEqual([0, expect.stringContaining("another Ctrl+C")])
+  expect(await until(() => person.text.includes("another Ctrl+C"))).toBe(true)
+  writeFileSync(join(project.folder, "gate"), "")
+  expect(await person.ended()).toBe(0)
   expect(project.read("my-lamp.test.ts")).toContain(LAMP)
 })
 

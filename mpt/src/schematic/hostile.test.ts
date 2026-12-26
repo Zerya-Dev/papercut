@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process"
+import { execFile } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { promisify } from "node:util"
 import { gzipSync } from "node:zlib"
 import { afterAll, expect, test } from "vitest"
 import type { Pos } from "../protocol.ts"
@@ -41,9 +42,10 @@ interface Answer {
   megabytes: number
 }
 
-function read(...args: string[]): Answer {
-  const { stdout, stderr, status, signal } = spawnSync(process.execPath, [HEAP, READER, ...args], { encoding: "utf8", timeout: TIMEOUT, killSignal: "SIGKILL" })
-  if (status !== 0) throw new Error(`the reader ended with ${signal ?? status}: ${stderr.slice(0, 2_000)}`)
+const LIMITS = { timeout: TIMEOUT, killSignal: "SIGKILL", maxBuffer: Infinity } as const
+
+async function read(...args: string[]): Promise<Answer> {
+  const { stdout } = await promisify(execFile)(process.execPath, [HEAP, READER, ...args], LIMITS)
   return JSON.parse(stdout) as Answer
 }
 
@@ -103,8 +105,8 @@ const CASES: Record<string, { bytes: () => Buffer; says: string | RegExp; longes
 }
 
 for (const [title, { bytes, says, longest = LONGEST }] of Object.entries(CASES)) {
-  test(`${title}: a message, soon and with little memory`, { timeout: 2 * TIMEOUT }, () => {
-    const { message, cpuMs, megabytes } = read(write(bytes(), "nbt"))
+  test.concurrent(`${title}: a message, soon and with little memory`, { timeout: 2 * TIMEOUT }, async () => {
+    const { message, cpuMs, megabytes } = await read(write(bytes(), "nbt"))
     if (typeof says === "string") expect(message).toContain(says)
     else expect(message).toMatch(says)
     expect(message).toMatch(/^[\x20-\x7e]{1,600}$/)
@@ -113,15 +115,15 @@ for (const [title, { bytes, says, longest = LONGEST }] of Object.entries(CASES))
   })
 }
 
-test("the largest machine that is read stays small", { timeout: 2 * TIMEOUT }, () => {
-  const { message, cpuMs, megabytes } = read(write(spongeOf([50, 40, 50], { "minecraft:stone": 0 }), "schem"))
+test.concurrent("the largest machine that is read stays small", { timeout: 2 * TIMEOUT }, async () => {
+  const { message, cpuMs, megabytes } = await read(write(spongeOf([50, 40, 50], { "minecraft:stone": 0 }), "schem"))
   expect(message).toBe("fine")
   expect(cpuMs).toBeLessThan(LONGEST)
   expect(megabytes).toBeLessThan(MOST_MEGABYTES)
 })
 
-test("random damage and large numbers end in a message or a machine", { timeout: 2 * TIMEOUT }, () => {
-  const { fine, slowest, megabytes } = read(join(folder, "damaged.nbt"), "1", "1500")
+test.concurrent("random damage and large numbers end in a message or a machine", { timeout: 2 * TIMEOUT }, async () => {
+  const { fine, slowest, megabytes } = await read(join(folder, "damaged.nbt"), "1", "1500")
   expect(fine).toBeGreaterThan(0)
   expect(slowest).toBeLessThan(LONGEST)
   expect(megabytes).toBeLessThan(MOST_MEGABYTES)
@@ -137,26 +139,27 @@ function cube(edge: number, state: string): Blocks {
   return blocks
 }
 
-const CPU_TIMES = join(folder, "cpu-times")
 const METER = join(folder, "meter.mjs")
 writeFileSync(
   METER,
   `import { appendFileSync } from "node:fs"
 process.on("exit", () => {
   const { user, system } = process.cpuUsage()
-  appendFileSync(${JSON.stringify(CPU_TIMES)}, (user + system) / 1000 + " ")
+  appendFileSync(process.env.CPU_TIMES, (user + system) / 1000 + " ")
 })`,
 )
 
-function mpt(...args: string[]) {
-  const engines = join(folder, "engines.json")
-  // An engine that cannot start shows whether a command got as far as starting one.
-  writeFileSync(engines, JSON.stringify({ none: { server: ["./no-such-server"], player: ["./no-such-player"] } }))
-  const env = { ...process.env, NODE_OPTIONS: `${HEAP} --import ${pathToFileURL(METER)}`, MPT_ENGINES: engines }
-  writeFileSync(CPU_TIMES, "")
-  const { stdout, stderr, status } = spawnSync(process.execPath, [CLI, ...args], { cwd: folder, env, encoding: "utf8", timeout: TIMEOUT, killSignal: "SIGKILL" })
-  const cpuMs = readFileSync(CPU_TIMES, "utf8").trim().split(" ").reduce((sum, ms) => sum + Number(ms), 0)
-  return { status, text: stdout + stderr, cpuMs }
+// An engine that cannot start shows whether a command got as far as starting one.
+const ENGINES = join(folder, "engines.json")
+writeFileSync(ENGINES, JSON.stringify({ none: { server: ["./no-such-server"], player: ["./no-such-player"] } }))
+
+async function mpt(...args: string[]) {
+  const times = join(folder, `cpu-times-${files++}`)
+  const env = { ...process.env, NODE_OPTIONS: `${HEAP} --import ${pathToFileURL(METER)}`, MPT_ENGINES: ENGINES, CPU_TIMES: times }
+  const { status, text } = await new Promise<{ status: unknown; text: string }>((resolve) =>
+    execFile(process.execPath, [CLI, ...args], { cwd: folder, env, ...LIMITS }, (error, stdout, stderr) => resolve({ status: error ? error.code : 0, text: stdout + stderr })))
+  const cpuMs = readFileSync(times, "utf8").trim().split(" ").reduce((sum, ms) => sum + Number(ms), 0)
+  return { status, text, cpuMs }
 }
 
 const WAYS = {
@@ -168,8 +171,8 @@ const WAYS = {
 }
 
 for (const [way, args] of Object.entries(WAYS)) {
-  test(`mpt ${way} refuses a lever at the end of the world`, { timeout: 2 * TIMEOUT }, () => {
-    const { status, text, cpuMs } = mpt(...args(FAR))
+  test.concurrent(`mpt ${way} refuses a lever at the end of the world`, { timeout: 2 * TIMEOUT }, async () => {
+    const { status, text, cpuMs } = await mpt(...args(FAR))
     expect(text).toContain("the scene is too large: it has a block at 29999999 0 0")
     expect(text).not.toContain("no-such-server")
     expect(status).toBeGreaterThan(0)
@@ -178,16 +181,16 @@ for (const [way, args] of Object.entries(WAYS)) {
 }
 
 for (const way of ["schematic --test", "explore"] as const) {
-  test(`mpt ${way} does not look for a way to thousands of levers`, { timeout: 2 * TIMEOUT }, () => {
-    const { status, text, cpuMs } = mpt(...WAYS[way](LEVERS))
-    expect(status).not.toBeNull()
+  test.concurrent(`mpt ${way} does not look for a way to thousands of levers`, { timeout: 2 * TIMEOUT }, async () => {
+    const { status, text, cpuMs } = await mpt(...WAYS[way](LEVERS))
+    expect(status).toBeTypeOf("number")
     expect(text.length).toBeLessThan(10_000)
     expect(cpuMs).toBeLessThan(2 * LONGEST)
   })
 }
 
-test("a structure far away is refused too", () => {
-  const { message } = read(write(structure({ "0 0 0": "stone", "5000000 0 0": lever }), "nbt"))
+test.concurrent("a structure far away is refused too", async () => {
+  const { message } = await read(write(structure({ "0 0 0": "stone", "5000000 0 0": lever }), "nbt"))
   expect(message).toContain("the scene is too large")
 })
 
@@ -198,7 +201,7 @@ function projectWithCube(size: Pos): Project {
   return project
 }
 
-test("many files in one scene are counted together, before they take the memory", { timeout: 2 * TIMEOUT }, async () => {
+test.concurrent("many files in one scene are counted together, before they take the memory", { timeout: 2 * TIMEOUT }, async () => {
   const project = projectWithCube([50, 40, 50])
   project.write(
     "many.test.ts",
@@ -216,7 +219,7 @@ test("one more", async ({ scene }) => {
   expect(code).toBe(1)
 })
 
-test("a file on the same place again counts once", { timeout: 2 * TIMEOUT }, async () => {
+test.concurrent("a file on the same place again counts once", { timeout: 2 * TIMEOUT }, async () => {
   const project = projectWithCube([50, 24, 50])
   project.write(
     "twice.test.ts",

@@ -10,6 +10,8 @@ import { RpcError } from "./rpc.ts"
 import { type Seen, Session } from "./session.ts"
 
 const PLAYERS = ["Alice", "Bob", "Carol", "Dave"] as const
+/** Tests of this check need the machine for themselves. */
+const BUSY_PROCESSES = Number(process.env.MPT_BUSY_PROCESSES ?? availableParallelism())
 const STONE: Pos = [1, 65, 3]
 const LEVER: Pos = [1, 66, 3]
 const LAMP: Pos = [2, 65, 3]
@@ -157,7 +159,7 @@ async function namedPackets(session: Session): Promise<string> {
 
 async function repeats(session: Session): Promise<string> {
   const count = 50
-  const busy: ChildProcess[] = Array.from({ length: availableParallelism() }, () =>
+  const busy: ChildProcess[] = Array.from({ length: BUSY_PROCESSES }, () =>
     spawn(process.execPath, ["-e", "for (;;);"], { stdio: "ignore" }))
   try {
     const expected = byTick(await leverAndLamp(session, PLAYERS[0], async () => {}))
