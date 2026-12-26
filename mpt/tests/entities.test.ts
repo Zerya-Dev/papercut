@@ -66,3 +66,22 @@ test("entity: zombie, ticks until it hits a survival player", { repeat: 20 }, as
   await scene.spawn("zombie", "10.5 1 0.5", '{equipment:{head:{id:"iron_helmet"}}}')
   check("ticks until it hits", await until(() => player.wasHurt, { max: 1200 }))
 })
+
+test("entity: the client learns how mobs look", async ({ scene, player, step, check }) => {
+  await scene.floor("stone", { size: 15 })
+  const kinds = {
+    sheep: "{Color:14b,Sheared:1b}",
+    slime: "{Size:2}",
+    cat: '{variant:"red",Sitting:1b,Owner:[I;1,2,3,4]}',
+    horse: "{Variant:1026}",
+    fox: '{Type:"snow"}',
+    villager: '{VillagerData:{type:"desert",profession:"librarian",level:3}}',
+  }
+  let x = -5.5
+  for (const [kind, data] of Object.entries(kinds)) await scene.spawn(kind, `${(x += 2)} 1 0.5`, data.replace("{", "{NoAI:1b,"))
+  await step(1)
+  check("their looks", player.saw("entity").filter((probe) => probe.change === "state" && probe.entity in kinds))
+  await player.command("data merge entity @e[type=sheep,limit=1] {Sheared:0b}")
+  await step(1)
+  check("the wool is back", player.saw("entity").filter((probe) => probe.change === "state" && probe.entity === "sheep").at(-1))
+})
