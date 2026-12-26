@@ -161,6 +161,8 @@ Our own families are in `packs/papercut/`.
 | `adds` | false | the same item goes into the same cell, for example a second candle |
 | `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf` and `lectern` (take the held item or give one back), or the block state that it becomes |
 | `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
+| `picked` | `[]` | components and properties that the item has when a player picks the block, `*` for all components |
+| `left_in_creative` | `[]` | the same for a block that breaks in creative mode. Without any of it nothing falls out |
 | `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
 A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
