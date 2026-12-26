@@ -3,7 +3,7 @@ namespace world
 const LOOT: str = "loot_table"
 
 /// What blocks and mobs leave behind. Number 0 is nothing.
-struct Loot { tables: Vec<item.Table>, of_block: Vec<u32>, of_mob: Vec<u32> }
+struct Loot { tables: item.Tables, of_block: Vec<u32>, of_mob: Vec<u32> }
 
 /// Items know their block and the form that it has on a wall, and the rest of what they are.
 fn Blocks.read_items(mut blocks: Blocks, packs: pack.Packs, numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
@@ -105,14 +105,32 @@ fn check_table(file: pack.File) fails { pack.BadPack } {
     }
 }
 
-/// A table that Papercut does not understand leaves nothing behind, and a note says so.
+/// A table that Papercut does not understand leaves nothing behind, and blocks keep it. A note says so, but for a table of vanilla
+/// only if a block or a mob has it.
 fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
-    let loot = Loot { tables: [item.Table.nothing()], of_block: [], of_mob: [] }
-    let known: Map<str, u32> = Map.new()
-    let there: Set<str> = Set.new()
-    for id in packs.list(LOOT) {
-        if !packs.is_vanilla(LOOT, id) { check_table(packs.read(LOOT, id)?)? }
-        let _ = there.insert(id.clone())
+    let loot = Loot { tables: item.Tables.new(), of_block: [], of_mob: [] }
+    let faults: Map<str, str> = Map.new()
+    let calls: Map<str, Vec<str>> = Map.new()
+    let ids = packs.list(LOOT)
+    for id in ids {
+        let file = packs.read(LOOT, id)?
+        let is_vanilla = packs.is_vanilla(LOOT, id)
+        if !is_vanilla { check_table(file)? }
+        blocks.fingerprint = mix2(blocks.fingerprint, std.hash.xxh64(file.text, 0))
+        let value = file.json()?.root().to_value()
+        calls.insert(id.clone(), item.tables_in(value))
+        try { loot.tables.put(id, item.Table.read(value, item.Names { items: blocks.items, registries: blocks.items.components.registries })?) } catch {
+            item.BadTable { message } => {
+                loot.tables.mark_unread(id)
+                let note = "${file.place}: $message"
+                if is_vanilla { faults.insert(id.clone(), note) } else { notes.push(note) }
+            },
+        }
+    }
+    // As in vanilla, a circle refuses the packs.
+    let order = match item.inner_first(ids, calls) { .Ok(order) => order, .Err(id) => fail packs.read(LOOT, id)?.bad("this loot table calls itself") }
+    for id in order {
+        if calls.get_view(id) is .Some(inner) && inner.any({ one => loot.tables.is_unread(one) }) { loot.tables.mark_unread(id) }
     }
     let wanted: Vec<str> = []
     for sheet in sheets {
@@ -121,22 +139,8 @@ fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut 
     }
     for kind in blocks.entities.kinds { wanted.push("minecraft:entities/${kind.name}") }
     for i in 0..wanted.len() {
-        let number = known.get_cloned_str(wanted[i]) ?? {
-            let read: u32 = 0
-            if there.contains(wanted[i]) {
-                let file = packs.read(LOOT, wanted[i])?
-                blocks.fingerprint = mix2(blocks.fingerprint, std.hash.xxh64(file.text, 0))
-                try {
-                    loot.tables.push(item.Table.read(file.json()?.root().to_value(), item.Names { items: blocks.items, registries: blocks.items.components.registries })?)
-                    read = (loot.tables.len() - 1).to_u32()
-                } catch {
-                    item.BadTable { message } => notes.push("${file.place}: $message"),
-                    _ => ?,
-                }
-            }
-            known.insert(wanted[i].clone(), read)
-            read
-        }
+        if faults.remove(wanted[i]) is .Some(fault) { notes.push(fault) }
+        let number = loot.tables.find(wanted[i]) ?? 0
         if i < sheets.len() { loot.of_block.push(number) } else { loot.of_mob.push(number) }
     }
     blocks.loot = loot
@@ -144,7 +148,7 @@ fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut 
 
 /// The place that was broken, for the conditions of a table.
 @derive(Copy)
-struct Remains { chunks: view Chunks, blocks: view Blocks, variants: view item.Variants, pos: BlockPos, state: BlockState, tool: item.Stack, by_somebody: bool }
+struct Remains { chunks: view Chunks, blocks: view Blocks, variants: view item.Variants, pos: BlockPos, spot: entity.Spot, state: BlockState, tool: item.Stack, by_somebody: bool }
 
 impl item.Around for Remains {
     fn has_block(s: Remains, up: i32, names: [str], wanted: [item.Wanted]) -> bool {
@@ -174,4 +178,6 @@ impl item.Around for Remains {
     fn level_of(s: Remains, enchantment: u32) -> i32 { s.blocks.shelf(s.variants).level_of(s.tool, enchantment) }
     fn harm(_s: Remains) -> Option<u32> { .None }
     fn kind_of_entity(_s: Remains) -> Option<u32> { .None }
+    fn biome(s: Remains) -> Option<u32> { .Some(s.chunks.biome_at(s.pos).to_u32()) }
+    fn place(s: Remains) -> Option<[f64; 3]> { .Some([s.spot.x, s.spot.y, s.spot.z]) }
 }

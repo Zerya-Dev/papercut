@@ -1,0 +1,275 @@
+namespace item
+
+pub fn Table.read(value: std.json.Value, names: Names) -> Table fails { BadTable } {
+    let table = Table {
+        changes: read_changes(value, names)?, sequence: text(value, "random_sequence") ?? "",
+        asks_tool: names_any(value, TOOL_TYPES), asks_block: names_any(value, BLOCK_TYPES),
+    }
+    for pool in list(value, "pools") {
+        let entries: Vec<Entry> = []
+        for entry in list(pool, "entries") { entries.push(read_entry(entry, names, mut table)?) }
+        let rolls = if pool.get_view("rolls") is .Some(rolls) { read_number(rolls)? } else { Number.Fixed { value: 1.0 } }
+        let size: i64 = 0
+        for entry in entries { size += entry.size() }
+        table.pools.push(Pool { when: read_conditions(pool, names)?, rolls, entries, size, changes: read_changes(pool, names)? })
+    }
+    table
+}
+
+/// The entries and conditions that may be looked at for this one.
+fn Entry.size(entry: Entry) -> i64 {
+    let size = 1 + count_all(entry.when)
+    if entry.what is .FirstOf { entries } { for child in entries { size += child.size() } }
+    size
+}
+
+/// The names of the tables that it calls, also where Papercut does not understand it.
+pub fn tables_in(value: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    match value {
+        .Object { keys, values } => {
+            if type_of(value) == "loot_table" && text(value, "value") is .Some(name) { names.push(pack.full_id(name)) }
+            for i in 0..keys.len() { names.append_move(tables_in(values[i])) }
+        },
+        .List { items } => for i in 0..items.len() { names.append_move(tables_in(items[i])) },
+        _ => {}
+    }
+    names
+}
+
+/// All tables, each after those that it calls. Otherwise one that calls itself, maybe through others.
+pub fn inner_first(names: [str], calls: Map<str, Vec<str>>) -> Result<Vec<str>, str> {
+    let order: Vec<str> = []
+    let is_done: Map<str, bool> = Map.new()
+    for first in names {
+        if is_done.contains_str(first) { continue }
+        is_done.insert(first.clone(), false)
+        let way: Vec<(str, u64)> = [(first.clone(), 0)]
+        while !way.is_empty() {
+            let (name, next) = way.pop() ?? { break }
+            let called = match calls.get_view(name) { .Some(inner) => if next < inner.len() { inner[next].clone() } else { "" }, .None => "" }
+            if called.is_empty() {
+                is_done.insert(name.clone(), true)
+                order.push(name)
+                continue
+            }
+            way.push((name, next + 1))
+            match is_done.get_cloned_str(called) {
+                .Some(true) => {},
+                .Some(false) => return .Err(called),
+                .None => if calls.contains_str(called) {
+                    is_done.insert(called.clone(), false)
+                    way.push((called, 0))
+                },
+            }
+        }
+    }
+    .Ok(order)
+}
+
+/// A table that somebody wrote into a command.
+pub fn Table.of_nbt(value: nbt.Value, names: Names) -> Table fails { BadTable } {
+    let json = std.bytes.Bytes.new()
+    write_json(value, mut json)
+    let read = try { std.json.Value.parse(json.to_str() ?? "")? } catch { _ => fail BadTable { message: "it has a number that is none" } }
+    Table.read(read, names)?
+}
+
+fn write_json(value: nbt.Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Compound(own) => {
+            out.push_byte('{')
+            for i in 0..own.fields.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_str("${std.json.encode(own.fields[i].name.to_str())}:")
+                write_json(own.fields[i].value, mut out)
+            }
+            out.push_byte('}')
+        },
+        .List(list) => {
+            out.push_byte('[')
+            for i in 0..list.items().len() {
+                if i > 0 { out.push_byte(',') }
+                write_json(list.items()[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Text(text) => out.push_str(std.json.encode(text.to_str())),
+        _ => out.push_str(if value.whole() is .Some(whole) { "$whole" } else if value.number() is .Some(number) { "$number" } else { "null" }),
+    }
+}
+
+const TOOL_TYPES: [str; 5] = ["match_tool", "table_bonus", "apply_bonus", "minecraft:tool/can_shear", "minecraft:tool/can_silk_touch"]
+const BLOCK_TYPES: [str; 3] = ["match_block", "copy_components", "copy_state"]
+
+/// Whether something in it is of one of these types, or a condition with this name.
+fn names_any(value: std.json.Value, types: [str]) -> bool {
+    match value {
+        .Object { keys, values } => {
+            if is_among(type_of(value), types) { return true }
+            for i in 0..keys.len() { if names_any(values[i], types) { return true } }
+            false
+        },
+        .List { items } => {
+            for i in 0..items.len() { if names_any(items[i], types) { return true } }
+            false
+        },
+        .Str { value: name } => is_among(name, types),
+        _ => false,
+    }
+}
+
+fn is_among(name: str, names: [str]) -> bool { std.slice.any(names, { one => one == name }) }
+
+/// Sums of such numbers cannot overflow, whatever a pack says.
+fn counted(value: f64) -> i32 { std.num.clamp(value, -MOST_AT_ONCE, MOST_AT_ONCE).to_i32() }
+
+fn bounded(value: f64) -> f32 { std.num.clamp(value, -MOST_AT_ONCE, MOST_AT_ONCE).to_f32() }
+
+fn read_number(value: std.json.Value) -> Number fails { BadTable } {
+    if value.as_f64() is .Some(fixed) { return .Fixed { value: bounded(fixed) } }
+    match type_of(value) {
+        "uniform" => .Between { least: bounded(number(value, "min") ?? 0.0), most: bounded(number(value, "max") ?? 0.0) },
+        "binomial" => .Chances { count: counted(number(value, "n") ?? 0.0), chance: (number(value, "p") ?? 0.0).to_f32() },
+        other => fail BadTable { message: "there is no number of the type '$other'" },
+    }
+}
+
+fn read_entry(value: std.json.Value, names: Names, mut table: Table) -> Entry fails { BadTable } {
+    let what: Choice = match type_of(value) {
+        "item" => {
+            let name = pack.full_id(text(value, "name") ?? "")
+            let item = names.items.find(name) ?? fail BadTable { message: "there is no item '$name'" }
+            .Taken { what: .Item { item }, edits: table.keep(read_changes(value, names)?) }
+        },
+        "alternatives" => {
+            let entries: Vec<Entry> = []
+            for child in list(value, "children") { entries.push(read_entry(child, names, mut table)?) }
+            .FirstOf { entries }
+        },
+        "dynamic" => {
+            let copies: Edit = .Copy { names: [pack.full_id(text(value, "name") ?? "")] }
+            .Taken { what: .Item { item: 0 }, edits: table.keep([Change { when: [], what: copies }]) }
+        },
+        "loot_table" => {
+            table.others.push(pack.full_id(text(value, "value") ?? fail BadTable { message: "a table inside of another has no name" }))
+            .Taken { what: .Table { other: (table.others.len() - 1).to_u32() }, edits: table.keep(read_changes(value, names)?) }
+        },
+        "empty" => .Taken { what: .Nothing, edits: table.keep([]) },
+        other => fail BadTable { message: "there is no entry of the type '$other'" },
+    }
+    let weight = counted(number(value, "weight") ?? 1.0)
+    Entry { what: move what, when: read_conditions(value, names)?, weight }
+}
+
+fn Table.keep(mut table: Table, move edits: Vec<Change>) -> u32 {
+    table.edits.push(edits)
+    (table.edits.len() - 1).to_u32()
+}
+
+fn read_changes(value: std.json.Value, names: Names) -> Vec<Change> fails { BadTable } {
+    let changes: Vec<Change> = []
+    for change in list(value, "modifier") {
+        let what: Edit = match type_of(change) {
+            "set_count" => {
+                let count = change.get_view("count") ?? fail BadTable { message: "set_count has no count" }
+                let adds = match change.get_view("add") { .Some(add) => add.as_bool() ?? false, .None => false }
+                .Count { number: read_number(count)?, adds }
+            },
+            "limit_count" => {
+                let limit = change.get_view("limit") ?? fail BadTable { message: "limit_count has no limit" }
+                if limit.as_f64() is .Some(only) { .Limit { least: counted(only), most: counted(only) } }
+                else {
+                    let least = counted(number(limit, "min") ?? 0.0)
+                    .Limit { least, most: std.num.max(least, counted(number(limit, "max") ?? MOST_AT_ONCE)) }
+                }
+            },
+            "apply_bonus" => {
+                let numbers = change.get("parameters") ?? .Null
+                let formula: Formula = match text(change, "formula") ?? "" {
+                    "minecraft:ore_drops" => .Ore,
+                    "minecraft:uniform_bonus_count" => .Even { step: counted(number(numbers, "bonusMultiplier") ?? 1.0) },
+                    "minecraft:binomial_with_bonus_count" => .Chances { extra: counted(number(numbers, "extra") ?? 0.0), chance: (number(numbers, "probability") ?? 0.0).to_f32() },
+                    other => fail BadTable { message: "there is no formula '$other'" },
+                }
+                .Bonus { charm: names.enchantment(change)?, formula }
+            },
+            "enchanted_count_increase" => {
+                let count = change.get_view("count") ?? fail BadTable { message: "enchanted_count_increase has no count" }
+                .PerLevel { charm: names.enchantment(change)?, most: counted(number(change, "limit") ?? 0.0), count: read_number(count)? }
+            },
+            "copy_components" => .Copy { names: [pack.full_id(name) for name in texts(change, "include")] },
+            "copy_state" => .CopyState { names: texts(change, "properties") },
+            "set_damage" => .Left { share: read_number(change.get_view("damage") ?? fail BadTable { message: "set_damage has no damage" })? },
+            "set_potion" => .Put { parts: names.parts("minecraft:potion_contents", changed_field("potion", change, "id"))? },
+            "set_name" => .Put { parts: names.parts("minecraft:${text(change, "target") ?? "custom_name"}", changed_field("", change, "name"))? },
+            "enchant_randomly" => .EnchantRandomly { charms: names.numbers_in(ENCHANTMENTS, texts(change, "options")) },
+            "enchant_with_levels" => .EnchantFor {
+                levels: read_number(change.get_view("levels") ?? fail BadTable { message: "enchant_with_levels has no levels" })?,
+                charms: names.numbers_in(ENCHANTMENTS, texts(change, "options")),
+            },
+            "set_stew_effect" => .Stew { effects: read_stew(change)? },
+            "set_ominous_bottle_amplifier" => .Ominous { amplifier: read_number(change.get_view("amplifier") ?? fail BadTable { message: "the bottle has no amplifier" })? },
+            "set_instrument" => {
+                let horns = names.numbers_in(INSTRUMENTS, texts(change, "options"))
+                .Instrument { names: [names.registries.name(INSTRUMENTS, horn.to_i64()) ?? "" for horn in horns] }
+            },
+            "set_enchantments" => .Enchant { charms: names.levels(change)? },
+            // TODO: maps that lead to a structure. Without one the filter after it takes the map away, as when none is near.
+            "exploration_map" => .Nothing,
+            "filtered" => {
+                let is_for_maps = change.get_view("item_filter") is .Some(filter) && filter.get_view("predicates") is .Some(.Object { keys, .. }) && keys.len() == 1 && keys[0] == "minecraft:map_id"
+                let discards = change.get_view("on_fail") is .Some(then) && type_of(then) == "discard"
+                if !is_for_maps || !discards || change.get_view("on_pass").is_some() { fail BadTable { message: "there is only a filter for maps" } }
+                .Discard
+            },
+            "discard" => .Discard,
+            // Nothing burns or explodes yet.
+            "explosion_decay" | "furnace_smelt" => .Nothing,
+            other => fail BadTable { message: "there is no function '$other'" },
+        }
+        if !(what is .Nothing) { changes.push(Change { when: read_conditions(change, names)?, what: move what }) }
+    }
+    changes
+}
+
+const INSTRUMENTS: str = "instrument"
+const TICKS_PER_SECOND: i32 = 20
+
+/// `{to: the value of the field}`, or the value alone if `to` is empty.
+fn changed_field(to: str, change: std.json.Value, field: str) -> Option<nbt.Value> {
+    let value = value_of(change.get_view(field)?)?
+    if to.is_empty() { return .Some(value) }
+    let whole = nbt.Compound.new()
+    whole.set(to, value)
+    .Some(.Compound(whole))
+}
+
+fn Names.parts(names: Names, component: str, move value: Option<nbt.Value>) -> Vec<Part> fails { BadTable } {
+    let written = nbt.Compound.new()
+    written.set(component, value ?? fail BadTable { message: "$component has no value" })
+    try { names.items.components.read_changes(written)? } catch { Wrong { why } => fail BadTable { message: "$component: $why" } }
+}
+
+/// Some effects work at once, and then their time means nothing.
+fn read_stew(change: std.json.Value) -> Vec<(str, Number, i32)> fails { BadTable } {
+    let effects: Vec<(str, Number, i32)> = []
+    for effect in list(change, "effects") {
+        let id = pack.full_id(text(effect, "type") ?? "")
+        let duration = effect.get_view("duration") ?? fail BadTable { message: "the effect $id has no duration" }
+        let is_quick = id == "minecraft:instant_health" || id == "minecraft:instant_damage" || id == "minecraft:saturation"
+        effects.push((id, read_number(duration)?, if is_quick { 1 } else { TICKS_PER_SECOND }))
+    }
+    effects
+}
+
+fn Names.levels(names: Names, change: std.json.Value) -> Vec<(u32, i32)> fails { BadTable } {
+    let levels: Vec<(u32, i32)> = []
+    if change.get_view("enchantments") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let number = names.registries.number(ENCHANTMENTS, pack.full_id(keys[i])) ?? fail BadTable { message: "there is no enchantment ${keys[i]}" }
+            levels.push((number, counted(values[i].as_f64() ?? fail BadTable { message: "the level of ${keys[i]} is no fixed number" })))
+        }
+    }
+    levels
+}
