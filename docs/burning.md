@@ -10,6 +10,7 @@
   `Plight.feel` says what comes of them, one after the other.
 - Mobs and items call it themselves. For players `World.suffer` and `World.meet_blocks` do, in `pkg/world/plight.blood`.
 - `Sight` is what clients know of it.
+- `pkg/world/lighting.blood`: what flint and steel, fire charges, shovels and buckets of powder snow do to a block.
 
 ## Tests
 

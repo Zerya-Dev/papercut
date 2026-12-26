@@ -1,0 +1,115 @@
+namespace world
+
+const CAMPFIRE_ENDS: i32 = 1009
+const FULL_CAULDRON: u8 = 3
+const FLINT_AND_STEEL: str = "minecraft:flint_and_steel"
+/// Blocks that a player can light and put out.
+const WICKS: [str; 3] = ["minecraft:campfires", "minecraft:candles", "minecraft:candle_cakes"]
+
+/// A cauldron that is full of what this bucket has in it.
+@derive(Copy, Eq, Show)
+struct FullCauldron { bucket: u16, full: BlockState }
+
+/// The cauldrons that say what fills them.
+fn Blocks.read_fillings(mut blocks: Blocks) fails { pack.BadPack } {
+    for i in 0..blocks.fill_names.len() {
+        let (block, name) = blocks.fill_names[i].clone()
+        let bucket = blocks.items.find(pack.full_id(name)) ?? fail pack.BadPack { place: "", why: "there is no item $name to fill a cauldron" }
+        let empty = blocks.kind_at(block).default
+        blocks.fillings.push(FullCauldron { bucket, full: blocks.with_level(empty, FULL_CAULDRON) })
+    }
+}
+
+fn Blocks.is_block_tagged(blocks: Blocks, state: BlockState, tag: str) -> bool {
+    std.slice.any(blocks.tags.get(tag) ?? [], { block => block == blocks.block_of(state).to_u32() })
+}
+
+/// The state with this value of `level`, if it has one.
+fn Blocks.with_level(blocks: Blocks, state: BlockState, level: u8) -> BlockState {
+    blocks.parse("${blocks.name_of(blocks.block_of(state))}[level=$level]") ?? state
+}
+
+/// What is left of a block when everything has gone out of it.
+fn Blocks.emptied(blocks: Blocks, state: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    for _ in 0..4u8 { if kind.partner != 0 { kind = blocks.kind_at(kind.partner) } }
+    kind.default
+}
+
+/// A bucket for a cauldron, or a bare hand for a candle. False if the click means something else.
+fn World.click_filled(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> bool {
+    let state = w.chunks.get(pos)
+    let held = w.players[i].bag.held()
+    if held.is_empty() {
+        let kind = blocks.kind(state)
+        if w.players[i].mode == .Adventure || !kind.is(kind.lit, state) || !blocks.is_block_tagged(state, "minecraft:candles") { return false }
+        w.change(blocks, pos, kind.with_flag(state, kind.lit, false), .Ordinary)
+        w.ring(blocks, .None, pos, "minecraft:block.candle.extinguish", 1.0)
+        return true
+    }
+    for filling in blocks.fillings {
+        if held.item == filling.bucket && blocks.is_block_tagged(state, "minecraft:cauldrons") {
+            w.change(blocks, pos, filling.full, .Ordinary)
+            w.leave_bucket(blocks, i, w.players[i].bag.chosen.to_u64())
+            w.ring(blocks, .None, pos, SNOW_OUT, 1.0)
+            return true
+        }
+        if state == filling.full && blocks.bucket(held) == .Some(.None) {
+            w.change(blocks, pos, blocks.emptied(state), .Ordinary)
+            w.fill_bucket(blocks, i, w.players[i].bag.chosen.to_u64(), filling.bucket)
+            w.ring(blocks, .None, pos, SNOW_IN, 1.0)
+            return true
+        }
+    }
+    false
+}
+
+fn Blocks.is_lighter(blocks: Blocks, stack: item.Stack) -> bool {
+    if stack.is_empty() || !blocks.items.has(stack.item) { return false }
+    let name = blocks.items.get(stack.item).name
+    name == FLINT_AND_STEEL || name == "minecraft:fire_charge"
+}
+
+/// Flint and steel, fire charges and shovels. False if the hand holds none of them.
+fn World.use_lighter(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) -> bool {
+    let held = w.players[i].bag.held()
+    if held.is_empty() || !blocks.items.has(held.item) { return false }
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let is_flint = blocks.items.get(held.item).name == FLINT_AND_STEEL
+    if !blocks.is_lighter(held) {
+        if face == .Down || !kind.is(kind.lit, state) || !blocks.is_block_tagged(state, WICKS[0]) || !blocks.is_tagged(held, "minecraft:shovels") { return false }
+        w.outputs.push(.Happened { pos, event: CAMPFIRE_ENDS, detail: 0 })
+        w.change(blocks, pos, kind.with_flag(state, kind.lit, false), .Ordinary)
+        w.wear(blocks, i, MAIN_HAND, 1)
+        return true
+    }
+    // It would be primed, but there is no primed TNT yet.
+    if kind.behavior == .Tnt { return true }
+    let is_wick = kind.lit.count > 1 && WICKS.any({ tag => blocks.is_block_tagged(state, tag) })
+    let place = pos
+    if is_wick && !kind.is(kind.lit, state) && !kind.is(kind.water, state) {
+        w.change(blocks, pos, kind.with_flag(state, kind.lit, true), .Ordinary)
+    } else {
+        place = pos.step(face)
+        if !w.chunks.holds(place) || !blocks.facts(w.chunks.get(place)).is_air() { return true }
+        let fire = w.fire_for(blocks, place, 0)
+        if fire == BlockState.AIR || !w.is_held(blocks, place, fire) { return true }
+        w.change(blocks, place, fire, .Ordinary)
+    }
+    if is_flint {
+        let pitch = w.random.float() * 0.4 + 0.8
+        w.ring(blocks, .None, place, "minecraft:item.flintandsteel.use", pitch)
+        w.wear(blocks, i, MAIN_HAND, 1)
+    } else {
+        let pitch = (w.random.float() - w.random.float()) * 0.2 + 1.0
+        w.ring(blocks, .None, place, "minecraft:item.firecharge.use", pitch)
+        w.use_up_held(blocks, i)
+    }
+    true
+}
+
+/// A sound at a block for all but one player, unless clients do not know it.
+fn World.ring(mut w: World, blocks: Blocks, except: Option<PlayerId>, pos: BlockPos, name: str, pitch: f32) {
+    if blocks.items.components.registries.sent("sound_event", name) is .Some(sound) { w.outputs.push(.Rang { except, pos, sound, pitch }) }
+}
