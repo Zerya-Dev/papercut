@@ -1,4 +1,4 @@
-import type { Camera } from "../scene/camera.ts"
+import type { Camera } from "@mpt/scene"
 
 const TURN = 0.008
 const CLICK_DISTANCE = 4

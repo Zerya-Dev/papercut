@@ -1,10 +1,10 @@
 import { expect, test } from "vitest"
 import type { Event, Pos } from "../../src/protocol.ts"
-import { differences, differencesAt, keyOf, timeline, type Timeline, worldAt } from "../src/model/world.ts"
-import { Blocks, nameOf, SECTION } from "../src/scene/blocks.ts"
-import type { Look, Looks } from "../src/scene/looks.ts"
-import { Mesher } from "../src/scene/mesh.ts"
-import { SIDES } from "../src/scene/sides.ts"
+import { differences, differencesAt, keyOf, timeline, type Timeline, worldAt } from "../src/time/timeline.ts"
+import { Blocks, nameOf, SECTION } from "../src/draw/blocks.ts"
+import type { Look, Looks } from "../src/draw/looks.ts"
+import { Mesher } from "../src/draw/mesh.ts"
+import { SIDES } from "../src/draw/sides.ts"
 
 const STATES = ["air", "stone", "glass", "lever[powered=false]", "lever[powered=true]"]
 const EDGE = 20

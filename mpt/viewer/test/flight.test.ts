@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
+import { Camera } from "@mpt/scene"
 import type { Pos } from "../../src/protocol.ts"
 import { glide, heading, nextSpeed } from "../src/model/flight.ts"
-import { Camera } from "../src/scene/camera.ts"
 
 const near = (actual: ArrayLike<number>, wanted: Pos) => wanted.forEach((value, axis) => expect(actual[axis]).toBeCloseTo(value, 4))
 

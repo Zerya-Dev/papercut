@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { frameAt, playback } from "../src/scene/animation.ts"
+import { frameAt, playback } from "../src/draw/animation.ts"
 
 const frames = (...[file, amount]: Parameters<typeof playback>) => Array.from({ length: 8 }, (_, tick) => frameAt(playback(file, amount), tick))
 

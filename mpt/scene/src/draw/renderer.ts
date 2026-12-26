@@ -1,6 +1,6 @@
 import type { mat4 } from "gl-matrix"
 import type { Pos } from "../../../src/protocol.ts"
-import { posOf, type Timeline } from "../model/world.ts"
+import { posOf, type Timeline } from "../time/timeline.ts"
 import { frameAt } from "./animation.ts"
 import { Blocks, SECTION } from "./blocks.ts"
 import type { Bounds, Camera } from "./camera.ts"

@@ -78,7 +78,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
     logLevel: "warn",
     clearScreen: false,
     server: { middlewareMode: true, hmr: false, ws: false, watch: null, fs: { allow: [HOME, BENCH] } },
-    optimizeDeps: { include: ["deepslate", "fflate", "gl-matrix"] },
+    optimizeDeps: { include: ["@mpt/scene > deepslate", "@mpt/scene > gl-matrix", "fflate"] },
   })
 
   /** Asked again each time, because people commit while the viewer is open. */

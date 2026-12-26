@@ -1,13 +1,6 @@
+import { type Bounds, boxFaces, type Look, type Looks, nameOf, pack, type PackedFaces, type PlacedSection, type Rgb, SECTION, SIDES, simpleShape } from "@mpt/scene"
+import { parseBlock } from "@mpt/scene/block"
 import type { Pos } from "../../../src/protocol.ts"
-import { parseBlock } from "../model/block.ts"
-import type { Bounds } from "../scene/camera.ts"
-import { nameOf, SECTION } from "../scene/blocks.ts"
-import { boxFaces, type Rgb } from "../scene/faces.ts"
-import type { Look, Looks, PackedFaces } from "../scene/looks.ts"
-import type { PlacedSection } from "../scene/mesh.ts"
-import { pack } from "../scene/packed.ts"
-import { simpleShape } from "../scene/shapes.ts"
-import { SIDES } from "../scene/sides.ts"
 import { indexOf, type Volume } from "./model.ts"
 
 const AIR = /^(air|cave_air|void_air)$/

@@ -1,6 +1,6 @@
+import { blockName, parseBlock } from "@mpt/scene/block"
+import { AIR, byPosition, SCENE_TICK, type Timeline } from "@mpt/scene/time"
 import type { BlockState } from "../../../src/protocol.ts"
-import { blockName, parseBlock } from "./block.ts"
-import { AIR, byPosition, SCENE_TICK, type Timeline } from "./world.ts"
 
 /** The states of one block over time, drawn like a line on a logic analyser. */
 export interface Signal {

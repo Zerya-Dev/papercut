@@ -1,4 +1,4 @@
-import type { Block } from "../model/block.ts"
+import type { Block } from "../block.ts"
 import type { Box, Rgb } from "./faces.ts"
 
 // Simple shapes for people without textures. They must show what changes: power, light, open and closed.

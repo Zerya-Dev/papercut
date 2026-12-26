@@ -1,5 +1,4 @@
-import type { Bounds } from "../scene/camera.ts"
-import type { Rgb } from "../scene/faces.ts"
+import type { Bounds, Rgb } from "@mpt/scene"
 import { boundsOf, type OpenedTerrain, type Place, placesOf, type Volume } from "./model.ts"
 import type { TerrainState } from "./state.ts"
 

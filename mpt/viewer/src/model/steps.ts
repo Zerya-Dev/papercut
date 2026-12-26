@@ -1,8 +1,10 @@
+import { blockName, parseBlock } from "@mpt/scene/block"
+import { AIR, byPosition, changesAt, keyOf, stateAt, type Timeline, timeline } from "@mpt/scene/time"
 import { lastOf } from "./once.ts"
 import type { Operation, RunFile, Source } from "../../../src/protocol.ts"
-import { blockName, contrast, parseBlock } from "./block.ts"
+import { contrast } from "./block.ts"
 import { judgeChecks } from "./checks.ts"
-import { AIR, byPosition, changesAt, effectTick, keyOf, stateAt, type Timeline, timeline } from "./world.ts"
+import { effectTick } from "./world.ts"
 
 export type StepKind = "scene" | "join" | "leave" | "use" | "break" | "move" | "hold" | "command" | "spawn" | "give" | "restart" | "pack" | "other" | "time" | "check" | "change" | "end"
 

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { doubleChest } from "../src/scene/chest.ts"
+import { doubleChest } from "../src/draw/chest.ts"
 
 const SIZE = 64
 const textures: string[] = []

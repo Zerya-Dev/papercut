@@ -1,8 +1,9 @@
+import { keyOf, stateAt, timeline, type Timeline } from "@mpt/scene/time"
 import type { BlockState, RunFile } from "../../../src/protocol.ts"
 import { RECORDING } from "./servers.ts"
 import { comparesBlocks, type Step, stepsOf } from "./steps.ts"
 import { mismatches, type Signal, signals } from "./signal.ts"
-import { effectTick, keyOf, lastTickOf, playersOf, stateAt, timeline, type Timeline } from "./world.ts"
+import { effectTick, lastTickOf, playersOf } from "./world.ts"
 
 /** A run as one player saw it, with everything that does not depend on the current tick. */
 export interface Opened {

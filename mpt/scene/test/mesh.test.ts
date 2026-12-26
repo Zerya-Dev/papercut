@@ -1,13 +1,13 @@
 import { mat4 } from "gl-matrix"
 import { expect, test } from "vitest"
 import type { Pos } from "../../src/protocol.ts"
-import { Camera } from "../src/scene/camera.ts"
-import { type Box, boxFaces, CORNERS, FLOATS } from "../src/scene/faces.ts"
-import { rangesFrom } from "../src/scene/mesh.ts"
-import { GROUPS, pack, putTriangles, QUAD_WORDS, WORDS } from "../src/scene/packed.ts"
-import { Sharpness } from "../src/scene/sharpness.ts"
-import { SIDES } from "../src/scene/sides.ts"
-import { viewOf } from "../src/scene/view.ts"
+import { Camera } from "../src/draw/camera.ts"
+import { type Box, boxFaces, CORNERS, FLOATS } from "../src/draw/faces.ts"
+import { rangesFrom } from "../src/draw/mesh.ts"
+import { GROUPS, pack, putTriangles, QUAD_WORDS, WORDS } from "../src/draw/packed.ts"
+import { Sharpness } from "../src/draw/sharpness.ts"
+import { SIDES } from "../src/draw/sides.ts"
+import { viewOf } from "../src/draw/view.ts"
 
 const CUBE: Box = { from: [0, 0, 0], to: [1, 1, 1], color: [1, 0.5, 0.25] }
 const TILE = [0.25, 0.5, 0.375, 0.625] as const

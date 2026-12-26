@@ -1,5 +1,5 @@
-import { parseBlock } from "../model/block.ts"
-import { simpleShape } from "../scene/shapes.ts"
+import { simpleShape } from "@mpt/scene"
+import { parseBlock } from "@mpt/scene/block"
 import type { Store } from "../state.ts"
 import { h } from "../ui/dom.ts"
 import { blockOf, isAir } from "./mesh.ts"

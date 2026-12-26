@@ -1,6 +1,6 @@
+import type { Bounds } from "@mpt/scene"
+import { changesAt, posOf, type Timeline } from "@mpt/scene/time"
 import type { Pos } from "../../../src/protocol.ts"
-import type { Bounds } from "../scene/camera.ts"
-import { changesAt, posOf, type Timeline } from "./world.ts"
 
 /** A scene that is at least this long gets a camera that follows what happens. */
 const LONG = 48

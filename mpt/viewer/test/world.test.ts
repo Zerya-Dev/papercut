@@ -1,9 +1,11 @@
 import { describe, expect, test } from "vitest"
+import { parseBlock } from "@mpt/scene/block"
+import { changesAt, differences, stateAt, timeline, worldAt } from "@mpt/scene/time"
 import type { Event, RunFile } from "../../src/protocol.ts"
 import { fixtureRuns } from "../fixtures/runs.ts"
-import { describeChange, parseBlock } from "../src/model/block.ts"
+import { describeChange } from "../src/model/block.ts"
 import { mismatches, signals } from "../src/model/signal.ts"
-import { changesAt, compareEvents, differences, effectTick, jump, lastTickOf, stateAt, timeline, worldAt } from "../src/model/world.ts"
+import { compareEvents, effectTick, jump, lastTickOf } from "../src/model/world.ts"
 
 const block = (tick: number, pos: [number, number, number], state: string): Event => ({ tick, kind: "block", pos, state })
 const fixture = (engine: string, name: string): RunFile => fixtureRuns.find((run) => run.engine.engine === engine && run.test.name.includes(name))!

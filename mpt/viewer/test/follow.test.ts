@@ -1,7 +1,7 @@
 import { expect, test } from "vitest"
+import { timeline } from "@mpt/scene/time"
 import type { Event } from "../../src/protocol.ts"
 import { followed } from "../src/model/follow.ts"
-import { timeline } from "../src/model/world.ts"
 
 /** One block that moves a step every ten ticks. */
 const flight = (length: number): Event[] =>

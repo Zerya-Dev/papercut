@@ -133,7 +133,9 @@ Entities, sloping water, open lids, skulls on walls, and blocks on their way whi
 - `shared/bench.ts`: all that it knows about benchmarks. `mpt/src/bench/runner.ts` implements it.
 - `shared/network.ts`: all that it knows about packets. `mpt/src/captures.ts` implements it with the recordings in `.mpt/captures`.
   They hold data of Mojang: they stay on this machine and never go into the results page.
-- `src/model/`: from a run file to the world at a tick, without a browser. `src/scene/` draws it, `src/ui/` is the page.
-- [deepslate](https://github.com/misode/deepslate) reads the block models. `src/scene/resources.ts`, `uv.ts` and `chest.ts`
-  add what it lacks for the current version.
+- `src/model/`: from a run file to what the page shows, without a browser. `src/ui/` is the page.
+- `mpt/scene`: a package of its own that draws. `src/time/` knows which block is where at a tick, without a browser, and
+  `src/draw/` draws it. It knows no test, page or server, and reads no clock.
+- [deepslate](https://github.com/misode/deepslate) reads the block models. `resources.ts`, `uv.ts` and `chest.ts` in
+  `mpt/scene/src/draw/` add what it lacks for the current version.
 - `src/embed.ts` and `src/embed.css`: what the results page in `mpt/site` shares with this one.

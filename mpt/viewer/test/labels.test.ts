@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { numbersWithRoom } from "../src/scene/labels.ts"
+import { numbersWithRoom } from "../src/ui/labels.ts"
 
 const along = (pixels: number) => (value: number) => ({ text: String(value), x: value * pixels, y: 0 })
 
