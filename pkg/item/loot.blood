@@ -20,6 +20,7 @@ struct Pool { when: Vec<Condition>, rolls: Number, entries: Vec<Entry>, changes:
 
 struct Entry { what: Choice, when: Vec<Condition>, weight: i32 }
 
+/// Item 0 is something that only the block knows, like the sherds of a pot.
 enum Choice { Item { item: u16, edits: u32 }, FirstOf { entries: Vec<Entry> }, Nothing }
 
 /// What an entry stands for in one roll.
@@ -35,6 +36,9 @@ enum Edit {
     /// More by the level of an enchantment, which is given by its number.
     Bonus { charm: u32, formula: Formula }
     PerLevel { charm: u32, most: i32, count: Number }
+    /// The item gets these components of the block.
+    Copy { names: Vec<str> }
+    CopyState { names: Vec<str> }
 }
 
 @derive(Copy)
@@ -79,8 +83,11 @@ fn read_entry(value: std.json.Value, names: Names, mut edits: Vec<Vec<Change>>) 
             for child in list(value, "children") { entries.push(read_entry(child, names, mut edits)?) }
             .FirstOf { entries }
         },
-        // What is in a pot. Blocks have no contents yet.
-        "dynamic" | "empty" => .Nothing,
+        "dynamic" => {
+            edits.push([Change { when: [], what: .Copy { names: [pack.full_id(text(value, "name") ?? "")] } }])
+            .Item { item: 0, edits: (edits.len() - 1).to_u32() }
+        },
+        "empty" => .Nothing,
         other => fail BadTable { message: "there is no entry of the type '$other'" },
     }
     let weight = counted(number(value, "weight") ?? 1.0)
@@ -118,8 +125,10 @@ fn read_changes(value: std.json.Value, names: Names) -> Vec<Change> fails { BadT
                 let count = change.get_view("count") ?? fail BadTable { message: "enchanted_count_increase has no count" }
                 .PerLevel { charm: names.enchantment(change)?, most: counted(number(change, "limit") ?? 0.0), count: read_number(count)? }
             },
-            // Nothing burns, explodes or has contents yet.
-            "explosion_decay" | "copy_components" | "copy_state" | "furnace_smelt" => .Nothing,
+            "copy_components" => .Copy { names: [pack.full_id(name) for name in texts(change, "include")] },
+            "copy_state" => .CopyState { names: texts(change, "properties") },
+            // Nothing burns or explodes yet.
+            "explosion_decay" | "furnace_smelt" => .Nothing,
             other => fail BadTable { message: "there is no function '$other'" },
         }
         if !(what is .Nothing) { changes.push(Change { when: read_conditions(change, names)?, what: move what }) }
@@ -160,23 +169,32 @@ pub fn Sequences.start_again(mut s: Sequences, name: str, seed: i64) {
     s.hash = s.hash.rotate_left(1) ^ seed.to_u64()
 }
 
+/// A stack that falls out. It gets the components with these names from the broken block, and with `states` its properties.
+/// Without a stack it stands for what the block calls by its name in `copies`.
+pub struct Loot { pub stack: Stack, pub copies: Vec<str> = [], pub states: Vec<str> = [] }
+
 /// Rolls a table once.
-pub fn Table.roll<A: Around>(table: Table, items: Items, around: A, seed: i64, mut sequences: Sequences) -> Vec<Stack> {
+pub fn Table.roll<A: Around>(table: Table, items: Items, around: A, seed: i64, mut sequences: Sequences) -> Vec<Loot> {
     if table.pools.is_empty() { return [] }
     let r = sequences.sources.get_cloned_str(table.sequence) ?? rng.Random.of_sequence(seed, table.sequence)
-    let found: Vec<Stack> = []
+    let found: Vec<Loot> = []
     for pool in table.pools {
         if !holds_all(pool.when, around, 0, mut r) { continue }
         for _ in 0..pool.rolls.draw(mut r) {
             if pool.pick(around, mut r) is .Some(one) {
                 let item = one.item
                 let count: i32 = 1
-                change_count(table.edits[one.edits.to_u64()], around, mut r, mut count)
-                change_count(pool.changes, around, mut r, mut count)
-                change_count(table.changes, around, mut r, mut count)
+                let whole = Loot { stack: Stack {} }
+                for changes in [table.edits[one.edits.to_u64()].view_of(), pool.changes.view_of(), table.changes.view_of()] {
+                    apply_changes(changes, around, mut r, mut count, mut whole)
+                }
+                if item == 0 {
+                    found.push(move whole)
+                    continue
+                }
                 let most = items.most(item).to_i32()
                 while count > 0 {
-                    found.push(Stack { item, count: std.num.min(count, most).to_u8() })
+                    found.push(Loot { stack: Stack { item, count: std.num.min(count, most).to_u8() }, ..whole.clone() })
                     count -= most
                 }
             }
@@ -187,8 +205,15 @@ pub fn Table.roll<A: Around>(table: Table, items: Items, around: A, seed: i64, m
     found
 }
 
-fn change_count<A: Around>(changes: [Change], around: A, mut r: rng.Random, mut count: i32) {
-    for change in changes { if holds_all(change.when, around, 0, mut r) { count = change.what.apply(count, around, mut r) } }
+fn apply_changes<A: Around>(changes: [Change], around: A, mut r: rng.Random, mut count: i32, mut loot: Loot) {
+    for change in changes {
+        if !holds_all(change.when, around, 0, mut r) { continue }
+        match change.what {
+            .Copy { names } => for name in names { loot.copies.push(name.clone()) },
+            .CopyState { names } => for name in names { loot.states.push(name.clone()) },
+            _ => count = change.what.apply(count, around, mut r),
+        }
+    }
 }
 
 fn Pool.pick<A: Around>(pool: Pool, around: A, mut r: rng.Random) -> Option<Found> {
@@ -243,7 +268,7 @@ fn successes(count: i32, chance: f32, mut r: rng.Random) -> i32 {
 
 fn Edit.apply<A: Around>(e: Edit, count: i32, around: A, mut r: rng.Random) -> i32 {
     match e {
-        .Nothing => count,
+        .Nothing | .Copy { .. } | .CopyState { .. } => count,
         .Count { number, adds } => number.draw(mut r) + (if adds { count } else { 0 }),
         .Limit { least, most } => std.num.clamp(count, least, most),
         .Bonus { charm, formula } => formula.apply(count, around.level_of(charm), mut r),

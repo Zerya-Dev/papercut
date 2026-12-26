@@ -6,15 +6,21 @@ const NO_DATA: u8 = 255
 /// What an item brought and its block does not understand. Every block with data has it.
 const COMPONENTS_FIELD: str = "components"
 const ITEMS_FIELD: str = "Items"
+const SLOT_FIELD: str = "Slot"
+const LOOT_FIELD: str = "LootTable"
+const NAME_OF_ITEM: str = "minecraft:custom_name"
+const DYE_OF_ITEM: str = "minecraft:dye"
+const LOCK_OF_ITEM: str = "minecraft:lock"
 const SIGN_LINES: u64 = 4
 
 /// How a field is read. What does not fit counts as missing.
 @derive(Copy, Eq, Show)
-enum DataKind { Any, Byte, Short, Int, Long, Float, Double, Text, Message, Ints, List, Compound, Item, SignText }
+enum DataKind { Any, Byte, Short, Int, Long, Float, Double, Text, Message, Ints, List, Compound, Item, SignText, Components, Counts }
 
-const DATA_KINDS: [(str, DataKind); 14] = [
+const DATA_KINDS: [(str, DataKind); 15] = [
     ("any", .Any), ("byte", .Byte), ("short", .Short), ("int", .Int), ("long", .Long), ("float", .Float), ("double", .Double), ("text", .Text),
     ("message", .Message), ("ints", .Ints), ("list", .List), ("compound", .Compound), ("item", .Item), ("sign_text", .SignText),
+    ("counts", .Counts),
 ]
 
 @derive(Eq, Show)
@@ -26,6 +32,10 @@ struct DataField {
     /// What the field is when data comes without it.
     missing: Option<nbt.Value> = .None,
     is_sent: bool = false,
+    /// It says something about the only stack, and is not there without it.
+    needs_stack: bool = false,
+    /// The component whose form it has, if it has one.
+    component: str = "",
 }
 
 /// What the blocks of one kind keep beside their state.
@@ -36,7 +46,16 @@ pub struct DataType {
     /// The client's number.
     pub number: i32,
     pub slots: u64 = 0,
+    /// Where the stacks are: a list of all, or the only one.
+    priv slot_field: str = "",
+    priv has_one: bool = false,
     priv reading: Reading = .Nothing,
+    /// Slots that `/item` changes without a word to comparators.
+    priv untold: Vec<u64> = [],
+    priv spills: Spill = .Around,
+    priv brought: Vec<Brought> = [],
+    /// Only operators in creative mode place items with such data.
+    priv is_for_operators: bool = false,
     /// Whether clients are told anything.
     pub is_sent: bool = false,
     priv fields: Vec<DataField> = [],
@@ -76,6 +95,8 @@ fn Blocks.read_data_types(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet]
 
 fn read_data_type(sheet: Sheet) -> DataType fails { pack.BadPack } {
     let number = sheet.count("id")? ?? fail sheet.bad("id", "it is missing")
+    let slots = sheet.count("slots")? ?? 0
+    let (slot_field, has_one) = ("", false)
     let fields: Vec<DataField> = []
     let (new, missing) = (read_data(sheet, "new")?, read_data(sheet, "missing")?)
     let names = [field.name.to_str() for field in new.fields]
@@ -91,15 +112,28 @@ fn read_data_type(sheet: Sheet) -> DataType fails { pack.BadPack } {
             _ => fail sheet.bad("kinds", "it is no object"),
         }
     }
-    let told = sheet.texts("sent")?
+    let (told, of_stack, brought) = (sheet.texts("sent")?, sheet.texts("with_stack")?, read_brought(sheet)?)
     for name in names {
         let first: Option<nbt.Value> = if new.get(name) is .Some(value) { .Some(value.to_owned()) } else { .None }
         let kind = if kinds.find_index({ one => one.0 == name }) is .Some(at) { kinds[at].1 } else if first is .Some(value) { kind_like(value) } else { DataKind.Any }
+        if slots > 0 && (name == ITEMS_FIELD || kind == .Item) {
+            slot_field = name.clone()
+            has_one = kind == .Item
+        }
         let later: Option<nbt.Value> = if missing.get(name) is .Some(value) { .Some(value.to_owned()) } else { first.clone() }
-        fields.push(DataField { name: name.clone(), kind, new: first, missing: later, is_sent: told.contains("all") || told.contains(name) })
+        let component = if brought.find_index({ one => one.field == name && kind != .Byte }) is .Some(at) { brought[at].component.clone() } else if kind == .Message { NAME_OF_ITEM } else { "" }
+        fields.push(DataField { name: name.clone(), kind, new: first, missing: later, is_sent: told.contains("all") || told.contains(name), needs_stack: of_stack.contains(name), component })
     }
-    fields.push(DataField { name: COMPONENTS_FIELD, kind: .Compound, new: .Some(.Compound(nbt.Compound.new())), missing: .Some(.Compound(nbt.Compound.new())), is_sent: told.contains(COMPONENTS_FIELD) })
-    DataType { name: pack.full_id(sheet.text("block_entity", sheet.id)?), number: number.to_i32(), slots: sheet.count("slots")? ?? 0, reading: read_reading(sheet)?, is_sent: !told.is_empty(), fields }
+    fields.push(DataField { name: COMPONENTS_FIELD, kind: .Components, new: .Some(.Compound(nbt.Compound.new())), missing: .Some(.Compound(nbt.Compound.new())), is_sent: told.contains(COMPONENTS_FIELD) })
+    DataType { name: pack.full_id(sheet.text("block_entity", sheet.id)?), number: number.to_i32(), slots, slot_field, has_one, reading: read_reading(sheet)?, untold: read_untold(sheet)?, spills: read_spill(sheet)?, brought, is_for_operators: sheet.bool("for_operators", false)?, is_sent: !told.is_empty(), fields }
+}
+
+fn read_untold(sheet: Sheet) -> Vec<u64> fails { pack.BadPack } {
+    let .Some(value) = sheet.get("untold_slots") else { return [] }
+    let .List { items } = value else { fail sheet.bad("untold_slots", "it is no list") }
+    let slots: Vec<u64> = []
+    for i in 0..items.len() { slots.push((items[i].as_f64() ?? fail sheet.bad("untold_slots", "a slot is no number")).to_u64()) }
+    slots
 }
 
 fn read_data(sheet: Sheet, field: str) -> nbt.Compound fails { pack.BadPack } {
@@ -118,14 +152,58 @@ fn kind_like(value: nbt.Value) -> DataKind {
 pub fn DataType.owns(t: DataType, name: str) -> bool { t.fields.any({ field => field.name == name }) }
 
 /// The fields that this kind of block knows, without those that are as in a new one. The same data always gives the same.
-pub fn DataType.normal(t: DataType, given: nbt.Compound) -> nbt.Compound {
+pub fn DataType.normal(t: DataType, given: nbt.Compound, items: item.Items, care: item.Care) -> nbt.Compound {
+    let kept = t.normal_fields(given, items, care)
+    t.put_stacks(mut kept, t.stacks(given, items, care), items)
+    kept
+}
+
+/// The same without the stacks.
+fn DataType.normal_fields(t: DataType, given: nbt.Compound, items: item.Items, care: item.Care) -> nbt.Compound {
     let kept = nbt.Compound.new()
     for field in t.fields {
-        let read: Option<nbt.Value> = if given.get(field.name) is .Some(value) { field.kind.read(value) } else { .None }
+        if field.name == t.slot_field || field.needs_stack && !given.has(t.slot_field) { continue }
+        let read: Option<nbt.Value> = if given.get(field.name) is .Some(value) {
+            if field.kind == .Components { read_components(value, items, care) } else if field.kind.read(value) is .Some(fitting) { field.checked(fitting, items, care) } else { .None }
+        } else { .None }
         let value = read ?? field.missing.clone() ?? continue
         if if field.new is .Some(new) { new != value } else { true } { kept.set(field.name, value) }
     }
     kept
+}
+
+/// What lies in the slots, one for each, or nothing at all. Of two for the same slot the later one counts.
+fn DataType.stacks(t: DataType, given: nbt.Compound, items: item.Items, care: item.Care) -> Vec<item.Kept> {
+    if t.slot_field.is_empty() || given.has(LOOT_FIELD) { return [] }
+    let stacks: Vec<item.Kept> = Vec.filled(t.slots, item.Kept {})
+    if t.has_one {
+        let .Some(only) = given.compound(t.slot_field) else { return [] }
+        stacks[0] = items.read_saved(only, care)
+    } else if given.list(t.slot_field) is .Some(list) {
+        for one in list.items() {
+            let .Compound(fields) = one else { continue }
+            let slot = ((fields.whole(SLOT_FIELD) ?? 0) & 255).to_u64()
+            let stack = items.read_saved(fields, care)
+            if slot < t.slots && !stack.is_empty() { stacks[slot] = stack }
+        }
+    }
+    if stacks.all({ stack => stack.is_empty() }) { [] } else { stacks }
+}
+
+fn DataType.put_stacks(t: DataType, mut fields: nbt.Compound, stacks: [item.Kept], items: item.Items) {
+    if std.slice.all(stacks, { stack => stack.is_empty() }) { return }
+    if t.has_one {
+        fields.set(t.slot_field, .Compound(items.saved(stacks[0])))
+        return
+    }
+    let list = nbt.List.new()
+    for i in 0..stacks.len() {
+        if stacks[i].is_empty() { continue }
+        let one = items.saved(stacks[i])
+        one.set(SLOT_FIELD, .Byte(i.to_i8()))
+        list.push(.Compound(one))
+    }
+    fields.set(t.slot_field, .List(list))
 }
 
 /// The same data with what `normal` left out, as vanilla shows and saves it, but without the kind and the place.
@@ -137,10 +215,37 @@ pub fn DataType.told(t: DataType, kept: nbt.Compound) -> nbt.Compound { t.shown(
 fn DataType.shown(t: DataType, kept: nbt.Compound, shows: DataField -> bool) -> nbt.Compound {
     let all = nbt.Compound.new()
     for field in t.fields {
-        if !shows(field) { continue }
+        // Where loot waits there is nothing else yet.
+        if !shows(field) || field.name == t.slot_field && kept.has(LOOT_FIELD) || field.needs_stack && !kept.has(t.slot_field) { continue }
         if kept.get(field.name) is .Some(value) { all.set(field.name, value.to_owned()) } else if field.new is .Some(value) { all.set(field.name, value.clone()) }
     }
     all
+}
+
+/// Clients refuse a component with a wrong form, and an item that falls out has what its block kept.
+fn DataField.checked(field: DataField, move value: nbt.Value, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    if field.name == LOOT_FIELD { return if value is .Text(id) && pack.is_id(pack.full_id(id.to_str())) { .Some(value) } else { .None } }
+    let number = items.components.find(field.component) ?? { return .Some(value) }
+    if field.kind == .SignText && value is .Compound(side) && side.get("color") is .Some(color) && !is_dye(color, items) {
+        let own = side.clone()
+        own.set("color", nbt.Value.of("black"))
+        value = .Compound(own)
+    }
+    try {
+        let tidy = items.components.tidy(number, value, care)?
+        .Some(if field.kind is .Message | .SignText { value } else { tidy })
+    } catch { _ =>
+        if field.kind is .Message | .SignText { .None } else if care == .Keep { .Some(value) }
+        else if field.component == LOCK_OF_ITEM { .Some(.Compound(nbt.Compound.new())) } else { .None }
+    }
+}
+
+fn is_dye(color: nbt.Value, items: item.Items) -> bool {
+    let number = items.components.find(DYE_OF_ITEM) ?? { return true }
+    try {
+        let _ = items.components.tidy(number, color, .Refuse)?
+        true
+    } catch { _ => false }
 }
 
 fn DataKind.read(kind: DataKind, value: nbt.Value) -> Option<nbt.Value> {
@@ -155,10 +260,25 @@ fn DataKind.read(kind: DataKind, value: nbt.Value) -> Option<nbt.Value> {
         .Message => if value.kind() is .Text | .Compound | .List { .Some(value.clone()) } else { .None },
         .Ints => if value.kind() == .Ints { .Some(value.clone()) } else { .None },
         .List => if value.kind() == .List { .Some(value.clone()) } else { .None },
-        .Compound | .Item => if value.kind() == .Compound { .Some(value.clone()) } else { .None },
+        .Counts => if value is .Compound(own) { .Some(read_counts(own)) } else { .None },
+        .Compound | .Components | .Item => if value.kind() == .Compound { .Some(value.clone()) } else { .None },
         .SignText => if value is .Compound(own) { read_sign_text(own) } else { .None },
         .Any => .Some(value.clone()),
     }
+}
+
+/// From a command it is all or nothing.
+fn read_components(value: nbt.Value, items: item.Items, care: item.Care) -> Option<nbt.Value> {
+    let .Compound(own) = value else { return .None }
+    let parts = items.components.parts(0, own, if care == .Keep { care } else { .Refuse }) ?? []
+    .Some(.Compound(item.written_parts(parts)))
+}
+
+/// Numbers by ids.
+fn read_counts(given: nbt.Compound) -> nbt.Value {
+    let counts = nbt.Compound.new()
+    for field in given.fields { if field.value.whole() is .Some(count) { counts.set(pack.full_id(field.name.to_str()), .Int(count.to_i32())) } }
+    .Compound(counts)
 }
 
 /// One side of a sign: four lines, a color and whether it glows.

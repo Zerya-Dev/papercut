@@ -27,9 +27,9 @@ test "a kind of data knows its own fields and what they are at first" {
     provide { Journal.Off } {
         let e = keepers()?
         let .Some(type) = e.blocks.data_types.of(e.blocks.parse("glass")?) else { assert false; return }
-        assert type.normal(compound("{Levels:0,foo:1,name:Me,Range:far}")?) == compound("{name:Me}")?
-        assert type.normal(compound("{Levels:0,Range:2}")?) == compound("{Range:2f}")?
-        assert type.normal(compound("{Range:1.5f}")?) == compound("{Levels:-1}")?
+        assert type.normal(compound("{Levels:0,foo:1,name:Me,Range:far}")?, e.blocks.items, .Drop) == compound("{name:Me}")?
+        assert type.normal(compound("{Levels:0,Range:2}")?, e.blocks.items, .Drop) == compound("{Range:2f}")?
+        assert type.normal(compound("{Range:1.5f}")?, e.blocks.items, .Drop) == compound("{Levels:-1}")?
         assert type.whole(compound("{name:Me}")?) == compound("{name:Me,Levels:0,Range:1.5f,components:{}}")?
         assert type.told(compound("{name:Me,Levels:3}")?) == compound("{name:Me,components:{}}")?
         assert type.owns("components") && !type.owns("foo")
@@ -48,7 +48,7 @@ test "data stays as long as its block" {
         assert e.world.chunks.hash != empty && e.world.data_marks().len() == 1
         assert after(mut e, "setblock 0 65 0 redstone_lamp")? == "failed commands.setblock.failed"
         let _ = after(mut e, "setblock 0 66 0 redstone_block")?
-        assert text_at(e, pos) == "redstone_lamp[lit=true]" && e.world.data_of(ChunkPos.of(pos)) == [(pos.pack(), compound("{Items:[1]}")?)]
+        assert text_at(e, pos) == "redstone_lamp[lit=true]" && e.world.data_of(e.blocks, ChunkPos.of(pos)) == [(pos.pack(), compound("{Items:[1]}")?)]
         let _ = after(mut e, "setblock 0 66 0 air")?
         for _ in 0..5 { e.tick([])? }
         let _ = after(mut e, "setblock 0 65 0 redstone_lamp{}")?
@@ -89,7 +89,7 @@ test "data rests with its chunk and comes back" {
         e.put_player(WALKER, 5000.0, 0.0)
         for _ in 0..2 { let _ = e.tick_loaded([])? }
         assert e.world.chunks.column(ChunkPos.of(pos)).is_none() && e.world.data_marks().is_empty()
-        assert e.world.data_of(ChunkPos.of(pos)) == [(pos.pack(), compound("{Levels:-1,name:Me}")?)]
+        assert e.world.data_of(e.blocks, ChunkPos.of(pos)) == [(pos.pack(), compound("{Levels:-1,name:Me}")?)]
         e.put_player(WALKER, 0.0, 0.0)
         for _ in 0..2 { let _ = e.tick_loaded([])? }
         assert e.world.data_marks() == mark && e.world.chunks.kept_data(pos).is_some()
@@ -98,10 +98,78 @@ test "data rests with its chunk and comes back" {
 }
 
 @tag("minecraft")
+test "a field that does not fit is as if it were missing" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        let wrong: [(str, str)] = [
+            ("chest", "{LootTable:\"A b\"}"), ("banner", "{patterns:[{pattern:nothing,color:red}]}"),
+            ("player_head", "{profile:5}"), ("player_head", "{note_block_sound:\"A b\"}"), ("decorated_pot", "{sherds:{back:5}}"),
+            ("beehive", "{bees:[{ticks_in_hive:1}]}"), ("oak_sign", "{front_text:{messages:[a,b]}}"),
+        ]
+        for (block, data) in wrong {
+            let name = if block == "banner" { "white_banner" } else { block }
+            e.told("setblock 1 66 0 $name")?
+            let empty = e.data_text(at(1, 66, 0))
+            e.told("setblock 1 66 0 air")?
+            e.told("setblock 1 66 0 $name$data")?
+            assert "$data gives ${e.data_text(at(1, 66, 0))}" == "$data gives $empty"
+            e.told("setblock 1 66 0 air")?
+        }
+        e.told("setblock 1 66 0 chest{lock:{items:5}}")?
+        assert e.data_text(at(1, 66, 0)).contains("lock:{}")
+        e.told("setblock 1 66 0 oak_sign{front_text:{messages:[a,b,c,d],color:nothing}}")?
+        assert e.data_text(at(1, 66, 0)).contains("front_text:{color:\"black\",has_glowing_text:0b,messages:[\"a\",\"b\",\"c\",\"d\"]}")
+    }
+}
+
+test "a moment can be copied while the game goes on" {
+    provide { Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(keepers()?.blocks.clone(), 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        let chunk = ChunkPos { x: 0, z: 0 }
+        for x in 0..4i32 { e.put(at(x, 160, 5), "redstone_lamp")? }
+        for x in 0..3i32 { let _ = e.world.read_data(e.blocks, at(x, 160, 5), compound("{Items:[$x]}")?) }
+        let moment = e.world.data_of(e.blocks, chunk)
+        assert moment.len() == 3
+
+        e.world.await_data([chunk])
+        let _ = e.world.read_data(e.blocks, at(0, 160, 5), compound("{Items:[7]}")?)
+        let _ = e.world.read_data(e.blocks, at(0, 160, 5), compound("{Items:[8]}")?)
+        e.put(at(1, 160, 5), "stone")?
+        let _ = e.world.read_data(e.blocks, at(3, 160, 5), compound("{Items:[9]}")?)
+        let later = e.world.data_of(e.blocks, chunk)
+        assert later != moment
+        assert e.blocks.written_data(e.world.awaited_data(e.blocks, chunk)) == moment
+        assert e.blocks.written_data(e.world.awaited_data(e.blocks, chunk)) == later
+
+        // The chunk goes and comes back.
+        e.world.await_data([chunk])
+        e.put_player(WALKER, 5000.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        assert e.world.chunks.column(chunk).is_none()
+        e.put_player(WALKER, 0.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        let _ = e.world.read_data(e.blocks, at(2, 160, 5), compound("{Items:[10]}")?)
+        assert e.blocks.written_data(e.world.awaited_data(e.blocks, chunk)) == later
+
+        // It is asked for while it is gone.
+        let last = e.world.data_of(e.blocks, chunk)
+        e.put_player(WALKER, 5000.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        e.world.await_data([chunk])
+        e.put_player(WALKER, 0.0, 0.0)
+        for _ in 0..2 { let _ = e.tick_loaded([])? }
+        let _ = e.world.read_data(e.blocks, at(2, 160, 5), compound("{Items:[11]}")?)
+        assert e.blocks.written_data(e.world.awaited_data(e.blocks, chunk)) == last
+    }
+}
+
+@tag("minecraft")
 test "every kind of data fits its blocks" {
     provide { std.sys.Host } {
         let blocks = load_builtin()?
         for i in 0..blocks.data_types.types.len() { assert blocks.data_types.by_state.contains(i.to_u8()) }
-        for type in blocks.data_types.types { assert type.normal(type.whole(nbt.Compound.new())).fields.is_empty() }
+        for type in blocks.data_types.types { assert type.normal(type.whole(nbt.Compound.new()), blocks.items, .Drop).fields.is_empty() }
     }
 }
