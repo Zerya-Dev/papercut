@@ -322,6 +322,60 @@ for (const [name, block] of [["lava", "lava"], ["fire", "fire"], ["cactus", "cac
   })
 }
 
+/** Lava throws an orb, but from the middle of a block never as far as the next one at its side. */
+const IN_LAVA = [
+  ...[1, 1.2, 1.29, 1.31, 1.4, 1.5, 1.6, 1.8, 2, 2.2, 2.3, 2.4, 2.6].map((y) => [y, "0d,0d,0d"] as const),
+  ...[3, 3.2].flatMap((y) => ["0d,-0.3d,0d", "0d,-1d,0d", "0d,-2d,0d"].map((motion) => [y, motion] as const)),
+]
+
+for (const [kind, data] of [[ORB, "Value:3s"], ["item", 'Item:{id:"stone",count:1}']] as const) {
+  test(`lava: every block of it hurts (${kind})`, async ({ scene, server, player, step, check }) => {
+    const basin = Object.fromEntries([0, 1, 2, 3].flatMap((y) => Array.from({ length: 49 }, (_, i) => {
+      const [x, z] = [i % 7, Math.floor(i / 7)]
+      const isWall = y === 0 || x === 0 || x === 6 || z === 0 || z === 6
+      return [`${x} ${y} ${z}`, isWall ? "glass" : y < 3 ? "lava" : "air"]
+    })))
+    await scene.place(basin)
+    await player.moveTo("0.5 8 0.5")
+    await player.moveTo(AWAY)
+    const burns = () => player.saw("sound").filter(({ sound }) => sound === "entity.generic.burn").length
+    const seen: Record<string, string> = {}
+    for (const [y, motion] of IN_LAVA) {
+      const before = burns()
+      await player.command(`summon ${kind} 3.5 ${64 + y} 3.5 {${data},Motion:[${motion}]}`)
+      const each: string[] = []
+      for (let tick = 0; tick < 3; tick++) {
+        await step()
+        each.push(`${(await server.entities(kind)).length} left, ${burns() - before} sounds`)
+      }
+      seen[`${y}, ${motion}`] = each.join("; ")
+      await player.command(`kill @e[type=${kind}]`)
+      await step()
+    }
+    check("each tick", seen)
+  })
+}
+
+test("lava: does not hurt an item while it comes out of a block", async ({ scene, server, player, step, check }) => {
+  const stone = [0, 1, 2].flatMap((y) => [-1, 0, 1].flatMap((z) => [1, 2, 3, 4, 5, 6].map((x) => [`${x} ${y} ${z}`, "stone"])))
+  await scene.place({ ...Object.fromEntries(stone), "3 1 0": "lava", "4 1 0": "lava", "5 1 0": "lava" })
+  await player.moveTo("0.5 8 0.5")
+  await player.moveTo(AWAY)
+  const seen: Record<string, string> = {}
+  for (const x of [3.05, 3.08, 3.11, 3.4]) {
+    await player.command(`summon item ${1 + x} 65.5 1.5 {Item:{id:"stone",count:1}}`)
+    const each: number[] = []
+    for (let tick = 0; tick < 4; tick++) {
+      await step()
+      each.push((await server.entities("item")).length)
+    }
+    seen[x] = each.join(" ")
+    await player.command("kill @e[type=item]")
+    await step()
+  }
+  check("left after each tick", seen)
+})
+
 const FIXED = ["sculk", "sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker", "sculk_catalyst", "iron_ore", "deepslate_gold_ore", "copper_ore", "stone", "ancient_debris"] as const
 
 test("experience: from blocks that always give the same", async (context) => {
