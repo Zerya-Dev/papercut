@@ -13,7 +13,8 @@ public final class TouchedBlocks {
     private static final LongLinkedOpenHashSet OVERWORLD = new LongLinkedOpenHashSet();
 
     public static void add(Level level, BlockPos pos) {
-        if (level.dimension() == Level.OVERWORLD && Thread.currentThread() == Driver.serverThread()) {
+        // `/clone` also tries places over the top of the world, where nothing can change.
+        if (level.dimension() == Level.OVERWORLD && !level.isOutsideBuildHeight(pos) && Thread.currentThread() == Driver.serverThread()) {
             OVERWORLD.add(pos.asLong());
         }
     }
