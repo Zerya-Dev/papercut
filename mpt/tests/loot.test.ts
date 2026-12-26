@@ -297,6 +297,44 @@ test("loot: a comparator that is there before a double chest", async (context) =
   context.check("the other half first", await after(context, 4, { "6 1 1": "comparator[facing=west]", "5 1 0": RIGHT, "5 1 1": LEFT }))
 })
 
+/** The comparator only looks again because of the last block. */
+async function readWith(context: Context, blocks: Record<string, string>): Promise<string> {
+  await context.player.command(`fill ${world("1 1 0")} ${world("6 3 3")} air`)
+  const all = await after(context, 6, { ...blocks, "4 1 1": "comparator[facing=west]", "5 1 1": "stone" })
+  const kept = all.filter((answer) => answer.includes("LootTable: ")).length
+  return `${kept} with a table, ${/OutputSignal: \d+/.exec(all.at(-2)!)?.[0]}`
+}
+
+test("loot: a comparator with something between it and a chest", async (context) => {
+  await build(context, {})
+  const found: Record<string, string> = {}
+  for (const block of ["air", "glass", "chest", "barrel", "crafter", "dropper", "composter", "cauldron", "redstone_block", "stone", "smooth_stone"]) {
+    found[block] = await readWith(context, { "2 1 1": `chest${DUNGEON}`, "3 1 1": block })
+  }
+  found["stone with a lever"] = await readWith(context, { "2 1 1": `chest${DUNGEON}`, "3 1 1": "stone", "3 2 1": "lever[face=floor,powered=true]" })
+  context.check("found", found)
+})
+
+test("loot: a comparator beside a chest with something on top", async (context) => {
+  await build(context, {})
+  const found: Record<string, string> = {}
+  for (const lid of ["air", "glass", "stone", "crafter", "dropper", "barrel", "hopper", "chest", "redstone_block", "oak_slab[type=bottom]", "soul_sand"]) {
+    found[lid] = await readWith(context, { "3 1 1": `chest${DUNGEON}`, "3 2 1": lid })
+  }
+  const filled = "{Items:[{Slot:0b,id:stone,count:64}]}"
+  found["stone on a full slot"] = await readWith(context, { "3 1 1": `chest${filled}`, "3 2 1": "stone" })
+  found["stone on a trapped chest"] = await readWith(context, { "3 1 1": `trapped_chest${DUNGEON}`, "3 2 1": "stone" })
+  found["stone on a barrel"] = await readWith(context, { "3 1 1": `barrel${DUNGEON}`, "3 2 1": "stone" })
+  found["stone on a chest behind stone"] = await readWith(context, { "2 1 1": `chest${DUNGEON}`, "2 2 1": "stone", "3 1 1": "stone" })
+  const [left, right] = [LEFT, RIGHT].map((half) => half.replace("facing=west", "facing=east")) as [string, string]
+  const lids: Record<string, Record<string, string>> = { nowhere: {}, here: { "3 2 1": "stone" }, north: { "3 2 0": "stone" }, south: { "3 2 2": "stone" } }
+  for (const [name, lid] of Object.entries(lids)) {
+    found[`double chest to the south, stone ${name}`] = await readWith(context, { "3 1 1": left, "3 1 2": right, ...lid })
+    found[`double chest to the north, stone ${name}`] = await readWith(context, { "3 1 1": right, "3 1 0": left, ...lid })
+  }
+  context.check("found", found)
+})
+
 test("loot: what makes it (both halves of a chest)", async (context) => {
   await stand(context)
   const { player, step } = context
