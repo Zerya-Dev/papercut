@@ -287,3 +287,29 @@ for (const block of ["fire", "soul_fire"]) {
     check("flames", flames(player, "item"))
   })
 }
+
+for (const [kind, data] of [["item", 'Item:{id:"stone",count:1}'], ["experience_orb", "Value:3s"]] as const) {
+  for (const over of ["air", "lava"]) {
+    test(`lava cauldron: ${kind.replace("_", " ")} in it, with ${over} above`, async ({ scene, server, player, step, check }) => {
+      await scene.floor("stone", { size: 7 })
+      const walls = Object.fromEntries(["1 2 0", "3 2 0", "2 2 -1", "2 2 1"].map((pos) => [pos, "glass"]))
+      await scene.place({ "2 1 0": "lava_cauldron", ...walls, ...(over === "lava" && { "2 2 0": over }) })
+      await player.moveTo("0.5 8 0.5")
+      await player.moveTo("0.5 12 0.5")
+      const seen: Record<string, string> = {}
+      for (const [y, motion] of [[1.3, 0], [1.6, 0], [1.7, 0], [1.8, 0], [1.9, 0], [1.95, 0], [2, 0], [2.3, 0], [2.3, -1]]) {
+        const before = sounds(player, OUT).length
+        await player.command(`summon ${kind} 3.5 ${64 + y!} 1.5 {${data},Motion:[0d,${motion}d,0d]}`)
+        const each: string[] = []
+        for (let tick = 0; tick < 5; tick++) {
+          await step()
+          each.push(`${(await server.entities(kind)).length} left, ${sounds(player, OUT).length - before} sounds`)
+        }
+        seen[`${y}, ${motion}`] = each.join("; ")
+        await player.command(`kill @e[type=${kind}]`)
+        await step()
+      }
+      check("each tick", seen)
+    })
+  }
+}
