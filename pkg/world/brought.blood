@@ -1,0 +1,215 @@
+/// What a block takes from the item that placed it, and what it gives back.
+namespace world
+
+const DATA_OF_ITEM: str = "minecraft:block_entity_data"
+const STATE_OF_ITEM: str = "minecraft:block_state"
+const LOOT_SEED_FIELD: str = "LootTableSeed"
+
+/// A component of an item that is a field of a block. The field can be `slots` or `loot`.
+@derive(Eq, Show)
+struct Brought { component: str, field: str }
+
+/// What happens to the stacks in a block that breaks.
+@derive(Copy, Eq, Show)
+enum Spill { Around, OnTop, InFront, Nowhere }
+
+fn read_spill(sheet: Sheet) -> Spill fails { pack.BadPack } {
+    match sheet.text("spills", "around")? {
+        "around" => .Around,
+        "on_top" => .OnTop,
+        "in_front" => .InFront,
+        "nowhere" => .Nowhere,
+        _ => fail sheet.bad("spills", "it is no way to fall out"),
+    }
+}
+
+fn read_brought(sheet: Sheet) -> Vec<Brought> fails { pack.BadPack } {
+    let brought: Vec<Brought> = []
+    if sheet.get("components") is .Some(value) {
+        let .Object { keys, values } = value else { fail sheet.bad("components", "it is no object") }
+        for i in 0..keys.len() { brought.push(Brought { component: pack.full_id(keys[i]), field: values[i].as_str() ?? fail sheet.bad("components", "${keys[i]} is no name of a field") }) }
+    }
+    brought
+}
+
+/// A player placed this stack here. `by_operator` lets data in that could give commands.
+fn World.bring_from(mut w: World, blocks: Blocks, pos: BlockPos, stack: item.Stack, by_operator: bool) {
+    let .Some(type) = blocks.data_types.of(w.chunks.get(pos)) else { return }
+    let shelf = blocks.shelf(w.variants)
+    let fields = type.whole(w.fields_at(blocks, pos))
+    if shelf.component(stack, DATA_OF_ITEM) is .Some(.Compound(own)) && pack.full_id(own.text("id") ?? "") == type.name && (by_operator || !type.is_for_operators) { fields.merge(own) }
+    for one in type.brought { type.take_brought(mut fields, one.field, shelf.component(stack, one.component)) }
+    let rest = [part.clone() for part in shelf.parts(stack) if part.value.is_some() && part.name != DATA_OF_ITEM && part.name != STATE_OF_ITEM && !type.brought.any({ one => one.component == part.name })]
+    fields.set(COMPONENTS_FIELD, .Compound(item.written_parts(rest)))
+    if w.read_data(blocks, pos, fields) { w.mark_changed(pos) }
+}
+
+/// Without a value the field is as in a block that never had it.
+fn DataType.take_brought(t: DataType, mut fields: nbt.Compound, field: str, value: Option<nbt.Value>) {
+    match field {
+        "slots" => {
+            fields.remove(t.slot_field)
+            let .Some(.List(places)) = value else { return }
+            let list = nbt.List.new()
+            for place in places.items() {
+                let .Compound(one) = place else { continue }
+                let stack = one.copy_of("item")
+                if t.has_one {
+                    fields.set(t.slot_field, .Compound(stack))
+                    return
+                }
+                stack.set(SLOT_FIELD, .Byte((one.whole("slot") ?? 0).to_i8()))
+                list.push(.Compound(stack))
+            }
+            fields.set(t.slot_field, .List(list))
+        },
+        "loot" => {
+            fields.remove(LOOT_FIELD)
+            fields.remove(LOOT_SEED_FIELD)
+            let .Some(.Compound(loot)) = value else { return }
+            if loot.text("loot_table") is .Some(name) { fields.set(LOOT_FIELD, nbt.Value.of(name)) }
+            let seed = loot.whole("seed") ?? 0
+            if seed != 0 { fields.set(LOOT_SEED_FIELD, .Long(seed)) }
+        },
+        _ => {
+            fields.remove(field)
+            if value is .Some(value) { fields.set(field, if t.is_flag(field) { .Byte(1) } else { value.clone() }) }
+        },
+    }
+}
+
+fn DataType.is_flag(t: DataType, name: str) -> bool { t.fields.any({ field => field.name == name && field.kind == .Byte }) }
+
+/// The other way: components for an item out of what the block keeps.
+fn DataType.given_back(t: DataType, kept: nbt.Compound) -> nbt.Compound {
+    let given = kept.copy_of(COMPONENTS_FIELD)
+    let whole = t.whole(kept)
+    for one in t.brought {
+        match one.field {
+            "slots" => {
+                let places = nbt.List.new()
+                if t.has_one {
+                    if whole.has(t.slot_field) { places.push(place_in_item(0, whole.copy_of(t.slot_field))) }
+                } else if whole.list(t.slot_field) is .Some(list) {
+                    for stack in list.items() {
+                        let .Compound(fields) = stack else { continue }
+                        let own = fields.clone()
+                        own.remove(SLOT_FIELD)
+                        places.push(place_in_item((fields.whole(SLOT_FIELD) ?? 0).to_i32(), own))
+                    }
+                }
+                if !places.items().is_empty() { given.set(one.component, .List(places)) }
+            },
+            "loot" => if whole.text(LOOT_FIELD) is .Some(name) {
+                let loot = nbt.Compound.new()
+                loot.set("loot_table", nbt.Value.of(name))
+                if whole.whole(LOOT_SEED_FIELD) is .Some(seed) { loot.set("seed", .Long(seed)) }
+                given.set(one.component, .Compound(loot))
+            },
+            name => if t.is_flag(name) {
+                if (whole.whole(name) ?? 0) != 0 { given.set(one.component, .Compound(nbt.Compound.new())) }
+            } else if whole.get(name) is .Some(value) { given.set(one.component, value.to_owned()) } else if t.is_compound(name) {
+                given.set(one.component, .Compound(nbt.Compound.new()))
+            },
+        }
+    }
+    given
+}
+
+/// A pot without sherds says so, because its item has some by itself.
+fn DataType.is_compound(t: DataType, name: str) -> bool { name == "sherds" && t.owns(name) }
+
+fn place_in_item(slot: i32, move stack: nbt.Compound) -> nbt.Value {
+    let place = nbt.Compound.new()
+    place.set("slot", .Int(slot))
+    place.set("item", .Compound(stack))
+    .Compound(place)
+}
+
+/// What falls out for one line of a loot table, with what the item takes over from its block.
+fn World.with_data(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, loot: item.Loot) -> Vec<item.Stack> {
+    if loot.copies.is_empty() && loot.states.is_empty() { return [loot.stack] }
+    let given = nbt.Compound.new()
+    if blocks.data_types.of(state) is .Some(type) {
+        let kept = w.fields_at(blocks, pos)
+        if loot.stack.is_empty() { return if loot.copies.contains(SHERDS) { blocks.sherds_of(kept.copy_of("sherds")) } else { [] } }
+        given = type.given_back(kept)
+        given.fields.retain { field => loot.copies.contains(field.name.to_str()) }
+    }
+    let values = nbt.Compound.new()
+    for name in loot.states { if blocks.property(state, name) is .Some(value) { values.set(name, nbt.Value.of(value)) } }
+    if !values.fields.is_empty() { given.set(STATE_OF_ITEM, .Compound(values)) }
+    let parts = blocks.items.components.parts(loot.stack.item, given, .Keep) ?? []
+    [w.variants.stack(blocks.items, loot.stack.item, loot.stack.count, parts)]
+}
+
+const SHERDS: str = "minecraft:sherds"
+
+fn Blocks.sherds_of(blocks: Blocks, sides: nbt.Compound) -> Vec<item.Stack> {
+    let found: Vec<item.Stack> = []
+    for side in ["back", "left", "right", "front"] {
+        let name = match sides.get(side) { .Some(.Text(text)) => text.to_str(), .Some(.Compound(one)) => one.text("id") ?? "", _ => "" }
+        if blocks.items.find(pack.full_id(name)) is .Some(sherd) { found.push(item.Stack { item: sherd, count: 1 }) }
+    }
+    found
+}
+
+/// A pot goes to pieces under a tool, but not with every enchantment.
+fn World.shattered(w: World, blocks: Blocks, state: BlockState, tool: item.Stack) -> BlockState {
+    if !blocks.is_tagged(tool, "minecraft:breaks_decorated_pots") || w.is_enchanted(blocks, tool, "#minecraft:prevents_decorated_pot_shattering") { return state }
+    blocks.with_text(state, "cracked=true")
+}
+
+fn World.is_enchanted(w: World, blocks: Blocks, tool: item.Stack, by: str) -> bool {
+    let wanted = nbt.Compound.new()
+    wanted.set("enchantments", nbt.Value.of(by))
+    blocks.shelf(w.variants).passes(tool, "minecraft:enchantments", .List(nbt.List.of([.Compound(wanted)])))
+}
+
+/// The bees notice a hand that takes their home, and comparators hear of it once more than otherwise.
+fn World.rouses_bees(w: World, blocks: Blocks, state: BlockState, tool: item.Stack) -> bool {
+    let .Some(type) = blocks.data_types.of(state) else { return false }
+    type.owns("bees") && !w.is_enchanted(blocks, tool, "#minecraft:prevents_bee_spawns_when_mining")
+}
+
+const SPILL_EDGE: f64 = 0.125
+const SPILL_SPEED: f64 = 0.115
+
+/// The block breaks, and what lies in it falls out. This does not ask whether blocks leave something.
+fn World.spill(mut w: World, blocks: Blocks, pos: BlockPos) {
+    let state = w.chunks.get(pos)
+    let .Some(type) = blocks.data_types.of(state) else { return }
+    if type.spills == .Nowhere || w.chunks.kept_data(pos).is_none() { return }
+    let corner = entity.Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    for stack in w.stacks_at(blocks, pos) {
+        if stack.is_empty() { continue }
+        match type.spills {
+            .OnTop => {
+                let (x, z) = (0.7 * (w.random.double() - 0.5), 0.7 * (w.random.double() - 0.5))
+                w.drop(blocks, corner.plus(entity.Spot { x: 0.5 + x, y: 1.01, z: 0.5 + z }), stack, DROP_WAIT, .None)
+            },
+            .InFront => {
+                let front = BlockPos { x: 0, y: 0, z: 0 }.step(blocks.kind(state).face(state))
+                w.drop(blocks, corner.plus(entity.Spot { x: 0.5 + 0.25 * front.x.to_f64(), y: 1.0, z: 0.5 + 0.25 * front.z.to_f64() }), stack, DROP_WAIT, .None)
+            },
+            _ => {
+                let room = 1.0 - 2.0 * SPILL_EDGE
+                let at = corner.plus(entity.Spot { x: SPILL_EDGE + room * w.random.double(), y: room * w.random.double(), z: SPILL_EDGE + room * w.random.double() })
+                let left = stack.count
+                while left > 0 {
+                    let count = std.num.min(left, (10 + w.random.below(21)).to_u8())
+                    left -= count
+                    let velocity = entity.Spot { x: w.spill_speed(0.0), y: w.spill_speed(0.2), z: w.spill_speed(0.0) }
+                    w.drop(blocks, at, stack.of(count), 0, .Some(velocity))
+                }
+            },
+        }
+    }
+}
+
+fn World.spill_speed(mut w: World, middle: f64) -> f64 { middle + SPILL_SPEED * (w.random.double() - w.random.double()) }
+
+/// Whether all that is in it goes into its item.
+fn World.has_packed_stacks(w: World, blocks: Blocks, pos: BlockPos) -> bool {
+    match blocks.data_types.of(w.chunks.get(pos)) { .Some(type) => type.spills == .Nowhere && w.chunks.kept_data(pos) is .Some(own) && !own.is_empty(), .None => false }
+}

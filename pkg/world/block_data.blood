@@ -2,9 +2,22 @@ namespace world
 
 const DATA_SALT: u64 = 0x64617461
 
-/// What the blocks of a chunk keep beside their states, by `BlockPos.pack`, in the form of `DataType.normal`. A block that
-/// is not here has the data of a new one.
-struct ChunkData { cells: Map<u64, nbt.Compound> = Map.new(), hash: u64 = 0 }
+/// What one block keeps beside its state. A field that is not here is as in a new block.
+@derive(Eq, Show, std.Default)
+struct BlockData {
+    /// All but the stacks, in the form of `DataType.normal`.
+    fields: nbt.Compound = nbt.Compound.new(),
+    /// One for every slot, or none if all are empty.
+    stacks: Vec<item.Stack> = [],
+}
+
+fn BlockData.is_empty(d: BlockData) -> bool { d.fields.fields.is_empty() && d.stacks.all({ stack => stack.is_empty() }) }
+
+/// The blocks of a chunk that are not as new ones, by `BlockPos.pack`.
+struct ChunkData { cells: Map<u64, KeptData> = Map.new(), hash: u64 = 0 }
+
+/// `code` is what it adds to the hash of the world. `state` has the same kind of data as the block, but can be older.
+struct KeptData { data: BlockData, code: u64, state: BlockState }
 
 fn data_entry(key: u64, data: nbt.Compound) -> u64 { mix2(mix2(key, DATA_SALT), data.code()) }
 
@@ -16,52 +29,94 @@ fn hash_of_data(all: [(u64, nbt.Compound)]) -> u64 {
     sum
 }
 
-fn Chunks.kept_data(chunks: Chunks, pos: BlockPos) -> Option<view nbt.Compound> from { chunks } {
+fn Chunks.kept_cell(chunks: Chunks, pos: BlockPos) -> Option<view KeptData> from { chunks } {
     match chunks.data.get_view(ChunkPos.of(pos)) { .Some(here) => here.cells.get_view(pos.pack()), .None => .None }
 }
 
-/// The same, or an empty one.
-fn Chunks.data_of_block(chunks: Chunks, pos: BlockPos) -> nbt.Compound { if chunks.kept_data(pos) is .Some(own) { own.to_owned() } else { nbt.Compound.new() } }
+fn Chunks.kept_data(chunks: Chunks, pos: BlockPos) -> Option<view BlockData> from { chunks } {
+    match chunks.kept_cell(pos) { .Some(own) => .Some(own.data), .None => .None }
+}
 
-/// An empty one goes away. False if it was the same.
-fn Chunks.keep_data(mut chunks: Chunks, pos: BlockPos, move data: nbt.Compound) -> bool {
+/// The same, or an empty one.
+fn Chunks.data_of_block(chunks: Chunks, pos: BlockPos) -> BlockData { if chunks.kept_data(pos) is .Some(own) { own.to_owned() } else { BlockData {} } }
+
+/// A `code` of 0 lets it go. False if it was the same.
+fn Chunks.keep_data(mut chunks: Chunks, pos: BlockPos, move data: BlockData, code: u64) -> bool {
     let (chunk, key) = (ChunkPos.of(pos), pos.pack())
-    let before: u64 = if chunks.kept_data(pos) is .Some(old) { data_entry(key, old) } else { 0 }
-    let after = if data.fields.is_empty() { 0 } else { data_entry(key, data) }
-    if before == after { return false }
-    chunks.hash = replaced(chunks.hash, before, after)
+    let before: u64 = if chunks.kept_cell(pos) is .Some(old) { old.code } else { 0 }
+    if before == code { return false }
+    chunks.hash = replaced(chunks.hash, before, code)
     if !chunks.data.contains(chunk) { chunks.data.insert(chunk, ChunkData {}) }
+    let state = chunks.get(pos)
     let is_empty = false
+    let old: Option<KeptData> = .None
     let _ = chunks.data.modify(chunk, { mut here =>
-        here.hash = replaced(here.hash, before, after)
-        if after == 0 { let _ = here.cells.remove(key) } else { here.cells.insert(key, std.mem.take(mut data)) }
+        here.hash = replaced(here.hash, before, code)
+        old = here.cells.remove(key)
+        if code != 0 { here.cells.insert(key, KeptData { data: std.mem.take(mut data), code, state }) }
         is_empty = here.cells.is_empty()
     })
     if is_empty { let _ = chunks.data.remove(chunk) }
+    chunks.put_aside(chunk, key, move old)
     let _ = chunks.columns.modify(chunk, { mut c => c.is_changed = true })
     true
 }
 
 fn Chunks.forget_data(mut chunks: Chunks, pos: BlockPos) {
-    if !chunks.data.is_empty() && chunks.kept_data(pos).is_some() { let _ = chunks.keep_data(pos, nbt.Compound.new()) }
+    if !chunks.data.is_empty() && chunks.kept_cell(pos).is_some() { let _ = chunks.keep_data(pos, BlockData {}, 0) }
 }
 
-fn Chunks.take_data_of(mut chunks: Chunks, gone: Set<ChunkPos>, mut kept: Map<ChunkPos, KeptChunk>) {
-    if chunks.data.is_empty() { return }
+fn World.keep_data(mut w: World, pos: BlockPos, move data: BlockData) -> bool {
+    let code: u64 = if data.is_empty() { 0 } else { mix2(mix2(mix2(pos.pack(), DATA_SALT), data.fields.code()), w.variants.code_of_all(data.stacks)) }
+    w.chunks.keep_data(pos, data, code)
+}
+
+/// What a block keeps, copied without making NBT of its stacks. That is `Blocks.written_data`, on any thread.
+pub struct RestingData { priv key: u64, priv state: BlockState, priv fields: nbt.Compound, priv stacks: Vec<item.Kept> = [] }
+
+fn World.resting_data(w: World, blocks: Blocks, key: u64, own: KeptData) -> RestingData {
+    RestingData { key, state: own.state, fields: own.data.fields.clone(), stacks: [blocks.shelf(w.variants).kept(stack) for stack in own.data.stacks] }
+}
+
+fn Blocks.fields_of(blocks: Blocks, move data: RestingData) -> nbt.Compound {
+    let fields = std.mem.take(mut data.fields)
+    if blocks.data_types.of(data.state) is .Some(type) { type.put_stacks(mut fields, data.stacks, blocks.items) }
+    fields
+}
+
+/// In the form of `DataType.normal`, with the stacks.
+fn World.fields_at(w: World, blocks: Blocks, pos: BlockPos) -> nbt.Compound {
+    if w.chunks.kept_cell(pos) is .Some(own) { blocks.fields_of(w.resting_data(blocks, pos.pack(), own)) } else { nbt.Compound.new() }
+}
+
+/// What the blocks of these chunks keep goes with them.
+fn World.take_data_of(mut w: World, blocks: Blocks, gone: Set<ChunkPos>) -> Map<ChunkPos, Vec<(u64, nbt.Compound)>> {
+    let taken: Map<ChunkPos, Vec<(u64, nbt.Compound)>> = Map.new()
+    if w.chunks.data.is_empty() { return taken }
     for pos in gone.items_view() {
-        let .Some(here) = chunks.data.remove(pos) else { continue }
-        chunks.hash = replaced(chunks.hash, here.hash, 0)
-        let _ = kept.modify(pos, { mut k => k.business.data = here.list() })
+        let all = w.data_of(blocks, pos)
+        let .Some(here) = w.chunks.data.remove(pos) else { continue }
+        w.chunks.hash = replaced(w.chunks.hash, here.hash, 0)
+        taken.insert(pos, all)
+        if w.chunks.awaited.contains(pos) { for (key, own) in move here.cells.into_entries() { w.chunks.put_aside(pos, key, .Some(move own)) } }
+    }
+    taken
+}
+
+/// Its blocks have to be there already.
+fn World.bring_data(mut w: World, blocks: Blocks, move all: Vec<(u64, nbt.Compound)>) {
+    for (key, fields) in move all {
+        let pos = BlockPos.unpack(key)
+        let data = if blocks.data_types.of(w.chunks.get(pos)) is .Some(type) { w.parted(blocks, type, fields, .Keep) } else { BlockData { fields } }
+        let _ = w.keep_data(pos, data)
     }
 }
 
-fn Chunks.bring_data(mut chunks: Chunks, move all: Vec<(u64, nbt.Compound)>) { for (key, data) in move all { let _ = chunks.keep_data(BlockPos.unpack(key), data) } }
-
-/// In the order of the places, so that it is the same after every way to it.
-fn ChunkData.list(here: ChunkData) -> Vec<(u64, nbt.Compound)> {
-    let all = here.cells.entries()
-    all.sort_by { a, b => a.0.cmp(b.0) }
-    all
+/// Takes the stacks out of the fields.
+fn World.parted(mut w: World, blocks: Blocks, type: DataType, given: nbt.Compound, care: item.Care) -> BlockData {
+    let data = BlockData { fields: type.normal_fields(given, blocks.items, care) }
+    for kept in type.stacks(given, blocks.items, care) { data.stacks.push(w.variants.take(blocks.items, kept)) }
+    data
 }
 
 /// For every chunk in which blocks keep something, a number that changes with it.
@@ -71,19 +126,64 @@ pub fn World.data_marks(w: World) -> Map<ChunkPos, u64> {
     marks
 }
 
-/// What the blocks of a chunk keep, by `BlockPos.pack`, as `DataType.normal` gives it.
-pub fn World.data_of(w: World, pos: ChunkPos) -> Vec<(u64, nbt.Compound)> {
-    if w.chunks.data.get_view(pos) is .Some(here) { return here.list() }
-    if w.chunks.column(pos).is_none() && w.loading.kept.get_view(pos) is .Some(kept) { return kept.business.data.clone() }
-    []
+/// What the blocks of a chunk keep, in no order. It costs a tick as little as it can, for saving many chunks at once.
+pub fn World.data_at_rest(w: World, blocks: Blocks, pos: ChunkPos) -> Vec<RestingData> {
+    let resting: Vec<RestingData> = []
+    if w.chunks.data.get_view(pos) is .Some(here) {
+        resting.reserve(here.cells.len())
+        here.cells.for_each { key, own => resting.push(w.resting_data(blocks, key, own)) }
+    } else if w.chunks.column(pos).is_none() && w.loading.kept.get_view(pos) is .Some(kept) {
+        for (key, fields) in kept.business.data { resting.push(RestingData { key, state: BlockState.AIR, fields: fields.clone() }) }
+    }
+    resting
 }
+
+/// From now on, what the blocks of these chunks keep is put aside when it changes for the first time, until
+/// `awaited_data` asks for it. So a moment can be copied in pieces while the game goes on. The game does not depend on it.
+pub fn World.await_data(mut w: World, chunks: [ChunkPos]) {
+    for pos in chunks {
+        let before: Map<u64, Option<KeptData>> = Map.new()
+        if w.loading.kept.get_view(pos) is .Some(kept) {
+            for (key, fields) in kept.business.data { before.insert(key, .Some(KeptData { data: BlockData { fields: fields.clone() }, code: 0, state: BlockState.AIR })) }
+        }
+        w.chunks.awaited.insert(pos, before)
+    }
+}
+
+/// Only the first time counts.
+fn Chunks.put_aside(mut chunks: Chunks, pos: ChunkPos, key: u64, move old: Option<KeptData>) {
+    if chunks.awaited.is_empty() { return }
+    let _ = chunks.awaited.modify(pos, { mut before => if !before.contains(key) { before.insert(key, std.mem.take(mut old)) } })
+}
+
+/// Like `data_at_rest`, but as it was when `await_data` named this chunk. Nobody waits for it any more afterwards.
+pub fn World.awaited_data(mut w: World, blocks: Blocks, pos: ChunkPos) -> Vec<RestingData> {
+    let before = w.chunks.awaited.remove(pos) ?? { return w.data_at_rest(blocks, pos) }
+    let resting: Vec<RestingData> = []
+    if w.chunks.data.get_view(pos) is .Some(here) {
+        here.cells.for_each { key, own => if !before.contains(key) { resting.push(w.resting_data(blocks, key, own)) } }
+    }
+    before.for_each { key, old => if old is .Some(own) { resting.push(w.resting_data(blocks, key, own)) } }
+    resting
+}
+
+/// By `BlockPos.pack`, as `DataType.normal` gives it, and in the order of the places: the same after every way to it.
+pub fn Blocks.written_data(blocks: Blocks, move resting: Vec<RestingData>) -> Vec<(u64, nbt.Compound)> {
+    resting.sort_by { a, b => a.key.cmp(b.key) }
+    let all: Vec<(u64, nbt.Compound)> = []
+    for data in move resting { all.push((data.key, blocks.fields_of(move data))) }
+    all
+}
+
+pub fn World.data_of(w: World, blocks: Blocks, pos: ChunkPos) -> Vec<(u64, nbt.Compound)> { blocks.written_data(w.data_at_rest(blocks, pos)) }
 
 /// The entries of `data_of` that clients may see, for `ChunkCopy.data`. Contents of chests are not among them.
 pub fn World.shown_data(w: World, blocks: Blocks, pos: ChunkPos) -> Vec<(u64, nbt.Compound)> {
     let shown: Vec<(u64, nbt.Compound)> = []
     let .Some(here) = w.chunks.data.get_view(pos) else { return shown }
-    here.cells.for_each { key, data =>
-        if blocks.data_types.of(w.chunks.get(BlockPos.unpack(key))) is .Some(type) && type.is_sent { shown.push((key, data.clone())) }
+    for key in here.cells.keys_view() {
+        let place = BlockPos.unpack(key)
+        if blocks.data_types.of(w.chunks.get(place)) is .Some(type) && type.is_sent { shown.push((key, w.fields_at(blocks, place))) }
     }
     shown
 }
@@ -92,7 +192,7 @@ pub fn World.shown_data(w: World, blocks: Blocks, pos: ChunkPos) -> Vec<(u64, nb
 fn World.data_at(w: World, blocks: Blocks, pos: BlockPos) -> Option<nbt.Compound> {
     let state = w.chunks.get(pos)
     let type = blocks.data_types.of(state)?
-    let all = type.whole(w.chunks.data_of_block(pos))
+    let all = type.whole(w.fields_at(blocks, pos))
     if blocks.kind(state).behavior == .Comparator { all.set(OUTPUT_FIELD, .Int(w.chunks.output(pos).to_i32())) }
     all.set("id", nbt.Value.of(type.name))
     for (name, place) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] { all.set(name, .Int(place)) }
@@ -105,23 +205,44 @@ const OUTPUT_FIELD: str = "OutputSignal"
 /// Replaces all that the block keeps, and tells comparators. False if nothing changed, or if it keeps nothing.
 fn World.read_data(mut w: World, blocks: Blocks, pos: BlockPos, given: nbt.Compound) -> bool {
     let is_new = w.take_in_data(blocks, pos, given)
-    if is_new && blocks.reading_of(w.chunks.get(pos)).changes_with_data() {
-        w.agenda.version += 1
-        w.tell_readers(blocks, pos)
-    }
+    if is_new { w.tell_data_readers(blocks, pos) }
     is_new
+}
+
+/// The data of this block is new, but not its state.
+fn World.tell_data_readers(mut w: World, blocks: Blocks, pos: BlockPos) {
+    if !blocks.reading_of(w.chunks.get(pos)).changes_with_data() { return }
+    w.agenda.version += 1
+    w.tell_readers(blocks, pos)
 }
 
 fn World.take_in_data(mut w: World, blocks: Blocks, pos: BlockPos, given: nbt.Compound) -> bool {
     let state = w.chunks.get(pos)
     let .Some(type) = blocks.data_types.of(state) else { return false }
-    let data = type.normal(given)
+    let data = w.parted(blocks, type, given, .Drop)
     if blocks.kind(state).behavior == .Comparator {
-        let output = data.whole(OUTPUT_FIELD) ?? 0
-        data.remove(OUTPUT_FIELD)
+        let output = data.fields.whole(OUTPUT_FIELD) ?? 0
+        data.fields.remove(OUTPUT_FIELD)
         let is_new = w.chunks.output(pos).to_i64() != output
         w.chunks.set_output(pos, std.num.clamp(output, 0, 15).to_u8())
-        return w.chunks.keep_data(pos, data) || is_new
+        return w.keep_data(pos, data) || is_new
     }
-    w.chunks.keep_data(pos, data)
+    w.keep_data(pos, data)
+}
+
+/// How many stacks fit into the block, or 0 if it takes none.
+pub fn World.slots_of(w: World, blocks: Blocks, pos: BlockPos) -> u64 { if blocks.data_types.of(w.chunks.get(pos)) is .Some(type) { type.slots } else { 0 } }
+
+/// One for every slot.
+pub fn World.stacks_at(w: World, blocks: Blocks, pos: BlockPos) -> Vec<item.Stack> {
+    let stacks: Vec<item.Stack> = if w.chunks.kept_data(pos) is .Some(own) { own.stacks.clone() } else { [] }
+    while stacks.len() < w.slots_of(blocks, pos) { stacks.push(item.Stack {}) }
+    stacks
+}
+
+/// Clients hear of it if they may, comparators only from `tell_data_readers`.
+pub fn World.set_stacks(mut w: World, blocks: Blocks, pos: BlockPos, move stacks: Vec<item.Stack>) -> bool {
+    let is_new = w.keep_data(pos, BlockData { stacks, ..w.chunks.data_of_block(pos) })
+    if is_new && blocks.data_types.of(w.chunks.get(pos)) is .Some(type) && type.is_sent { w.mark_changed(pos) }
+    is_new
 }

@@ -1,10 +1,12 @@
 namespace world
 
 @derive(Eq, Show, Syntax)
-@Syntax(usage: "item", level: 2, lacks: "modify block, <how> block")
+@Syntax(usage: "item", level: 2)
 enum ItemCommand {
     @Syntax(usage: "modify entity <target> <slots> <modifier>") Modify { target: Entities, slots: Places, modifier: ItemModifier }
+    @Syntax(usage: "modify block <target> <slots> <modifier>") ModifyBlock { target: BlockPlace, slots: Places, modifier: ItemModifier }
     @Syntax(usage: "<how> entity <target> <slots> <what>") Put { how: Filling, target: Entities, slots: Places, what: Offered }
+    @Syntax(usage: "<how> block <target> <slots> <what>") PutInBlock { how: Filling, target: BlockPlace, slots: Places, what: Offered }
 }
 
 /// What happens with fewer or more stacks than places.
@@ -19,10 +21,10 @@ enum Filling {
 }
 
 @derive(Eq, Show, Syntax)
-@Syntax(lacks: "from block")
 enum Offered {
     @Syntax(usage: "with <item> [<count>]") Given { item: GivenItem, count: StackSize = StackSize { number: 1 } }
     @Syntax(usage: "from entity <source> <sourceSlots> [<modifier>]") Copied { source: Entities, sourceSlots: Places, modifier: Option<ItemModifier> }
+    @Syntax(usage: "from block <source> <sourceSlots> [<modifier>]") CopiedFromBlock { source: BlockPlace, sourceSlots: Places, modifier: Option<ItemModifier> }
 }
 
 @derive(Copy, Eq, Show)
@@ -58,9 +60,7 @@ impl Command for ItemCommand {
                 for (i, pocket) in w.pockets(who, slots, "target")? {
                     if last != .Some(i) { at = 0 }
                     last = .Some(i)
-                    let stack = if at < stacks.len() { stacks[at] } else {
-                        match how { .Fill => stacks[at % stacks.len()], .Override => item.Stack {}, .Replace => { continue } }
-                    }
+                    let stack = how.stack_at(stacks, at) ?? { continue }
                     at += 1
                     if !pocket.takes(blocks.shelf(w.variants), stack) { continue }
                     w.put_in_pocket(i, pocket, stack)
@@ -77,14 +77,69 @@ impl Command for ItemCommand {
                 w.answer(source, key, words)
                 count
             },
+            .ModifyBlock { target, slots, modifier } => {
+                let place = target.seen_from(w, source)?
+                let chosen = w.slots_in(blocks, place, slots, "target")?
+                let stacks = w.stacks_at(blocks, place)
+                for slot in chosen { stacks[slot] = w.modified(blocks, stacks[slot], modifier) }
+                w.put_by_command(blocks, place, chosen, stacks)
+                let words: Vec<Word> = [number_word(chosen.len().to_i64())]
+                words.append_move(place.words())
+                w.answer(source, "commands.item.block.modify.success", words)
+                chosen.len().to_i64()
+            },
+            .PutInBlock { how, target, slots, what } => {
+                let place = target.seen_from(w, source)?
+                let given = w.offered(blocks, what, source)?
+                let chosen = w.slots_in(blocks, place, slots, "target")?
+                let stacks = w.stacks_at(blocks, place)
+                let filled: Vec<u64> = []
+                for at in 0..chosen.len() {
+                    stacks[chosen[at]] = how.stack_at(given, at) ?? { break }
+                    filled.push(chosen[at])
+                }
+                if filled.is_empty() { fail refused(what) }
+                w.put_by_command(blocks, place, filled, stacks)
+                let words: Vec<Word> = [number_word(filled.len().to_i64())]
+                words.append_move(place.words())
+                let key = "commands.item.block.replace.success"
+                if what is .Given { item: given, .. } {
+                    key = "$key.known_item"
+                    words.push(blocks.item_word(given.number, given.parts))
+                }
+                w.answer(source, key, words)
+                filled.len().to_i64()
+            },
         }
     }
+}
+
+/// What the place with this number gets, or nothing if it stays as it is.
+fn Filling.stack_at(how: Filling, stacks: [item.Stack], at: u64) -> Option<item.Stack> {
+    if at < stacks.len() { return .Some(stacks[at]) }
+    match how { .Fill => if stacks.is_empty() { .None } else { .Some(stacks[at % stacks.len()]) }, .Override => .Some(item.Stack {}), .Replace => .None }
+}
+
+/// The slots of a block that a command names. Of a group only those that there are.
+fn World.slots_in(w: World, blocks: Blocks, pos: BlockPos, slots: Places, side: str) -> Vec<u64> fails { Failure } {
+    let count = w.slots_of(blocks, pos)
+    if count == 0 { fail Failure { key: "commands.item.$side.not_a_container", words: pos.words() } }
+    let found = [number.to_u64() for number in slots.numbers if number.to_u64() < count]
+    if found.is_empty() { fail Failure { key: "commands.item.$side.no_such_slot", words: [text_word(slots.name)] } }
+    found
+}
+
+/// Comparators do not hear of all slots here, as in vanilla.
+fn World.put_by_command(mut w: World, blocks: Blocks, pos: BlockPos, slots: [u64], move stacks: Vec<item.Stack>) {
+    if !w.set_stacks(blocks, pos, stacks) { return }
+    let is_told = match blocks.data_types.of(w.chunks.get(pos)) { .Some(type) => std.slice.any(slots, { slot => !type.untold.contains(slot) }), .None => false }
+    if is_told { w.tell_data_readers(blocks, pos) }
 }
 
 fn refused(what: Offered) -> Failure {
     match what {
         .Given { item: given, count } => Failure { key: "commands.item.target.failed.known_item", words: [text_word("${count.number} ${given.id}")] },
-        .Copied { .. } => Failure { key: "commands.item.target.failed" },
+        .Copied { .. } | .CopiedFromBlock { .. } => Failure { key: "commands.item.target.failed" },
     }
 }
 
@@ -104,6 +159,13 @@ fn World.offered(mut w: World, blocks: Blocks, what: Offered, source: Source) ->
                 let stack = w.players[i].stack_in(pocket)
                 found.push(if modifier is .Some(modifier) { w.modified(blocks, stack, modifier) } else { stack })
             }
+            found
+        },
+        .CopiedFromBlock { source: place, sourceSlots: slots, modifier } => {
+            let pos = place.seen_from(w, source)?
+            let stacks = w.stacks_at(blocks, pos)
+            let found: Vec<item.Stack> = []
+            for slot in w.slots_in(blocks, pos, slots, "source")? { found.push(if modifier is .Some(modifier) { w.modified(blocks, stacks[slot], modifier) } else { stacks[slot] }) }
             found
         },
     }

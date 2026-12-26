@@ -199,11 +199,16 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | --- | --- | --- |
 | `block_entity` | the name of the file | the kind |
 | `id` | | number in the client's registry of block entities |
-| `slots` | 0 | how many stacks it holds in `Items` |
-| `comparator` | `""` | what a comparator reads in it: `last slot` or `successes` |
+| `slots` | 0 | how many stacks it holds, in `Items` or in its only field of the kind `item` |
+| `comparator` | `""` | what a comparator reads in it: `slots` (how full they are), `used slots`, `from behind` (which ones, only behind the block), `last slot`, `successes`, `song` or `page` |
+| `untold_slots` | `[]` | slots that `/item` changes without telling comparators, as in vanilla |
+| `spills` | `around` | where the stacks fall when the block breaks: `around`, `on_top`, `in_front` or `nowhere` |
+| `components` | | which component of an item becomes which field and back, like `{"custom_name": "CustomName"}`. `slots` and `loot` are fields of their own form |
+| `for_operators` | false | `block_entity_data` of an item counts only for operators in creative mode |
 | `new` | `{}` | the data of a new block, written as in commands |
 | `missing` | `new` | fields that are something else when data comes without them |
-| `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, or `any` |
+| `with_stack` | `[]` | fields that are only there while the only stack is, like the page of a book |
+| `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, `counts` (numbers by ids), or `any` |
 | `sent` | `[]` | the fields that clients see, or `all` |
 
 The server only stores what differs from a new block. A field that nobody named here goes away when a command brings it and
