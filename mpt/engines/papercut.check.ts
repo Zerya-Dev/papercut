@@ -2,8 +2,9 @@
 import { deepStrictEqual, rejects, strictEqual } from "node:assert"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { rmSync } from "node:fs"
-import { resolve } from "node:path"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
 import { findEngine, prepare } from "../src/engines.ts"
@@ -26,7 +27,9 @@ interface Block {
 
 const engine = findEngine("papercut")
 await prepare(engine)
-const server = spawn(resolve(engine.cwd, engine.server[0]!), ["--port", "0", "--dimension", "flat"], { cwd: engine.cwd, stdio: ["ignore", "ignore", "pipe"] })
+// Its own one, because a saved world remembers where the players of the last run stood.
+const folder = mkdtempSync(join(tmpdir(), "mpt-net-"))
+const server = spawn(resolve(engine.cwd, engine.server[0]!), ["--port", "0", "--dimension", "flat", "--world", join(folder, "world")], { cwd: engine.cwd, stdio: ["ignore", "ignore", "pipe"] })
 const exited = once(server, "exit") as Promise<[number | null, string | null]>
 process.on("exit", () => server.kill("SIGKILL"))
 const log: string[] = []
@@ -66,6 +69,7 @@ try {
   await players.process.stop()
   const recording = / recording to (.+)$/m.exec(log.join("\n"))?.[1]
   if (recording) rmSync(resolve(engine.cwd, recording))
+  rmSync(folder, { recursive: true, force: true })
 }
 
 async function portOf(): Promise<number> {
