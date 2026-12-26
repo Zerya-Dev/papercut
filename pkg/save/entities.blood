@@ -1,6 +1,7 @@
 namespace save
 
 const ITEM: str = "minecraft:item"
+const FALLING_BLOCK: str = "minecraft:falling_block"
 /// As in vanilla, whoever is faster begins at rest.
 const FASTEST: f64 = 10.0
 
@@ -9,7 +10,11 @@ const FASTEST: f64 = 10.0
 fn Names.read_guests(n: Names, bytes: [u8]) -> world.Business fails { Unreadable } {
     let found = world.Business.new()
     for c in entities_of(bytes)? {
-        if n.read_drop(c) is .Some(drop) { found.drops.push(drop) } else if n.read_mob(c) is .Some(mob) { found.mobs.push(mob) }
+        if n.read_drop(c) is .Some(drop) {
+            found.drops.push(drop)
+        } else if n.read_fall(c) is .Some(one) {
+            found.falling.push(one)
+        } else if n.read_mob(c) is .Some(mob) { found.mobs.push(mob) }
     }
     found
 }
@@ -27,10 +32,11 @@ fn entities_of(bytes: [u8]) -> Vec<nbt.Compound> fails { Unreadable } {
 fn Names.write_guests(n: Names, pos: world.ChunkPos, now: world.Business, before: [u8]) -> Option<Vec<u8>> fails { Unreadable } {
     let list: Vec<nbt.Value> = []
     if !before.is_empty() {
-        for c in move entities_of(before)? { if n.read_drop(c).is_none() && n.read_mob(c).is_none() { list.push(.Compound(move c)) } }
+        for c in move entities_of(before)? { if n.read_drop(c).is_none() && n.read_fall(c).is_none() && n.read_mob(c).is_none() { list.push(.Compound(move c)) } }
     }
     for mob in now.mobs { list.push(.Compound(n.mob_fields(mob))) }
     for drop in now.drops { list.push(.Compound(n.drop_fields(drop))) }
+    for one in now.falling { list.push(.Compound(n.fall_fields(one))) }
     if list.is_empty() { return .None }
     let root = nbt.Compound.new()
     root.set("DataVersion", .Int(DATA_VERSION))
@@ -180,5 +186,43 @@ fn Names.drop_fields(n: Names, d: entity.KeptDrop) -> nbt.Compound {
     if is_new || old.age != d.age { c.set("Age", short_value(d.age)) }
     if is_new || old.wait != d.wait { c.set("PickupDelay", short_value(d.wait)) }
     if d.owner != old.owner || is_new && d.owner != entity.NO_OWNER { if d.owner == entity.NO_OWNER { c.remove("Owner") } else { c.set("Owner", uuid_value(d.owner)) } }
+    c
+}
+
+/// Nothing if Papercut does not know the block, so that it stays in the file.
+fn Names.read_fall(n: Names, c: nbt.Compound) -> Option<entity.KeptFall> {
+    if full_name(c.text("id")?) != FALLING_BLOCK || carries_somebody(c) { return .None }
+    let state = if c.get("BlockState") is .Some(value) { n.state_in(value)? } else { n.state_in(nbt.Value.of("minecraft:sand"))? }
+    let hurts = (c.whole("HurtEntities") ?? if n.name_of(state).ends_with("anvil") { 1 } else { 0 }) != 0
+    let harm = entity.Blow { amount: (c.number("FallHurtAmount") ?? 0.0).to_f32(), most: whole_i32(c, "FallHurtMax", 40) }
+    .Some(entity.KeptFall {
+        uuid: uuid_of(c, "UUID")?, state, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), on_ground: (c.whole("OnGround") ?? 0) != 0,
+        fall: c.number("fall_distance") ?? 0.0, age: whole_i32(c, "Time", 0), harm: if hurts { .Some(harm) } else { .None },
+        has_gravity: (c.whole("NoGravity") ?? 0) == 0, is_silent: (c.whole("Silent") ?? 0) != 0, leaves_item: (c.whole("DropItem") ?? 1) != 0,
+        vanishes: (c.whole("CancelDrop") ?? 0) != 0, extra: nbt.write_file(nbt.Root { fields: c.clone() }),
+    })
+}
+
+fn pose_of_fall(f: entity.KeptFall) -> Pose { Pose { at: f.at, velocity: f.velocity, yaw: 0.0, pitch: 0.0, fall: f.fall, on_ground: f.on_ground } }
+
+fn Names.fall_fields(n: Names, f: entity.KeptFall) -> nbt.Compound {
+    let c = fields_before(f.extra)
+    let was = n.read_fall(c)
+    let is_new = was.is_none()
+    if is_new { c.set("id", .of(FALLING_BLOCK)) }
+    change_body(mut c, f.uuid, if was is .Some(old) { .Some(pose_of_fall(old)) } else { .None }, pose_of_fall(f))
+    let old = was ?? f
+    if is_new || old.state != f.state { c.set("BlockState", n.state_value(f.state)) }
+    if is_new || old.age != f.age { c.set("Time", .Int(f.age)) }
+    if is_new || old.leaves_item != f.leaves_item { c.set("DropItem", yes_or_no(f.leaves_item)) }
+    if is_new || old.vanishes != f.vanishes { c.set("CancelDrop", yes_or_no(f.vanishes)) }
+    if is_new || old.harm != f.harm {
+        let harm = f.harm ?? entity.Blow { most: 40 }
+        c.set("HurtEntities", yes_or_no(f.harm.is_some()))
+        c.set("FallHurtAmount", .Float(harm.amount))
+        c.set("FallHurtMax", .Int(harm.most))
+    }
+    if old.has_gravity != f.has_gravity || is_new && !f.has_gravity { c.set("NoGravity", yes_or_no(!f.has_gravity)) }
+    if old.is_silent != f.is_silent || is_new && f.is_silent { c.set("Silent", yes_or_no(f.is_silent)) }
     c
 }
