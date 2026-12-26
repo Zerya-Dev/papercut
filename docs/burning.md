@@ -5,10 +5,10 @@
 - A dimension says on which blocks fire does not go out and in which biomes things burn badly, see `Climate`.
 - `World.lava_sections` are the sections that may have lava. Only they get random ticks, and only in a game: tools
   reset the world without them.
-- `pkg/entity/plight.blood` has the counters for flames, air and frost of a mob, a player or an item, and nothing of the
+- `pkg/entity/plight.blood` has the counters for flames, air and frost of a mob, a player, an item or an orb, and nothing of the
   world. Movement collects what was touched in two `Touched`, for where the way began and for the rest;
   `Plight.feel` says what comes of them, one after the other.
-- Mobs and items call it themselves. For players `World.suffer` and `World.meet_blocks` do, in `pkg/world/plight.blood`.
+- Mobs, items and orbs call it themselves. For players `World.suffer` and `World.meet_blocks` do, in `pkg/world/plight.blood`.
 - `Sight` is what clients know of it.
 - `pkg/world/lighting.blood`: what flint and steel, fire charges, shovels and buckets of powder snow do to a block.
 

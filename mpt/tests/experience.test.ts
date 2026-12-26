@@ -324,7 +324,7 @@ for (const [name, block] of [["lava", "lava"], ["fire", "fire"], ["cactus", "cac
 
 /** Lava throws an orb, but from the middle of a block never as far as the next one at its side. */
 const IN_LAVA = [
-  ...[1, 1.2, 1.29, 1.31, 1.4, 1.5, 1.6, 1.8, 2, 2.2, 2.3, 2.4, 2.6].map((y) => [y, "0d,0d,0d"] as const),
+  ...[1, 1.2, 1.29, 1.31, 1.4, 1.5, 1.6, 1.8, 2, 2.2, 2.3, 2.4, 2.6, 2.8, 2.88].map((y) => [y, "0d,0d,0d"] as const),
   ...[3, 3.2].flatMap((y) => ["0d,-0.3d,0d", "0d,-1d,0d", "0d,-2d,0d"].map((motion) => [y, motion] as const)),
 ]
 
