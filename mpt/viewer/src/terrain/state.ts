@@ -1,4 +1,4 @@
-import type { AssetStatus } from "../../shared/api.ts"
+import type { GameState } from "../state.ts"
 import type { TerrainEntry } from "../../shared/terrain.ts"
 import type { OpenedTerrain, Stage } from "./model.ts"
 
@@ -18,7 +18,7 @@ export type TerrainView = (typeof VIEWS)[number]
 export const AREAS = ["place", "chunk", "all"] as const
 export type Area = (typeof AREAS)[number]
 
-export interface TerrainState {
+export interface TerrainState extends GameState {
   entries: TerrainEntry[] | undefined
   connected: boolean
   id: string | undefined
@@ -35,8 +35,4 @@ export interface TerrainState {
   cut: number | undefined
   /** Without the rock at the edges, so that a person sees into caves from outside. */
   hollow: boolean
-
-  assets: AssetStatus | undefined
-  textures: boolean
-  consentClosed: boolean
 }

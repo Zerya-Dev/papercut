@@ -1,4 +1,4 @@
-import { type Bounds, Camera, type Label, Looks, type Mark, pick, type Rgb, SceneRenderer, Sharpness } from "@mpt/scene"
+import { type Bounds, Camera, Looks, type Mark, pick, type Rgb, SceneRenderer, Sharpness } from "@mpt/scene"
 import { AIR, changesAt, differencesAt, keyOf, stateAt, type Timeline } from "@mpt/scene/time"
 import type { Pos } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
@@ -43,7 +43,6 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   const element = h("div", { class: "scene" }, canvas, labels, names, tip, legend)
   let bounds: Bounds = { min: [0, 0, 0], max: [1, 1, 1] }
   let marks: Mark[] = []
-  let named: readonly Label[] = []
   let renderer: SceneRenderer
   try {
     renderer = new SceneRenderer(canvas, new Looks())
@@ -124,9 +123,9 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
   }
 
   function placeNames() {
-    if (named.length === 0 && names.childElementCount === 0) return
+    if (renderer.labels.length === 0 && names.childElementCount === 0) return
     const placed: Spot[] = []
-    for (const { text, pos } of named) {
+    for (const { text, pos } of renderer.labels) {
       const spot = placed.length < MOST_NAMES ? spotAt(text, pos as Pos) : undefined
       if (spot && !placed.some((other) => touch(other, spot))) placed.push(spot)
     }
@@ -167,7 +166,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
       if (isNew) Object.assign(camera, { framed: test, isMoved: false, isFollowing: follow !== undefined })
       if (isNew || (!camera.isMoved && JSON.stringify(bounds) !== before)) canvas.clientWidth > 0 ? fit() : requestAnimationFrame(fit)
     }
-    if (changed("opened", "tick", "part")) named = renderer.showEntities(opened.tracks.at(tick + state.part)).slice()
+    if (changed("opened", "tick", "part")) renderer.showEntities(opened.tracks.at(tick + state.part))
     if (!changed("opened", "beside", "tick", "selected", "hovered")) return changed("part") ? redraw() : undefined
     if (camera.isFollowing && follow && !camera.isFlying) camera.lookAt(follow(tick))
     renderer.show(opened.actual, tick)
@@ -215,7 +214,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     setLooks(looks) {
       renderer.setLooks(looks)
       const { opened, tick, part } = store.state
-      if (opened) named = renderer.showEntities(opened.tracks.at(tick + part)).slice()
+      if (opened) renderer.showEntities(opened.tracks.at(tick + part))
       redraw()
     },
     themeChanged() {

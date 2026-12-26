@@ -1,4 +1,4 @@
-import type { About, AssetStatus, RunEntry, Tests } from "../shared/api.ts"
+import type { About, RunEntry, Tests } from "../shared/api.ts"
 import type { BenchFile } from "../../src/bench/result.ts"
 import { type Benches, type BenchJob, ROUNDS } from "../shared/bench.ts"
 import type { Job } from "../shared/job.ts"
@@ -15,7 +15,7 @@ import { type Step, stepsOfBoth } from "./model/steps.ts"
 export const VIEWS = ["changes", "signals", "source", "log", "servers", "network"] as const
 export type View = (typeof VIEWS)[number]
 
-export interface AppState {
+export interface AppState extends GameState {
   runs: RunEntry[] | undefined
   tests: Tests | undefined
   job: Job | null
@@ -77,7 +77,15 @@ export interface AppState {
   benchServers: readonly string[] | undefined
   benchRounds: number
 
-  assets: AssetStatus | undefined
+}
+
+/** What the page has of Minecraft. */
+export interface GameState {
+  assets: {
+    /** Blocks and items have their pictures. */
+    blocks: boolean
+    client: { state: "missing" | "ready" } | { state: "downloading"; received: number; total: number } | { state: "failed"; message: string }
+  } | undefined
   textures: boolean
   consentClosed: boolean
 }

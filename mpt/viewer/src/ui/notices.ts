@@ -1,9 +1,10 @@
+import type { Tracks } from "@mpt/scene/time"
 import type { SceneActions, TextureActions } from "../actions.ts"
 import type { Outcome } from "../../../src/protocol.ts"
 import { RECORDING } from "../model/servers.ts"
 import { type Opened, troubleOf } from "../model/opened.ts"
 import { partingTick, plainReason } from "../model/steps.ts"
-import type { AppState, Store } from "../state.ts"
+import type { AppState, GameState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
 import { breakable, OUTCOME_HELP, showDifference, STATE_WORDS } from "./words.ts"
 
@@ -61,57 +62,72 @@ export function resultLine(opened: Opened, tick: number, last: number, actions: 
   ]
 }
 
-type TextureState = Pick<AppState, "assets" | "consentClosed" | "textures"> & { opened: { minecraft: string } | undefined }
+/** Entities that are drawn without the client's models. */
+const WITHOUT_MODEL = new Set(["item", "falling_block"])
 
-/** Asks before anything of Mojang's is downloaded. `how` says from where to where, and how much. */
-export function texturesCard<State extends TextureState>(store: Store<State>, actions: TextureActions, how: (version: string) => string): HTMLElement {
+type TextureState = GameState & { opened: { minecraft: string; tracks?: Tracks } | undefined }
+
+/** Asks before anything of Mojang's is downloaded. */
+export function texturesCard<State extends TextureState>(store: Store<State>, actions: TextureActions): HTMLElement {
   const card = h("div", { class: "textures" })
   store.listen((state, changed) => {
-    if (changed("assets", "consentClosed", "opened", "textures")) render(card, state.assets && state.opened && drawingSelect(state, actions), textures(state, actions, how))
+    if (changed("assets", "consentClosed", "opened", "textures")) render(card, state.assets && state.opened && mobsButton(state, actions), state.assets && state.opened && drawingSelect(state, actions), question(state, actions))
   })
   return card
 }
 
-export function chooseDrawing(isReady: boolean, textured: boolean, actions: TextureActions) {
+const isTextured = ({ assets, textures }: GameState): boolean => (assets?.blocks ?? false) && textures
+
+export function toggleDrawing(state: GameState, actions: TextureActions) {
+  chooseDrawing(state, !isTextured(state), actions)
+}
+
+function chooseDrawing({ assets }: GameState, textured: boolean, actions: TextureActions) {
   actions.setTextures(textured)
-  if (!isReady) actions.closeConsent(!textured)
+  if (!assets?.blocks) actions.closeConsent(!textured)
 }
 
 /** How the scene is drawn. Without the textures, choosing them asks first. */
-function drawingSelect({ assets, textures }: TextureState, actions: TextureActions): HTMLElement {
-  const isTextured = assets?.state === "ready" && textures
+function drawingSelect(state: TextureState, actions: TextureActions): HTMLElement {
   const select = h("select", { "data-key": "drawing", "aria-label": "How the scene is drawn", title: "How the scene is drawn (B)", onchange: () => {
     const wanted = select.value === "textures"
-    if (assets?.state !== "ready") select.value = "shapes"
-    chooseDrawing(assets?.state === "ready", wanted, actions)
-  } }, h("option", { value: "textures", selected: isTextured }, "Minecraft textures"), h("option", { value: "shapes", selected: !isTextured }, "Simple shapes"))
+    if (!state.assets?.blocks) select.value = "shapes"
+    chooseDrawing(state, wanted, actions)
+  } }, h("option", { value: "textures", selected: isTextured(state) }, "Minecraft textures"), h("option", { value: "shapes", selected: !isTextured(state) }, "Simple shapes"))
   return select
 }
 
-function textures({ assets, consentClosed, opened }: TextureState, actions: TextureActions, how: (version: string) => string): Node | false {
+const hasMobs = (opened: TextureState["opened"]): boolean => [...opened?.tracks?.types ?? []].some((type) => !WITHOUT_MODEL.has(type))
+
+/** For a person who has the pictures of blocks from elsewhere, and sees boxes in the place of mobs. */
+function mobsButton(state: TextureState, actions: TextureActions): HTMLElement | false {
+  const { assets, consentClosed, opened } = state
+  if (!hasMobs(opened) || !isTextured(state) || !consentClosed || !(assets?.client.state === "missing" || assets?.client.state === "failed")) return false
+  return h("button", { "data-key": "mobs", title: "Show mobs as they look in the game", onclick: () => actions.closeConsent(false) }, "Show mobs")
+}
+
+function question({ assets, consentClosed, opened }: TextureState, actions: TextureActions): Node | false {
   if (!assets || !opened) return false
   const { minecraft: version } = opened
-  const card = (...content: Parameters<typeof h>[2][]) => h("section", { class: "card", "aria-label": "Block textures" }, ...content)
-  switch (assets.state) {
+  const { client } = assets
+  const card = (...content: Parameters<typeof h>[2][]) => h("section", { class: "card", "aria-label": "Minecraft's client" }, ...content)
+  switch (client.state) {
     case "ready":
       return false
-    case "downloading": {
-      const part = assets.total > 0 ? assets.received / assets.total : undefined
-      return card(h("p", { "aria-live": "polite" }, `Downloading the textures of Minecraft ${version}`),
-        h("progress", { "aria-label": "Download", ...(part !== undefined && { value: part }) }))
-    }
+    case "downloading":
+      return card(h("p", { "aria-live": "polite" }, `Downloading the client of Minecraft ${version}`),
+        h("progress", { "aria-label": "Download", ...(client.total > 0 && { value: client.received / client.total }) }))
     case "missing":
-    case "failed": {
-      if (consentClosed) return false
+    case "failed":
+      if (consentClosed || (assets.blocks && !hasMobs(opened))) return false
       return card(
-        h("h3", {}, assets.state === "failed" ? "The textures could not be downloaded" : "Use Minecraft's textures?"),
-        assets.state === "failed" && h("p", { class: "problem" }, assets.message),
-        h("p", {}, how(version)),
-        h("p", { class: "note" }, "They belong to Mojang and fall under the Minecraft EULA."),
+        h("h3", {}, client.state === "failed" ? "Minecraft's client cannot be used" : "Use Minecraft's textures and mobs?"),
+        client.state === "failed" && h("p", { class: "problem" }, client.message),
+        h("p", {}, `Your browser loads the client of Minecraft ${version} from Mojang's servers and keeps it, about 43 MB. Mojang then sees your IP address. The page takes the pictures out of it and runs its code for the shapes of mobs, only if the file is exactly Mojang's.`),
+        h("p", { class: "note" }, "It belongs to Mojang and falls under the Minecraft EULA."),
         h("div", { class: "row" },
-          h("button", { "data-key": "download", onclick: () => actions.downloadTextures() }, assets.state === "failed" ? "Try again" : "Download from Mojang"),
-          h("button", { "data-key": "textures", onclick: () => actions.closeConsent(true) }, "Keep simple shapes")))
-    }
+          h("button", { "data-key": "download", onclick: () => actions.downloadClient() }, client.state === "failed" ? "Try again" : "Download from Mojang"),
+          h("button", { "data-key": "textures", onclick: () => actions.closeConsent(true) }, assets.blocks ? "Keep boxes for mobs" : "Keep simple shapes")))
   }
 }
 

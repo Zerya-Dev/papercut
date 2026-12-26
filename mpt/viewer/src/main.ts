@@ -1,5 +1,3 @@
-import { Looks } from "@mpt/scene"
-import { Resources } from "@mpt/scene/resources"
 import "./style.css"
 import type { BenchFile } from "../../src/bench/result.ts"
 import type { RunFile, RunStep } from "../../src/protocol.ts"
@@ -12,6 +10,7 @@ import { parseRunFile } from "../shared/run-file.ts"
 import type { Actions } from "./actions.ts"
 import { placeFor, readAddress, writeAddress } from "./address.ts"
 import { client } from "./client.ts"
+import { GameFiles } from "./game-files.ts"
 import { benchToShow } from "./model/bench.ts"
 import { catalog, hasResult, latestRun, type Run, runToOpen } from "./model/catalog.ts"
 import { withSteps } from "./model/live.ts"
@@ -28,7 +27,7 @@ import { networkView } from "./ui/network.ts"
 import { overviewOf } from "./ui/overview.ts"
 import { panesOf } from "./ui/panes.ts"
 import { isAbout, jobView, outputDialog } from "./ui/job.ts"
-import { chooseDrawing, helpDialog, texturesCard, verdictBar } from "./ui/notices.ts"
+import { helpDialog, texturesCard, toggleDrawing, verdictBar } from "./ui/notices.ts"
 import { sceneView } from "./ui/scene.ts"
 import { shell, showScreen } from "./ui/shell.ts"
 import { flight } from "./ui/flight.ts"
@@ -132,7 +131,7 @@ async function show({ tick, player }: { tick?: number | undefined; player?: stri
       ...(!same && { step: undefined }),
       ...(!same && store.state.selected === undefined && { selected: trouble?.key }),
     })
-    void askForTextures(run.engine.minecraft)
+    void game.use(run.engine.minecraft)
   } catch (error) {
     if (turn === opening) store.set({ opened: undefined, problem: (error as Error).message })
   }
@@ -213,7 +212,7 @@ function showLive() {
   store.set({ opened: next, name: engine, isRecording: false, live: true, problem: undefined, ...(follows && { tick: run.lastTick, step: undefined, selected: undefined }) })
   if (!live) void refreshBeside().catch(report)
   requestAnimationFrame(() => (liveRest = (performance.now() - began) * LIVE_REST))
-  void askForTextures(run.engine.minecraft)
+  void game.use(run.engine.minecraft)
 }
 
 /** Without a test, all of them have ended. */
@@ -331,34 +330,11 @@ async function loadBench() {
   if (benchToShow(store.state.benches, store.state.benchId)?.id === entry.id) store.set({ bench: { id: entry.id, modified: entry.modified, file } })
 }
 
-// ---- Textures
+// ---- Pictures and mobs
 
-let resources: Resources | undefined
-let version: string | undefined
-
-async function askForTextures(wanted: string) {
-  if (version === wanted) return
-  version = wanted
-  resources = undefined
-  const looks = new Looks()
+const game = new GameFiles(store, (looks) => {
   for (const view of [scene, second, tape]) view.setLooks(looks)
-  const assets = await client.assets(wanted)
-  if (version !== wanted) return
-  store.set({ assets })
-  if (assets.state === "ready") await loadTextures(wanted)
-}
-
-async function loadTextures(wanted: string) {
-  const loaded = await Resources.load(await client.assetPack(wanted))
-  if (version !== wanted) return
-  resources = loaded
-  dress()
-}
-
-function dress() {
-  const looks = new Looks(store.state.textures ? resources : undefined)
-  for (const view of [scene, second, tape]) view.setLooks(looks)
-}
+}, client.localPictures)
 
 // ---- What a person can do
 
@@ -502,17 +478,7 @@ const actions: Actions = {
   stop() {
     client.stop().catch(report)
   },
-  downloadTextures() {
-    if (version) client.downloadAssets(version).catch(report)
-  },
-  setTextures(textures) {
-    localStorage.setItem("textures", textures ? "on" : "off")
-    store.set({ textures })
-  },
-  closeConsent(closed) {
-    localStorage.setItem("consent", closed ? "closed" : "open")
-    store.set({ consentClosed: closed })
-  },
+  ...game.actions,
   toggleTheme() {
     const theme = isDark() ? "light" : "dark"
     localStorage.setItem("theme", theme)
@@ -554,8 +520,7 @@ const offline = h("p", { class: "message", role: "status", hidden: true }, "Lost
 const scene = sceneView(store, actions)
 const secondStore = new Store<AppState>({ ...EMPTY }, withRange)
 const second = sceneView(secondStore, actions, scene.camera)
-const texturesChoice = texturesCard(store, actions, (version) =>
-  `Block models and textures of Minecraft ${version} can be downloaded from Mojang's servers into your cache folder, about 43 MB.`)
+const texturesChoice = texturesCard(store, actions)
 const empty = h("section", { class: "empty" })
 const overview = overviewOf(store, actions)
 const tests = sidebar(store, actions, benchSide(store, actions))
@@ -605,7 +570,6 @@ store.listen((state, changed) => {
     for (const part of [scene.element, tape.element, steps, ...borders]) part.hidden = content !== undefined
     verdict.hidden = content !== undefined
   }
-  if (changed("textures")) dress()
   if (changed("beside", "opened", "name", "tick", "part", "selected", "hovered")) {
     const { opened, beside, name, tick, part, selected, hovered } = state
     const other = opened && beside?.opened
@@ -707,9 +671,7 @@ const KEYS: Record<string, () => void> = {
   },
   c: () => document.querySelector<HTMLElement>(".side [data-key=compare]")?.click(),
   b: () => {
-    const { assets, textures } = store.state
-    const isReady = assets?.state === "ready"
-    chooseDrawing(isReady, !(isReady && textures), actions)
+    toggleDrawing(store.state, actions)
   },
   t: () => actions.toggleTheme(),
   "/": () => document.querySelector<HTMLInputElement>("#search")?.focus(),
@@ -760,10 +722,6 @@ client.listen((event) => {
       else if (update.progress.kind === "finished") endLive(update.progress.test)
       return
     }
-    case "assets":
-      if (event.version !== version) return
-      store.set({ assets: event.status })
-      if (event.status.state === "ready") void loadTextures(event.version)
   }
 }, (connected) => {
   store.set({ connected })

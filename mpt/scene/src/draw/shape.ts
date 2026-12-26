@@ -3,6 +3,8 @@ import { CORNERS, type Faces, FLOATS, lightOf, type Region, type Rgb } from "./f
 import { colour, type Packed, point, QUAD_WORDS, WORDS } from "./packed.ts"
 
 const TEXTURE_WORDS = 3
+/** The two bits beside the colour. */
+const HURT = 3 << 30
 
 /** Faces that can be put anywhere, turned in any way. */
 export interface Shape {
@@ -76,7 +78,7 @@ export class Collected {
     }
   }
 
-  shape({ quads, places, normals, textures, colors }: Shape, matrix: ReadonlyMat4, [red, green, blue]: Rgb) {
+  shape({ quads, places, normals, textures, colors }: Shape, matrix: ReadonlyMat4, [red, green, blue]: Rgb, isHurt = false) {
     let at = this.room(quads * QUAD_WORDS)
     const [m00, m01, m02, , m10, m11, m12, , m20, m21, m22, , m30, m31, m32] = matrix as unknown as number[] as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number]
     // A mirrored shape shows its quads from behind, unless their corners go the other way round.
@@ -86,7 +88,7 @@ export class Collected {
       const [x, y, z] = [m00 * nx + m10 * ny + m20 * nz, m01 * nx + m11 * ny + m21 * nz, m02 * nx + m12 * ny + m22 * nz]
       const length = Math.hypot(x, y, z) || 1
       const light = lightOf(x / length, y / length, z / length)
-      const color = colour(colors[quad * 3]! * red * light) | (colour(colors[quad * 3 + 1]! * green * light) << 10) | (colour(colors[quad * 3 + 2]! * blue * light) << 20)
+      const color = colour(colors[quad * 3]! * red * light) | (colour(colors[quad * 3 + 1]! * green * light) << 10) | (colour(colors[quad * 3 + 2]! * blue * light) << 20) | (isHurt ? HURT : 0)
       for (let index = 0; index < CORNERS; index++, at += WORDS) {
         const corner = quad * CORNERS + (isMirrored ? CORNERS - 1 - index : index)
         const [px, py, pz] = [places[corner * 3]!, places[corner * 3 + 1]!, places[corner * 3 + 2]!]

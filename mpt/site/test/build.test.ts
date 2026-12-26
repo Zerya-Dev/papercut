@@ -1,12 +1,10 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { strToU8, zipSync } from "fflate"
 import { afterEach, beforeEach, expect, test } from "vitest"
 import { buildSite } from "../build.ts"
 import { sampleRun, writeRuns } from "../fixtures/sample.ts"
 import type { Results } from "../shared/results.ts"
-import { entries, extract, locate } from "../src/textures.ts"
 
 const FILE = "mpt/tests/redstone.test.ts"
 let folder: string
@@ -44,15 +42,4 @@ test("does not write into a folder that holds something else", async () => {
   await writeFile(join(folder, "thesis.txt"), "")
   await expect(buildSite({ out: folder, runs: [folder] })).rejects.toThrow("other files")
   expect(await readdir(folder)).toEqual(["thesis.txt"])
-})
-
-test("reads single files out of a zip", () => {
-  const zip = zipSync({ "a.txt": strToU8("a".repeat(500)), "b/c.txt": [strToU8("stored"), { level: 0 }] })
-  const { offset, size } = locate(zip.slice(-100))
-  const read = (name: string) => {
-    const entry = entries(zip.slice(offset, offset + size)).find((each) => each.name === name)!
-    return new TextDecoder().decode(extract(zip, entry, entry.offset))
-  }
-  expect(read("a.txt")).toBe("a".repeat(500))
-  expect(read("b/c.txt")).toBe("stored")
 })

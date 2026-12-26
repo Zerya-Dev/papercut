@@ -22,6 +22,8 @@ export function refusal(request: IncomingMessage, port: number): string | undefi
 export function secure(response: ServerResponse) {
   response.setHeader("Content-Security-Policy", [
     "default-src 'self'",
+    // Minecraft's client, after the person agreed.
+    "connect-src 'self' https://piston-meta.mojang.com https://piston-data.mojang.com",
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",

@@ -22,6 +22,8 @@ export interface Atlas {
   textures: Map<string, Texture>
   /** White with a slightly darker edge. */
   tile: Region
+  /** Below this row nothing is used. */
+  free: number
 }
 
 const START_SIZE = 1024
@@ -32,7 +34,7 @@ const TILE_EDGE = 214
 export function plainAtlas(): Atlas {
   const context = new OffscreenCanvas(TILE_SIZE, TILE_SIZE).getContext("2d")!
   drawTile(context, 0, 0)
-  return { image: context.getImageData(0, 0, TILE_SIZE, TILE_SIZE), animations: [], textures: new Map(), tile: [0, 0, 1, 1] }
+  return { image: context.getImageData(0, 0, TILE_SIZE, TILE_SIZE), animations: [], textures: new Map(), tile: [0, 0, 1, 1], free: TILE_SIZE }
 }
 
 /** deepslate's own atlas cuts everything to 16x16, but chests, signs and heads use larger textures. */
@@ -44,7 +46,7 @@ export async function packTextures(files: Record<string, Uint8Array>, animated: 
     return { name, bitmap, width: bitmap.width, height }
   }))
   images.sort((a, b) => b.height - a.height || b.width - a.width || a.name.localeCompare(b.name))
-  const { size, spots, tile } = arrange(images)
+  const { size, spots, tile, free } = arrange(images)
 
   const canvas = new OffscreenCanvas(size, size)
   const context = canvas.getContext("2d", { willReadFrequently: true })!
@@ -64,7 +66,7 @@ export async function packTextures(files: Record<string, Uint8Array>, animated: 
     const [x, y] = spots[index]!
     return [name, { region: region(x, y, width, height), ...transparency(image, x, y, width, height) }] as const
   }))
-  return { image, animations, textures, tile: region(tile[0], tile[1], TILE_SIZE, TILE_SIZE) }
+  return { image, animations, textures, tile: region(tile[0], tile[1], TILE_SIZE, TILE_SIZE), free }
 }
 
 function framesOf(bitmap: ImageBitmap, width: number, height: number): ImageData[] {
@@ -83,7 +85,7 @@ function drawTile(context: OffscreenCanvasRenderingContext2D, x: number, y: numb
 type Spot = [x: number, y: number]
 
 /** Rows of falling height. */
-function arrange(images: { width: number; height: number }[]): { size: number; spots: Spot[]; tile: Spot } {
+function arrange(images: { width: number; height: number }[]): { size: number; spots: Spot[]; tile: Spot; free: number } {
   for (let size = START_SIZE; ; size *= 2) {
     const spots: Spot[] = []
     let [x, y, row] = [0, 0, 0]
@@ -94,7 +96,7 @@ function arrange(images: { width: number; height: number }[]): { size: number; s
       row = Math.max(row, height)
     }
     const tile = spots.pop()!
-    if (y + row <= size) return { size, spots, tile }
+    if (y + row <= size) return { size, spots, tile, free: y + row }
   }
 }
 

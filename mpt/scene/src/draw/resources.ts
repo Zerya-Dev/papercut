@@ -22,8 +22,8 @@ import { doubleChest } from "./chest.ts"
 import { facesOf, type Faces, type Hidden, type Region } from "./faces.ts"
 import { insideOut } from "./order.ts"
 import { lockUv, type ModelElement, turning, withUv } from "./uv.ts"
+import { ROOT, WANTED } from "./wanted.ts"
 
-const ROOT = "assets/minecraft/"
 const META = ".png.mcmeta"
 /** Much less than a pixel of the atlas. */
 const ROUNDED = 1e-6
@@ -54,8 +54,9 @@ export class Resources {
   private readonly items = new Map<string, ItemModel>()
   private readonly solid = new Map<BlockState, boolean>()
 
-  static async load(zip: Uint8Array): Promise<Resources> {
-    const files = unzipSync(zip)
+  /** From the client, or from an archive with the same files. */
+  static async load(archive: Uint8Array): Promise<Resources> {
+    const files = unzipSync(archive, { filter: ({ name }) => WANTED.test(name) })
     const images: Record<string, Uint8Array> = {}
     for (const [path, bytes] of Object.entries(files)) {
       const name = path.slice(`${ROOT}textures/`.length, -".png".length)
