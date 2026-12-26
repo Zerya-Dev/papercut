@@ -45,19 +45,26 @@ check:
 lint:
     blood lint
 
-# Run the tests, the slow ones in a release build. Those that need Minecraft's data are left out where it is missing
-[group("start here")]
-test: extract
+# Check, then run the tests, the slow ones in a release build: `just test pkg/item`. Without Minecraft's data, those that need it are left out
+[group("start here"), positional-arguments]
+test *arguments: check extract
     #!/usr/bin/env sh
     set -e
-    if [ -e .mc/server.jar ]; then
-        blood test --skip-tag slow
-        blood test --release --tag slow --timeout 300
-    else
+    without="" found=false
+    if [ ! -e .mc/server.jar ]; then
         echo "LEFT OUT: the tests that need Minecraft's data, because there is no .mc (see \`just setup\`)"
-        blood test --skip-tag minecraft --skip-tag slow
-        blood test --release --tag slow --skip-tag minecraft --timeout 300
+        without="--skip-tag minecraft"
     fi
+    part() {
+        chosen=$1 options=$2; shift 2
+        # Blood fails when nothing matches, but many packages have no slow tests
+        if [ $# -gt 0 ] && blood test --list $chosen "$@" 2>&1 | grep -q "no matching tests"; then return; fi
+        found=true
+        blood test $chosen $options "$@"
+    }
+    part "--skip-tag slow $without" "" "$@"
+    part "--tag slow $without" "--release --timeout 300" "$@"
+    $found || { echo "test: no test matches $*" >&2; exit 1; }
 
 # Everything to run before you finish. GitHub runs the same parts, each in a job of its own
 [group("start here")]
