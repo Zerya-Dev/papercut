@@ -163,3 +163,21 @@ test("attribute: of a cow", async ({ scene, player, server, step, check }) => {
   await say(`damage ${cow} 1 minecraft:generic`)
   check("answers and health", seen)
 })
+
+for (const [name, attribute, base, spawned] of [
+  ["knockback_resistance 0.5", "knockback_resistance", 0.5, "1.5 1 0.5"], ["knockback_resistance 1", "knockback_resistance", 1, "1.5 1 0.5"],
+  ["safe_fall_distance 1", "safe_fall_distance", 1, "1.5 7 0.5"], ["fall_damage_multiplier 2", "fall_damage_multiplier", 2, "1.5 7 0.5"],
+  ["step_height 0.4", "step_height", 0.4, "1.5 1 0.5"], ["step_height 1", "step_height", 1, "1.5 1 0.5"],
+] as const) {
+  test(`attribute: a cow after a change (${name})`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 17 })
+    if (attribute === "step_height") await scene.place(base === 1 ? { "3 1 0": "stone", "4 1 0": "stone" } : { "3 1 0": "stone_slab", "4 1 0": "stone_slab" })
+    const motion = attribute === "step_height" ? "[0.9d,0d,0d]" : "[0d,0d,0d]"
+    const cow = await scene.spawn("cow", spawned, `{Health:40f,Motion:${motion},attributes:[{id:max_health,base:40d},{id:movement_speed,base:0d}]}`)
+    await player.command(`attribute @e[type=cow,limit=1] ${attribute} base set ${base}`)
+    await survive(player, step)
+    if (attribute === "knockback_resistance") await player.attack(cow)
+    await step(25)
+    check("the cow", (await server.entities("cow")).map(({ health, pos }) => [health, pos]))
+  })
+}
