@@ -539,3 +539,68 @@ test "the age of a world in which nothing happens is only written when somebody 
         assert s.saved_count() == 1 && open_folder("w", NOW)?.get()?.level.state().age > TICKS_BETWEEN.to_i64()
     } }
 }
+
+fn text_of(at: world.BlockPos) -> str { "${at.x} ${at.y} ${at.z}" }
+
+fn order(text: str) -> world.Input { .Command { player: PLAYER, text: text.clone() } }
+
+/// All torches that the disk knows: in blocks, on the ground and with the player.
+fn torches_on_disk(s: Store, places: [world.BlockPos], torch: u16) -> i64 needs { std.sys.Fs, std.sys.Stdio } {
+    let seen: Set<world.ChunkPos> = Set.new()
+    let count: i64 = 0
+    for at in places {
+        let there = world.ChunkPos.of(at)
+        if !seen.insert(there) { continue }
+        let chunk = s.chunk(there, { => world.Chunk { pos: there, sections: [] } })
+        for (_, fields) in chunk.business.data {
+            let .Some(list) = fields.list("Items") else { continue }
+            for stack in list.items() { if stack is .Compound(own) { count += own.whole("count") ?? 1 } }
+        }
+        for drop in chunk.business.drops { if drop.stack.item == torch { count += drop.stack.count.to_i64() } }
+    }
+    if s.player((0, 1)) is .Known(b) { for stack in b.slots { if !stack.is_empty() && stack.item == torch { count += stack.count.to_i64() } } }
+    count
+}
+
+test "no item is doubled or lost while chests change during the copying of a moment" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = a_store()?
+        defer Store.release(move s)
+        let b = Bench.new()?
+        b.tick(s, [joins()])?
+        b.run(s, ["", "", GO_HOME])?
+        let places = [high_in(i % 5 - 2, i / 5 - 2) for i in 0..25i32]
+        let all: i64 = 25 * 3
+        let torch = b.engine.blocks.items.find("minecraft:redstone_torch") ?? { assert false }
+        b.tick(s, [order("setblock ${text_of(at)} redstone_lamp{Items:[{Slot:1b,id:redstone_torch,count:3}]}") for at in places])?
+        b.write(s)
+        b.run(s, ["save-all"])?
+        assert b.cutter.running.is_some()
+        // Before the copies of the first tick, and again between those of the others: each place gives to the next one.
+        for round in 0..3u64 {
+            let orders: Vec<world.Input> = []
+            for i in 0..places.len() {
+                let (from, to) = (text_of(places[i]), text_of(places[(i + 1) % places.len()]))
+                match (i + round) % 5 {
+                    // The last place would give to the first one, which has gone in the second round.
+                    0 => if i + 1 < places.len() {
+                        orders.push(order("item replace entity @s hotbar.0 from block $from container.1"))
+                        orders.push(order("data merge block $from {Items:[]}"))
+                        orders.push(order("item replace block $to container.${10 + round} from entity @s hotbar.0"))
+                        orders.push(order("clear @s"))
+                    },
+                    1 => orders.push(order("setblock $from stone destroy")),
+                    2 => orders.push(order("clone $from $from ${text_of(places[i].step(.Up))} replace move")),
+                    _ => (),
+                }
+            }
+            b.tick(s, orders)?
+        }
+        while b.cutter.running.is_some() { b.run(s, [""])? }
+        b.write(s)
+        assert torches_on_disk(s, places, torch) == all
+        b.cut(s)?
+        b.write(s)
+        assert torches_on_disk(s, places, torch) == all
+    } }
+}

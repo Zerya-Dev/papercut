@@ -174,11 +174,48 @@ fn end_open_list(mut out: std.bytes.Bytes, start: u64, count: u64) {
     if count == 0 { out.put_u32_be(start - 5, 0) }
 }
 
+/// Every block of the chunk that keeps something, even if it is as new, with the name of what it keeps.
+fn Names.keepers(n: Names, chunk: world.Chunk, heights: world.Heights) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    for i in 0..chunk.sections.len() {
+        let cells = chunk.sections[i].blocks
+        let may_have = if cells.bits == 0 { n.forms.has(cells.one) } else { cells.palette.is_empty() || cells.palette.any({ state => n.forms.has(state) }) }
+        if !may_have { continue }
+        let states: Vec<u16> = []
+        cells.unpack(mut states)
+        for cell in 0..states.len() {
+            if !n.forms.has(states[cell]) { continue }
+            let name = n.forms.name_of(states[cell]) ?? { continue }
+            if name == PISTON { continue }
+            let pos = world.BlockPos {
+                x: chunk.pos.x << 4 | (cell & 15).to_i32(), y: heights.min_y() + (i << 4 | cell >> 8).to_i32(), z: chunk.pos.z << 4 | (cell >> 4 & 15).to_i32(),
+            }
+            found.push((pos.pack(), name))
+        }
+    }
+    found
+}
+
+fn put_data(mut out: std.bytes.Bytes, key: u64, name: str, fields: nbt.Compound) {
+    nbt.put_text(mut out, "id", name)
+    begin_place(mut out, world.BlockPos.unpack(key))
+    for field in fields.fields { nbt.put_value(mut out, field.name.to_str(), field.value) }
+    nbt.end_compound(mut out)
+}
+
 fn Names.put_block_entities(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights: world.Heights, old: Before, before: [u8]) fails { nbt.BadNbt } {
     let start = begin_open_list(mut out, "block_entities")
     let count: u64 = 0
-    let outputs: Map<u64, u8> = Map.new()
-    for (pos, strength) in picture.chunk.business.outputs { outputs.insert(pos, strength) }
+    let kept: Map<u64, nbt.Compound> = Map.new()
+    for (key, fields) in picture.chunk.business.data { kept.insert(key, fields.clone()) }
+    for (key, strength) in picture.chunk.business.outputs {
+        let fields = kept.remove(key) ?? nbt.Compound.new()
+        fields.set(OUTPUT, .Int(strength.to_i32()))
+        kept.insert(key, fields)
+    }
+    let keepers = n.keepers(picture.chunk, heights)
+    let missing: Map<u64, str> = Map.new()
+    for (key, name) in keepers { missing.insert(key, name.clone()) }
     if old.block_entities is .Some(at) {
         let replaced: Set<u32> = Set.new()
         for cell in picture.replaced { let _ = replaced.insert(cell) }
@@ -186,39 +223,31 @@ fn Names.put_block_entities(n: Names, mut out: std.bytes.Bytes, picture: Picture
         let entities = r.list(.Compound)?
         for _ in 0..entities {
             let from = r.position()
-            let place = Place {}
-            let id = ""
-            let fields: Vec<(u64, u64)> = []
-            loop {
-                let field = r.position()
-                let .Some(kind) = r.next()? else { break }
-                let is_place = place.read(mut r, kind)?
-                if !is_place {
-                    if kind == .Text && r.name_is("id") { id = r.text()? } else {
-                        let is_output = r.name_is("OutputSignal")
-                        let _ = r.skip(kind)?
-                        if is_output { continue }
+            let (place, name, saved) = saved_fields(mut r)?
+            let to = r.position()
+            if name == PISTON { continue }
+            if place.in_chunk(picture.chunk.pos, heights) is .Some(pos) {
+                if replaced.contains(cell_number(pos, heights)) { continue }
+                let key = pos.pack()
+                if missing.lookup(key) is .Some(wanted) {
+                    if wanted != name { continue }
+                    let _ = missing.remove(key)
+                    let now = kept.get_cloned(key) ?? nbt.Compound.new()
+                    // Unchanged data stays byte for byte, with what only others know.
+                    if n.forms.from_file(name, saved) != .Some(now.clone()) {
+                        put_data(mut out, key, name, n.forms.to_file(name, now, saved))
+                        count += 1
+                        continue
                     }
                 }
-                fields.push((field, r.position()))
             }
-            let to = r.position()
-            let pos = place.in_chunk(picture.chunk.pos, heights)
-            if pos is .Some(there) && replaced.contains(cell_number(there, heights)) || id == PISTON { continue }
+            out.push_bytes(before[from..to])
             count += 1
-            if id == COMPARATOR && pos is .Some(there) {
-                for (a, b) in fields { out.push_bytes(before[a..b]) }
-                nbt.put_int(mut out, "OutputSignal", (outputs.remove(there.pack()) ?? 0).to_i32())
-                nbt.end_compound(mut out)
-            } else { out.push_bytes(before[from..to]) }
         }
     }
-    for (key, _) in picture.chunk.business.outputs {
-        let .Some(strength) = outputs.remove(key) else { continue }
-        nbt.put_text(mut out, "id", COMPARATOR)
-        begin_place(mut out, world.BlockPos.unpack(key))
-        nbt.put_int(mut out, "OutputSignal", strength.to_i32())
-        nbt.end_compound(mut out)
+    for (key, name) in keepers {
+        if !missing.contains(key) { continue }
+        put_data(mut out, key, name, n.forms.to_file(name, kept.get_cloned(key) ?? nbt.Compound.new(), nbt.Compound.new()))
         count += 1
     }
     for m in picture.chunk.business.moving {

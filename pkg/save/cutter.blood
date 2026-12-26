@@ -15,6 +15,8 @@ pub struct Cutter {
     dirty: Map<world.ChunkPos, Changes> = Map.new(),
     /// The hashes of what went on in each chunk at the last moment, if anything did. It changes without any block.
     business: Map<world.ChunkPos, (u64, u64)> = Map.new(),
+    /// The same for what blocks keep, see `World.data_marks`.
+    data: Map<world.ChunkPos, u64> = Map.new(),
     running: Option<Running> = .None,
     /// Chunks of the moment that is on its way to the disk.
     flying: Set<world.ChunkPos> = Set.new(),
@@ -83,7 +85,7 @@ fn Cutter.after_tick(mut c: Cutter, mut engine: world.Engine, store: Store, cloc
         .AtOnce => if !c.save_now(mut engine, store, clock_ms)? { tell_failure(mut engine) },
     }
     if c.running.is_some() {
-        if !store.is_behind() { c.take_copies(engine.world, store) }
+        if !store.is_behind() { c.take_copies(mut engine, store) }
         return
     }
     let is_due = c.is_asked || engine.world.saves_itself && engine.world.tick >= c.next
@@ -143,8 +145,10 @@ fn Cutter.follow(mut c: Cutter, w: world.World, blocks: world.Blocks, heights: w
     for passage in w.last_passages() {
         if passage.came {
             if passage.business != world.NO_BUSINESS { c.business.insert(passage.pos, passage.business) }
+            if passage.data != 0 { c.data.insert(passage.pos, passage.data) }
         } else if w.is_resting(passage.pos) {
             let _ = c.business.remove(passage.pos)
+            let _ = c.data.remove(passage.pos)
             c.change(passage.pos, { mut changes => changes.parts = Parts { blocks: true, entities: true } })
         }
     }
@@ -199,6 +203,11 @@ fn Cutter.begin(mut c: Cutter, mut engine: world.Engine, store: Store, clock_ms:
     for (pos, now) in hashes.entries() { c.compare(pos, before.remove(pos) ?? world.NO_BUSINESS, now) }
     for (pos, old) in before.entries() { c.compare(pos, old, world.NO_BUSINESS) }
     c.business = hashes
+    let marks = engine.world.data_marks()
+    let kept = std.mem.take(mut c.data)
+    for (pos, mark) in marks.entries() { if kept.remove(pos) != .Some(mark) { c.change(pos, { mut changes => changes.parts.blocks = true }) } }
+    for pos in kept.keys_view() { c.change(pos, { mut changes => changes.parts.blocks = true }) }
+    c.data = marks
     engine.hold_chunks(c.dirty.keys_view())?
     let players = c.changed_players(engine.world, engine.shelf())
     let state = engine.world.game_state()
@@ -220,6 +229,7 @@ fn Cutter.begin(mut c: Cutter, mut engine: world.Engine, store: Store, clock_ms:
     }
     c.state = state.clone()
     store.begin_moment(Cut { state, clock_ms, is_endless: engine.world.is_endless(), players, level })
+    engine.world.await_data([waiting.pos for waiting in left])
     c.running = .Some(Running { left, places })
 }
 
@@ -251,44 +261,45 @@ fn Cutter.changed_players(mut c: Cutter, w: world.World, shelf: item.Shelf) -> V
 }
 
 /// Copies the next chunks and hands them over.
-fn Cutter.take_copies(mut c: Cutter, w: world.World, store: Store) {
+fn Cutter.take_copies(mut c: Cutter, mut engine: world.Engine, store: Store) {
     let .Some(running) = move std.mem.take(mut c.running) else { return }
     let copies: Vec<Sketch> = []
     for _ in 0..std.num.min(COPIES_IN_TICK, running.left.len()) {
         let .Some(waiting) = move running.left.try_pop() else { break }
         let Waiting { pos, changes, undone, marks, business } = move waiting
+        let data = engine.world.awaited_data(engine.blocks, pos)
         // It has gone, and nobody has changed it since it came.
-        let .Some(copy) = w.copy_to_save(pos) else { continue }
+        let .Some(copy) = engine.world.copy_to_save(pos) else { continue }
         // Nobody can read the chunk, so its files stay as they are.
         if store.is_shut(pos) { continue }
         // Without borders only chunks with a file of blocks are found again.
-        if w.is_endless() { changes.parts.blocks = true }
+        if engine.world.is_endless() { changes.parts.blocks = true }
         let _ = c.flying.insert(pos)
         let replaced = [cell for cell in changes.replaced.items_view()]
-        copies.push(Sketch { copy, undone: undone.entries(), marks, business, replaced, has_same_blocks: changes.has_same_blocks, parts: changes.parts })
+        copies.push(Sketch { copy, undone: undone.entries(), marks, business, data, replaced, has_same_blocks: changes.has_same_blocks, parts: changes.parts })
     }
     let is_last = running.left.is_empty()
     if is_last { c.sent += 1 } else { c.running = .Some(running) }
     store.add_to_moment(move copies, is_last)
 }
 
-fn Cutter.take_all_copies(mut c: Cutter, w: world.World, store: Store) {
+fn Cutter.take_all_copies(mut c: Cutter, mut engine: world.Engine, store: Store) {
     while c.running.is_some() {
         store.wait_for_room()
-        c.take_copies(w, store)
+        c.take_copies(mut engine, store)
     }
 }
 
 /// Saves everything as it is now, and returns when it is on the disk. False if the disk refuses any of it.
 fn Cutter.save_now(mut c: Cutter, mut engine: world.Engine, store: Store, clock_ms: i64) -> bool needs { world.Journal } fails { std.sys.IoError } {
-    c.take_all_copies(engine.world, store)
+    c.take_all_copies(mut engine, store)
     if !store.wait_for(c.sent) { return false }
     c.follow_departed(mut engine)
     c.follow_changes(engine.world, engine.blocks, store.heights, engine.world.new_changes())
     c.follow_doubles(mut engine)
     c.is_asked = true
     c.begin(mut engine, store, clock_ms)?
-    c.take_all_copies(engine.world, store)
+    c.take_all_copies(mut engine, store)
     let is_saved = store.wait_for(c.sent)
     c.look_at_disk(mut engine, store)?
     is_saved && store.trouble().is_none()

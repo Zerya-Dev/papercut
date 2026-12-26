@@ -40,7 +40,7 @@ fn Names.chunk_in(n: Names, bytes: [u8], pos: world.ChunkPos, heights: world.Hei
         } else if r.name_is("sections") && kind == .List {
             n.read_sections(mut r, heights, mut sections)?
         } else if r.name_is("block_entities") && kind == .List {
-            n.read_block_entities(mut r, pos, heights, mut chunk.business)?
+            n.read_block_entities(bytes, mut r, pos, heights, mut chunk.business)?
         } else if r.name_is("block_ticks") && kind == .List {
             n.read_ticks(mut r, pos, heights, false, mut chunk.business.resting)?
         } else if r.name_is("fluid_ticks") && kind == .List {
@@ -53,6 +53,7 @@ fn Names.chunk_in(n: Names, bytes: [u8], pos: world.ChunkPos, heights: world.Hei
     if !is_finished { fail Unreadable { why: "it does not say whether it is finished" } }
     if std.slice.all(sections, { section => section.is_none() }) { fail Unreadable { why: "it has no blocks" } }
     for section in move sections { chunk.sections.push(section ?? world.Section { blocks: world.Cells.filled(world.BlockState.AIR.id), biomes: world.Cells.filled(n.plains()) }) }
+    n.drop_strange_data(mut chunk, heights)
     .Finished(chunk)
 }
 
@@ -111,10 +112,42 @@ fn Place.in_chunk(p: Place, chunk: world.ChunkPos, heights: world.Heights) -> Op
     if world.ChunkPos.of(pos) == chunk && heights.has(pos) { .Some(pos) } else { .None }
 }
 
+/// A block without data, or with data of another kind, has none.
+fn Names.drop_strange_data(n: Names, mut chunk: world.Chunk, heights: world.Heights) {
+    let all = std.mem.take(mut chunk.business.data)
+    for (key, fields) in move all {
+        let pos = world.BlockPos.unpack(key)
+        let cell = cell_number(pos, heights)
+        let state = chunk.sections[(cell >> 12).to_u64()].blocks.get((cell & 4095).to_u64())
+        if n.forms.name_of(state) == .Some(fields.text("id") ?? "") {
+            fields.remove("id")
+            chunk.business.data.push((key, fields))
+        }
+    }
+}
+
+/// Without its place and its kind.
+fn saved_fields(mut r: nbt.Reader) -> (Place, str, nbt.Compound) fails { nbt.BadNbt } {
+    let place = Place {}
+    let id = ""
+    let fields = nbt.Compound.new()
+    while r.next()? is .Some(kind) {
+        if place.read(mut r, kind)? { continue }
+        if kind == .Text && r.name_is("id") {
+            id = full_name(r.text()?)
+            continue
+        }
+        let name = r.name()?
+        fields.set(name, r.value(kind, MOST_DATA, nbt.DEEPEST)?)
+    }
+    (place, id, fields)
+}
+
 /// Only what the world of Papercut has. The writer takes the rest from the file again.
-fn Names.read_block_entities(n: Names, mut r: nbt.Reader, chunk: world.ChunkPos, heights: world.Heights, mut into: world.Business) fails { nbt.BadNbt, Unreadable } {
+fn Names.read_block_entities(n: Names, bytes: [u8], mut r: nbt.Reader, chunk: world.ChunkPos, heights: world.Heights, mut into: world.Business) fails { nbt.BadNbt, Unreadable } {
     let count = r.list(.Compound)?
     for _ in 0..count {
+        let start = r.position()
         let place = Place {}
         let id = ""
         let output: i32 = 0
@@ -133,6 +166,15 @@ fn Names.read_block_entities(n: Names, mut r: nbt.Reader, chunk: world.ChunkPos,
             else { let _ = r.skip(kind)? }
         }
         let .Some(pos) = place.in_chunk(chunk, heights) else { continue }
+        if id != PISTON {
+            let again = nbt.Reader.at(bytes, start)
+            let (_, name, saved) = saved_fields(mut again)?
+            saved.remove(OUTPUT)
+            if n.forms.from_file(name, saved) is .Some(fields) && !fields.fields.is_empty() {
+                fields.set("id", nbt.Value.of(name))
+                into.data.push((pos.pack(), fields))
+            }
+        }
         if id == COMPARATOR {
             if output > 0 { into.outputs.push((pos.pack(), std.num.min(output, 15).to_u8())) }
         } else if id == PISTON && facing >= 0 && facing < 6 {
@@ -145,6 +187,9 @@ fn Names.read_block_entities(n: Names, mut r: nbt.Reader, chunk: world.ChunkPos,
     }
 }
 
+const OUTPUT: str = "OutputSignal"
+/// One block of a chunk may take this much.
+const MOST_DATA: u64 = 1 << 24
 const COMPARATOR: str = "minecraft:comparator"
 const PISTON: str = "minecraft:piston"
 
