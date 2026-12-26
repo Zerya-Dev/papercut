@@ -15,6 +15,8 @@ const PAGE_ON: i32 = 2
 const TAKE_BOOK: i32 = 3
 const FIRST_PAGE: i32 = 100
 const PAGE_TURNED: i32 = 1043
+const SMITHED: i32 = 1044
+const GROUND: i32 = 1042
 const PAGE_TICKS: u32 = 2
 
 /// Whose stacks a window shows.
@@ -53,9 +55,15 @@ struct WindowType {
     /// The sounds of the lid, without `.open` and `.close`, or nothing for a block that does not show that it is open.
     lid: str,
     gives_power: bool,
+    /// What a table makes, or nothing for a crafting table.
+    makes: Option<item.Counter>,
     /// Then the window shows what there is, but nobody can do anything in it.
     lacks: str,
 }
+
+/// The recipe that a player chose on a stonecutter, by its button, and the item that it is for.
+@derive(Copy, Eq)
+struct Choice { item: u16 = 0, place: i32 = 0 }
 
 pub struct Window {
     pub number: u8,
@@ -71,6 +79,7 @@ pub struct Window {
     /// What lies on a table.
     priv own: Vec<item.Stack> = [],
     priv own_sum: u64 = 0,
+    priv choice: Choice = Choice {},
     /// Stands for what the player was told last.
     priv told: u64 = 0,
     /// How it was before the blocks had their turn, which its owner sees only after the next tick.
@@ -123,7 +132,7 @@ fn read_window(sheet: Sheet) -> WindowType fails { pack.BadPack } {
             "lid" => .Lid,
             _ => fail sheet.bad("room", "it is no place"),
         },
-        lid: sheet.text("lid", "")?, gives_power: sheet.bool("gives_power", false)?, lacks: sheet.text("lacks", "")?,
+        lid: sheet.text("lid", "")?, gives_power: sheet.bool("gives_power", false)?, makes: item.counter_named(sheet.text("makes", "")?), lacks: sheet.text("lacks", "")?,
     }
 }
 
@@ -159,7 +168,7 @@ fn World.open_window(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> boo
     if !w.may_open(blocks, i, halves, title) { return true }
     let layout: item.Layout = match type.contents {
         .Lectern => .Lectern,
-        .Table => if type.lacks.is_empty() { .Crafting } else { .Container { slots: type.slots } },
+        .Table => match type.makes { .Some(kind) => .Table { kind }, .None => if type.lacks.is_empty() { .Crafting } else { .Container { slots: type.slots } } },
         .EnderChest => .Container { slots: ENDER_CHEST_SIZE.to_u8() },
         .Block => {
             let slots: u8 = 0
@@ -290,10 +299,13 @@ fn World.put_window_stacks(mut w: World, blocks: Blocks, i: u64, move stacks: Ve
             w.players[i].chest_sum = w.variants.code_of_all(w.players[i].ender_chest)
         },
         .Table => {
-            let sum = w.variants.code_of_all(stacks)
             if std.mem.take(mut w.players[i].window) is .Some(table) {
+                if (table.layout == .Table { kind: .Stonecutter }) && stacks[0].item != table.choice.item {
+                    table.choice = Choice { item: stacks[0].item, place: -1 }
+                    stacks[1] = item.Stack {}
+                }
                 table.own = stacks
-                table.own_sum = sum
+                table.own_sum = w.variants.code_of_all(table.own)
                 w.players[i].window = .Some(move table)
             }
         },
@@ -317,6 +329,8 @@ pub fn World.window_values(w: World, blocks: Blocks, i: u64) -> Vec<i16> {
     for gauge in blocks.windows[open.type.to_u64()].gauges {
         values.push(match gauge {
             .Fixed { value } => value,
+            .Field { name: "chosen" } => open.choice.place.to_i16(),
+            .Field { name: "refused" } => if open.layout is .Table { kind } && item.is_refused(kind, open.own) { 1 } else { 0 },
             .Field { name } => std.num.clamp(w.kept_number(open.pos, name) ?? 0, -32768, 32767).to_i16(),
         })
     }
@@ -365,10 +379,46 @@ fn World.missing_in_click(w: World, blocks: Blocks, i: u64, layout: item.Layout,
     if is_used { "bundles that take items" } else { "" }
 }
 
-/// A button inside of the window: those of a lectern.
+/// A button of a stonecutter. One that does not exist does nothing.
+fn World.choose_cut(mut w: World, blocks: Blocks, i: u64, button: i32) {
+    let own = w.window_stacks(blocks, i)
+    if own[0].is_empty() || button < 0 || button.to_u64() >= blocks.recipes.cuts(own[0].item).len() { return }
+    if std.mem.take(mut w.players[i].window) is .Some(table) {
+        table.choice.place = button
+        w.players[i].window = .Some(move table)
+    }
+    let shop = blocks.workshop()
+    shop.place = button
+    shop.refresh(mut w.variants, .Table { kind: .Stonecutter }, mut w.players[i].bag, mut own)
+    w.put_window_stacks(blocks, i, own)
+    w.bag_changed(blocks, i)
+}
+
+/// He took what a table made.
+fn World.tell_taken(mut w: World, i: u64, layout: item.Layout) {
+    let .Some(open) = w.players[i].window else { return }
+    let .Table { kind } = layout else { return }
+    let pos = open.pos
+    match kind {
+        .Stonecutter => {
+            let heard: Output = .BlockHeard { pos, sound: "ui.stonecutter.take_result", volume: 1.0, pitch: 1.0 }
+            // Once in a tick, also when a click takes many.
+            if !w.outputs.contains(heard) { w.outputs.push(heard) }
+        },
+        .Smithing => w.outputs.push(.Happened { pos, event: SMITHED, detail: 0 }),
+        .Grindstone => w.outputs.push(.Happened { pos, event: GROUND, detail: 0 }),
+    }
+}
+
+/// A button inside of the window: those of a lectern and a stonecutter.
 fn World.press_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, button: i32) {
     let .Some(open) = w.players[i].window else { return }
-    if open.number != number || open.layout != .Lectern || w.players[i].mode == .Spectator || !w.is_window_valid(blocks, i) { return }
+    if open.number != number || w.players[i].mode == .Spectator || !w.is_window_valid(blocks, i) { return }
+    if (open.layout == .Table { kind: .Stonecutter }) {
+        w.choose_cut(blocks, i, button)
+        return
+    }
+    if open.layout != .Lectern { return }
     let pos = open.pos
     let book = w.stacks_at(blocks, pos)[0]
     if button == TAKE_BOOK {
@@ -414,8 +464,7 @@ fn World.close_window(mut w: World, blocks: Blocks, i: u64, is_told: bool) {
 fn World.lose_window(mut w: World, blocks: Blocks, i: u64) -> Vec<BlockPos> {
     let .Some(window) = std.mem.take(mut w.players[i].window) else { return [] }
     w.lookers.tick = .None
-    if window.layout == .Crafting {
-        // The last one is only what could be made.
+    if window.layout.ends_with_result() {
         for k in 0..window.own.len() - 1 { w.throw(blocks, i, window.own[k]) }
     }
     window.halves
@@ -458,7 +507,7 @@ fn World.watch_windows(mut w: World, blocks: Blocks) {
 }
 
 fn Window.code(window: Window) -> u64 {
-    let hash = mix2(window.number.to_u64() << 8 | window.type.to_u64(), window.own_sum)
+    let hash = mix2(mix2(window.number.to_u64() << 8 | window.type.to_u64(), window.own_sum), window.choice.place.to_u64() << 16 | window.choice.item.to_u64())
     for half in window.halves { hash = mix2(hash, half.pack()) }
     hash
 }

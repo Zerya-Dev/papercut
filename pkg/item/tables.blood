@@ -1,0 +1,127 @@
+/// Tables that make one thing of what lies in their slots, without a crafting field.
+namespace item
+
+@derive(Copy, Eq, Show)
+pub enum Counter { Stonecutter, Smithing, Grindstone }
+
+const CHARMS: str = "minecraft:enchantments"
+const STORED_CHARMS: str = "minecraft:stored_enchantments"
+const REPAIR_COST: str = "minecraft:repair_cost"
+
+pub fn counter_named(name: str) -> Option<Counter> {
+    match name { "stonecutter" => .Some(.Stonecutter), "smithing" => .Some(.Smithing), "grindstone" => .Some(.Grindstone), _ => .None }
+}
+
+/// The result is in the slot after them.
+fn Counter.inputs(t: Counter) -> u64 { match t { .Stonecutter => 1, .Smithing => 3, .Grindstone => 2 } }
+
+/// Whether the slot takes it.
+fn Counter.takes(t: Counter, shelf: Shelf, slot: u64, s: Stack) -> bool {
+    match t { .Stonecutter => true, .Smithing => shelf.get(s).uses & smithing_bit(slot) != 0, .Grindstone => shelf.can_be_ground(s) }
+}
+
+/// The slots to which shift sends it.
+fn Counter.wants(t: Counter, shelf: Shelf, s: Stack) -> Vec<i32> {
+    match t {
+        .Stonecutter => if shelf.get(s).uses & CAN_BE_CUT != 0 { [0] } else { [] },
+        _ => [slot.to_i32() for slot in 0..t.inputs() if t.takes(shelf, slot, s)],
+    }
+}
+
+const CAN_BE_CUT: u8 = 8
+
+fn smithing_bit(slot: u64) -> u8 { 1u8 << slot.to_u8() }
+
+/// What an item is good for in these tables. After the recipes.
+fn Recipes.uses_of(r: Recipes, item: u16) -> u8 {
+    let uses: u8 = if r.cuts(item).is_empty() { 0 } else { CAN_BE_CUT }
+    for (slot, part) in [(0u64, SmithingSlot.Template), (1, .Base), (2, .Addition)] { if r.is_for_smithing(part, item) { uses |= smithing_bit(slot) } }
+    uses
+}
+
+fn Shelf.charms(s: Shelf, stack: Stack) -> nbt.Compound {
+    for name in [CHARMS, STORED_CHARMS] { if s.component(stack, name) is .Some(.Compound(charms)) && !charms.fields.is_empty() { return charms } }
+    nbt.Compound.new()
+}
+
+/// Whether it has enchantments that are no curses.
+fn Shelf.has_blessings(s: Shelf, stack: Stack) -> bool {
+    let charms = s.charms(stack)
+    charms.fields.len() > s.items.components.only_curses([charms]).fields.len()
+}
+
+fn Shelf.can_be_ground(s: Shelf, stack: Stack) -> bool { !stack.is_empty() && (s.get(stack).durability > 0 || !s.charms(stack).fields.is_empty()) }
+
+/// The recipe that works on this table now. `place` is the chosen button of a stonecutter.
+fn Workshop.table_recipe(w: Workshop, t: Counter, own: [Stack], place: i32) -> Option<u32> {
+    match t {
+        .Stonecutter => {
+            let cuts = if own[0].is_empty() { Vec<u32>.new() } else { w.recipes.cuts(own[0].item) }
+            if place >= 0 && place.to_u64() < cuts.len() { .Some(cuts[place.to_u64()]) } else { .None }
+        },
+        .Smithing => w.recipes.smiths(own[0], own[1], own[2]),
+        .Grindstone => .None,
+    }
+}
+
+fn Workshop.make_on_table(w: Workshop, mut variants: Variants, t: Counter, own: [Stack], place: i32) -> Stack {
+    if t == .Grindstone { return ground(own[0], own[1], w.items, mut variants) }
+    let number = w.table_recipe(t, own, place) ?? { return Stack {} }
+    if t == .Smithing { w.recipes.smith(number, w.items, mut variants, own[1], own[2]) } else { w.recipes.make(number, w.items, mut variants, Field { stacks: own[..1], width: 1 }) }
+}
+
+/// Whether everything lies in a smithing table that a recipe needs, and there is none.
+pub fn is_refused(t: Counter, own: [Stack]) -> bool { t == .Smithing && !std.slice.any(own[..3], { stack => stack.is_empty() }) && own[3].is_empty() }
+
+/// Without its enchantments. Only curses stay. Of two things one is made that has what is left of both.
+fn ground(first: Stack, second: Stack, items: Items, mut variants: Variants) -> Stack {
+    let shelf = Shelf { items, variants }
+    let one = if first.is_empty() { second } else { first }
+    if one.is_empty() || one.count > 1 || second.count > 1 { return Stack {} }
+    let is_pair = !first.is_empty() && !second.is_empty()
+    if is_pair && first.item != second.item { return Stack {} }
+    // Two that do not wear stay two.
+    let are_two = is_pair && shelf.get(first).durability == 0
+    if are_two && (!first.is_like(second) || shelf.most(first) < 2) { return Stack {} }
+    let (own, other) = (shelf.charms(one), if is_pair { shelf.charms(second) } else { nbt.Compound.new() })
+    if !is_pair && own.fields.is_empty() { return Stack {} }
+    let curses = items.components.only_curses([own, other])
+    let is_book = shelf.component(one, STORED_CHARMS).is_some()
+    let cost = (1i64 << std.num.min(curses.fields.len(), 30).to_i64()) - 1
+    let name = if is_book { STORED_CHARMS } else { CHARMS }
+    // A book without any is a plain one.
+    let item = if is_book && curses.fields.is_empty() { items.find("minecraft:book") ?? { return Stack {} } } else { one.item }
+    let left: Option<nbt.Value> = if item == one.item { .Some(.Compound(curses)) } else { .None }
+    let parts: Vec<Part> = [
+        Part { number: items.components.find(name) ?? { return Stack {} }, name, value: left },
+        Part { number: items.components.find(REPAIR_COST) ?? { return Stack {} }, name: REPAIR_COST, value: .Some(.Int { number: cost.to_i32() }) },
+    ]
+    let made = Product { item, count: if are_two { 2 } else { 1 }, parts }.out_of(one, items, mut variants, nbt.Compound.new())
+    if !is_pair || are_two { return made }
+    let (limit, against) = (Shelf { items, variants }.get(first).durability, Shelf { items, variants }.get(second).durability)
+    let uses = limit.to_u64() - std.num.min(first.worn, limit).to_u64() + against.to_u64() - std.num.min(second.worn, against).to_u64() + (std.num.max(limit, against).to_u64() * REPAIR_PERCENT.to_u64()) / 100
+    Stack { worn: limit - std.num.min(uses, limit.to_u64()).to_u32(), ..made }
+}
+
+/// The curses of several things, each with its highest level.
+fn Components.only_curses(c: Components, all: [nbt.Compound]) -> nbt.Compound {
+    let curses = nbt.Compound.new()
+    let known = c.registries.members("enchantment", "minecraft:curse") ?? []
+    for charms in all {
+        for charm in charms.fields {
+            let name = charm.name.to_str()
+            let number = c.registries.number("enchantment", pack.full_id(name)) ?? continue
+            if std.slice.any(known, { curse => curse == number }) && (charm.value.whole() ?? 0) > (curses.whole(name) ?? 0) { curses.set(name, charm.value.clone()) }
+        }
+    }
+    curses
+}
+
+/// The result was taken.
+fn Workshop.use_up_table(w: Workshop, mut variants: Variants, t: Counter, mut own: Vec<Stack>, mut done: Crafted) {
+    if t == .Grindstone { done.gives_experience = std.slice.any(own[..2], { stack => (Shelf { items: w.items, variants }).has_blessings(stack) }) }
+    if w.table_recipe(t, own, w.place) is .Some(used) && !done.used.contains(used) { done.used.push(used) }
+    for i in 0..t.inputs() { own[i] = if t == .Grindstone || own[i].is_empty() { Stack {} } else { own[i].of(own[i].count - 1) } }
+    done.has_taken = true
+    own[t.inputs()] = w.make_on_table(mut variants, t, own, w.place)
+}
