@@ -409,3 +409,17 @@ for (const [floor, ticks] of [["redstone_lamp[lit=true]", 8], ["sand", 4]] as co
     for (let x = -14; x <= 18; x++) for (let z = -16; z <= 16; z++) if (player.block(`${x} 1 ${z}`) === "dragon_egg") check("below the new place", player.block(`${x} 0 ${z}`))
   })
 }
+
+for (const block of ["anvil", "damaged_anvil", "pointed_dripstone", "sulfur_spike", "icicle", "sand", "stone"]) {
+  test(`player: what the message says about a death below a falling block (${block})`, async ({ scene, player, step, check }) => {
+    await scene.floor("stone", { size: 5 })
+    await player.command("gamemode survival")
+    await player.moveTo("0.5 1 0.5", { ground: true })
+    await step(1)
+    await player.command("damage @s 19 minecraft:generic")
+    await step(22)
+    await scene.spawn("falling_block", "0.5 6 0.5", falling(`{id:"minecraft:${block}"}`, "HurtEntities:1b,FallHurtAmount:2f,FallHurtMax:40"), { seed: "902766" })
+    await step(25)
+    check("messages", player.messageKeys())
+  })
+}
