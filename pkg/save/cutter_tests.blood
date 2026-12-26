@@ -3,10 +3,12 @@ namespace save
 /// A server whose disk only does something when the test says so.
 struct Bench { engine: world.Engine, cutter: Cutter, writer: Writer }
 
-fn Bench.new() -> Bench needs { std.sys.Fs, world.Journal, world.ChunkSource } fails { std.sys.IoError, Refused, pack.BadPack } {
+fn Bench.new() -> Bench needs { std.sys.Fs, world.Journal, world.ChunkSource } fails { std.sys.IoError, Refused, pack.BadPack } { Bench.of(sample_blocks()?)? }
+
+fn Bench.of(move blocks: world.Blocks) -> Bench needs { std.sys.Fs, world.Journal, world.ChunkSource } fails { std.sys.IoError, Refused } {
     let level = start_some_world()?
     level.changed.clear()
-    let engine = world.Engine.streamed(sample_blocks()?, level.seed(), world.Distances { view: 2, simulation: 2 })?
+    let engine = world.Engine.streamed(blocks, level.seed(), world.Distances { view: 2, simulation: 2 })?
     engine.be_saved()
     let state = world.GameState { spawn: world.SPAWN, ..level.state() }
     engine.go_on(state, true, entity.Identity { high: 1 })?
@@ -167,6 +169,55 @@ test "ticks that wait in a chunk that nobody is near go to the disk" {
         b.write(s)
         let chunk = s.chunk(HOME, { => world.Chunk { pos: HOME, sections: [] } })
         assert chunk.business.resting.len() == 1
+    } }
+}
+
+/// What waits in each chunk, in the order in which it runs. A file does not have the order between chunks.
+fn waiting(engine: world.Engine) -> Vec<(world.ChunkPos, Vec<(world.BlockPos, i64)>)> {
+    let found: Vec<(world.ChunkPos, Vec<(world.BlockPos, i64)>)> = []
+    for (pos, business) in engine.world.business(engine.blocks).entries() {
+        let flows = [(t.pos, t.rest) for t in business.resting if t.is_flow]
+        flows.sort_by { a, b => a.1.cmp(b.1) }
+        if !flows.is_empty() { found.push((pos, flows)) }
+    }
+    found.sort_by { a, b => (a.0.x * 1000 + a.0.z).cmp(b.0.x * 1000 + b.0.z) }
+    found
+}
+
+fn flooded(engine: world.Engine) -> Vec<u16> { [engine.block(world.BlockPos { x: i / 48 % 48 - 16, y: 37 + i / 2304, z: i % 48 - 16 }).id for i in 0..9216i32] }
+
+@tag("minecraft")
+test "a flood goes on after a stop as if there had been none" {
+    let notes: Vec<str> = []
+    let blocks = provide { std.sys.Host } { world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)? }
+    let stone = blocks.parse("stone")?.id
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, stone), 0) } {
+        let s = Store.new("w", OVERWORLD, world.OVERWORLD, world.Climate {}, Names.new(blocks, ["plains"]), world.SPAWN)
+        defer Store.release(move s)
+        let b = Bench.of(blocks.clone())?
+        b.tick(s, [joins()])?
+        b.run(s, ["", ""])?
+        b.run(s, ["setblock 0 39 0 water", "setblock 9 38 7 water", "setblock -6 39 2 lava"])?
+        for _ in 0..23u8 { b.run(s, [""])? }
+        b.cutter.is_asked = true
+        b.run(s, [""])?
+        let (moment, sent) = (waiting(b.engine), b.engine.world.tick)
+        b.cut(s)?
+        b.write(s)
+        assert moment.len() == 4
+
+        let again = Bench.of(blocks.clone())?
+        again.tick(s, [joins()])?
+        again.run(s, [""])?
+        // One tick has run there.
+        for i in 0..moment.len() { for j in 0..moment[i].1.len() { moment[i].1[j].1 -= 1 } }
+        assert waiting(again.engine) == moment
+        for _ in sent + 1..b.engine.world.tick { again.run(s, [""])? }
+        for _ in 0..20u8 {
+            assert flooded(again.engine) == flooded(b.engine)
+            b.run(s, Vec.filled(20, ""))?
+            again.run(s, Vec.filled(20, ""))?
+        }
     } }
 }
 
