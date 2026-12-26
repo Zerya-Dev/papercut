@@ -6,6 +6,7 @@ import { readAddress, writeAddress } from "../src/address.ts"
 import { listChoices, serverChoices } from "../src/model/choices.ts"
 import { countKinds, families, type Filter, type Kind, NO_FILTER, sections } from "../src/model/list.ts"
 import { readName } from "../src/model/name.ts"
+import { type AppState, EMPTY, serversToRun } from "../src/state.ts"
 
 const NAMES = [
   "redstone wire: update order when clicked (south before west)",
@@ -105,4 +106,24 @@ test("tests can run on one of the servers, or only those that failed there", () 
   expect(names(["papercut"])).toEqual([["All tests", "papercut", undefined], ["The test that failed on papercut", "papercut", [1]]])
   expect(names(["vanilla"])).toEqual([])
   expect(serverChoices(["papercut"])).toEqual([])
+})
+
+describe("where the open test runs", () => {
+  const state = (test: number, more: Partial<AppState> = {}): AppState => ({ ...EMPTY, tests, runs: RUNS, test: { file: FILE, name: NAMES[test]! }, ...more })
+
+  test("on the server of the page when it has no run yet", () => {
+    expect(serversToRun(state(8))).toEqual(["papercut"])
+    expect(serversToRun(state(8, { main: "vanilla" }))).toEqual(["vanilla"])
+    expect(serversToRun(state(8, { runs: [] }))).toEqual(["papercut"])
+  })
+
+  test("on the server whose run is open, and on all while the page compares", () => {
+    expect(serversToRun(state(7, { runId: `${NAMES[7]} vanilla` }))).toEqual(["vanilla"])
+    expect(serversToRun(state(8, { others: ["vanilla"] }))).toEqual(["papercut", "vanilla"])
+  })
+
+  test("nowhere when nobody can run it", () => {
+    expect(serversToRun({ ...state(8), test: { file: FILE, name: "renamed since" } })).toEqual([])
+    expect(serversToRun(state(8, { tests: { ...tests, needs: { papercut: { state: "impossible", text: "" } } } }))).toEqual([])
+  })
 })

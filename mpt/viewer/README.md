@@ -21,6 +21,8 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
   pictures, and **Run** runs both, or in its menu one of them or only what failed there. More servers can have a column too. The same button ends it. The page remembers it, and a
   link holds it.
 - A test opens on the server of the page, or on another one when that cannot run it.
+- A test that has not run yet has a **Run** button in the place of its scene, and the scene opens there by itself. A group in the
+  list has one in its row, which also opens its first test when none is open. In the head of a test it is **Run again**.
 - What failed comes first, then those whose result is not the same as in the run before. All others stand by subject: the part
   of the name before the colon, or the file when there is none. Tests that differ only in the brackets at the end are one row.
   What the server cannot run comes after them, and then results whose test has another name by now.

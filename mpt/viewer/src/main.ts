@@ -2,7 +2,7 @@ import "./style.css"
 import type { BenchFile } from "../../src/bench/result.ts"
 import type { RunFile, RunStep } from "../../src/protocol.ts"
 import { lastOf } from "./model/once.ts"
-import { advance, type Job, sameTest } from "../shared/job.ts"
+import { advance, covers, type Job, sameTest } from "../shared/job.ts"
 import type { RunProgress, TestRef } from "../shared/runner.ts"
 import { plainName } from "../shared/network.ts"
 import { ROUNDS } from "../shared/bench.ts"
@@ -404,7 +404,8 @@ const actions: Actions = {
     const { test, opened } = store.state
     // A second scene stays, and only the one of this server gets a new run.
     const isAlone = opened === undefined || pageServers(store.state).length < 2
-    if (test && request.name === test.name && more.length === 0 && isAlone) {
+    const isAsked = test && (request.name === test.name || (!opened && covers({ ...request, engine }, test)))
+    if (isAsked && more.length === 0 && isAlone) {
       pause()
       opening++
       store.set({ ...NOTHING_OPEN, awaited: { engine, since: Date.now() } })

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import type { Job, JobTest } from "../shared/job.ts"
+import { covers, type Job, type JobTest } from "../shared/job.ts"
 import { durationOf, endsOf, progressOf } from "../src/model/job.ts"
 
 const job = (engine: string, tests: JobTest[] = [], ...phases: string[]): Job =>
@@ -33,4 +33,13 @@ test("a job on several servers says which one is next, and at the end how it wen
 test("a phase tells how long it took, or takes so far", () => {
   expect(durationOf({ name: "", began: 1000, ended: 4900 }, 99_000)).toBe("3 s")
   expect(durationOf({ name: "", began: 0 }, 125_000)).toBe("2 min 5 s")
+})
+
+test("a run is about a test before the runner has named its tests", () => {
+  const [one, two] = [{ file: "a", name: "one" }, { file: "a", name: "two" }]
+  const about = (request: object) => [one, two].map((each) => covers({ engine: "papercut", ...request }, each))
+  expect(about(one)).toEqual([true, false])
+  expect(about({ tests: [two] })).toEqual([false, true])
+  expect(about({ file: "b" })).toEqual([false, false])
+  expect(about({})).toEqual([true, true])
 })

@@ -1,5 +1,5 @@
 import type { Outcome } from "../../src/protocol.ts"
-import type { JobRequest, RunProgress, TestRef } from "./runner.ts"
+import type { JobRequest, RunProgress, RunRequest, TestRef } from "./runner.ts"
 
 export interface JobTest extends TestRef {
   state: "queued" | "running" | Outcome
@@ -76,6 +76,11 @@ const COLOURS = /\u001b\[[\d;]*m/g
 export function withOutput(log: readonly string[], text: string): string[] {
   const [first, ...rest] = `${log.at(-1) ?? ""}${text.replace(COLOURS, "")}`.split("\n")
   return [...log.slice(0, -1), first!, ...rest].map((line) => line.replace(/^.*\r(?!$)/, "")).slice(-LOG_LINES)
+}
+
+export function covers({ file, name, tests }: RunRequest, test: TestRef): boolean {
+  if (tests) return tests.some((each) => sameTest(each, test))
+  return (file === undefined || test.file === file) && (name === undefined || test.name === name)
 }
 
 export function sameTest(a: TestRef, b: TestRef): boolean {

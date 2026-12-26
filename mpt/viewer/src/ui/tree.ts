@@ -21,7 +21,7 @@ export interface TreeRow {
   expanded?: boolean
   /** What the row does not say itself. */
   title?: string | (() => string)
-  /** A button that shows when the row is under the pointer. */
+  /** A button that shows when the row is under the pointer, or always while nothing in it has run. */
   run?: string
 }
 
@@ -98,7 +98,7 @@ export function treeView(actions: TreeActions, { withSum = true } = {}): Tree {
 
   function row({ key, level, name, state, states, isOld, areOld, labels, note, expanded, run }: TreeRow): HTMLElement {
     return h("div", {
-      class: `tree-row level-${level}${expanded === undefined ? "" : " parent"}${BROKEN.includes(state) ? ` ${state === "flaky" ? "flaky" : "broken"}` : ""}${key === cursor ? " cursor" : ""}`,
+      class: `tree-row level-${level}${expanded === undefined ? "" : " parent"}${BROKEN.includes(state) ? ` ${state === "flaky" ? "flaky" : "broken"}` : ""}${state === "not-run" ? " not-run" : ""}${key === cursor ? " cursor" : ""}`,
       id: idOf(key),
       role: "treeitem",
       "data-key": key,
