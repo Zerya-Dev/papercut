@@ -102,8 +102,14 @@ function fallen(player: Player, told: number): string {
   }).filter((what, index, all) => what !== "orb" || all[index - 1] !== "orb").join(", ")
 }
 
+/** With experience, and with food that a campfire throws out in the next tick, because it needs no more time. */
+const COOKED = {
+  "furnace{Items:[{Slot:2b,id:glass},{Slot:0b,id:stone},{Slot:1b,id:coal}],RecipesUsed:{glass:30}}": "netherite_pickaxe",
+  "campfire{Items:[{Slot:3b,id:beef},{Slot:0b,id:potato}]}": "netherite_axe",
+}
+
 const BY_HAND = ["by hand", "destroy", "replace"]
-for (const [name, ways, contents] of [["by hand and by command", BY_HAND, CONTENTS], ["by an explosion", ["explosion"], CONTENTS]] as const) {
+for (const [name, ways, contents] of [["by hand and by command", BY_HAND, CONTENTS], ["by an explosion", ["explosion"], CONTENTS], ["furnace and campfire", BY_HAND, COOKED]] as const) {
   test(`block data: what falls first (${name})`, async (context) => {
     const { scene, player, step, check } = context
     await scene.floor("obsidian", { size: 7 })
