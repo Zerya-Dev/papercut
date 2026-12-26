@@ -1,7 +1,7 @@
 import type { Place } from "../../../src/protocol.ts"
 
 /** How something moves on its own, from one tick to the next. */
-interface Motion {
+export interface Motion {
   gravity: number
   drag: number
   /** Living things move first and are pulled down afterwards. */
@@ -80,8 +80,7 @@ function slow({ drag, movesFirst }: Motion, speed: Place, power: 1 | -1) {
  * The places between two known ones. In the air both ends are followed, and each axis changes from one to the other where
  * they meet. On the ground nobody can know, so it is a straight line in the last ticks before the new place was told.
  */
-export function between(type: string, from: Fix, to: Fix, floor: number): Way {
-  const motion = motionOf(type)
+export function between(motion: Motion, from: Fix, to: Fix, floor: number): Way {
   const ticks = to.tick - from.tick
   if (ticks < 2) return []
   if (from.ground && to.ground) return straight(from, to, motion.interval)
