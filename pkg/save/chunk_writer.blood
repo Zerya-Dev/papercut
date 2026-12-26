@@ -61,7 +61,7 @@ fn Names.write_over(n: Names, picture: Picture, heights: world.Heights, before: 
     for (from, to) in old.above { out.push_bytes(before[from..to]) }
     n.put_block_entities(mut out, picture, heights, old, before)?
     n.put_ticks(mut out, picture, heights, old, before)?
-    n.put_marks(mut out, picture, heights, old)
+    put_marks(mut out, picture, heights)
     nbt.end_compound(mut out)
     out
 }
@@ -83,7 +83,6 @@ struct Before {
     block_entities: Option<u64> = .None,
     block_ticks: Option<u64> = .None,
     fluid_ticks: Option<u64> = .None,
-    marks: world.Marks = world.Marks.new(),
 }
 
 fn Before.read(bytes: [u8], heights: world.Heights, has_same_blocks: bool) -> Before fails { nbt.BadNbt } {
@@ -94,7 +93,6 @@ fn Before.read(bytes: [u8], heights: world.Heights, has_same_blocks: bool) -> Be
         let .Some(kind) = r.next()? else { break }
         let at = r.position()
         if kind == .List && r.name_is("sections") { old.read_sections(mut r, heights, has_same_blocks)? }
-        else if kind == .List && r.name_is("PostProcessing") { read_marks(mut r, heights, mut old.marks)? }
         else {
             if kind == .List && r.name_is("block_entities") { old.block_entities = .Some(at) }
             else if kind == .List && r.name_is("block_ticks") { old.block_ticks = .Some(at) }
@@ -249,6 +247,7 @@ fn Names.put_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights
     let start = begin_open_list(mut out, "block_ticks")
     let count: u64 = 0
     for t in picture.chunk.business.resting {
+        if t.is_flow { continue }
         put_tick(mut out, n.blocks[t.block.to_u64()].name, t.pos, t.rest, t.priority)
         count += 1
     }
@@ -261,6 +260,11 @@ fn Names.put_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights
     end_open_list(mut out, start, count)
     start = begin_open_list(mut out, "fluid_ticks")
     count = 0
+    for t in picture.chunk.business.resting {
+        if !t.is_flow { continue }
+        put_tick(mut out, n.blocks[t.block.to_u64()].name, t.pos, t.rest, t.priority)
+        count += 1
+    }
     for w in picture.chunk.wakeups {
         if !w.is_flow { continue }
         let .Some(fluid) = n.fluid_of(w.state) else { continue }
@@ -271,18 +275,15 @@ fn Names.put_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights
     end_open_list(mut out, start, count)
 }
 
-/// Ticks of blocks that nobody here knows, and those of fluids, which stand still so far.
-fn Names.keep_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights: world.Heights, before: [u8], at: u64, are_fluids: bool) -> u64 fails { nbt.BadNbt } {
+/// Ticks of blocks and fluids that nobody here knows.
+fn Names.keep_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights: world.Heights, before: [u8], at: u64, are_flows: bool) -> u64 fails { nbt.BadNbt } {
     let r = nbt.Reader.at(before, at)
     let kept: u64 = 0
     let ticks = r.list(.Compound)?
     for _ in 0..ticks {
         let from = r.position()
         let t = Tick.read(mut r)?
-        let stays = if t.place.in_chunk(picture.chunk.pos, heights) is .Some(pos) {
-            if are_fluids { picture.has_same_blocks || n.fluid_of(picture.state_at(cell_number(pos, heights))) is .Some(_) } else { n.block(full_name(t.id)).is_none() }
-        } else { true }
-        if stays {
+        if t.place.in_chunk(picture.chunk.pos, heights).is_none() || n.waiting(t.id, are_flows).is_none() {
             out.push_bytes(before[from..r.position()])
             kept += 1
         }
@@ -290,17 +291,9 @@ fn Names.keep_ticks(n: Names, mut out: std.bytes.Bytes, picture: Picture, height
     kept
 }
 
-fn Picture.state_at(p: Picture, cell: u32) -> u16 { p.chunk.sections[(cell >> 12).to_u64()].blocks.get((cell & 4095).to_u64()) }
-
-/// Blocks that adapted already are not marked any more, but fluids at those places have not begun to flow.
-fn Names.put_marks(n: Names, mut out: std.bytes.Bytes, picture: Picture, heights: world.Heights, old: Before) {
+fn put_marks(mut out: std.bytes.Bytes, picture: Picture, heights: world.Heights) {
     let sections: Vec<Vec<u16>> = Vec.filled(heights.count.to_u64(), [])
     picture.chunk.marks.each { section, x, y, z => sections[section].push((x | y << 4 | z << 8).to_u16()) }
-    if picture.chunk.marks.count() == 0 {
-        old.marks.each { section, x, y, z =>
-            if n.fluid_of(picture.state_at((section << 12 | y << 8 | z << 4 | x).to_u32())).is_some() { sections[section].push((x | y << 4 | z << 8).to_u16()) }
-        }
-    }
     nbt.begin_list(mut out, "PostProcessing", .List, sections.len())
     for marks in sections {
         nbt.add_list(mut out, if marks.is_empty() { .End } else { .Short }, marks.len())
