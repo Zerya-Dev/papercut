@@ -1,0 +1,325 @@
+namespace item
+
+/// The slots of the window that a player opens for himself.
+pub const OWN_SLOTS: i32 = 46
+const OWN_HEAD: i32 = 5
+const OWN_MAIN: i32 = 9
+const OWN_HOTBAR: i32 = 36
+const OWN_OFF_HAND: i32 = 45
+const FIELD_OF_TABLE: i32 = 9
+/// The number of a click beside the window.
+pub const OUTSIDE: i32 = -999
+
+const RIGHT: u8 = 1
+
+/// A window that is open, with what its slots mean. It has the slots of its own first, then those of the player: 27 of the
+/// bag and 9 of the hotbar.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// The one that a player opens for himself.
+    Own
+    /// Slots that only keep things, as in a chest.
+    Container { slots: u8 }
+    /// A result and a field of 3 x 3.
+    Crafting
+}
+
+/// Where the stack of a slot is.
+@derive(Copy, Eq, Show)
+pub enum Place { Bag { at: u8 }, Own { at: u8 }, Result }
+
+/// Slots in the order in which shift fills them, which can go backwards.
+@derive(Copy)
+struct Route { from: i32, to: i32 }
+
+fn Route.slots(r: Route) -> Vec<i32> {
+    let step = if r.from <= r.to { 1 } else { -1 }
+    Vec.from_fn(((r.to - r.from) * step + 1).to_u64(), { n => r.from + n.to_i32() * step })
+}
+
+/// Slots that the pointer passes while a button is held down.
+priv struct Drag { button: u8, slots: Vec<u8> }
+
+/// `slot` is in the numbers of the window.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Click { pub slot: i32, pub button: u8, pub kind: u8 }
+
+/// What came out of a click.
+pub struct Clicked {
+    pub thrown: Vec<Stack> = [],
+    /// Whether the slots of the window itself hold something else now.
+    pub changed_own: bool = false,
+}
+
+/// Where a slot of the player's own window is in the bag.
+pub fn slot_in_bag(slot: i32) -> Option<u64> { if Layout.Own.place(slot) is .Some(.Bag { at }) { .Some(at.to_u64()) } else { .None } }
+
+/// How many slots come before those of the player.
+fn Layout.top(l: Layout) -> i32 { match l { .Own => OWN_MAIN, .Container { slots } => slots.to_i32(), .Crafting => 1 + FIELD_OF_TABLE } }
+
+pub fn Layout.len(l: Layout) -> i32 { if l == .Own { OWN_SLOTS } else { l.top() + MAIN.to_i32() } }
+
+pub fn Layout.place(l: Layout, slot: i32) -> Option<Place> {
+    if slot < 0 || slot >= l.len() { return .None }
+    let top = l.top()
+    if slot >= top {
+        let i = slot - top + HOTBAR.to_i32()
+        return .Some(.Bag { at: (if slot == OWN_OFF_HAND && l == .Own { OFF_HAND.to_i32() } else if i < MAIN.to_i32() { i } else { i - MAIN.to_i32() }).to_u8() })
+    }
+    .Some(match l {
+        .Container { .. } => .Own { at: slot.to_u8() },
+        .Crafting => if slot == 0 { .Result } else { .Own { at: (slot - 1).to_u8() } },
+        .Own => if slot == 0 { .Result } else if slot < OWN_HEAD { .Bag { at: CRAFTING + slot.to_u8() - 1 } } else { .Bag { at: HEAD + OWN_HEAD.to_u8() - slot.to_u8() } },
+    })
+}
+
+/// How many of such a stack a slot takes. On the body there is one of each.
+pub fn Layout.limit(l: Layout, shelf: Shelf, slot: i32, s: Stack) -> u8 {
+    match l.place(slot) {
+        .Some(.Bag { at }) => if at >= FEET && at <= HEAD { if shelf.get(s).fits_players && shelf.get(s).worn_on == .Some(at) { 1 } else { 0 } } else { shelf.most(s) },
+        .Some(.Own { .. }) => shelf.most(s),
+        .Some(.Result) | .None => 0,
+    }
+}
+
+/// Where shift sends a stack: the first of these where something fits.
+fn Layout.routes(l: Layout, shelf: Shelf, slot: i32, s: Stack) -> Vec<Route> {
+    let (top, last) = (l.top(), l.len() - 1)
+    let hotbar = top + MAIN.to_i32() - HOTBAR.to_i32()
+    if slot < top {
+        let is_backwards = l is .Container { .. } || l.place(slot) == .Some(.Result)
+        if l == .Own { last = OWN_OFF_HAND - 1 }
+        return [if is_backwards { Route { from: last, to: top } } else { Route { from: top, to: last } }]
+    }
+    let between: Route = if slot >= hotbar { Route { from: top, to: hotbar - 1 } } else { Route { from: hotbar, to: hotbar + HOTBAR.to_i32() - 1 } }
+    match l {
+        .Container { .. } => [Route { from: 0, to: top - 1 }],
+        .Crafting => [Route { from: 1, to: top - 1 }, between],
+        .Own => {
+            let routes: Vec<Route> = []
+            if shelf.get(s).worn_on is .Some(at) && at != CHOSEN {
+                let worn = if at == OFF_HAND { OWN_OFF_HAND } else { OWN_HEAD + (HEAD - at).to_i32() }
+                if worn != slot { routes.push(Route { from: worn, to: worn }) }
+            }
+            routes.push(if slot == OWN_OFF_HAND { Route { from: top, to: OWN_OFF_HAND - 1 } } else { between })
+            routes
+        },
+    }
+}
+
+/// What a slot holds that is no result.
+fn Layout.get(l: Layout, b: Bag, own: [Stack], slot: i32) -> Option<Stack> {
+    match l.place(slot)? {
+        .Bag { at } => .Some(b.slots[at.to_u64()]),
+        .Own { at } => if at.to_u64() < own.len() { .Some(own[at.to_u64()]) } else { .None },
+        .Result => .None,
+    }
+}
+
+fn Layout.set(l: Layout, mut b: Bag, mut own: Vec<Stack>, slot: i32, s: Stack) {
+    match l.place(slot) {
+        .Some(.Bag { at }) => b.slots[at.to_u64()] = s,
+        .Some(.Own { at }) => own[at.to_u64()] = s,
+        .Some(.Result) | .None => (),
+    }
+}
+
+/// Does what a click does. `own` are the stacks of the window itself. They may change between two clicks.
+pub fn Layout.click(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, click: Click, is_creative: bool) -> Clicked {
+    let before = own.clone()
+    let thrown = l.act(mut b, mut own, shelf, click, is_creative)
+    thrown.retain { s => !s.is_empty() }
+    Clicked { thrown, changed_own: own != before }
+}
+
+fn Layout.act(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, click: Click, is_creative: bool) -> Vec<Stack> {
+    if click.kind == 5 {
+        l.pull(mut b, mut own, shelf, click, is_creative)
+        return []
+    }
+    b.drag = .None
+    if click.slot == OUTSIDE && click.kind == 0 && click.button <= RIGHT {
+        let count = if click.button == RIGHT { std.num.min(b.carried.count, 1) } else { b.carried.count }
+        let thrown = b.carried.of(count)
+        b.carried = b.carried.of(b.carried.count - count)
+        return [thrown]
+    }
+    let slot = click.slot
+    let there = l.get(b, own, slot) ?? { return [] }
+    match click.kind {
+        // The middle button, which also ends a drag over one slot, does nothing.
+        0 => if click.button <= RIGHT { l.press(mut b, mut own, shelf, slot, click.button == RIGHT) },
+        1 => l.send_all(mut b, mut own, shelf, slot),
+        2 => if click.button < HOTBAR || click.button == OFF_HAND { return [l.exchange(mut b, mut own, shelf, slot, click.button.to_u64())] },
+        3 => if is_creative && b.carried.is_empty() && !there.is_empty() { b.carried = there.of(shelf.most(there)) },
+        4 => if b.carried.is_empty() && !there.is_empty() {
+            let count = if click.button == 1 { there.count } else { 1 }
+            l.set(mut b, mut own, slot, there.of(there.count - count))
+            return [there.of(count)]
+        },
+        6 => if there.is_empty() { l.gather(mut b, mut own, shelf, click.button != 0) },
+        _ => (),
+    }
+    []
+}
+
+/// A click with the left or the right button on a slot.
+fn Layout.press(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, slot: i32, is_right: bool) {
+    let (there, carried) = (l.get(b, own, slot) ?? { return }, b.carried)
+    if carried.is_empty() {
+        let taken = if is_right { there.count - there.count / 2 } else { there.count }
+        b.carried = there.of(taken)
+        l.set(mut b, mut own, slot, there.of(there.count - taken))
+        return
+    }
+    let limit = l.limit(shelf, slot, carried)
+    let is_like = there.is_like(carried) && !there.is_empty()
+    if is_like && limit == 0 {
+        // A slot that only gives, gives all or nothing.
+        if there.count > shelf.free_in(carried) { return }
+        b.carried = carried.of(carried.count + there.count)
+        l.set(mut b, mut own, slot, Stack {})
+    } else if there.is_empty() || is_like {
+        let room = if limit > there.count { limit - there.count } else { 0 }
+        let moved = std.num.min(room, if is_right { 1u8 } else { carried.count })
+        if moved == 0 { return }
+        l.set(mut b, mut own, slot, carried.of(there.count + moved))
+        b.carried = carried.of(carried.count - moved)
+    } else if carried.count <= limit {
+        l.set(mut b, mut own, slot, carried)
+        b.carried = there
+    }
+}
+
+/// The number key: the slot and a place of the bag change what they hold. Returns what has no place any more.
+fn Layout.exchange(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, slot: i32, key: u64) -> Stack {
+    let (there, held) = (l.get(b, own, slot) ?? { return Stack {} }, b.slots[key])
+    if held.is_empty() {
+        b.slots[key] = there
+        l.set(mut b, mut own, slot, Stack {})
+        return Stack {}
+    }
+    let limit = l.limit(shelf, slot, held)
+    if limit == 0 { return Stack {} }
+    if held.count > limit {
+        l.set(mut b, mut own, slot, held.of(limit))
+        b.slots[key] = held.of(held.count - limit)
+        return b.add(shelf, there)
+    }
+    b.slots[key] = there
+    l.set(mut b, mut own, slot, held)
+    Stack {}
+}
+
+/// Shift and a click. It goes on as long as something goes away and something stays: of five pumpkins one goes on the head.
+fn Layout.send_all(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, slot: i32) {
+    loop {
+        let there = l.get(b, own, slot) ?? { return }
+        if there.is_empty() { return }
+        let left = l.send(mut b, mut own, shelf, l.routes(shelf, slot, there), there)
+        if left.count == there.count { return }
+        l.set(mut b, mut own, slot, left)
+    }
+}
+
+/// Puts a stack where the first route has room, and returns what is left of it.
+fn Layout.send(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, routes: [Route], s: Stack) -> Stack {
+    let left = s
+    for route in routes {
+        let slots = route.slots()
+        for only_started in [true, false] {
+            for slot in slots {
+                if left.is_empty() { return left }
+                let there = l.get(b, own, slot) ?? continue
+                if there.is_empty() == only_started || !there.is_empty() && !there.is_like(left) { continue }
+                let limit = l.limit(shelf, slot, left)
+                if limit <= there.count { continue }
+                let moved = std.num.min(limit - there.count, left.count)
+                l.set(mut b, mut own, slot, left.of(there.count + moved))
+                left = left.of(left.count - moved)
+            }
+        }
+        if left.count < s.count { return left }
+    }
+    left
+}
+
+/// A double click takes everything of the kind that the pointer carries, whole stacks last. With another button than the
+/// left one it begins with the last slot.
+fn Layout.gather(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, is_backwards: bool) {
+    if b.carried.is_empty() { return }
+    let most = shelf.most(b.carried)
+    for takes_full in [false, true] {
+        for n in 0..l.len() {
+            let slot = if is_backwards { l.len() - 1 - n } else { n }
+            let there = l.get(b, own, slot) ?? continue
+            if there.is_empty() || !there.is_like(b.carried) || !takes_full && there.count == most { continue }
+            // After a reload the pointer can carry more than a stack.
+            let moved = std.num.min(there.count, std.num.max(most, b.carried.count) - b.carried.count)
+            l.set(mut b, mut own, slot, there.of(there.count - moved))
+            b.carried = b.carried.of(b.carried.count + moved)
+        }
+    }
+}
+
+/// Three steps: the button goes down, passes slots, and is let go.
+fn Layout.pull(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, click: Click, is_creative: bool) {
+    let (step, button) = (click.button & 3, click.button >> 2 & 3)
+    let drag = std.mem.replace(mut b.drag, .None)
+    if b.carried.is_empty() || button == 3 || button == 2 && !is_creative { return }
+    if step == 0 {
+        if drag.is_none() { b.drag = .Some(Drag { button, slots: [] }) }
+        return
+    }
+    let .Some(way) = move drag else { return }
+    if way.button != button { return }
+    if step == 1 {
+        if l.get(b, own, click.slot) is .Some(there) {
+            let slot = click.slot.to_u8()
+            let fits = (there.is_empty() || there.is_like(b.carried)) && l.limit(shelf, click.slot, b.carried) > 0
+            let is_enough = button == 2 || b.carried.count.to_u64() > way.slots.len()
+            if fits && is_enough && !way.slots.contains(slot) { way.slots.push(slot) }
+        }
+        b.drag = .Some(way)
+        return
+    }
+    if step != 2 || way.slots.is_empty() { return }
+    if way.slots.len() == 1 {
+        if button <= RIGHT { l.press(mut b, mut own, shelf, way.slots[0].to_i32(), button == RIGHT) }
+        return
+    }
+    l.share_out(mut b, mut own, shelf, button, way.slots)
+}
+
+fn Layout.share_out(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf, button: u8, slots: [u8]) {
+    let whole = b.carried
+    let part = if button == 0 { (whole.count.to_u64() / slots.len()).to_u8() } else if button == RIGHT { 1u8 } else { shelf.most(whole) }
+    let left = whole.count
+    for slot in slots {
+        // Something may have come into the slot since the pointer passed it.
+        let there = l.get(b, own, slot.to_i32()) ?? continue
+        if !there.is_empty() && !there.is_like(whole) { continue }
+        let limit = l.limit(shelf, slot.to_i32(), whole)
+        let count = std.num.min(there.count.to_u32() + part.to_u32(), limit.to_u32()).to_u8()
+        if count <= there.count { continue }
+        l.set(mut b, mut own, slot.to_i32(), whole.of(count))
+        left -= std.num.min(count - there.count, left)
+    }
+    b.carried = whole.of(left)
+}
+
+/// Gives back what the pointer carries and what lies in slots that belong to nobody, and returns what has no place any
+/// more.
+pub fn Layout.close(l: Layout, mut b: Bag, mut own: Vec<Stack>, shelf: Shelf) -> Vec<Stack> {
+    b.drag = .None
+    let loose: Vec<Stack> = [b.carried]
+    b.carried = Stack {}
+    let field: Vec<i32> = match l { .Own => [i for i in 1..OWN_HEAD], .Crafting => [i for i in 1..l.top()], .Container { .. } => [] }
+    for slot in field {
+        loose.push(l.get(b, own, slot) ?? continue)
+        l.set(mut b, mut own, slot, Stack {})
+    }
+    let left = [b.add(shelf, stack) for stack in loose if !stack.is_empty()]
+    left.retain { stack => !stack.is_empty() }
+    left
+}
