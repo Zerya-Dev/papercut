@@ -1,6 +1,8 @@
 export PATH := env("PATH") + ":" + env("HOME") + "/.blood/bin"
 
-extractor := "blood run extractor.main --"
+# Blood keeps only the last program of a store ready to continue, and in the store of the server that has to be the server
+tools_store := ".blood/store-tools"
+extractor := "blood --db " + tools_store + " run extractor.main --"
 
 [private]
 default:
@@ -228,7 +230,7 @@ extract:
 # `blood build` takes 0.1 s to see that nothing changed, which is too long for something in front of other commands
 [private]
 dev:
-    @[ -x .blood/dev ] && [ -z "$(find pkg/dev workspace.blood -newer .blood/dev)" ] || { blood build --release dev.main -o .blood/dev && touch .blood/dev; }
+    @[ -x .blood/dev ] && [ -z "$(find pkg/dev workspace.blood -newer .blood/dev)" ] || { blood --db {{ tools_store }} build --release dev.main -o .blood/dev && touch .blood/dev; }
 
 [private]
 mpt-install:
