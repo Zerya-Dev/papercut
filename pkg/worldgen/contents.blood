@@ -1,0 +1,143 @@
+namespace worldgen
+
+/// What one block keeps beside its state. All that such blocks share lies once in `Decorator.kinds`.
+@derive(Copy, Eq, Show)
+pub struct Content {
+    /// A place in `Chunk.blocks`.
+    pub at: u32,
+    /// A place in `Decorator.kinds`.
+    pub kind: u16,
+    /// What stood there when it was written. Another block there does not have it any more.
+    block: u16,
+    /// The seed of the loot, or the bees, see `Decorator.add_own`.
+    number: i64,
+}
+
+/// `state` is one of the blocks that keep such `fields`, which are as in a saved world.
+pub struct ContentKind { pub state: u16, pub fields: nbt.Compound }
+
+/// For blocks that have data, but nothing that anybody needs.
+const NO_CONTENT: u16 = 0
+const TABLE_FIELD: str = "LootTable"
+const SEED_FIELD: str = "LootTableSeed"
+const BEES: str = "bees"
+
+/// What the code itself puts into blocks: loot tables, and mobs of spawners.
+const CODE_TABLES: [str; 18] = [
+    "chests/simple_dungeon", "chests/spawn_bonus_chest", "chests/buried_treasure", "chests/desert_pyramid", "chests/jungle_temple", "chests/jungle_temple_dispenser",
+    "chests/igloo_chest", "chests/shipwreck_map", "chests/shipwreck_treasure", "chests/shipwreck_supply", "chests/underwater_ruin_big", "chests/underwater_ruin_small",
+    "chests/end_city_treasure", "chests/woodland_mansion", "chests/nether_bridge", "chests/stronghold_corridor", "chests/stronghold_crossing", "chests/stronghold_library",
+]
+const CODE_ARCHAEOLOGY: [(str, str); 3] = [("archaeology/desert_pyramid", "suspicious_sand"), ("archaeology/ocean_ruin_warm", "suspicious_sand"), ("archaeology/ocean_ruin_cold", "suspicious_gravel")]
+const CODE_MOBS: [str; 6] = ["skeleton", "zombie", "spider", "cave_spider", "silverfish", "blaze"]
+
+/// The kinds of contents, each once.
+struct ContentKinds { list: Vec<ContentKind> = [], numbers: Map<str, u16> = Map.new(), named: Map<str, u16> = Map.new() }
+
+fn ContentKinds.new() -> ContentKinds { ContentKinds { list: [ContentKind { state: 0, fields: nbt.Compound.new() }] } }
+
+fn ContentKinds.of_code(blocks: Blocks) -> ContentKinds fails { pack.BadPack } {
+    let kinds = ContentKinds.new()
+    let (chest, spawner) = (blocks.number("minecraft:chest")?, blocks.number("minecraft:spawner")?)
+    for table in CODE_TABLES { kinds.named.insert(table.clone(), kinds.add(chest, with_table(nbt.Compound.new(), "minecraft:$table"))) }
+    for (table, block) in CODE_ARCHAEOLOGY { kinds.named.insert(table.clone(), kinds.add(blocks.number("minecraft:$block")?, with_table(nbt.Compound.new(), "minecraft:$table"))) }
+    for mob in CODE_MOBS {
+        let (data, entity, fields) = (nbt.Compound.new(), nbt.Compound.new(), nbt.Compound.new())
+        entity.set("id", nbt.Value.of("minecraft:$mob"))
+        data.set("entity", .Compound(entity))
+        fields.set("SpawnData", .Compound(data))
+        kinds.named.insert(mob.clone(), kinds.add(spawner, fields))
+    }
+    let hive = nbt.Compound.new()
+    hive.set(BEES, .List(nbt.List.new()))
+    kinds.named.insert(BEES.clone(), kinds.add(blocks.number("minecraft:bee_nest")?, hive))
+    kinds
+}
+
+fn with_table(move fields: nbt.Compound, table: str) -> nbt.Compound {
+    fields.set(TABLE_FIELD, nbt.Value.of(table))
+    fields
+}
+
+/// More kinds than have a number are lost, but no pack has as many.
+fn ContentKinds.add(mut kinds: ContentKinds, state: u16, move fields: nbt.Compound) -> u16 {
+    let text = "$state ${nbt.Value.Compound(fields.clone()).compact()}"
+    if kinds.numbers.lookup(text) is .Some(known) { return known }
+    if kinds.list.len() > std.u16.MAX.to_u64() { return NO_CONTENT }
+    let number = kinds.list.len().to_u16()
+    kinds.list.push(ContentKind { state, fields })
+    kinds.numbers.insert(text, number)
+    number
+}
+
+/// The numbers here of the kinds that others gave their own numbers.
+fn ContentKinds.add_all(mut kinds: ContentKinds, others: ContentKinds) -> Vec<u16> {
+    let numbers: Vec<u16> = [NO_CONTENT]
+    for i in 1..others.list.len() { numbers.push(kinds.add(others.list[i].state, others.list[i].fields.clone())) }
+    numbers
+}
+
+pub fn Decorator.kinds(d: Decorator) -> [ContentKind] from { d } { d.contents.list.view_of() }
+
+/// What blocks of the chunk keep.
+pub fn Decorator.contents_of(d: Decorator, c: Chunk) -> Vec<Content> {
+    [own for own in c.contents if own.kind != NO_CONTENT && d.states.block_of[c.blocks[own.at.to_u64()].to_u64()] == own.block]
+}
+
+/// Adds what differs from block to block to the fields of its kind.
+pub fn Decorator.add_own(d: Decorator, c: Content, mut fields: nbt.Compound) {
+    if c.number == 0 { return }
+    let kind = d.contents.list[c.kind.to_u64()].fields
+    if kind.has(BEES) { fields.set(BEES, .List(bees_in(c.number))) }
+    if kind.has(TABLE_FIELD) { fields.set(SEED_FIELD, .Long(c.number)) }
+}
+
+const LONGEST_IN_HIVE: i32 = 599
+const BEE_BITS: i64 = 10
+
+/// A one, then for each bee how long it has been in the hive.
+fn bees_in(number: i64) -> nbt.List {
+    let bees: Vec<nbt.Value> = []
+    let left = number
+    while left > 1 {
+        let (bee, entity) = (nbt.Compound.new(), nbt.Compound.new())
+        entity.set("id", nbt.Value.of("minecraft:bee"))
+        bee.set("entity_data", .Compound(entity))
+        bee.set("ticks_in_hive", .Int((left & 1023).to_i32()))
+        bee.set("min_ticks_in_hive", .Int(600))
+        bees.push(.Compound(bee))
+        left = left >> BEE_BITS
+    }
+    bees.reverse()
+    nbt.List.of(bees)
+}
+
+/// Whether the block takes loot, and so draws a seed.
+fn Decorator.is_container(d: Decorator, state: u16) -> bool { d.has(d.names.containers, state) }
+
+/// Says what the block here keeps, in place of what was said before.
+fn Decorator.keep(d: Decorator, mut a: Area, at: Pos, kind: u16, number: i64) {
+    if !a.has_height(at.y) || !a.has_column(at.x, at.z) { return }
+    let (chunk, column) = a.column(at.x, at.z)
+    let row = a.row(column, at.y)
+    let block = d.states.block_of[a.chunks[chunk].blocks[row].to_u64()]
+    let own = Content { at: row.to_u32(), kind, block, number }
+    match a.chunks[chunk].contents.find_index({ other => other.at == own.at }) {
+        .Some(i) => a.chunks[chunk].contents[i] = own,
+        .None => if kind != NO_CONTENT { a.chunks[chunk].contents.push(own) },
+    }
+}
+
+/// The number of something that `CODE_TABLES` or one of the other lists has.
+fn Decorator.content_named(d: Decorator, name: str) -> u16 { d.contents.named.get(name) ?? NO_CONTENT }
+
+/// Gives a container its table. The seed is drawn from the source of the feature or structure, which goes on with it.
+fn Decorator.fill_container(d: Decorator, mut a: Area, at: Pos, table: str) {
+    if !d.is_container(a.at(at)) { return }
+    let seed = a.random.long()
+    d.keep(mut a, at, d.content_named(table), seed)
+}
+
+fn Decorator.set_spawner(d: Decorator, mut a: Area, at: Pos, mob: str) {
+    if a.at(at) == d.names.spawner { d.keep(mut a, at, d.content_named(mob), 0) }
+}

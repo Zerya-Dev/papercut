@@ -19,7 +19,16 @@ enum Processor {
 }
 
 @derive(Copy)
-struct TemplateRule { input: RuleTest, place: RuleTest, position: PositionTest, output: u16 }
+struct TemplateRule { input: RuleTest, place: RuleTest, position: PositionTest, output: u16, data: DataChange = .Keep }
+
+/// What a rule does with the data of a block. A table takes the place of the old data.
+@derive(Copy)
+enum DataChange {
+    Keep,
+    Clear,
+    /// The seed comes from the source of the rule.
+    Loot { kind: u16 },
+}
 
 /// Accepts a place more or less often by how far it is from the template.
 @derive(Copy)
@@ -56,7 +65,7 @@ struct Stance {
 
 /// A block of a template on its way.
 @derive(Copy)
-struct Carried { at: Pos, own: Pos, state: u16, has_data: bool }
+struct Carried { at: Pos, own: Pos, state: u16, has_data: bool, content: u16, number: i64 }
 
 struct TemplateChoice { weight: i32, template: u32, turns: Vec<i32> }
 
@@ -148,7 +157,8 @@ fn FeatureLoader.one_processor(mut l: FeatureLoader, own: Json) -> Option<Vec<Pr
                     let input = l.rule_test(rule.get("input_predicate")?)?
                     let place = l.rule_test(rule.get("location_predicate")?)?
                     let position = if rule.find("position_predicate") is .Some(given) { read_position_test(given)? } else { PositionTest.Always }
-                    rules.push(TemplateRule { input, place, position, output })
+                    let data = if rule.find("block_entity_modifier") is .Some(given) { l.read_data_change(given, output)? } else { DataChange.Keep }
+                    rules.push(TemplateRule { input, place, position, output, data })
                 }
                 processors.push(.Rules { rules })
             },
@@ -173,6 +183,19 @@ fn FeatureLoader.state_set(mut l: FeatureLoader, json: Json) -> u32 fails { pack
         } else { members[l.blocks.state(given)?.to_u64()] = true }
     }
     l.add_set("list ${l.sets.len()}", members)
+}
+
+fn FeatureLoader.read_data_change(mut l: FeatureLoader, json: Json, state: u16) -> DataChange fails { pack.BadPack } {
+    let kind = json.get("type")?
+    match kind.id()? {
+        "minecraft:passthrough" => .Keep,
+        "minecraft:clear" => .Clear,
+        "minecraft:append_loot" => .Loot { kind: l.contents.add(state, with_table(nbt.Compound.new(), json.get("loot_table")?.id()?)) },
+        other => {
+            l.skip_type(other)
+            .Keep
+        },
+    }
 }
 
 fn heightmap_kind(json: Json) -> u64 fails { pack.BadPack } {
@@ -336,6 +359,21 @@ fn PositionTest.accepts(own: PositionTest, mut random: StageRandom, at: Pos, fro
     }
 }
 
+fn Carried.change_data(mut block: Carried, change: DataChange, mut random: StageRandom) {
+    match change {
+        .Keep => return,
+        .Clear => {
+            block.content = NO_CONTENT
+            block.number = 0
+        },
+        .Loot { kind } => {
+            block.content = kind
+            block.number = random.long()
+        },
+    }
+    block.has_data = true
+}
+
 /// Lets a processor change a block. The answer is whether the block stays.
 fn Decorator.process(d: Decorator, mut a: Area, stance: Stance, processor: Processor, joints: Vec<(Pos, u16)>, mut block: Carried) -> bool {
     match processor {
@@ -354,6 +392,7 @@ fn Decorator.process(d: Decorator, mut a: Area, stance: Stance, processor: Proce
                 if !d.accepts(mut random, rule.input, block.state, block.at.y) || !d.accepts(mut random, rule.place, now, block.at.y) { continue }
                 if !rule.position.accepts(mut random, block.at, stance.middle ?? stance.at) { continue }
                 block.state = rule.output
+                block.change_data(rule.data, mut random)
                 return true
             }
             true
@@ -441,7 +480,7 @@ fn Decorator.put_template(d: Decorator, mut a: Area, template: Template, lists: 
     let is_capped = std.slice.any(lists, { list => std.slice.any(d.processors[list.to_u64()], { p => match p { .Capped { .. } => true, _ => false } }) })
     let kept: Vec<Carried> = []
     for block in template.blocks {
-        let own = Carried { at: stance.place(block.at), own: block.at, state: template.palettes[palette][block.state.to_u64()], has_data: block.has_data }
+        let own = Carried { at: stance.place(block.at), own: block.at, state: template.palettes[palette][block.state.to_u64()], has_data: block.has_data, content: block.content, number: block.number }
         if !is_capped && !stance.allows(own.at) { continue }
         let stays = true
         for list in lists {
@@ -464,7 +503,11 @@ fn Decorator.put_template(d: Decorator, mut a: Area, template: Template, lists: 
         let before = d.facts_at(mut a, place)
         let is_written = if stance.is_final { a.set(d.facts, place, state) } else { d.write(mut a, place, state) }
         if !is_written { continue }
-        if block.has_data && d.has(d.names.containers, state) { let _ = a.random.long() }
+        if block.has_data {
+            // Vanilla draws a seed also for a container that has no table.
+            let number = if d.is_container(state) { a.random.long() } else { block.number }
+            d.keep(mut a, place, block.content, number)
+        }
         let own = d.fact(state)
         if !stance.is_final && a.add_part(place, LOG) { written.push(place) }
         if !stance.takes_water { continue }
