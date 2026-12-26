@@ -263,3 +263,27 @@ test("arrow: a burning one sets a cow on fire for 5 seconds", async (context) =>
   await step(130)
   report(context, cow)
 })
+
+for (const block of ["fire", "soul_fire"]) {
+  test(`item: ${block.replace("_", " ")} does not hurt it while it comes out of a block`, async ({ scene, server, player, step, check }) => {
+    const ground = block === "fire" ? "netherrack" : "soul_sand"
+    const solid = [0, 1, 2].flatMap((y) => [-1, 0, 1].flatMap((z) => [1, 2, 3, 4, 5, 6].map((x) => [`${x} ${y} ${z}`, y === 0 ? ground : "stone"])))
+    await scene.place({ ...Object.fromEntries(solid), "3 1 0": block, "4 1 0": block, "5 1 0": block })
+    await player.moveTo("0.5 8 0.5")
+    await player.moveTo("0.5 12 0.5")
+    const seen: Record<string, string> = {}
+    for (const x of [3.05, 3.08, 3.11, 3.4]) {
+      await player.command(`summon item ${1 + x} 65.5 1.5 {Item:{id:"stone",count:1}}`)
+      const each: number[] = []
+      for (let tick = 0; tick < 6; tick++) {
+        await step()
+        each.push((await server.entities("item")).length)
+      }
+      seen[x] = each.join(" ")
+      await player.command("kill @e[type=item]")
+      await step()
+    }
+    check("left after each tick", seen)
+    check("flames", flames(player, "item"))
+  })
+}
