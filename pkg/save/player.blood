@@ -95,19 +95,21 @@ fn Names.read_player(n: Names, c: nbt.Compound, spawn: entity.Spot) -> world.Bel
     }
     b.fall = c.number("fall_distance") ?? 0.0
     b.mode = mode_of(c.whole("playerGameType") ?? 0)
-    b.health = std.num.clamp(c.number("Health") ?? 20.0, 0.0, 20.0).to_f32()
+    let (values, modifiers) = read_attributes(c, { place => entity.usual_of_player(place) })
+    b.values = values
+    b.modifiers = modifiers
+    b.effects = read_effects(c)
+    b.health = std.num.clamp(c.number("Health") ?? 20.0, 0.0, most_health(b)).to_f32()
     b.food = world.Food {
         level: std.num.clamp(c.whole("foodLevel") ?? 20, 0, 20).to_u8(),
         saturation: std.num.clamp(c.number("foodSaturationLevel") ?? 5.0, 0.0, 20.0).to_f32(),
         exhaustion: std.num.clamp(c.number("foodExhaustionLevel") ?? 0.0, 0.0, 40.0).to_f32(),
         timer: std.num.clamp(c.whole("foodTickTimer") ?? 0, 0, 80).to_u8(),
     }
-    if c.list("Inventory") is .Some(list) {
-        for one in list.items() {
-            let .Compound(fields) = one else { continue }
-            let slot = fields.whole("Slot") ?? 0
-            if slot >= 0 && slot.to_u64() < SLOTS_IN_BAG { b.slots[slot.to_u64()] = n.read_stack(fields) }
-        }
+    if c.list("Inventory") is .Some(list) { n.read_slots(list, mut b.slots, SLOTS_IN_BAG) }
+    if c.list("EnderItems") is .Some(list) && !list.items().is_empty() {
+        b.ender_chest = Vec.filled(world.ENDER_CHEST_SIZE.to_u64(), item.Kept {})
+        n.read_slots(list, mut b.ender_chest, b.ender_chest.len())
     }
     if c.compound("equipment") is .Some(worn) {
         for (name, slot) in WORN { if worn.compound(name) is .Some(fields) { b.slots[slot] = n.read_stack(fields) } }
@@ -118,6 +120,13 @@ fn Names.read_player(n: Names, c: nbt.Compound, spawn: entity.Spot) -> world.Bel
 }
 
 const FARTHEST: f64 = 30000000.0
+
+fn most_health(b: world.Belongings) -> f64 {
+    let (tuning, most) = (entity.Tuning {}, entity.Attribute.MaxHealth)
+    let usual = entity.usual_of_player(most.place())
+    tuning.take_back(b.values, b.modifiers, { place => entity.usual_of_player(place) })
+    tuning.value(most, usual)
+}
 
 fn numbers_of(c: nbt.Compound, name: str, count: u64) -> Option<Vec<f64>> {
     let list = c.list(name)?
@@ -162,42 +171,66 @@ fn Names.write_player(n: Names, mut c: nbt.Compound, b: world.Belongings, uuid: 
     c.set("foodExhaustionLevel", .Float(b.food.exhaustion))
     c.set("foodTickTimer", .Int(b.food.timer.to_i32()))
     c.set("SelectedItemSlot", .Int(b.chosen.to_i32()))
+    write_attributes(mut c, b.values, b.modifiers, { place => entity.usual_of_player(place) })
+    write_effects(mut c, b.effects)
     n.write_bag(mut c, b)
 }
 
-fn Names.write_bag(n: Names, mut c: nbt.Compound, b: world.Belongings) {
+fn Names.read_slots(n: Names, list: nbt.List, mut into: Vec<item.Kept>, size: u64) {
+    for one in list.items() {
+        let .Compound(fields) = one else { continue }
+        let slot = fields.whole("Slot") ?? 0
+        if slot >= 0 && slot.to_u64() < size { into[slot.to_u64()] = n.read_stack(fields) }
+    }
+}
+
+/// What the file gets in each slot. Unknown items stay until something else lies there, and then they go to `lost`.
+fn Names.slots_for_file(n: Names, c: nbt.Compound, name: str, stacks: [item.Kept], mut lost: Vec<nbt.Compound>) -> Vec<(u64, nbt.Compound)> {
     let old: Map<u64, nbt.Compound> = Map.new()
-    let lost: Vec<nbt.Compound> = []
     let slots: Vec<(u64, nbt.Compound)> = []
-    if c.list(KEPT_ITEMS) is .Some(list) { for one in list.items() { if one is .Compound(fields) { lost.push(fields.clone()) } } }
-    if c.list("Inventory") is .Some(list) {
+    if c.list(name) is .Some(list) {
         for one in list.items() {
             let .Compound(fields) = one else { continue }
             let slot = fields.whole("Slot") ?? 0
-            if slot < 0 || slot.to_u64() >= SLOTS_IN_BAG { slots.push((slot.to_u64(), fields.clone())) } else { old.insert(slot.to_u64(), fields.clone()) }
+            if slot < 0 || slot.to_u64() >= stacks.len() { slots.push((slot.to_u64(), fields.clone())) } else { old.insert(slot.to_u64(), fields.clone()) }
         }
     }
-    for slot in 0..SLOTS_IN_BAG {
+    for slot in 0..stacks.len() {
         let before = old.remove(slot)
         let is_unknown = if before is .Some(fields) { n.is_unknown(fields) } else { false }
-        if !b.slots[slot].is_empty() {
-            let new = n.stack_fields(b.slots[slot], if is_unknown { .None } else { before.clone() })
+        if !stacks[slot].is_empty() {
+            let new = n.stack_fields(stacks[slot], if is_unknown { .None } else { before.clone() })
             slots.push((slot, new))
             if is_unknown && move before is .Some(fields) { lost.push(move fields) }
         } else if is_unknown && move before is .Some(fields) { slots.push((slot, move fields)) }
     }
-    for slot in 0..SLOTS_IN_BAG {
-        if std.slice.any(slots, { taken => taken.0 == slot }) { continue }
-        let .Some(one) = move lost.try_remove(0) else { break }
-        slots.push((slot, one))
-    }
+    slots
+}
+
+fn slot_list(move slots: Vec<(u64, nbt.Compound)>) -> nbt.Value {
     slots.sort_by { x, y => x.0.cmp(y.0) }
     let list: Vec<nbt.Value> = []
     for (slot, fields) in move slots {
         fields.set("Slot", .Byte(slot.to_i8()))
         list.push(.Compound(move fields))
     }
-    c.set("Inventory", .List(nbt.List.of(list)))
+    .List(nbt.List.of(list))
+}
+
+fn Names.write_bag(n: Names, mut c: nbt.Compound, b: world.Belongings) {
+    let lost: Vec<nbt.Compound> = []
+    if c.list(KEPT_ITEMS) is .Some(list) { for one in list.items() { if one is .Compound(fields) { lost.push(fields.clone()) } } }
+    if !b.ender_chest.is_empty() {
+        let kept = n.slots_for_file(c, "EnderItems", b.ender_chest, mut lost)
+        c.set("EnderItems", slot_list(kept))
+    }
+    let slots = n.slots_for_file(c, "Inventory", b.slots[..SLOTS_IN_BAG], mut lost)
+    for slot in 0..SLOTS_IN_BAG {
+        if std.slice.any(slots, { taken => taken.0 == slot }) { continue }
+        let .Some(one) = move lost.try_remove(0) else { break }
+        slots.push((slot, one))
+    }
+    c.set("Inventory", slot_list(slots))
     if lost.is_empty() { c.remove(KEPT_ITEMS) } else { c.set(KEPT_ITEMS, .List(nbt.List.of([.Compound(fields.clone()) for fields in lost]))) }
     c.change("equipment", { mut worn =>
         for (name, slot) in WORN {

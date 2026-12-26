@@ -15,6 +15,8 @@ test "a player comes back as he left" {
         b.slots[35] = item.Kept { item: PICKAXE, count: 1, worn: 9 }
         b.slots[39] = item.Kept { item: 1, count: 1 }
         b.slots[40] = item.Kept { item: STICK, count: 5 }
+        b.ender_chest = Vec.filled(world.ENDER_CHEST_SIZE.to_u64(), item.Kept {})
+        b.ender_chest[26] = item.Kept { item: PICKAXE, count: 1, worn: 4 }
         for file in s.pack_player(STEVE, b, false, "now")? {
             assert file.path == STEVE_FILE
             put_file("w", file)?
@@ -33,11 +35,13 @@ test "what Papercut does not know stays in the file of a player" {
     names.write_player(mut same, b, STEVE, OVERWORLD)
     for name in ["Inventory", "equipment", "EnderItems", "XpLevel"] { assert same.get(name).get()?.format() == fields.get(name).get()?.format() }
 
+    // An unknown item goes to a free slot if something else lies in its own, also from an ender chest.
     b.slots[0].count = 2
+    b.ender_chest[0] = item.Kept { item: 1, count: 1 }
     b.slots[1] = item.Kept { item: 1, count: 1 }
     names.write_player(mut same, b, STEVE, OVERWORLD)
-    let wanted = compound("{Inventory: [{Slot: 0b, id: \"$known\", count: 2, components: {\"minecraft:custom_name\": \"Blade\"}}, {Slot: 1b, id: \"$known\", count: 1}, {Slot: 2b, id: \"my:axe\", count: 1}, {Slot: 3b, id: \"my:sword\", count: 1}]}")?
-    same.fields.retain { field => field.name.is("Inventory") }
+    let wanted = compound("{Inventory: [{Slot: 0b, id: \"$known\", count: 2, components: {\"minecraft:custom_name\": \"Blade\"}}, {Slot: 1b, id: \"$known\", count: 1}, {Slot: 2b, id: \"my:axe\", count: 1}, {Slot: 3b, id: \"my:x\", count: 1}, {Slot: 4b, id: \"my:sword\", count: 1}], EnderItems: [{Slot: 0b, id: \"$known\", count: 1}]}")?
+    same.fields.retain { field => field.name.is("Inventory") || field.name.is("EnderItems") }
     assert same == wanted
 }
 
@@ -102,4 +106,56 @@ test "whoever comes from another dimension begins at the start place, with all h
         assert (found.x, found.y, found.z, found.fall) == (s.spawn.x, s.spawn.y, s.spawn.z, 0.0)
         assert found.health == 11.0 && found.chosen == 4
     } }
+}
+
+test "effects and attributes of a player go on, and unknown effects stay" {
+    let names = Names.new(sample_blocks()?, ["plains"])
+    let file = compound("{DataVersion: $DATA_VERSION, Health: 24f, attributes: [{id: \"minecraft:luck\", base: 5d}, {id: \"minecraft:max_health\", base: 20d, modifiers: [{id: \"my:more\", amount: 6d, operation: \"add_value\"}]}], active_effects: [{id: \"minecraft:speed\", duration: -1, show_icon: 1b}, {id: \"minecraft:haste\", amplifier: 1b, duration: 90, show_icon: 0b, show_particles: 0b, hidden_effect: {duration: -1, show_icon: 1b}}]}")?
+    let b = names.read_player(file, entity.Spot {})
+    assert b.health == 24.0 && b.values.len() == 1 && b.values[0].1 == 5.0 && b.modifiers.len() == 1
+    assert b.effects == [world.Effect { kind: .Haste, doses: [world.Dose { amplifier: 1, left: 90, is_hidden: true }, world.Dose { amplifier: 0, left: -1 }] }]
+    let same = file.clone()
+    names.write_player(mut same, b, STEVE, OVERWORLD)
+    for name in ["attributes", "active_effects", "Health"] { assert same.get(name).get()?.format() == file.get(name).get()?.format() }
+
+    b.effects[0].doses[0].left = 50
+    b.modifiers.clear()
+    names.write_player(mut same, b, STEVE, OVERWORLD)
+    assert same.get("active_effects").get()?.format().contains("hidden_effect: {duration: -1, show_icon: 1b}")
+    let again = names.read_player(same, entity.Spot {})
+    assert again.effects == b.effects && again.modifiers.is_empty() && again.health == 20.0
+    assert effect_of(compound("{id: \"speed\"}")?).is_none() && same.get("active_effects").get()?.format().contains("minecraft:speed")
+    b.effects.clear()
+    names.write_player(mut same, b, STEVE, OVERWORLD)
+    assert !same.get("active_effects").get()?.format().contains("haste")
+}
+
+test "each way in which a modifier changes an attribute keeps its name" {
+    let names = Names.new(sample_blocks()?, ["plains"])
+    let all = std.text.join(["{id: \"my:$name\", amount: 0.5d, operation: \"$name\"}" for name in ["add_value", "add_multiplied_base", "add_multiplied_total"]], ", ")
+    let file = compound("{DataVersion: $DATA_VERSION, attributes: [{id: \"minecraft:luck\", base: 0d, modifiers: [$all]}]}")?
+    let b = names.read_player(file, entity.Spot {})
+    assert [m.operation for (_, m) in b.modifiers] == [.AddValue, .AddMultipliedBase, .AddMultipliedTotal]
+    let new = nbt.Compound.new()
+    names.write_player(mut new, b, STEVE, OVERWORLD)
+    assert names.read_player(new, entity.Spot {}).modifiers == b.modifiers
+}
+
+test "an effect that got older keeps the rest, and one without time left is over" {
+    let names = Names.new(sample_blocks()?, ["plains"])
+    let file = compound("{DataVersion: $DATA_VERSION, active_effects: [{id: \"minecraft:haste\", amplifier: 2b, duration: 90, ambient: 1b, show_icon: 0b, hidden_effect: {amplifier: 1b, show_icon: 1b, hidden_effect: {duration: 200, show_icon: 0b, \"my:field\": 1b}}}]}")?
+    let b = names.read_player(file, entity.Spot {})
+    assert b.effects[0].doses == [world.Dose { amplifier: 2, left: 90 }, world.Dose { amplifier: 0, left: 200 }]
+    b.effects[0].doses[0].left = 50
+    b.effects[0].doses[1].left = 160
+    let written = file.clone()
+    names.write_player(mut written, b, STEVE, OVERWORLD)
+    let old = compound("{of: [{id: \"minecraft:haste\", amplifier: 2b, duration: 50, ambient: 1b, show_icon: 0b, hidden_effect: {duration: 160, show_icon: 0b, \"my:field\": 1b}}]}")?
+    assert written.get("active_effects").get()?.format() == old.get("of").get()?.format()
+
+    // A stronger one from the game has nothing of the old one.
+    b.effects[0].doses = [world.Dose { amplifier: 2, left: 900 }]
+    names.write_player(mut written, b, STEVE, OVERWORLD)
+    assert written.get("active_effects").get()?.format() == compound("{of: [{amplifier: 2b, show_icon: 1b, duration: 900, id: \"minecraft:haste\"}]}")?.get("of").get()?.format()
+    assert names.read_player(compound("{DataVersion: $DATA_VERSION, active_effects: [{id: \"minecraft:haste\"}]}")?, entity.Spot {}).effects.is_empty()
 }
