@@ -1,0 +1,159 @@
+namespace item
+
+/// Where clicks can also make things: it knows the recipes.
+@derive(Copy)
+pub struct Workshop {
+    pub items: view Items,
+    pub recipes: view Recipes,
+    /// The only recipes of the book that give something. Without it all of them do.
+    pub known: Option<view Set<u32>> = .None,
+}
+
+/// What came out of a click where things can be made.
+pub struct Crafted {
+    pub thrown: Vec<Stack> = [],
+    /// Whether the slots of the window itself hold something else now.
+    pub changed_own: bool = false,
+    /// The places of the recipes in the list that something was made with.
+    pub used: Vec<u32> = [],
+}
+
+const FIELD_OF_BAG: u64 = 4
+
+/// The stacks of a window before anything lies in it. In a crafting table the last one is the result.
+pub fn Layout.empty_slots(l: Layout) -> Vec<Stack> {
+    let count: u64 = match l { .Own => 0, .Container { slots } => slots.to_u64(), .Crafting => FIELD + 1 }
+    Vec.filled(count, Stack {})
+}
+
+/// What lies in the slot of the result.
+pub fn Layout.result(l: Layout, b: Bag, own: [Stack]) -> Stack {
+    match l { .Own => b.made, .Crafting => if own.len() > FIELD { own[FIELD] } else { Stack {} }, .Container { .. } => Stack {} }
+}
+
+fn Layout.set_result(l: Layout, mut b: Bag, mut own: Vec<Stack>, made: Stack) {
+    match l { .Own => b.made = made, .Crafting => own[FIELD] = made, .Container { .. } => () }
+}
+
+/// The first slot of the crafting field is 1. Nothing for a window without one.
+fn Layout.field(l: Layout, b: Bag, own: [Stack]) -> Vec<Stack> {
+    match l {
+        .Own => b.slots[CRAFTING.to_u64()..].to_vec(),
+        .Crafting => own[..FIELD].to_vec(),
+        .Container { .. } => [],
+    }
+}
+
+fn width_of(field: [Stack]) -> u64 { if field.len() == FIELD_OF_BAG { 2 } else { WIDEST } }
+
+/// The recipe for a field, by its place in the list.
+fn Workshop.recipe_for(w: Workshop, variants: Variants, field: [Stack]) -> Option<u32> {
+    let number = w.recipes.find(Shelf { items: w.items, variants }, Field { stacks: field, width: width_of(field) })?
+    if w.known is .Some(known) && w.recipes.list[number.to_u64()].is_in_book() && !known.contains(number) { .None } else { .Some(number) }
+}
+
+/// Whether players have to learn it.
+pub fn Recipe.is_in_book(r: Recipe) -> bool {
+    match r.way {
+        .Shaped { .. } | .Shapeless { .. } | .Transmute { .. } | .Dye { .. } | .Imbue { .. } | .Cook { .. } | .Cut { .. } | .Smith { .. } => true,
+        _ => false,
+    }
+}
+
+/// Works out the result again. After every change of the field, also one that no click made.
+pub fn Workshop.refresh(w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>) {
+    let field = l.field(b, own)
+    if field.is_empty() { return }
+    if l == .Own { for i in 0..FIELD_OF_BAG { b.tried[i] = field[i] } }
+    let made = if w.recipe_for(variants, field) is .Some(number) { w.recipes.make(number, w.items, mut variants, Field { stacks: field, width: width_of(field) }) } else { Stack {} }
+    l.set_result(mut b, mut own, made)
+}
+
+/// Does what a click does in any window. `own` are the stacks of the window itself.
+pub fn Workshop.click(w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>, click: Click, is_creative: bool) -> Crafted {
+    if l.place(click.slot) == .Some(.Result) && click.kind != DRAG { return w.take(mut variants, l, mut b, mut own, click, is_creative) }
+    let before = l.field(b, own)
+    let clicked = l.click(mut b, mut own, Shelf { items: w.items, variants }, click, is_creative)
+    if l.field(b, own) != before { w.refresh(mut variants, l, mut b, mut own) }
+    Crafted { thrown: clicked.thrown, changed_own: clicked.changed_own }
+}
+
+/// A click on the result.
+fn Workshop.take(w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>, click: Click, is_creative: bool) -> Crafted {
+    b.drag = .None
+    let done = Crafted {}
+    let before = own.clone()
+    let made = l.result(b, own)
+    let most = Shelf { items: w.items, variants }.most(made)
+    match click.kind {
+        0 => if click.button <= RIGHT && !made.is_empty() {
+            let has_room = b.carried.is_empty() || b.carried.is_like(made) && b.carried.count.to_u32() + made.count.to_u32() <= most.to_u32()
+            if has_room {
+                b.carried = made.of(b.carried.count + made.count)
+                w.use_up(mut variants, l, mut b, mut own, mut done)
+            }
+        },
+        1 => w.take_all(mut variants, l, mut b, mut own, mut done),
+        2 => if (click.button < HOTBAR || click.button == OFF_HAND) && !made.is_empty() && b.slots[click.button.to_u64()].is_empty() {
+            b.slots[click.button.to_u64()] = made
+            w.use_up(mut variants, l, mut b, mut own, mut done)
+        },
+        3 => if is_creative && b.carried.is_empty() && !made.is_empty() { b.carried = made.of(most) },
+        4 => if b.carried.is_empty() {
+            let there = made
+            while !there.is_empty() && there.item == made.item {
+                done.thrown.push(there)
+                w.use_up(mut variants, l, mut b, mut own, mut done)
+                if click.button != 1 { break }
+                there = l.result(b, own)
+            }
+        },
+        6 => if made.is_empty() {
+            l.gather(mut b, mut own, Shelf { items: w.items, variants }, click.button != 0)
+            w.refresh(mut variants, l, mut b, mut own)
+        },
+        _ => (),
+    }
+    done.thrown.retain { stack => !stack.is_empty() }
+    done.changed_own = own != before
+    move done
+}
+
+/// Shift and a click: again and again, while the same item comes out and there is room for it.
+fn Workshop.take_all(w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>, mut done: Crafted) {
+    let first = l.result(b, own)
+    let there = first
+    while !there.is_empty() && there.item == first.item {
+        let shelf = Shelf { items: w.items, variants }
+        let left = l.send(mut b, mut own, shelf, l.routes(b, shelf, 0, there), there)
+        if left.count == there.count { return }
+        w.use_up(mut variants, l, mut b, mut own, mut done)
+        if !left.is_empty() {
+            done.thrown.push(left)
+            return
+        }
+        there = l.result(b, own)
+    }
+}
+
+/// The result was taken: every place of the field loses one, and what that leaves behind comes back.
+fn Workshop.use_up(w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>, mut done: Crafted) {
+    let field = l.field(b, own)
+    let number = w.recipes.find(Shelf { items: w.items, variants }, Field { stacks: field, width: width_of(field) })
+    if number is .Some(used) && !done.used.contains(used) { done.used.push(used) }
+    for i in 0..field.len() {
+        if field[i].is_empty() { continue }
+        let slot = i.to_i32() + 1
+        let shelf = Shelf { items: w.items, variants }
+        let rest = w.recipes.rest(number, shelf, Field { stacks: field, width: width_of(field) }, i)
+        let left = field[i].of(field[i].count - 1)
+        if rest.is_empty() || !left.is_empty() { l.set(mut b, mut own, slot, left) }
+        if rest.is_empty() { continue }
+        if left.is_empty() {
+            l.set(mut b, mut own, slot, rest)
+        } else if left.is_like(rest) && shelf.free_in(left) > 0 {
+            l.set(mut b, mut own, slot, left.of(left.count + 1))
+        } else { done.thrown.push(b.add(shelf, rest)) }
+    }
+    w.refresh(mut variants, l, mut b, mut own)
+}
