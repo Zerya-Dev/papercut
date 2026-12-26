@@ -9,25 +9,42 @@ pub struct RecipePages {
     priv looks: Vec<(u64, u64)> = [],
     /// Whether a message says that a player learned it.
     priv is_announced: Vec<bool> = [],
+    /// The body of `update_recipes`: what fits into the slots of furnaces and the like, and what a stonecutter offers.
+    pub stations: Vec<u8> = [],
 }
 
 priv const SHOWS_MESSAGE: u8 = 1
 priv const IS_FRESH: u8 = 2
 
 /// The ways in which clients show something in a slot of a recipe. The numbers are those of `slot_display`.
-priv enum ItemSight { Empty, AnyFuel, Item(u16), Stack(Slot), Dyed(std.Box<ItemSight>, std.Box<ItemSight>), Trimmed(std.Box<ItemSight>, std.Box<ItemSight>, i32), Leaving(std.Box<ItemSight>, std.Box<ItemSight>), OneOf(Vec<ItemSight>) }
+priv enum ItemSight { Empty, AnyFuel, WithPotion(std.Box<ItemSight>), WithComponent(std.Box<ItemSight>, i32), Item(u16), Stack(Slot), Set(Vec<u16>), Dyed(std.Box<ItemSight>, std.Box<ItemSight>), Trimmed(std.Box<ItemSight>, std.Box<ItemSight>, i32), Several(Vec<ItemSight>) }
 
 priv fn ItemSight.put(sight: ItemSight, mut out: std.bytes.Bytes) {
     match sight {
         .Empty => put_varint(mut out, 0),
         .AnyFuel => put_varint(mut out, 1),
+        .WithPotion(inner) => {
+            put_varint(mut out, 2)
+            std.Box.view(inner).put(mut out)
+        },
+        .WithComponent(inner, component) => {
+            put_varint(mut out, 3)
+            std.Box.view(inner).put(mut out)
+            put_varint(mut out, component)
+        },
         .Item(item) => {
             put_varint(mut out, 4)
             put_varint(mut out, item.to_i32())
         },
         .Stack(slot) => {
             put_varint(mut out, 5)
-            Wire.put(slot, mut out)
+            put_varint(mut out, slot.stack.item.to_i32())
+            put_varint(mut out, slot.stack.count.to_i32())
+            if slot.parts.is_empty() { for _ in 0..2u8 { put_varint(mut out, 0) } } else { out.push_bytes(slot.parts) }
+        },
+        .Set(items) => {
+            put_varint(mut out, 6)
+            put_items(mut out, items)
         },
         .Dyed(dye, target) => {
             put_varint(mut out, 7)
@@ -40,12 +57,7 @@ priv fn ItemSight.put(sight: ItemSight, mut out: std.bytes.Bytes) {
             std.Box.view(material).put(mut out)
             put_varint(mut out, pattern + 1)
         },
-        .Leaving(thing, rest) => {
-            put_varint(mut out, 9)
-            std.Box.view(thing).put(mut out)
-            std.Box.view(rest).put(mut out)
-        },
-        .OneOf(all) => {
+        .Several(all) => {
             put_varint(mut out, 10)
             put_varint(mut out, all.len().to_i32())
             for one in all { one.put(mut out) }
@@ -68,7 +80,7 @@ priv fn tab_of(recipe: item.Recipe) -> str {
 }
 
 /// Draws the pages of recipes.
-priv struct Painter { blocks: view world.Blocks, variants: item.Variants = item.Variants.new(), worn_component: i32 }
+priv struct Painter { blocks: view world.Blocks, variants: item.Variants = item.Variants.new(), worn_component: i32, dye_component: i32 }
 
 priv fn Painter.stack(mut p: Painter, stack: item.Stack) -> ItemSight {
     let shelf = item.Shelf { items: p.blocks.items, variants: p.variants }
@@ -78,16 +90,12 @@ priv fn Painter.stack(mut p: Painter, stack: item.Stack) -> ItemSight {
 
 priv fn Painter.product(mut p: Painter, product: item.Product) -> ItemSight { p.stack(product.stack(p.blocks.items, mut p.variants)) }
 
-priv fn Painter.item(mut p: Painter, item: u16) -> ItemSight {
-    if p.blocks.recipes.left_of(item) is .Some(rest) { .Leaving(std.Box.new(.Item(item)), std.Box.new(p.stack(item.Stack { item: rest, count: 1 }))) } else { .Item(item) }
+priv fn Painter.ingredient(p: Painter, ingredient: u32) -> ItemSight {
+    let items = p.blocks.recipes.items_for(ingredient)
+    if items.is_empty() { .Empty } else { .Set(items) }
 }
 
-priv fn Painter.ingredient(mut p: Painter, ingredient: u32) -> ItemSight {
-    let items = p.blocks.recipes.items_for(ingredient)
-    if items.is_empty() { return .Empty }
-    if items.len() == 1 { return p.item(items[0]) }
-    .OneOf([p.item(item) for item in items])
-}
+priv fn Painter.dyes(p: Painter, dye: u32) -> ItemSight { .WithComponent(std.Box.new(p.ingredient(dye)), p.dye_component) }
 
 priv fn Painter.named(mut p: Painter, name: str) -> ItemSight { if p.blocks.items.find("minecraft:$name") is .Some(item) { .Item(item) } else { .Empty } }
 
@@ -105,23 +113,29 @@ priv fn Painter.paint(mut p: Painter, recipe: item.Recipe, mut out: std.bytes.By
             table.put(mut out)
             .Some([cell for cell in cells if cell != 0])
         },
-        .Shapeless { parts, result } => p.shapeless(parts, p.product(result), table, mut out),
-        .Transmute { input, material, least, result, .. } => {
+        .Shapeless { parts, result } => put_shapeless(parts, [p.ingredient(part) for part in parts], p.product(result), table, mut out),
+        .Transmute { input, material, least, result, adds, .. } => {
             let parts: Vec<u32> = [input]
             for _ in 0..least { parts.push(material) }
-            p.shapeless(parts, p.product(result), table, mut out)
+            // Without an item the input stays what it is.
+            let made: ItemSight = if result.item != 0 { p.product(result) } else {
+                .Several([p.stack(item.Stack { item, count: if adds { least + 1 } else { 1 } }) for item in p.blocks.recipes.items_for(input)])
+            }
+            put_shapeless(parts, [p.ingredient(part) for part in parts], made, table, mut out)
         },
         .Dye { target, dye, .. } => {
-            let result: ItemSight = .Dyed(std.Box.new(p.ingredient(dye)), std.Box.new(p.ingredient(target)))
-            p.shapeless([target, dye], result, table, mut out)
+            let made: ItemSight = .Dyed(std.Box.new(p.dyes(dye)), std.Box.new(p.ingredient(target)))
+            put_shapeless([target, dye], [p.ingredient(target), p.dyes(dye)], made, table, mut out)
         },
         .Imbue { source, material, result } => {
             for number in [1i32, 3, 3, 9] { put_varint(mut out, number) }
-            let cells = [if i == 4 { source } else { material } for i in 0..9u64]
-            for cell in cells { p.ingredient(cell).put(mut out) }
-            p.product(result).put(mut out)
+            for i in 0..9u64 {
+                let shown: ItemSight = if i == 4 { .WithPotion(std.Box.new(p.ingredient(source))) } else { p.ingredient(material) }
+                shown.put(mut out)
+            }
+            ItemSight.WithPotion(std.Box.new(p.product(result))).put(mut out)
             table.put(mut out)
-            .Some(cells)
+            .Some([if i == 4 { source } else { material } for i in 0..9u64])
         },
         .Cook { station, input, ticks, experience, result } => {
             put_varint(mut out, 2)
@@ -154,11 +168,11 @@ priv fn Painter.paint(mut p: Painter, recipe: item.Recipe, mut out: std.bytes.By
     }
 }
 
-priv fn Painter.shapeless(mut p: Painter, parts: Vec<u32>, result: ItemSight, table: ItemSight, mut out: std.bytes.Bytes) -> Option<Vec<u32>> {
+priv fn put_shapeless(parts: Vec<u32>, shown: [ItemSight], made: ItemSight, table: ItemSight, mut out: std.bytes.Bytes) -> Option<Vec<u32>> {
     put_varint(mut out, 0)
-    put_varint(mut out, parts.len().to_i32())
-    for part in parts { p.ingredient(part).put(mut out) }
-    result.put(mut out)
+    put_varint(mut out, shown.len().to_i32())
+    for one in shown { one.put(mut out) }
+    made.put(mut out)
     table.put(mut out)
     .Some(parts.clone())
 }
@@ -169,9 +183,9 @@ priv fn put_items(mut out: std.bytes.Bytes, items: [u16]) {
     for item in items { put_varint(mut out, item.to_i32()) }
 }
 
-fn RecipePages.of(blocks: world.Blocks, tabs: Map<str, i32>, worn_component: i32) -> RecipePages {
+fn RecipePages.of(blocks: world.Blocks, tabs: Map<str, i32>, worn_component: i32, dye_component: i32) -> RecipePages {
     let pages = RecipePages {}
-    let painter = Painter { blocks, worn_component }
+    let painter = Painter { blocks, worn_component, dye_component }
     let groups: Map<str, i32> = Map.new()
     let out = std.bytes.Bytes.new()
     for i in 0..blocks.recipes.list.len() {
@@ -197,7 +211,47 @@ fn RecipePages.of(blocks: world.Blocks, tabs: Map<str, i32>, worn_component: i32
         pages.ends.push(out.len())
     }
     pages.pages = out.into_vec()
+    pages.stations = painter.stations()
     pages
+}
+
+priv const SLOTS: [str; 9] = [
+    "furnace_input", "blast_furnace_input", "smoker_input", "campfire_input", "smithing_template", "smithing_base", "smithing_addition", "brewing_input", "brewing_reagent",
+]
+
+priv fn Painter.stations(mut p: Painter) -> Vec<u8> {
+    let fitting: Vec<Vec<u16>> = [[] for _ in SLOTS]
+    let cuts: Vec<(u32, item.Product)> = []
+    for recipe in p.blocks.recipes.list {
+        match recipe.way {
+            .Cook { station, input, .. } =>
+                fitting[match station { .BlastFurnace => 1u64, .Smoker => 2, .Campfire => 3, _ => 0 }].append_move(p.blocks.recipes.items_for(input)),
+            .Smith { template, base, addition, .. } => {
+                for (slot, ingredient) in [(4u64, template), (5, base), (6, addition)] { fitting[slot].append_move(p.blocks.recipes.items_for(ingredient)) }
+            },
+            .Brew { input, reagent } => {
+                fitting[7].append_move(p.blocks.recipes.items_for(input))
+                fitting[8].append_move(p.blocks.recipes.items_for(reagent))
+            },
+            .Cut { input, result } => cuts.push((input, result.clone())),
+            _ => (),
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, SLOTS.len().to_i32())
+    for i in 0..SLOTS.len() {
+        fitting[i].sort()
+        fitting[i].dedup()
+        Wire.put("minecraft:${SLOTS[i]}", mut out)
+        put_varint(mut out, fitting[i].len().to_i32())
+        for item in fitting[i] { put_varint(mut out, item.to_i32()) }
+    }
+    put_varint(mut out, cuts.len().to_i32())
+    for (input, result) in cuts {
+        put_items(mut out, p.blocks.recipes.items_for(input))
+        p.product(result).put(mut out)
+    }
+    out.into_vec()
 }
 
 /// The body of the packet `recipe_book_add` with these recipes. With `fresh` they replace all that the client knows, and
