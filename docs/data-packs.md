@@ -52,7 +52,7 @@ Sides are listed in the order down, up, north, south, west, east.
 | `random_offset` | `[]` | how far the block is moved at most, to the side and down, in blocks |
 | `shape_needs_code` | false | the shape also depends on the world or on who asks |
 | `random_ticks` | false | |
-| `comparator_reads` | false | |
+| `comparator_reads` | false | the server only looks at `comparator` of the family and of the data |
 | `gives_signal` | false | is a redstone source by nature |
 | `light_emission` | 0 | |
 | `occludes` | true | may hide its neighbours and stop light |
@@ -160,6 +160,7 @@ Our own families are in `packs/papercut/`.
 | `fruit` | `""` | what grows at the end of an attached stem |
 | `adds` | false | the same item goes into the same cell, for example a second candle |
 | `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), or the block state that it becomes |
+| `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
 | `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
 A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
@@ -199,6 +200,7 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | `block_entity` | the name of the file | the kind |
 | `id` | | number in the client's registry of block entities |
 | `slots` | 0 | how many stacks it holds in `Items` |
+| `comparator` | `""` | what a comparator reads in it: `last slot` or `successes` |
 | `new` | `{}` | the data of a new block, written as in commands |
 | `missing` | `new` | fields that are something else when data comes without them |
 | `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, or `any` |
