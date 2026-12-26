@@ -30,13 +30,18 @@ export interface Request {
 }
 
 export async function runTests(request: Request, reporter: Reporter, signal?: AbortSignal): Promise<void> {
-  await using vitest = await open(request, reporter)
-  const cancel = () => void vitest.instance.cancelCurrentRun("keyboard-input")
-  signal?.addEventListener("abort", cancel)
+  const stop = () => {
+    // Once is only a message, which a worker that is still loading loses. Twice ends the workers.
+    for (const _ of ["ask", "force"]) void vitest.instance.cancelCurrentRun("keyboard-input")
+  }
+  // Vitest forgets a stop from before it has set up the run.
+  const stopLate: Reporter = { onTestModuleQueued: () => void (signal?.aborted && stop()) }
+  await using vitest = await open(request, reporter, stopLate)
+  signal?.addEventListener("abort", stop)
   try {
     if (!signal?.aborted) await vitest.instance.start(request.files)
   } finally {
-    signal?.removeEventListener("abort", cancel)
+    signal?.removeEventListener("abort", stop)
   }
 }
 
@@ -53,7 +58,7 @@ export async function collectTests<T>(from: string, read: (modules: TestModule[]
   return read(testModules)
 }
 
-export async function open({ mode, engines, runs = 1, from, files, name, exact, confirm, pool, workers, isPrepared }: Request, reporter: Reporter) {
+export async function open({ mode, engines, runs = 1, from, files, name, exact, confirm, pool, workers, isPrepared }: Request, ...reporters: Reporter[]) {
   if (!existsSync(from)) throw new Failure("error", `${from} does not exist`)
   const { root, include } = scenesOf(from)
   const project = projectOf(root)
@@ -75,7 +80,7 @@ export async function open({ mode, engines, runs = 1, from, files, name, exact, 
       ...(name && { testNamePattern: exact ? `^(${[name].flat().map(RegExp.escape).join("|")})( \\[[^\\]]*\\])?$` : [name].flat().map(RegExp.escape).join("|") }),
       ...(pool && { pool }),
       maxWorkers: workers ?? (mode === "record" ? recordingWorkers() : workersFor(testFiles(from, files).length, engines)),
-      reporters: [reporter],
+      reporters,
       watch: false,
       passWithNoTests: true,
       includeTaskLocation: true,
