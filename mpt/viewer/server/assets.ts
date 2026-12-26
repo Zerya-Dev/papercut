@@ -6,6 +6,8 @@ import { unzipSync, zipSync } from "fflate"
 import type { AssetStatus } from "../shared/api.ts"
 import { MANIFEST, ROOT, WANTED } from "../shared/textures.ts"
 
+/** Packs with other files in them are of no use, so they have another name. */
+const KIND = createHash("sha256").update(WANTED.source).digest("hex").slice(0, 8)
 const VERSION = /^[0-9][\w.-]{0,40}$/
 
 export interface AssetOptions {
@@ -69,7 +71,7 @@ export class Assets {
 
   private cached(version: string): string {
     const cache = this.options.cache ?? join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "mpt")
-    return join(cache, "client", `${version}.zip`)
+    return join(cache, "client", `${version}-${KIND}.zip`)
   }
 
   private set(version: string, status: AssetStatus) {

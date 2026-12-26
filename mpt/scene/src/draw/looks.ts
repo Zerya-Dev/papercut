@@ -1,7 +1,7 @@
 import type { BlockState } from "../../../src/protocol.ts"
 import { parseBlock } from "../block.ts"
 import { type Atlas, plainAtlas } from "./atlas.ts"
-import { boxFaces, type Hidden } from "./faces.ts"
+import { boxFaces, type Faces, type Hidden } from "./faces.ts"
 import { pack, type Packed } from "./packed.ts"
 import type { BlockFaces, Resources } from "./resources.ts"
 import { simpleShape } from "./shapes.ts"
@@ -16,6 +16,7 @@ export class Looks {
   readonly atlas: Atlas
   private readonly resources: Resources | undefined
   private readonly known = new Map<BlockState, Look>()
+  private readonly items = new Map<string, Faces | undefined>()
 
   constructor(resources?: Resources) {
     this.resources = resources
@@ -30,6 +31,11 @@ export class Looks {
       this.known.set(state, look)
     }
     return look
+  }
+
+  item(name: string): Faces | undefined {
+    if (!this.items.has(name)) this.items.set(name, this.resources?.item(name))
+    return this.items.get(name)
   }
 
   private isFull(state: BlockState): boolean {

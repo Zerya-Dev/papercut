@@ -1,5 +1,5 @@
-import { keyOf, stateAt, timeline, type Timeline } from "@mpt/scene/time"
-import type { BlockState, RunFile } from "../../../src/protocol.ts"
+import { keyOf, stateAt, timeline, type Timeline, type Tracks, tracksOf } from "@mpt/scene/time"
+import type { BlockState, Probe, RunFile } from "../../../src/protocol.ts"
 import { RECORDING } from "./servers.ts"
 import { comparesBlocks, type Step, stepsOf } from "./steps.ts"
 import { mismatches, type Signal, signals } from "./signal.ts"
@@ -15,6 +15,8 @@ export interface Opened {
   lastTick: number
   actual: Timeline
   expected: Timeline | undefined
+  /** Entities are only in the run itself. The recording holds blocks. */
+  tracks: Tracks
   signals: Signal[]
   /** For each signal the ranges of ticks in which it is not as expected. */
   wrong: ReadonlyMap<string, [from: number, to: number][]>
@@ -44,6 +46,8 @@ export interface FirstDifference {
   key: string | undefined
 }
 
+const NOTHING: readonly Probe[] = []
+
 export function openRun(id: string, run: RunFile, wanted?: string): Opened {
   const players = playersOf(run)
   const player = wanted !== undefined && players.includes(wanted) ? wanted : (firstWrongPlayer(run, players) ?? players[0] ?? "")
@@ -63,6 +67,7 @@ export function openRun(id: string, run: RunFile, wanted?: string): Opened {
     lastTick,
     actual,
     expected,
+    tracks: tracksOf(run.probes?.[player] ?? NOTHING, actual, lastTick),
     signals: lines.toSorted((a, b) => Number(wrong.get(b.key)!.length > 0) - Number(wrong.get(a.key)!.length > 0)),
     wrong,
     stops,

@@ -1,4 +1,5 @@
 import type { Timeline } from "../time/timeline.ts"
+import type { Tracks } from "../time/tracks.ts"
 import { type Bounds, Camera } from "./camera.ts"
 import type { Rgb } from "./faces.ts"
 import { Looks } from "./looks.ts"
@@ -30,11 +31,12 @@ export class Film {
   }
 
   /** Returns whether the picture is finished. If not, the next call goes on. */
-  paint(target: HTMLCanvasElement, { width, height }: Size, timeline: Timeline, tick: number, bounds: Bounds, wrong: readonly string[], colors: { ground: Rgb; wrong: Rgb }): boolean {
+  paint(target: HTMLCanvasElement, { width, height }: Size, timeline: Timeline, tracks: Tracks, tick: number, bounds: Bounds, wrong: readonly string[], colors: { ground: Rgb; wrong: Rgb }): boolean {
     if (!this.renderer) return true
     if (this.canvas.width !== width || this.canvas.height !== height) Object.assign(this.canvas, { width, height })
     this.camera.frame(bounds, width / height, MARGIN)
     this.renderer.show(timeline, tick)
+    this.renderer.showEntities(tracks.at(tick))
     this.renderer.setTick(tick)
     if (!this.renderer.prepare(this.camera, BUILD_MS, true)) return false
     this.renderer.setMarks(wrong.map((key) => ({ key, color: colors.wrong })), MARK * this.camera.distance)

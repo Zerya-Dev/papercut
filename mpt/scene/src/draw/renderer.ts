@@ -1,9 +1,11 @@
 import type { mat4 } from "gl-matrix"
 import type { Pos } from "../../../src/protocol.ts"
+import type { Entity } from "../time/entity.ts"
 import { posOf, type Timeline } from "../time/timeline.ts"
 import { frameAt } from "./animation.ts"
 import { Blocks, SECTION } from "./blocks.ts"
 import type { Bounds, Camera } from "./camera.ts"
+import { Entities, type Label, type ModelOf } from "./entities.ts"
 import { type Box, type Faces, plainFaces, type Rgb } from "./faces.ts"
 import type { Looks } from "./looks.ts"
 import { Mesher, meshOf, type PlacedSection, rangesFrom, type SeeThrough, type Solid } from "./mesh.ts"
@@ -63,8 +65,12 @@ export class SceneRenderer {
   private readonly waiting = new Set<number>()
   private readonly marks: Buffer
   private readonly grid: Buffer
+  private readonly moving: Buffer
   private looks: Looks
   private mesher: Mesher
+  private entities: Entities
+  private entitiesShown: readonly Entity[] = []
+  private readonly modelOf: ModelOf | undefined
   private readonly blocks = new Blocks()
   private gridShown: string | undefined
   private marksShown: { marks: readonly Mark[]; thickness: number } | undefined
@@ -72,7 +78,7 @@ export class SceneRenderer {
   /** For each animation the frame that is in the texture. */
   private frames: number[] = []
 
-  constructor(canvas: HTMLCanvasElement, looks: Looks) {
+  constructor(canvas: HTMLCanvasElement, looks: Looks, modelOf?: ModelOf) {
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" })
     if (!gl) throw new Error("This browser has no WebGL 2, which the scene needs.")
     this.gl = gl
@@ -82,14 +88,19 @@ export class SceneRenderer {
     this.indices = gl.createBuffer()
     this.marks = new Buffer(gl, this.indices)
     this.grid = new Buffer(gl, this.indices)
+    this.moving = new Buffer(gl, this.indices)
     this.looks = looks
     this.mesher = new Mesher(looks)
+    this.modelOf = modelOf
+    this.entities = new Entities(looks, modelOf)
     this.upload()
   }
 
   setLooks(looks: Looks) {
     this.looks = looks
     this.mesher = new Mesher(looks)
+    this.entities = new Entities(looks, this.modelOf)
+    this.showEntities(this.entitiesShown)
     this.gridShown = this.marksShown = undefined
     this.upload()
     for (const part of this.parts.values()) part.delete()
@@ -112,6 +123,13 @@ export class SceneRenderer {
   show(timeline: Timeline, tick: number) {
     this.blocks.show(timeline, tick)
     for (const name of this.blocks.takeChanged()) this.waiting.add(name)
+  }
+
+  /** Returns the texts that belong to them. */
+  showEntities(entities: readonly Entity[]): readonly Label[] {
+    if (entities.length > 0 || this.entitiesShown.length > 0) this.setWords(this.moving, this.entities.put(entities))
+    this.entitiesShown = entities
+    return this.entities.labels
   }
 
   /** Changes in sight are built at once, new sections until the time is over. Returns whether nothing is left to build. */
@@ -180,6 +198,10 @@ export class SceneRenderer {
     // What is near hides what is behind it, and the card need not colour that.
     for (const { solid } of parts.toReversed()) if (solid && isSeen(solid.bounds)) solid.draw(eye)
     gl.enable(gl.BLEND)
+    // The layers of a mob often lie in the same place, and the last one counts.
+    gl.depthFunc(gl.LEQUAL)
+    this.moving.draw()
+    gl.depthFunc(gl.LESS)
     gl.depthMask(false)
     for (const { seeThrough } of parts) if (seeThrough && isSeen(seeThrough.bounds)) seeThrough.draw(eye)
     this.marks.draw()
@@ -216,7 +238,10 @@ export class SceneRenderer {
   }
 
   private fill(buffer: Buffer, faces: Faces) {
-    const { words } = pack(faces, false)
+    this.setWords(buffer, pack(faces, false).words)
+  }
+
+  private setWords(buffer: Buffer, words: Uint32Array) {
     this.indicesFor(words)
     buffer.set(words)
   }

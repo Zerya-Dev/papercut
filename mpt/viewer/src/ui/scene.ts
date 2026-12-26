@@ -1,11 +1,11 @@
-import { type Bounds, Camera, Looks, type Mark, pick, type Rgb, SceneRenderer, Sharpness } from "@mpt/scene"
+import { type Bounds, Camera, type Label, Looks, type Mark, pick, type Rgb, SceneRenderer, Sharpness } from "@mpt/scene"
 import { AIR, changesAt, differencesAt, keyOf, stateAt, type Timeline } from "@mpt/scene/time"
 import type { Pos } from "../../../src/protocol.ts"
 import type { SceneActions } from "../actions.ts"
-import { boundsOf, followed } from "../model/follow.ts"
+import { boundsOf, boundsWith, followed } from "../model/follow.ts"
 import { effectTick } from "../model/world.ts"
 import type { Opened } from "../model/opened.ts"
-import { numbersWithRoom, type Spot } from "./labels.ts"
+import { numbersWithRoom, type Spot, touch } from "./labels.ts"
 import type { AppState, Store } from "../state.ts"
 import { h, render } from "./dom.ts"
 import { mouse, placeTip, rayAt } from "./mouse.ts"
@@ -13,6 +13,8 @@ import { mouse, placeTip, rayAt } from "./mouse.ts"
 const KEY_TURN = 0.18
 const BUILD_MS = 16
 const REST_MS = 150
+/** Nobody can read more names, and each one costs time while the scene turns. */
+const MOST_NAMES = 60
 
 export interface SceneView {
   element: HTMLElement
@@ -35,11 +37,13 @@ const MARK_WORDS: Record<MarkKind, string> = { differs: "Not as recorded", chang
 export function sceneView(store: Store, actions: SceneActions, camera = new Camera()): SceneView {
   const canvas = h("canvas", { "aria-label": "The scene in 3D. Drag to turn it, scroll to zoom, hold Shift and drag to move it.", role: "img" })
   const labels = h("div", { class: "axis-labels", "aria-hidden": "true" })
+  const names = h("div", { class: "axis-labels entity-names", "aria-hidden": "true" })
   const tip = h("div", { class: "tip", hidden: true })
   const legend = h("ul", { class: "legend", "aria-label": "Marked blocks" })
-  const element = h("div", { class: "scene" }, canvas, labels, tip, legend)
+  const element = h("div", { class: "scene" }, canvas, labels, names, tip, legend)
   let bounds: Bounds = { min: [0, 0, 0], max: [1, 1, 1] }
   let marks: Mark[] = []
+  let named: readonly Label[] = []
   let renderer: SceneRenderer
   try {
     renderer = new SceneRenderer(canvas, new Looks())
@@ -93,6 +97,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     renderer.draw(camera, colour("--scene"))
     if (!isBuilt) drawSoon()
     if (!camera.isFlying) placeLabels()
+    placeNames()
   }
 
   const spotAt = (text: string, point: Pos): Spot | undefined => {
@@ -116,6 +121,16 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     const alongZ = numbersWithRoom(min[2], max[2], (z) => spotAt(String(z), [nearX, min[1], z + 0.5]), [...names, ...alongX])
     const label = (className: string) => ({ text, x, y }: Spot) => h("span", { class: className, style: `left: ${x}px; top: ${y}px` }, text)
     labels.replaceChildren(...names.map(label("axis-name")), ...[...alongX, ...alongZ].map(label("")))
+  }
+
+  function placeNames() {
+    if (named.length === 0 && names.childElementCount === 0) return
+    const placed: Spot[] = []
+    for (const { text, pos } of named) {
+      const spot = placed.length < MOST_NAMES ? spotAt(text, pos as Pos) : undefined
+      if (spot && !placed.some((other) => touch(other, spot))) placed.push(spot)
+    }
+    names.replaceChildren(...placed.map(({ text, x, y }) => h("span", { style: `left: ${x}px; top: ${y}px` }, text)))
   }
 
   let follow: ReturnType<typeof followed>
@@ -144,7 +159,7 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     if (changed("opened", "beside")) {
       const before = JSON.stringify(bounds)
       const timelines = timelinesOf(opened, state.beside?.opened)
-      bounds = boundsOf(timelines)
+      bounds = boundsWith(boundsOf(timelines), [opened, state.beside?.opened].flatMap((each) => each?.tracks.places ?? []))
       follow = followed(timelines)
       const test = JSON.stringify([opened.run.test.file, opened.run.test.name])
       const isNew = camera.framed !== test
@@ -152,7 +167,8 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
       if (isNew) Object.assign(camera, { framed: test, isMoved: false, isFollowing: follow !== undefined })
       if (isNew || (!camera.isMoved && JSON.stringify(bounds) !== before)) canvas.clientWidth > 0 ? fit() : requestAnimationFrame(fit)
     }
-    if (!changed("opened", "beside", "tick", "selected", "hovered")) return
+    if (changed("opened", "tick", "part")) named = renderer.showEntities(opened.tracks.at(tick + state.part)).slice()
+    if (!changed("opened", "beside", "tick", "selected", "hovered")) return changed("part") ? redraw() : undefined
     if (camera.isFollowing && follow && !camera.isFlying) camera.lookAt(follow(tick))
     renderer.show(opened.actual, tick)
     renderer.setTick(tick)
@@ -198,6 +214,8 @@ export function sceneView(store: Store, actions: SceneActions, camera = new Came
     camera,
     setLooks(looks) {
       renderer.setLooks(looks)
+      const { opened, tick, part } = store.state
+      if (opened) named = renderer.showEntities(opened.tracks.at(tick + part)).slice()
       redraw()
     },
     themeChanged() {

@@ -90,7 +90,7 @@ function touches(from: Rgb, to: Rgb, normal: Rgb): boolean {
   return normal.every((value, axis) => value === 0 || (value > 0 ? to[axis] === 1 : from[axis] === 0))
 }
 
-function lightOf(x: number, y: number, z: number): number {
+export function lightOf(x: number, y: number, z: number): number {
   const vertical = y > 0 ? LIGHT_UP : LIGHT_DOWN
   return x * x * LIGHT_EAST_WEST + y * y * vertical + z * z * LIGHT_NORTH_SOUTH
 }

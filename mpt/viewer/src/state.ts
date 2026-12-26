@@ -61,6 +61,8 @@ export interface AppState {
   /** A block that the pointer is on in the timeline. */
   hovered: string | undefined
   playing: boolean
+  /** How much of the time to the next tick is over while the run plays, from 0 to below 1. */
+  part: number
   speed: number
 
   /** The page shows benchmarks in the place of tests. */
@@ -109,6 +111,7 @@ export const EMPTY: Readonly<AppState> = {
   selected: undefined,
   hovered: undefined,
   playing: false,
+  part: 0,
   speed: 5,
   isBench: false,
   benches: undefined,

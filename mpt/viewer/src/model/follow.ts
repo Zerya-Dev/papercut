@@ -1,6 +1,6 @@
 import type { Bounds } from "@mpt/scene"
 import { changesAt, posOf, type Timeline } from "@mpt/scene/time"
-import type { Pos } from "../../../src/protocol.ts"
+import type { Place, Pos } from "../../../src/protocol.ts"
 
 /** A scene that is at least this long gets a camera that follows what happens. */
 const LONG = 48
@@ -8,6 +8,17 @@ const LONG = 48
 const RECENT = 20
 /** What moves should fill at most this part of the scene, or the whole scene is as good. */
 const MOST = 0.5
+
+/** How far from the blocks an entity can be and still be in the picture. What falls out of the world must not make the scene tiny. */
+const NEAR = { below: 4, beside: 8, above: 32 }
+
+/** With the places of entities, as long as they are near the blocks. */
+export function boundsWith({ min, max }: Bounds, places: readonly Place[]): Bounds {
+  const [low, high] = [[NEAR.beside, NEAR.below, NEAR.beside], [NEAR.beside, NEAR.above, NEAR.beside]] as const
+  const near = places.filter((place) => place.every((value, axis) => value >= min[axis]! - low[axis]! && value <= max[axis]! + high[axis]!))
+  const own = around(near.map((place) => place.map(Math.floor) as Pos))
+  return own ? union([{ min, max }, own]) : { min, max }
+}
 
 export function boundsOf(timelines: readonly Timeline[]): Bounds {
   const all = timelines.map(ownBounds).filter((bounds) => bounds !== undefined)
