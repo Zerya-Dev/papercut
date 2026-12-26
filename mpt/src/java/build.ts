@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
-import { createHash } from "node:crypto"
-import { accessSync, constants, cpSync, existsSync, globSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
+import { accessSync, constants, cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs"
 import { setGlobalProxyFromEnv } from "node:http"
 import { basename, delimiter, dirname, join, relative, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -20,6 +20,8 @@ const KEPT_BUILDS = 2
 const HEARTBEAT = 1_000
 /** Whoever builds may be killed, and then nobody unlocks. */
 const DEAD_AFTER = 10_000
+/** What a killed build left. Nobody can tell it from one that stands still. */
+const ABANDONED_AFTER = 3_600_000
 
 export type Part = "game" | "driver" | "player" | "generator" | "proxy" | "proxy-check"
 
@@ -103,17 +105,29 @@ export async function compile(part: Part, classes: string, target: string): Prom
 }
 
 let holds = 0
+const HOLDER = randomUUID()
 
-/** One build at a time on this machine. Building one part may need another, so it can be taken again inside. */
+function isMine(): boolean {
+  try {
+    return readFileSync(LOCK, "utf8") === HOLDER
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One build at a time on this machine. Building one part may need another, so it can be taken again inside. Who stands
+ * still for long loses it without notice, so it saves work, but what is built must be right without it.
+ */
 export async function locked<T>(work: () => Promise<T>): Promise<T> {
   if (holds === 0) await lock()
   holds++
-  const beat = setInterval(() => utimesSync(LOCK, new Date(), new Date()), HEARTBEAT)
+  const beat = setInterval(() => isMine() && utimesSync(LOCK, new Date(), new Date()), HEARTBEAT)
   try {
     return await work()
   } finally {
     clearInterval(beat)
-    if (--holds === 0) rmSync(LOCK, { recursive: true, force: true })
+    if (--holds === 0 && isMine()) rmSync(LOCK, { recursive: true, force: true })
   }
 }
 
@@ -121,7 +135,7 @@ async function lock(): Promise<void> {
   mkdirSync(BUILD, { recursive: true })
   for (;;) {
     try {
-      return mkdirSync(LOCK)
+      return writeFileSync(LOCK, HOLDER, { flag: "wx" })
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
     }
@@ -131,30 +145,48 @@ async function lock(): Promise<void> {
   }
 }
 
-/** Whether `built` would have nothing to do. */
-export function isBuilt(part: Part): boolean {
-  return existsSync(join(BUILD, `${part}-${fingerprint(part, minecraft().server)}`, "done"))
+const ageOf = (path: string): number => Date.now() - (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0)
+
+/** The first one that was finished, so that all agree if there are two. AOT caches are made for its path. */
+function finished(name: string): string | undefined {
+  const [first] = globSync(`${name}-*/done`, { cwd: BUILD }).map((path) => join(BUILD, path)).sort((a, b) => ageOf(b) - ageOf(a))
+  return first && dirname(first)
 }
 
-/** Returns the folder with the current build. Its name is a hash of everything it is made of. */
+/** Whether `built` would have nothing to do. */
+export const isBuilt = (part: Part): boolean => finished(`${part}-${fingerprint(part, minecraft().server)}`) !== undefined
+
+/**
+ * Returns the folder with the current build. Its name begins with a hash of everything it is made of, and ends with
+ * something of its own, so that two builds at once do not touch each other's files.
+ */
 export async function built(part: Part, assemble: (target: string, game: Game) => Promise<void>): Promise<string> {
   const game = minecraft()
-  const target = join(BUILD, `${part}-${fingerprint(part, game.server)}`)
-  const done = join(target, "done")
-  if (existsSync(done)) return target
-  return locked(async () => {
-    if (existsSync(done)) return target
+  const name = `${part}-${fingerprint(part, game.server)}`
+  return finished(name) ?? locked(async () => {
+    const other = finished(name)
+    if (other) return other
     say(`building the ${part}, this happens once per change`)
-    rmSync(target, { recursive: true, force: true })
-    mkdirSync(target)
-    cpSync(LOG_SETTINGS, join(target, "log4j2.xml"))
-    await assemble(target, game)
-    writeFileSync(done, "")
-    const builds = globSync(`${part}-*`, { cwd: BUILD }).map((name) => join(BUILD, name))
-    const old = builds.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs).slice(KEPT_BUILDS)
-    for (const folder of old) rmSync(folder, { recursive: true, force: true })
-    return target
+    const target = mkdtempSync(join(BUILD, `${name}-`))
+    try {
+      cpSync(LOG_SETTINGS, join(target, "log4j2.xml"))
+      await assemble(target, game)
+      writeFileSync(join(target, "done"), "")
+    } catch (error) {
+      rmSync(target, { recursive: true, force: true })
+      throw error
+    }
+    removeOld(part)
+    return finished(name) ?? target
   })
+}
+
+function removeOld(part: Part): void {
+  const isFinished = (folder: string) => existsSync(join(folder, "done"))
+  const folders = globSync(`${part}-*`, { cwd: BUILD }).map((name) => join(BUILD, name))
+  const surplus = folders.filter(isFinished).sort((a, b) => ageOf(a) - ageOf(b)).slice(KEPT_BUILDS)
+  const abandoned = folders.filter((folder) => !isFinished(folder) && ageOf(folder) > ABANDONED_AFTER)
+  for (const folder of [...surplus, ...abandoned]) rmSync(folder, { recursive: true, force: true })
 }
 
 /** Downloads a library once. Something with another checksum never gets its final name. */
