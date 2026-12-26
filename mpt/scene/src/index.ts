@@ -1,3 +1,4 @@
+export type { Client } from "./client.ts"
 export { nameOf, SECTION } from "./draw/blocks.ts"
 export { type Bounds, Camera } from "./draw/camera.ts"
 export type { Label, ModelOf } from "./draw/entities.ts"

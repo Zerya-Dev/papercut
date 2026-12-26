@@ -1,14 +1,14 @@
-import { Camera, Looks } from "@mpt/scene"
-import { Resources } from "@mpt/scene/resources"
+import { Camera } from "@mpt/scene"
 import "./terrain.css"
 import type { Pos } from "../../../src/protocol.ts"
 import { client } from "../client.ts"
+import { GameFiles } from "../game-files.ts"
 import { listenToKeys } from "../playback.ts"
 import { Store } from "../state.ts"
 import { h, render } from "../ui/dom.ts"
 import { fly } from "../ui/flight.ts"
 import { backButton } from "../ui/header.ts"
-import { texturesCard } from "../ui/notices.ts"
+import { texturesCard, toggleDrawing } from "../ui/notices.ts"
 import { shell, showScreen } from "../ui/shell.ts"
 import { count, icon } from "../ui/words.ts"
 import { readTerrainAddress, writeTerrainAddress } from "./address.ts"
@@ -57,7 +57,7 @@ async function open(id: string, wanted: Partial<TerrainState> = {}) {
     shownFile = `${id} ${made}`
     store.set({ opened, problem: undefined, ...firstLook(opened), ...wanted })
     frameSoon()
-    void askForTextures(opened.minecraft)
+    void game.use(opened.minecraft)
   } catch (error) {
     if (turn === opening) store.set({ opened: undefined, problem: (error as Error).message })
   }
@@ -83,37 +83,11 @@ async function refresh() {
   else if (id !== undefined && !entry) store.set({ opened: undefined, problem: "This chunk is not in the folder any more. It may have been deleted, or the link comes from another computer." })
 }
 
-// ---- Textures
+// ---- Pictures
 
-let resources: Resources | undefined
-let version: string | undefined
-
-async function askForTextures(wanted: string) {
-  if (version === wanted) return
-  version = wanted
-  resources = undefined
-  dress()
-  const assets = await client.assets(wanted)
-  if (version !== wanted) return
-  store.set({ assets })
-  if (assets.state === "ready") await loadTextures(wanted)
-}
-
-async function loadTextures(wanted: string) {
-  const loaded = await Resources.load(await client.assetPack(wanted))
-  if (version !== wanted) return
-  resources = loaded
-  dress()
-}
-
-let worn: Resources | undefined
-
-function dress() {
-  const next = store.state.textures ? resources : undefined
-  if (next === worn) return
-  worn = next
-  for (const scene of scenes) scene.setLooks(new Looks(next))
-}
+const game = new GameFiles(store, (looks) => {
+  for (const scene of scenes) scene.setLooks(looks)
+}, client.localPictures)
 
 // ---- What a person can do
 
@@ -152,18 +126,6 @@ const goToFirst = () => {
   store.set(firstLook(opened))
   frameSoon()
 }
-const textureActions = {
-  downloadTextures: () => void (version && client.downloadAssets(version).catch(report)),
-  setTextures(textures: boolean) {
-    localStorage.setItem("textures", textures ? "on" : "off")
-    store.set({ textures })
-  },
-  closeConsent(closed: boolean) {
-    localStorage.setItem("consent", closed ? "closed" : "open")
-    store.set({ consentClosed: closed })
-  },
-}
-
 function toggleTheme() {
   const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light"
   localStorage.setItem("theme", theme)
@@ -194,7 +156,7 @@ const tools = h("div", { class: "terrain-tools" })
 const cut = h("input", { type: "range", "aria-label": "Highest block that is shown" })
 const cutHeight = h("output", {})
 const cutTool = h("label", { class: "cut", title: "Leave out everything above" }, "Height", cut, cutHeight)
-const texturesChoice = texturesCard(store, textureActions, (version) => `Block models and textures of Minecraft ${version} can be downloaded from Mojang's servers into your cache folder, about 43 MB.`)
+const texturesChoice = texturesCard(store, game.actions)
 const empty = h("section", { class: "empty" })
 const stage = h("div", { class: "terrain-view" }, header, layerBar, h("div", { class: "terrain-bar" }, tools, cutTool, texturesChoice), pair, h("aside", { class: "terrain-side" }, terrainMap(store), terrainDetails(store, goTo)))
 const side = h("aside", {}, h("header", { class: "side-bar" }, h("h1", {}, "Generated chunks"), h("a", { href: "/", class: "to-page" }, "Tests")), terrainList(store, (id) => void open(id)))
@@ -250,7 +212,6 @@ store.listen((state, changed) => {
       h("h2", {}, "No chunks yet"), h("p", {}, "Compare two generators with mpt worldgen live. Every chunk that differs appears here."),
       h("p", { class: "note" }, "To look at one of your choice: mpt worldgen show --seed 42 --chunk 0,0")))
   }
-  if (changed("textures")) dress()
   if (!opened) return
   history.replaceState(null, "", writeTerrainAddress(state))
   if (changed("opened", "entries")) render(header, title(state, opened))
@@ -321,15 +282,12 @@ listenToKeys({
   x: goToFirst,
   f: frame,
   v: () => flying.toggle(),
-  b: () => textureActions.setTextures(!store.state.textures),
+  b: () => toggleDrawing(store.state, game.actions),
   t: toggleTheme,
 }, () => false)
 
 client.listen((event) => {
   if (event.kind === "terrain") void refresh().catch(report)
-  if (event.kind !== "assets" || event.version !== version) return
-  store.set({ assets: event.status })
-  if (event.status.state === "ready") void loadTextures(event.version)
 }, (connected) => {
   store.set({ connected })
   if (connected) void refresh().catch(report)

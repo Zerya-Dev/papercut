@@ -1,6 +1,6 @@
 import type { BenchFile } from "../../src/bench/result.ts"
 import type { SavedTerrain } from "../../src/worldgen/saved.ts"
-import type { About, AssetStatus, RunEntry, ServerEvent, Tests } from "../shared/api.ts"
+import type { About, RunEntry, ServerEvent, Tests } from "../shared/api.ts"
 import type { Benches, BenchWish } from "../shared/bench.ts"
 import type { Network, NetworkRequest } from "../shared/network.ts"
 import type { JobRequest } from "../shared/runner.ts"
@@ -26,9 +26,11 @@ export const client = {
   source: async (file: string): Promise<string> => (await get("/api/source", { file })).text(),
   about: async (): Promise<About> => (await get("/api/about")).json(),
   openInEditor: (file: string, line: number) => post("/api/open", { file, line }),
-  assets: async (version: string): Promise<AssetStatus> => (await get("/api/assets", { version })).json(),
-  assetPack: async (version: string): Promise<Uint8Array> => new Uint8Array(await (await get("/api/assets.zip", { version })).arrayBuffer()),
-  downloadAssets: (version: string) => post("/api/assets/download", { version }),
+  /** Empty when there are none. */
+  localPictures: async (version: string): Promise<Uint8Array | undefined> => {
+    const pack = await (await get("/api/pictures.zip", { version })).arrayBuffer()
+    return pack.byteLength > 0 ? new Uint8Array(pack) : undefined
+  },
   network: async (request: NetworkRequest): Promise<Network> => (await get("/api/network", { ...request })).json(),
   packet: async (capture: string, n: number): Promise<unknown> => (await get("/api/packet", { capture, n: String(n) })).json(),
   packetBytes: async (capture: string, n: number): Promise<string> => (await get("/api/packet-bytes", { capture, n: String(n) })).text(),

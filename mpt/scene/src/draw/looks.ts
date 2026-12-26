@@ -1,7 +1,9 @@
 import type { BlockState } from "../../../src/protocol.ts"
 import { parseBlock } from "../block.ts"
+import type { Client } from "../client.ts"
 import { type Atlas, plainAtlas } from "./atlas.ts"
 import { boxFaces, type Faces, type Hidden } from "./faces.ts"
+import { MobTextures } from "./mob-textures.ts"
 import { pack, type Packed } from "./packed.ts"
 import type { BlockFaces, Resources } from "./resources.ts"
 import { simpleShape } from "./shapes.ts"
@@ -14,6 +16,8 @@ const INVISIBLE = /^(cave_air|void_air)$/
 /** How each block looks, with real textures or with coloured shapes. */
 export class Looks {
   readonly atlas: Atlas
+  /** Without them, mobs are boxes. */
+  mobs: { modelOf: Client["modelOf"]; textures: MobTextures } | undefined
   private readonly resources: Resources | undefined
   private readonly known = new Map<BlockState, Look>()
   private readonly items = new Map<string, Faces | undefined>()
@@ -21,6 +25,11 @@ export class Looks {
   constructor(resources?: Resources) {
     this.resources = resources
     this.atlas = resources?.atlas ?? plainAtlas()
+  }
+
+  /** The client may come later than the blocks. Give the same looks to the scene again, which then keeps its blocks. */
+  join({ modelOf, texture }: Client) {
+    this.mobs = { modelOf, textures: new MobTextures(this.atlas, texture) }
   }
 
   of(state: BlockState): Look {

@@ -3,14 +3,14 @@ import { request } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as wait } from "node:timers/promises"
-import { strToU8, unzipSync, zipSync } from "fflate"
+import { unzipSync } from "fflate"
 import { afterAll, beforeAll, expect, test } from "vitest"
 import type { PacketSource } from "../shared/network.ts"
 import type { RunProgress, TestRunner } from "../shared/runner.ts"
 import { save } from "../fixtures/fake-runner.ts"
 import { fixtureRuns, runId } from "../fixtures/runs.ts"
-import { Assets, repack } from "../server/assets.ts"
 import { findEditor } from "../server/editor.ts"
+import { localPictures } from "../server/pictures.ts"
 import { COLLECT_MS, Runs } from "../server/runs.ts"
 import { startViewer, type Viewer } from "../server/start.ts"
 
@@ -51,7 +51,7 @@ beforeAll(async () => {
   folder = await mkdtemp(join(tmpdir(), "mpt-viewer-"))
   await mkdir(join(folder, "runs"))
   await writeFile(join(folder, "secret.json"), "{}")
-  viewer = await startViewer({ runs: join(folder, "runs"), cache: join(folder, "cache"), runner, packets, port: 0 })
+  viewer = await startViewer({ runs: join(folder, "runs"), runner, packets, port: 0 })
   port = Number(new URL(viewer.url).port)
 })
 
@@ -245,26 +245,16 @@ test("tells about a file that never stops changing", async ({ signal }) => {
   await rm(path)
 })
 
-test("textures stay missing until somebody agrees", async () => {
-  expect(JSON.parse((await ask("/api/assets?version=26.4.1")).text)).toEqual({ state: "missing" })
-  expect((await ask("/api/assets.zip?version=26.4.1")).status).toBe(404)
-  expect(JSON.parse((await ask("/api/assets?version=../../x")).text).state).toBe("failed")
-})
-
-test("uses local textures of the same version without asking", async () => {
+test("uses pictures of the same version that are on this machine", async () => {
+  expect((await ask("/api/pictures.zip?version=26.4.1")).text).toBe("")
   const minecraft = join(folder, ".mc")
   await mkdir(join(minecraft, "src/assets/minecraft/textures/block"), { recursive: true })
+  await mkdir(join(minecraft, "src/assets/minecraft/textures/gui"), { recursive: true })
   await writeFile(join(minecraft, "src/version.json"), '{ "id": "26.4.1" }')
-  const assets = new Assets({ minecraft, cache: join(folder, "none") }, () => {})
-  expect(await assets.status("26.4.1")).toEqual({ state: "missing" })
+  await writeFile(join(minecraft, "src/assets/minecraft/textures/gui/x.png"), "x")
+  const pictures = localPictures(minecraft)
+  expect(await pictures("26.4.1")).toBeUndefined()
   await writeFile(join(minecraft, "src/assets/minecraft/textures/block/stone.png"), "x")
-  expect(await assets.status("26.4.1")).toEqual({ state: "ready", source: "local" })
-  expect(Object.keys(unzipSync(assets.pack("26.4.1")!))).toEqual(["assets/minecraft/textures/block/stone.png"])
-  expect(await assets.status("26.4")).toEqual({ state: "missing" })
-})
-
-test("keeps only block models and textures of the client", () => {
-  const files = ["assets/minecraft/blockstates/x.json", "assets/minecraft/textures/block/x.png", "assets/minecraft/textures/gui/x.png", "net/x.class"]
-  const jar = zipSync(Object.fromEntries(files.map((name) => [name, strToU8("x")])))
-  expect(Object.keys(unzipSync(repack(jar)))).toEqual(files.slice(0, 2))
+  expect(Object.keys(unzipSync((await pictures("26.4.1"))!))).toEqual(["assets/minecraft/textures/block/stone.png"])
+  expect(await pictures("26.4")).toBeUndefined()
 })

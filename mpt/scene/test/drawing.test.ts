@@ -96,11 +96,30 @@ test("a mob stands upright on its place and looks where its body points", () => 
     head: part({ cubes: [cube([-2, 0, -12], [2, 4, -8])] }),
     hidden: part({ visible: false, children: { inner: part({ cubes: [cube([-99, -99, -99], [99, 99, 99])] }) } }),
   } })
-  const drawn = new Entities(looks, ({ body }) => [{ texture: "entity/test", root, matrix: upright(body), tint: PLAIN }])
+  const modelOf = ({ body }: { body: number }) => [{ texture: "entity/test", root, matrix: upright(body), tint: PLAIN }]
+  const drawn = new Entities(Object.assign(Object.create(looks), { mobs: { modelOf, textures: { region: () => TILE } } }))
   const [min, max] = reach(drawn.put([entity({ pos: [0, 0, 0] })]))
   expect([min[1], max[1], max[2]]).toEqual([0.001, 1.501, 0.75])
   expect(reach(drawn.put([entity({ pos: [0, 0, 0], body: 90 })]))[0][0]).toBe(-0.75)
   expect(drawn.labels).toEqual([])
+})
+
+test("a mob is a box with its name until its own texture is there, and never nothing", () => {
+  const there = new Set<string>()
+  const layer = (texture: string) => ({ texture, root: part({ cubes: [cube([-2, 0, -2], [2, 24, 2])] }), matrix: upright(0), tint: PLAIN })
+  const mobs = { modelOf: () => [layer("skin"), layer("clothes")], textures: { region: (name: string) => (there.has(name) ? TILE : undefined) } }
+  const drawn = new Entities(Object.assign(Object.create(looks), { mobs }))
+  const show = () => [drawn.put([entity({ name: "cow#2" })]).length > 0, drawn.labels.map(({ text }) => text)]
+  expect(show()).toEqual([true, ["cow#2"]])
+  there.add("clothes")
+  expect(show()).toEqual([true, ["cow#2"]])
+  there.add("skin")
+  expect(show()).toEqual([true, []])
+})
+
+test("only what was just hurt or dies is red", () => {
+  const isRed = (told: Partial<Entity>) => new Entities(looks).put([entity(told)])[6]! >>> 30 === 3
+  expect([{}, { sinceHurt: 9.9 }, { sinceHurt: 10 }, { sinceHurt: 30, sinceDeath: 30 }].map(isRed)).toEqual([false, true, false, true])
 })
 
 test("sides face outwards, however a part is turned or mirrored", () => {
@@ -115,14 +134,20 @@ test("sides face outwards, however a part is turned or mirrored", () => {
   }
 })
 
-test("a part that nobody drew before is cut from its texture once", () => {
-  const atlas = { tile: TILE, textures: new Map([["entity/test", { region: [0.5, 0, 1, 0.5] }]]) } as unknown as Atlas
+test("a layer takes its part of its own texture, and is left out until that is there", () => {
   const cubes = [cube([0, 0, 0], [1, 1, 1])]
   cubes[0]!.sides.forEach(({ corners }) => corners.forEach((corner, index) => Object.assign(corner, { u: index % 2, v: index > 1 ? 1 : 0 })))
+  const regions: Record<string, [number, number, number, number]> = { cow: [0.5, 0, 0.75, 0.5], calf: [0.25, 0, 0.5, 0.5] }
+  const shapes = new ModelShapes({ region: (name) => regions[name] })
   const collected = new Collected()
-  new ModelShapes(atlas).put({ texture: "entity/test", root: part({ cubes }), matrix: mat4.create(), tint: 0xffff0000 | 0 }, [0, 0, 0], [1, 1, 1], collected)
-  const us = Array.from({ length: 4 }, (_, corner) => (collected.all()[corner * WORDS + 3]! & 0xffff) / 65_536)
-  expect(new Set(us.map((value) => Number(value.toFixed(2))))).toEqual(new Set([0.5, 1]))
+  const put = (texture: string) => {
+    collected.clear()
+    shapes.put({ texture, root: part({ cubes }), matrix: mat4.create(), tint: 0xffff0000 | 0 }, [0, 0, 0], false, collected)
+    return new Set(Array.from({ length: collected.all().length / WORDS }, (_, corner) => Number(((collected.all()[corner * WORDS + 3]! & 0xffff) / 65_536).toFixed(2))))
+  }
+  expect(put("wolf")).toEqual(new Set())
+  expect(put("cow")).toEqual(new Set([0.5, 0.75]))
+  expect(put("calf")).toEqual(new Set([0.25, 0.5]))
   const color = collected.all()[WORDS - 1]!
   expect([color & 0x3ff, (color >>> 10) & 0x3ff, (color >>> 20) & 0x3ff].map((value) => value > 0)).toEqual([true, false, false])
 })

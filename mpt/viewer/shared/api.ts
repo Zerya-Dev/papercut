@@ -21,9 +21,7 @@ import type { TestList } from "./runner.ts"
 // GET  /api/bench?id=            BenchFile, as it is on disk
 // POST /api/bench                BenchWish or "continue", answers 409 while another benchmark runs
 // POST /api/bench/stop
-// GET  /api/assets?version=      AssetStatus
-// GET  /api/assets.zip?version=  blockstates, models and textures of that version
-// POST /api/assets/download      { version }, the person's consent
+// GET  /api/pictures.zip?version=  what `.mc` has of that version, or nothing
 // GET  /api/events               ServerEvent as server-sent events, starting with the current job
 
 /** `id` is the path inside the runs folder, with forward slashes. `before` is what the run before had, if that was something else. */
@@ -65,12 +63,6 @@ export interface About {
 /** Without a runner the viewer only shows files. */
 export type Tests = ({ runner: true } & TestList) | { runner: false; error?: string }
 
-export type AssetStatus =
-  | { state: "ready"; source: "local" | "downloaded" }
-  | { state: "missing" }
-  | { state: "downloading"; received: number; total: number }
-  | { state: "failed"; message: string }
-
 export type ServerEvent =
   | { kind: "runs" }
   | { kind: "terrain" }
@@ -79,4 +71,3 @@ export type ServerEvent =
   /** The files in `.mpt/bench` changed. */
   | { kind: "benches" }
   | { kind: "bench"; job: BenchJob | null }
-  | { kind: "assets"; version: string; status: AssetStatus }

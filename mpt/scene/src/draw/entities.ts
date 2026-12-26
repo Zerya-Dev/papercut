@@ -16,7 +16,6 @@ export interface Label {
 export type ModelOf = (entity: Entity) => readonly Model[] | undefined
 
 const PLAIN: Rgb = [1, 1, 1]
-const HURT: Rgb = [1, 0.45, 0.45]
 const HURT_TICKS = 10
 /** More of them lie there when a stack is larger than this. */
 const STACKS = [1, 16, 32, 48]
@@ -25,16 +24,14 @@ const STACKS = [1, 16, 32, 48]
 export class Entities {
   readonly labels: Label[] = []
   private readonly looks: Looks
-  private readonly modelOf: ModelOf
-  private readonly models: ModelShapes
+  private readonly models: ModelShapes | undefined
   private readonly items = new Map<string, Shape | undefined>()
   private readonly boxes = new Map<string, Shape>()
   private readonly collected = new Collected()
 
-  constructor(looks: Looks, modelOf: ModelOf = () => undefined) {
+  constructor(looks: Looks) {
     this.looks = looks
-    this.modelOf = modelOf
-    this.models = new ModelShapes(looks.atlas)
+    this.models = looks.mobs && new ModelShapes(looks.mobs.textures)
   }
 
   /** The words are only good until the next call. */
@@ -72,9 +69,11 @@ export class Entities {
   }
 
   private asModel(entity: Entity): boolean {
-    const models = this.modelOf(entity)
-    if (!models) return false
-    for (const model of models) this.models.put(model, entity.pos, colorOf(entity), this.collected)
+    const { modelOf, textures } = this.looks.mobs ?? {}
+    const models = modelOf?.(entity)
+    // A box is better than nothing until the textures are there, and if they never come.
+    if (!models?.map(({ texture }) => textures!.region(texture))[0]) return false
+    for (const model of models!) this.models!.put(model, entity.pos, isHurt(entity), this.collected)
     return true
   }
 
@@ -84,7 +83,7 @@ export class Entities {
     if (!shape) this.boxes.set(type, (shape = shapeOf(boxFaces([{ from: [0, 0, 0], to: [1, 1, 1], color: colorFor(type) }], this.looks.atlas.tile, {}))))
     const [width, height] = sizeOf(type, baby)
     const matrix = mat4.fromTranslation(mat4.create(), [x - width / 2, y, z - width / 2])
-    this.collected.shape(shape, mat4.scale(matrix, matrix, [width, height, width]), colorOf(entity))
+    this.collected.shape(shape, mat4.scale(matrix, matrix, [width, height, width]), PLAIN, isHurt(entity))
     const held = type === "item" ? items.item : undefined
     const text = held ? `${idOf(held)}${held.count > 1 ? ` ${held.count}` : ""}` : name
     this.labels.push({ text, pos: [x, y + height + 0.1, z] })
@@ -94,7 +93,7 @@ export class Entities {
 const idOf = ({ item }: HeldItem): string => item.replace(/^minecraft:|\[.*$/g, "")
 const asShape = (faces: Parameters<typeof shapeOf>[0] | undefined): Shape | undefined => faces && shapeOf(faces)
 const moved = (matrix: ReadonlyMat4, way: Rgb): mat4 => mat4.translate(mat4.create(), matrix, way)
-const colorOf = ({ sinceHurt, sinceDeath }: Entity): Rgb => (sinceDeath !== undefined || (sinceHurt ?? HURT_TICKS) < HURT_TICKS ? HURT : PLAIN)
+const isHurt = ({ sinceHurt, sinceDeath }: Entity): boolean => sinceDeath !== undefined || (sinceHurt ?? HURT_TICKS) < HURT_TICKS
 
 /** Always the same for a name, and spread out. */
 function numberOf(name: string): number {

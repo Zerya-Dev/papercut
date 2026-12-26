@@ -5,7 +5,7 @@ import { posOf, type Timeline } from "../time/timeline.ts"
 import { frameAt } from "./animation.ts"
 import { Blocks, SECTION } from "./blocks.ts"
 import type { Bounds, Camera } from "./camera.ts"
-import { Entities, type Label, type ModelOf } from "./entities.ts"
+import { Entities, type Label } from "./entities.ts"
 import { type Box, type Faces, plainFaces, type Rgb } from "./faces.ts"
 import type { Looks } from "./looks.ts"
 import { Mesher, meshOf, type PlacedSection, rangesFrom, type SeeThrough, type Solid } from "./mesh.ts"
@@ -20,6 +20,9 @@ export interface Mark {
   size?: Pos
 }
 
+/** How much of the red that the game lays over what is hurt. */
+const HURT_RED = 0.302
+
 const VERTEX = `#version 300 es
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec2 texturePoint;
@@ -30,11 +33,13 @@ const float STEPS = ${TEXTURE_STEPS}.0;
 out vec2 vTexture;
 flat out vec4 vLimit;
 out vec3 vColor;
+flat out float vRed;
 void main() {
   gl_Position = camera * vec4(position, 1.0);
   vTexture = texturePoint / STEPS;
   vLimit = textureLimit / STEPS;
   vColor = color.rgb;
+  vRed = color.a * ${HURT_RED};
 }`
 
 const FRAGMENT = `#version 300 es
@@ -44,12 +49,13 @@ uniform float opacity;
 in vec2 vTexture;
 flat in vec4 vLimit;
 in vec3 vColor;
+flat in float vRed;
 out vec4 result;
 void main() {
   vec2 halfPixel = 0.5 / vec2(textureSize(atlas, 0));
   vec4 texel = texture(atlas, clamp(vTexture, vLimit.xy + halfPixel, vLimit.zw - halfPixel));
   if (texel.a < 0.02) discard;
-  result = vec4(texel.rgb * vColor, texel.a * opacity);
+  result = vec4(mix(texel.rgb * vColor, vec3(1.0, 0.0, 0.0), vRed), texel.a * opacity);
 }`
 
 const HIDDEN_MARK = 0.3
@@ -70,7 +76,8 @@ export class SceneRenderer {
   private mesher: Mesher
   private entities: Entities
   private entitiesShown: readonly Entity[] = []
-  private readonly modelOf: ModelOf | undefined
+  /** How many textures of mobs the card has. */
+  private added = 0
   private readonly blocks = new Blocks()
   private gridShown: string | undefined
   private marksShown: { marks: readonly Mark[]; thickness: number } | undefined
@@ -78,7 +85,7 @@ export class SceneRenderer {
   /** For each animation the frame that is in the texture. */
   private frames: number[] = []
 
-  constructor(canvas: HTMLCanvasElement, looks: Looks, modelOf?: ModelOf) {
+  constructor(canvas: HTMLCanvasElement, looks: Looks) {
     const gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "high-performance" })
     if (!gl) throw new Error("This browser has no WebGL 2, which the scene needs.")
     this.gl = gl
@@ -91,16 +98,17 @@ export class SceneRenderer {
     this.moving = new Buffer(gl, this.indices)
     this.looks = looks
     this.mesher = new Mesher(looks)
-    this.modelOf = modelOf
-    this.entities = new Entities(looks, modelOf)
+    this.entities = new Entities(looks)
     this.upload()
   }
 
   setLooks(looks: Looks) {
+    const isSame = looks === this.looks
     this.looks = looks
-    this.mesher = new Mesher(looks)
-    this.entities = new Entities(looks, this.modelOf)
+    this.entities = new Entities(looks)
     this.showEntities(this.entitiesShown)
+    if (isSame) return
+    this.mesher = new Mesher(looks)
     this.gridShown = this.marksShown = undefined
     this.upload()
     for (const part of this.parts.values()) part.delete()
@@ -125,16 +133,20 @@ export class SceneRenderer {
     for (const name of this.blocks.takeChanged()) this.waiting.add(name)
   }
 
-  /** Returns the texts that belong to them. */
-  showEntities(entities: readonly Entity[]): readonly Label[] {
+  /** The texts at the entities. They can change when `prepare` takes a texture. */
+  get labels(): readonly Label[] {
+    return this.entities.labels
+  }
+
+  showEntities(entities: readonly Entity[]) {
     if (entities.length > 0 || this.entitiesShown.length > 0) this.setWords(this.moving, this.entities.put(entities))
     this.entitiesShown = entities
-    return this.entities.labels
   }
 
   /** Changes in sight are built at once, new sections until the time is over. Returns whether nothing is left to build. */
   prepare(camera: Camera, milliseconds: number, isSeenOnly = false): boolean {
-    if (this.waiting.size === 0) return true
+    const isDressed = this.takeTextures()
+    if (this.waiting.size === 0) return isDressed
     const end = performance.now() + milliseconds
     const [isSeen, eye] = [viewOf(this.matrix(camera)), eyeOf(camera)]
     const inOrder = [...this.waiting].map((name) => {
@@ -149,7 +161,7 @@ export class SceneRenderer {
       this.build(name)
       this.waiting.delete(name)
     }
-    return true
+    return isDressed
   }
 
   setMarks(marks: readonly Mark[], thickness: number) {
@@ -265,7 +277,21 @@ export class SceneRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
     this.frames = []
+    this.added = 0
     this.setTick(this.tick)
+  }
+
+  /** Textures of mobs come later than the mobs. Returns whether all of them are there. */
+  private takeTextures(): boolean {
+    const textures = this.looks.mobs?.textures
+    if (!textures) return true
+    if (this.added < textures.added.length) {
+      this.gl.bindTexture(this.gl.TEXTURE_2D, this.texture)
+      for (const { x, y, image } of textures.added.slice(this.added)) this.gl.texSubImage2D(this.gl.TEXTURE_2D, 0, x, y, this.gl.RGBA, this.gl.UNSIGNED_BYTE, image)
+      this.added = textures.added.length
+      this.showEntities(this.entitiesShown)
+    }
+    return !textures.isWaiting
   }
 }
 

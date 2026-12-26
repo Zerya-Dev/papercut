@@ -7,12 +7,12 @@ import { type BenchRunner, type BenchWish, ROUNDS, SCENE } from "../shared/bench
 import { covers, sameTest } from "../shared/job.ts"
 import { type Network, type NetworkRequest, type PacketSource, RECORDED } from "../shared/network.ts"
 import type { JobRequest, RunRequest, TestList, TestRef, TestRunner } from "../shared/runner.ts"
-import { Assets } from "./assets.ts"
 import { Benches } from "./benches.ts"
 import { commitOf } from "./commit.ts"
 import { findEditor } from "./editor.ts"
 import { refusal, secure } from "./guard.ts"
 import { Jobs, type ShownJob } from "./jobs.ts"
+import { localPictures } from "./pictures.ts"
 import { Runs } from "./runs.ts"
 import { Terrain } from "./terrain.ts"
 
@@ -29,8 +29,6 @@ export interface ViewerOptions {
   port?: number
   /** A folder like `.mc`. By default the nearest one above the runs folder. */
   minecraft?: string
-  /** Where downloaded textures are kept, by default `~/.cache/mpt`. */
-  cache?: string
   /** What the files of tests are relative to. */
   project?: string
 }
@@ -62,10 +60,7 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
 
   const runs = new Runs(folder, isHome ? join(given, "viewer.json") : undefined)
   const terrain = new Terrain(join(isHome ? given : folder, "terrain"))
-  const assets = new Assets(
-    { ...(minecraft && { minecraft }), ...(options.cache && { cache: options.cache }) },
-    (version, status) => send({ kind: "assets", version, status }),
-  )
+  const pictures = localPictures(minecraft)
   const jobs = new Jobs(options.runner, send)
   const benches = new Benches(isHome ? join(given, "bench") : undefined, options.benches, jobs, send)
   let listed: TestList | undefined
@@ -148,25 +143,14 @@ export async function startViewer(options: ViewerOptions): Promise<Viewer> {
       case "GET /api/packet-bytes":
         if (!options.packets || !/^\d{1,9}$/.test(query("n"))) return fail(response, 404, "no such packet")
         return reply(response, "text/plain; charset=utf-8", await options.packets.bytes(query("capture"), Number(query("n"))))
-      case "GET /api/assets":
-        return json(response, await assets.status(query("version")))
-      case "GET /api/assets.zip": {
-        await assets.status(query("version"))
-        const pack = assets.pack(query("version"))
-        return pack ? reply(response, "application/zip", pack) : fail(response, 404, "no textures")
-      }
+      case "GET /api/pictures.zip":
+        return reply(response, "application/zip", await pictures(query("version")) ?? new Uint8Array())
       case "GET /api/events":
         response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" })
         for (const event of [...jobs.news(), { kind: "bench", job: benches.current } satisfies ServerEvent]) response.write(`data: ${JSON.stringify(event)}\n\n`)
         pages.add(response)
         response.on("close", () => pages.delete(response))
         return
-      case "POST /api/assets/download": {
-        const { version } = await body(request) as { version?: unknown }
-        if (typeof version !== "string") return fail(response, 400, "version is missing")
-        void assets.download(version)
-        return json(response, {})
-      }
       case "POST /api/job": {
         const wanted = jobRequest(await body(request))
         await tests()

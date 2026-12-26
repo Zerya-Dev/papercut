@@ -22,7 +22,8 @@ export interface SceneActions {
 }
 
 export interface TextureActions {
-  downloadTextures(): void
+  /** Minecraft's own client, from Mojang, with pictures and mobs. */
+  downloadClient(): void
   setTextures(on: boolean): void
   closeConsent(closed: boolean): void
 }

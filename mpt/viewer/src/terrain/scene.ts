@@ -169,6 +169,7 @@ export function terrainScene(store: Store<TerrainState>, camera: Camera, side: 0
     element,
     redraw,
     setLooks(next) {
+      if (next === looks) return
       looks = next
       renderer.setLooks(looks)
       const { state } = store

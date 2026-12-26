@@ -1,6 +1,5 @@
-import { Camera, chooseDrawing, EMPTY, followStep, h, logView, Looks, markStep, type Opened, openRun, playback, render, sceneKeys, sceneView, signalsView, stateMark, stepList, Store, tabs, tapeView, texturesCard, tickPanel, verdictBar, type View, VIEWS } from "@mpt/viewer/embed"
+import { Camera, EMPTY, followStep, GameFiles, h, logView, markStep, type Opened, openRun, playback, render, sceneKeys, sceneView, signalsView, stateMark, stepList, Store, tabs, tapeView, texturesCard, tickPanel, toggleDrawing, verdictBar, type View, VIEWS } from "@mpt/viewer/embed"
 import { type Results, resultsOf, type Test, type TestDetail } from "../shared/results.ts"
-import { downloadTextures, savedTextures } from "./textures.ts"
 import { dateOf, driverOf, helpOf, versionOf } from "./words.ts"
 
 export interface Choice {
@@ -47,13 +46,14 @@ export function scenes(moved: (tick: number) => void): Scenes {
   const verdict = verdictBar(lead, actions)
   const steps = stepList(lead, actions)
   const panels = tabs(lead, setView, [["changes", "Changes", tickPanel(lead, actions)], ["signals", "Signals", signalsView(lead, actions)], ["source", "Source", source], ["log", "Log", logView(lead, actions)]])
-  const textures = texturesOf(lead, (looks) => {
-    // Each scene keeps its own copy on the graphics card.
-    left.scene.setLooks(looks())
-    right.scene.setLooks(looks())
-    tape.setLooks(looks())
+  const game = new GameFiles(lead, (looks) => {
+    for (const view of [left.scene, right.scene, tape]) view.setLooks(looks)
   })
-  const tape = tapeView(lead, actions, textures.element)
+  const tape = tapeView(lead, actions, texturesCard(lead, game.actions))
+  lead.set({ textures: localStorage.getItem("textures") !== "off", consentClosed: localStorage.getItem("consent") !== "open" })
+  lead.listen(({ opened }, changed) => {
+    if (opened && changed("opened")) void game.use(opened.minecraft)
+  })
   const stage = h("div", { class: "scenes" }, left.element, right.element)
   return {
     elements: [verdict, tape.element, steps, stage, panels],
@@ -65,7 +65,7 @@ export function scenes(moved: (tick: number) => void): Scenes {
         zoom: (factor) => left.scene.zoom(factor),
         frame: () => (left.store.state.opened ? left : right).scene.frame(),
       }),
-      b: textures.toggle,
+      b: () => toggleDrawing(lead.state, game.actions),
       ...Object.fromEntries(VIEWS.slice(0, 4).map((view, index) => [index + 1, () => setView(view)])),
     },
     show(results, test, detail, { left: first, right: second, tick }) {
@@ -87,60 +87,6 @@ export function scenes(moved: (tick: number) => void): Scenes {
       left.scene.themeChanged()
       right.scene.themeChanged()
       tape.themeChanged()
-    },
-  }
-}
-
-/** Mojang's textures, only after the visitor agreed. We may not host them. */
-function texturesOf(store: Store, dress: (looks: () => Looks) => void): { element: HTMLElement; toggle(): void } {
-  let version: string | undefined
-  let load: Promise<typeof import("@mpt/scene/resources")> | undefined
-  store.set({ textures: localStorage.getItem("textures") !== "off", consentClosed: localStorage.getItem("consent") !== "open" })
-
-  const use = async (pack: Uint8Array, wanted: string) => {
-    const { Resources } = await (load ??= import("@mpt/scene/resources"))
-    const resources = await Resources.load(pack)
-    if (version !== wanted) return
-    show = () => dress(() => new Looks(store.state.textures ? resources : undefined))
-    show()
-    store.set({ assets: { state: "ready", source: "downloaded" } })
-  }
-  let show = () => {}
-  const failed = (error: unknown) => store.set({ assets: { state: "failed", message: `${(error as Error).message}.` } })
-
-  store.listen(({ opened }, changed) => {
-    const wanted = opened?.run.engine.minecraft
-    if (changed("textures")) show()
-    if (!wanted || wanted === version) return
-    version = wanted
-    show = () => dress(() => new Looks())
-    show()
-    store.set({ assets: { state: "missing" } })
-    void savedTextures(wanted).then((pack) => pack && use(pack, wanted)).catch(failed)
-  })
-  const actions = {
-    downloadTextures() {
-      const wanted = version!
-      store.set({ assets: { state: "downloading", received: 0, total: 0 } })
-      downloadTextures(wanted, (received, total) => version === wanted && store.set({ assets: { state: "downloading", received, total } }))
-        .then((pack) => use(pack, wanted)).catch(failed)
-    },
-    setTextures(textures: boolean) {
-      localStorage.setItem("textures", textures ? "on" : "off")
-      store.set({ textures })
-    },
-    closeConsent(closed: boolean) {
-      localStorage.setItem("consent", closed ? "closed" : "open")
-      store.set({ consentClosed: closed })
-    },
-  }
-  return {
-    element: texturesCard(store, actions, (wanted) =>
-      `Your browser can load the blocks of Minecraft ${wanted} from Mojang's servers and keep them: about 6 MB, or 43 MB in some browsers. Mojang then sees your IP address.`),
-    toggle: () => {
-      const { assets, textures } = store.state
-      const isReady = assets?.state === "ready"
-      chooseDrawing(isReady, !(isReady && textures), actions)
     },
   }
 }

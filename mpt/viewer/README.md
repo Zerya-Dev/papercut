@@ -43,7 +43,7 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
 - In a long scene, such as the flight of a machine, the camera goes with what changes, also after you turned or zoomed.
   F shows the whole scene, and F again follows.
 - When the graphics card is too slow for a large scene, it is less sharp while the camera moves.
-- Falling blocks and items look as they are, every other entity is a box of its size with its name. A server sends few places of an entity.
+- Falling blocks and items look as they are, and mobs do when Minecraft's client is there. Everything else is a box of its size with its name. A server sends few places of an entity.
   The way between them is computed as the game does it, and **Changes** says which places those are. While a run plays, entities
   also move between the ticks.
 - The tape above has a picture for each change, what was done, and the checks as green and red points. Move over it to look,
@@ -118,16 +118,18 @@ In full screen:
 
 Minecraft's models and textures belong to Mojang. They are not in this repository and we do not host them.
 
-The page starts with simple coloured shapes. If you choose **Minecraft textures** and agree, the viewer's own process on your machine, not the
-browser, downloads the client of that version (about 43 MB) from Mojang's servers. It keeps only the block models and
-textures, in `${XDG_CACHE_HOME:-~/.cache}/mpt/client`. Delete that folder to undo it. If `.mc/src/assets` already has the
-textures of that version, nothing is downloaded.
+The page starts with simple coloured shapes. If you choose **Minecraft textures** and agree, your browser downloads the client
+of that version (about 43 MB) from Mojang's servers and keeps it. Clear the data of the page to undo it. If `.mc/src/assets` already
+has the pictures of that version, blocks and items need no download, and **Show mobs** asks for the client.
+
+Mobs look and move as in the game because the page runs the game's own code for their shapes, in an interpreter of its own.
+It only takes a client with the SHA-1 from Mojang's list of versions.
 
 Do not commit or publish screenshots with textures.
 
 ## Not drawn as in the game
 
-Mobs and all other entities that are a box, the test player, sloping water, open lids, skulls on walls, and blocks on their way while a piston
+The test player, flames on what burns, what mobs wear and hold, sloping water, open lids, skulls on walls, and blocks on their way while a piston
 moves them. An entity that is pushed between two recorded places, by a piston or bubbles, is up to a block beside its real place there. Animated textures move with the ticks, not with the clock.
 
 ## Parts
@@ -139,7 +141,7 @@ moves them. An entity that is pushed between two recorded places, by a piston or
   They hold data of Mojang: they stay on this machine and never go into the results page.
 - `src/model/`: from a run file to what the page shows, without a browser. `src/ui/` is the page.
 - `mpt/scene`: a package of its own that draws. `src/time/` knows what is where at any time of a recording, without a browser, and
-  `src/draw/` draws it. It knows no test, page or server, and reads no clock.
+  `src/draw/` draws it. `src/client.ts` opens Minecraft's client for the shapes of mobs. It knows no test, page or server, and reads no clock.
 - [deepslate](https://github.com/misode/deepslate) reads the block models. `resources.ts`, `uv.ts` and `chest.ts` in
   `mpt/scene/src/draw/` add what it lacks for the current version.
 - `src/embed.ts` and `src/embed.css`: what the results page in `mpt/site` shares with this one.
