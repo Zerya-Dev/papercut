@@ -257,8 +257,8 @@ A parameter is a number or a range. When two biomes fit equally well, the order 
 
 What no file of Minecraft says about its recipes. `leaves` names the item that stays in the crafting field when another one
 is used up, like the bucket of water. `dyes` has two colors for each value of the component `dye`: `cloth` for leather and
-`spark` for fireworks. Recipes themselves are Minecraft's files in `recipe/`. One with a mistake is left out and the log
-names the file and the field.
+`spark` for fireworks. Recipes themselves are Minecraft's files in `recipe/`. As in Minecraft, one with a mistake refuses
+the whole load, and the log names the file and the field.
 
 Of the files in `advancement/` only those count that give recipes for one thing: an item in the bag, a number of slots in
 use or a block that the player stands in.
