@@ -1,0 +1,178 @@
+namespace item
+
+/// What came out of a click on a recipe in the book.
+@derive(Copy, Eq, Show)
+pub enum Laid {
+    Nothing
+    /// The field is empty now, and there is too little for the recipe.
+    Short
+    Done
+}
+
+/// Which slot of the field gets which ingredient.
+@derive(Copy)
+struct Cell { slot: i32, ingredient: u32 }
+
+/// Things of a bag that a recipe may use up.
+struct Supply { item: u16, count: u32, most: u32 }
+
+/// Lays a recipe out in the field of a window with the things of the bag: once, once more if it lies there already, or as
+/// often as possible. What lay there goes back into the bag, or into `thrown`.
+pub fn Workshop.lay_out(
+    w: Workshop, mut variants: Variants, l: Layout, mut b: Bag, mut own: Vec<Stack>, recipe: u32, takes_all: bool, is_creative: bool, mut thrown: Vec<Stack>,
+) -> Laid {
+    let field = l.field(b, own)
+    if field.is_empty() || recipe.to_u64() >= w.recipes.list.len() || w.known is .Some(known) && !known.has(recipe) { return .Nothing }
+    let cells = cells_of(w.recipes.list[recipe.to_u64()].way, width_of(field), field.len())
+    if cells.is_empty() { return .Nothing }
+    let shelf = Shelf { items: w.items, variants }
+    let lies_there = w.lies_there(shelf, field, recipe)
+    if !is_creative && !b.seems_to_hold(shelf, field) { return .Nothing }
+    let bag = b.clone()
+    let rest = [bag.add(shelf, stack) for stack in field]
+    let supplies = bag.supplies(shelf)
+    let most = w.most_times(cells, supplies)
+    let times: u32 = 1
+    if takes_all { times = most } else if lies_there { times = least_of(field) + 1 }
+    if lies_there && (times > most || times <= least_of(field)) { return .Nothing }
+    b = bag
+    for stack in rest { if !stack.is_empty() { thrown.push(stack) } }
+    for slot in 1..=field.len().to_i32() { l.set(mut b, mut own, slot, Stack {}) }
+    if most == 0 {
+        w.refresh(mut variants, l, mut b, mut own)
+        return .Short
+    }
+    let chosen = w.share(cells, supplies, times) ?? { return .Nothing }
+    for i in 0..cells.len() {
+        let thing = Stack { item: supplies[chosen[i]].item, count: times.to_u8() }
+        b.take_plain(thing)
+        l.set(mut b, mut own, cells[i].slot, thing)
+    }
+    w.refresh(mut variants, l, mut b, mut own)
+    .Done
+}
+
+/// Whether there is a place for each of the stacks. As in vanilla one that joins another needs no room for all of it, so
+/// not everything has to fit in the end.
+fn Bag.seems_to_hold(b: Bag, shelf: Shelf, stacks: [Stack]) -> bool {
+    let free = [stack for stack in b.slots[..MAIN] if stack.is_empty()].len()
+    let piles: Vec<Stack> = []
+    for stack in stacks {
+        if stack.is_empty() || b.place_for(shelf, stack) is .Some(i) && !b.slots[i].is_empty() { continue }
+        let most = shelf.most(stack).to_u32()
+        if piles.find_index({ pile => pile.is_like(stack) && pile.count.to_u32() + stack.count.to_u32() <= most }) is .Some(k) {
+            piles[k].count += stack.count
+        } else if piles.len() == free { return false } else { piles.push(stack) }
+    }
+    true
+}
+
+fn Workshop.lies_there(w: Workshop, shelf: Shelf, field: [Stack], recipe: u32) -> bool {
+    let all = Field { stacks: field, width: width_of(field) }
+    let bounds = Bounds.of(field, all.width, { stack => stack.is_empty() }) ?? { return false }
+    w.recipes.fits(w.recipes.list[recipe.to_u64()].way, shelf, all, bounds)
+}
+
+fn least_of(field: [Stack]) -> u32 {
+    let least: u32 = 255
+    for stack in field { if !stack.is_empty() { least = std.num.min(least, stack.count.to_u32()) } }
+    least
+}
+
+/// Where the parts of a recipe go in a field. As in vanilla one that is too wide goes on in the next line, and one that
+/// is too high does not fit in.
+fn cells_of(way: Way, width: u64, size: u64) -> Vec<Cell> {
+    let height = size / width
+    match way {
+        .Shaped { width: wide, height: high, cells, .. } => {
+            if wide.to_u64() > width { return [cell for cell in in_a_row(cells, size) if cell.ingredient != NONE] }
+            if high.to_u64() > height { return [] }
+            let (left, top) = (first_place(width, wide.to_u64()), first_place(height, high.to_u64()))
+            [Cell { slot: ((top + i / wide.to_u64()) * width + left + i % wide.to_u64()).to_i32() + 1, ingredient: cells[i] } for i in 0..cells.len() if cells[i] != NONE]
+        },
+        .Shapeless { parts, .. } => in_a_row(parts, size),
+        .Transmute { input, material, least, .. } => {
+            let parts: Vec<u32> = [input]
+            for _ in 0..least { parts.push(material) }
+            in_a_row(parts, size)
+        },
+        .Dye { target, dye, .. } => in_a_row([target, dye], size),
+        .Imbue { source, material, .. } => in_a_row([if i == FIELD / 2 { source } else { material } for i in 0..FIELD], size),
+        _ => [],
+    }
+}
+
+fn in_a_row(parts: [u32], size: u64) -> Vec<Cell> {
+    if parts.len() > size { return [] }
+    [Cell { slot: i.to_i32() + 1, ingredient: parts[i] } for i in 0..parts.len()]
+}
+
+/// Something that is less than half as long as the field lies in its middle, everything else at its beginning.
+fn first_place(length: u64, used: u64) -> u64 { if used * 2 < length { (length - used) / 2 } else { 0 } }
+
+/// Things that differ from others of their kind are never used up.
+fn is_plain(stack: Stack) -> bool { !stack.is_empty() && stack.extra == 0 && stack.worn == 0 }
+
+fn Bag.supplies(b: Bag, shelf: Shelf) -> Vec<Supply> {
+    let all: Vec<Supply> = []
+    for stack in b.slots[..MAIN] {
+        if !is_plain(stack) { continue }
+        if all.find_index({ supply => supply.item == stack.item }) is .Some(i) { all[i].count += stack.count.to_u32() } else {
+            all.push(Supply { item: stack.item, count: stack.count.to_u32(), most: shelf.most(stack).to_u32() })
+        }
+    }
+    all
+}
+
+fn Bag.take_plain(mut b: Bag, thing: Stack) {
+    let left = thing.count
+    for i in 0..MAIN {
+        if left == 0 { return }
+        if !is_plain(b.slots[i]) || b.slots[i].item != thing.item { continue }
+        let part = std.num.min(left, b.slots[i].count)
+        b.slots[i] = b.slots[i].of(b.slots[i].count - part)
+        left -= part
+    }
+}
+
+/// How often the recipe can lie there at once.
+fn Workshop.most_times(w: Workshop, cells: [Cell], supplies: [Supply]) -> u32 {
+    let (low, high): (u32, u32) = (0, 99)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if w.share(cells, supplies, middle).is_some() { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// For each cell the place of the supply that it takes `times` things from. All things of a cell are of one kind.
+fn Workshop.share(w: Workshop, cells: [Cell], supplies: [Supply], times: u32) -> Option<Vec<u64>> {
+    let free: Vec<u32> = [if times > supply.most { 0u32 } else { supply.count / times } for supply in supplies]
+    let chosen: Vec<u64> = Vec.filled(cells.len(), supplies.len())
+    for i in 0..cells.len() {
+        let seen = Vec.filled(supplies.len(), false)
+        if !w.find_supply(cells, supplies, i, mut free, mut chosen, mut seen) { return .None }
+    }
+    .Some(chosen)
+}
+
+/// Another cell makes room if it can take something else.
+fn Workshop.find_supply(w: Workshop, cells: [Cell], supplies: [Supply], i: u64, mut free: Vec<u32>, mut chosen: Vec<u64>, mut seen: Vec<bool>) -> bool {
+    for k in 0..supplies.len() {
+        if seen[k] || !w.recipes.sorts.fits(cells[i].ingredient, supplies[k].item) { continue }
+        seen[k] = true
+        if free[k] > 0 {
+            free[k] -= 1
+            chosen[i] = k
+            return true
+        }
+        for other in 0..cells.len() {
+            if other == i || chosen[other] != k { continue }
+            if w.find_supply(cells, supplies, other, mut free, mut chosen, mut seen) {
+                chosen[i] = k
+                return true
+            }
+        }
+    }
+    false
+}

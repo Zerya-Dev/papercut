@@ -260,6 +260,9 @@ is used up, like the bucket of water. `dyes` has two colors for each value of th
 `spark` for fireworks. Recipes themselves are Minecraft's files in `recipe/`. One with a mistake is left out and the log
 names the file and the field.
 
+Of the files in `advancement/` only those count that give recipes for one thing: an item in the bag, a number of slots in
+use or a block that the player stands in.
+
 ## Features and structures
 
 Files below `worldgen/` have Minecraft's own format. A type that the generator does not have yet is left out and named once.
