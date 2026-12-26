@@ -1,0 +1,300 @@
+namespace world
+
+/// What vanilla did, see docs/burning.md.
+@derive(std.Json)
+struct BurningScenes { fire: Vec<FireScene>, lava: Vec<FireScene>, entities: Vec<Ordeal> }
+
+@derive(std.Json)
+struct FireScene {
+    name: str,
+    /// Before each tick t the random numbers begin with the seed `seed * 100000 + t`.
+    seed: i64,
+    difficulty: str,
+    biome: str,
+    /// The tick in which the fire was placed, and the one in which it had its first turn.
+    placed: u64,
+    first_tick: u64,
+    last: u64,
+    /// `X Y Z STATE`
+    blocks: Vec<str>,
+    /// `TICK | X Y Z STATE | ...`: every place that is different after this tick.
+    changes: Vec<str>,
+}
+
+@derive(std.Json)
+struct Ordeal {
+    name: str,
+    /// `TICK X Y Z`: from this tick on it is there.
+    places: Vec<str>,
+    /// `TICK AGE FIRE AIR FROST HEALTH` after each tick.
+    rows: Vec<str>,
+}
+
+fn recorded_burning() -> BurningScenes needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.json.decode<BurningScenes>(std.sys.Fs.read_text("pkg/world/recorded/burning.json")?)?
+}
+
+const JUNGLE: u16 = 1
+
+fn read_place(blocks: Blocks, text: str) -> (BlockPos, BlockState) fails { BadState, std.Malformed, std.Overflow } {
+    let parts = text.split(" ")
+    let n = [std.num.parse_i64(parts[i])?.to_i32() for i in 0..3u64]
+    let state = parts[3].clone()
+    (BlockPos { x: n[0], y: n[1], z: n[2] }, parse_full(blocks, state)?)
+}
+
+fn difficulty_named(name: str) -> Difficulty {
+    for d in [Difficulty.Peaceful, .Normal, .Hard] { if d.name() == name { return d } }
+    .Easy
+}
+
+fn Engine.set_scene(mut e: Engine, scene: FireScene) needs { Journal } fails { BadState, std.Malformed, std.Overflow, std.sys.IoError } {
+    e.reset(0)?
+    e.world.fire_radius = -1
+    e.world.difficulty = difficulty_named(scene.difficulty)
+    if !scene.biome.is_empty() {
+        e.world.climate = Climate { damp: [JUNGLE] }
+        for pos in square(ChunkPos { x: 0, z: 0 }, 1, .None) { e.world.chunks.columns.insert(pos, Column { biomes: Vec.filled(24, Cells.filled(JUNGLE)) }) }
+    } else { e.world.climate = Climate {} }
+    for text in scene.blocks {
+        let (pos, state) = read_place(e.blocks, text)?
+        e.world.replace(e.blocks, pos, state, true)
+        if e.blocks.kind(state).behavior == .Fire { e.world.schedule.add(pos, e.blocks.block_of(state), scene.first_tick, PRIORITY_NORMAL, 0) }
+    }
+    e.world.tick = scene.placed
+    let _ = e.world.take_outputs()
+    e.world.changes.clear()
+}
+
+/// What changed in the last tick, compared with what vanilla did in it.
+fn Engine.first_difference(e: Engine, wanted: Vec<(BlockPos, BlockState)>) -> Option<str> {
+    for (pos, state) in wanted {
+        if e.block(pos) != state { return .Some("${pos.x} ${pos.y} ${pos.z} is ${e.blocks.format(e.block(pos))}, not ${e.blocks.format(state)}") }
+    }
+    let seen: Set<BlockPos> = Set.new()
+    for change in e.world.last_changes() {
+        if seen.insert(change.pos) && e.block(change.pos) != change.before && !wanted.any({ w => w.0 == change.pos }) {
+            return .Some("${change.pos.x} ${change.pos.y} ${change.pos.z} became ${e.blocks.format(e.block(change.pos))}")
+        }
+    }
+    .None
+}
+
+fn first_mistake_of(mut e: Engine, scene: FireScene, is_lava: bool) -> Option<str>
+    needs { Journal } fails { BadState, std.Malformed, std.Overflow, std.sys.IoError }
+{
+    e.set_scene(scene)?
+    let next: u64 = 0
+    while e.world.tick < scene.last {
+        let seed = scene.seed * 100000 + e.world.tick.to_i64() + 1
+        e.world.random = entity.Random.new(seed)
+        e.tick([])?
+        if is_lava {
+            e.world.random = entity.Random.new(seed)
+            e.world.heat(e.blocks, at(0, 1, 0))
+            e.world.last_changes.append_move(std.mem.take(mut e.world.changes))
+        }
+        let wanted: Vec<(BlockPos, BlockState)> = []
+        if next < scene.changes.len() {
+            let parts = scene.changes[next].split(" | ")
+            if std.num.parse_u64(parts[0])? == e.world.tick {
+                for text in parts[1..] { wanted.push(read_place(e.blocks, text)?) }
+                next += 1
+            }
+        }
+        if e.first_difference(wanted) is .Some(why) { return .Some("${scene.name}, tick ${e.world.tick}: $why") }
+    }
+    if next == scene.changes.len() { .None } else { .Some("${scene.name}: ${scene.changes[next]} never came") }
+}
+
+@tag("minecraft")
+test "fire burns, spreads and goes out as in vanilla" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = Engine.new(load_builtin()?, 0)?
+        let mistakes: Vec<str> = []
+        for scene in recorded_burning()?.fire {
+            if first_mistake_of(mut e, scene, false)? is .Some(mistake) { mistakes.push(mistake) }
+        }
+        for mistake in mistakes { std.sys.Stdio.eprintln(mistake) }
+        assert mistakes.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "lava lights what burns near it as in vanilla" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = Engine.new(load_builtin()?, 0)?
+        let mistakes: Vec<str> = []
+        for scene in recorded_burning()?.lava { if first_mistake_of(mut e, scene, true)? is .Some(mistake) { mistakes.push(mistake) } }
+        for mistake in mistakes { std.sys.Stdio.eprintln(mistake) }
+        assert mistakes.is_empty()
+    }
+}
+
+/// How often a client was told of this place, and whether it was told that a block broke there.
+fn heard_of(mut e: Engine, pos: BlockPos) -> (u64, bool) {
+    let (times, broke) = (0u64, false)
+    for output in e.take_outputs() {
+        match output {
+            .BlockChanged { pos: there, .. } => { if there == pos { times += 1 } },
+            .BlockBroken { pos: there, .. } => { if there == pos { broke = true } },
+            _ => {},
+        }
+    }
+    (times, broke)
+}
+
+@tag("minecraft")
+test "fire over the ground of souls is another one, which stays until the ground goes" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let pos = at(0, 65, 0)
+        e.put_all([(0, 64, 0, "soul_soil"), (1, 65, 0, "oak_planks")])?
+        assert e.blocks.format(e.world.fire_for(e.blocks, pos, 3)) == "soul_fire"
+        e.change_at(0, 65, 0, "soul_fire")?
+        assert !std.slice.any(e.scheduled(), { t => t.pos == pos })
+        for _ in 0..200 { e.tick([])? }
+        assert text_at(e, pos) == "soul_fire"
+        let _ = e.take_outputs()
+        e.change_at(0, 64, 0, "stone")?
+        e.tick([])?
+        assert text_at(e, pos) == "air"
+        assert heard_of(mut e, pos) == (1, true)
+        // An ordinary fire becomes one at its first news.
+        e.change_at(0, 65, 0, "fire")?
+        e.change_at(0, 64, 0, "soul_sand")?
+        assert text_at(e, pos) == "soul_fire"
+    }
+}
+
+@tag("minecraft")
+test "fire that loses its ground breaks for everybody, and fire that burns out only goes" {
+    provide { std.sys.Host, Journal.Off } {
+        for loses_ground in [true, false] {
+            let e = stone_floor()?
+            let pos = at(0, 65, 0)
+            e.world.fire_radius = -1
+            e.change_at(0, 65, 0, "fire")?
+            e.tick([])?
+            let _ = e.take_outputs()
+            if loses_ground { e.change_at(0, 64, 0, "air")? }
+            for _ in 0..2000 { if text_at(e, pos) != "air" { e.tick([])? } }
+            e.tick([])?
+            assert text_at(e, pos) == "air"
+            assert heard_of(mut e, pos) == (1, loses_ground)
+        }
+    }
+}
+
+@tag("minecraft")
+test "nobody is told that a fire gets older" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let pos = at(0, 65, 0)
+        e.world.fire_radius = -1
+        e.put_all([(0, 64, 0, "netherrack")])?
+        e.change_at(0, 65, 0, "fire")?
+        e.tick([])?
+        let _ = e.take_outputs()
+        for _ in 0..1000 { e.tick([])? }
+        assert text_at(e, pos).starts_with("fire[age=") && !text_at(e, pos).starts_with("fire[age=0,")
+        assert heard_of(mut e, pos) == (0, false)
+    }
+}
+
+@tag("minecraft")
+test "fire that finds nothing to stand on is gone at once, but asked for its tick" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let pos = at(0, 70, 0)
+        let before = e.world.random.state()
+        e.change_at(0, 70, 0, "fire")?
+        assert text_at(e, pos) == "air"
+        assert e.world.random.state() != before
+        assert std.slice.any(e.scheduled(), { t => t.pos == pos })
+    }
+}
+
+@tag("minecraft")
+test "fire burns only near a player who is no spectator" {
+    provide { std.sys.Host, Journal.Off } {
+        // The feet are at 0.5 65 0.5, and the way goes to the corner of the block.
+        let cases: Vec<(i32, i32, bool, bool)> = [(128, 0, false, true), (128, 0, true, false), (4, 4, false, true), (3, 4, false, false), (4, -4, false, false), (0, 0, false, false), (-1, 0, true, true)]
+        for (radius, x, spectates, spreads) in cases {
+            let e = drinker()?
+            if spectates { let _ = after(mut e, "gamemode spectator")? }
+            let _ = after(mut e, "gamerule fire_spread_radius_around_player $radius")?
+            assert e.world.lets_fire_spread(at(x, 65, 0)) == spreads
+        }
+    }
+}
+
+@tag("minecraft")
+test "water keeps a block from burning, but not from being lit by lava" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = stone_floor()?
+        let (dry, wet) = (e.blocks.parse("oak_slab")?, e.blocks.parse("oak_slab[waterlogged=true]")?)
+        let chest = e.blocks.fuel(e.blocks.parse("chest")?)
+        assert (e.blocks.fuel_for_fire(dry).catch, e.blocks.fuel_for_fire(dry).burn) == (5, 20)
+        assert e.blocks.fuel_for_fire(wet) == Fuel {}
+        assert e.blocks.fuel(wet).from_lava
+        assert (chest.catch, chest.burn, chest.from_lava) == (0, 0, true)
+    }
+}
+
+@tag("minecraft")
+test "lava gets random ticks in a game, and none where tools build" {
+    provide { std.sys.Host, Journal.Off } {
+        for is_game in [true, false] {
+            let e = drinker()?
+            if is_game { e.start_game(5)? }
+            for x in -8..=8i32 { for z in -8..=8i32 { e.world.put_block(e.blocks, at(x, 64, z), e.blocks.parse("lava")?) } }
+            for x in [-3i32, 0, 3] { e.world.put_block(e.blocks, at(x, 66, 0), e.blocks.parse("oak_planks")?) }
+            let burns = false
+            for _ in 0..3000 {
+                if burns { break }
+                e.tick([])?
+                burns = std.slice.any(e.world.last_changes(), { c => e.blocks.kind(e.block(c.pos)).behavior == .Fire })
+            }
+            assert burns == is_game
+        }
+    }
+}
+
+@tag("minecraft")
+test "lava is known once, until its chunk leaves, and again when it comes back" {
+    provide { std.sys.Host, Journal.Off, ChunkSource.Hills } {
+        let e = Engine.streamed(load_builtin()?, 5, NEAR)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        for x in 0..4i32 { e.put(at(x, 200, 0), "lava")? }
+        e.put(at(0, 220, 0), "lava")?
+        assert e.world.lava_sections == [at(0, 192, 0), at(0, 208, 0)]
+        for (x, known) in [(5000i32, 0u64), (0, 2)] {
+            let _ = e.tick_loaded([.Command { player: WALKER, text: "tp @s $x 200 0" }])?
+            for _ in 0..3u8 { let _ = e.tick_loaded([])? }
+            assert e.world.chunks.is_loaded(ChunkPos { x: 0, z: 0 }) == (known > 0)
+            assert e.world.lava_sections.len() == known && e.world.known_lava.len() == known
+        }
+    }
+}
+
+@tag("minecraft")
+test "lava of a new chunk is found, and has its turns only where blocks run" {
+    let blocks = provide { std.sys.Host } { load_builtin()? }
+    provide { std.sys.Host, Journal.Off, ChunkSource.Flat(OVERWORLD, [blocks.parse("stone")?.id, blocks.parse("lava")?.id], 0) } {
+        let e = Engine.streamed(blocks, 5, Distances { view: 5, simulation: 1 })?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        let _ = e.tick_loaded([])?
+        let bottom = OVERWORLD.min_y()
+        assert e.world.lava_sections.len() > 81 && e.world.lava_sections.contains(at(0, bottom, 0))
+        for (corner, ticks, runs) in [(at(80, bottom, 0), 3u32, false), (at(0, bottom, 0), 3, true), (at(0, bottom, 0), 0, false)] {
+            assert e.world.chunks.is_loaded(ChunkPos.of(corner))
+            e.world.random_ticks = ticks
+            e.world.lava_sections = [corner]
+            let before = e.world.random.state()
+            e.world.run_random_ticks(e.blocks)
+            assert (e.world.random.state() != before) == runs
+        }
+    }
+}

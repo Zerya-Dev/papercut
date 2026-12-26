@@ -1,0 +1,268 @@
+namespace world
+
+/// The rule `random_tick_speed` of a new world.
+const RANDOM_TICKS: u32 = 3
+const FIRE_DELAY: u32 = 30
+/// Each delay is longer by less than this.
+const FIRE_DELAY_MORE: i32 = 10
+const OLDEST_FIRE: u8 = 15
+/// Without anything to burn it is out when it gets older than this.
+const LONELY_FIRE: u8 = 3
+/// In damp biomes neighbours last longer by so many of the chances below.
+const DAMP: i32 = 50
+/// The neighbours in the order in which fire eats them, each with its number of chances.
+const EATING_ORDER: [(Face, i32); 6] = [(.East, 300), (.West, 300), (.Down, 250), (.Up, 250), (.North, 300), (.South, 300)]
+/// Lava has so many states after its first one.
+const FALLING_LAVA_STATES: u16 = 15
+/// Fire jumps over to places one block around it, from one below to so many above.
+const JUMPS_UP: i32 = 4
+/// So far `World.wood_around` looks to each side and down.
+const SEEN_SIDE: i32 = 2
+const SEEN_WIDTH: i32 = 5
+const NO_BLOCK: u8 = 255
+const SIDES_SEEN: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+/// What fire and lava do to a block, whatever the block does itself.
+@derive(Copy, Eq, Show, std.Default)
+struct Fuel {
+    /// How well fire comes to a place beside it, and how fast fire eats it.
+    catch: u8 = 0,
+    burn: u8 = 0,
+    from_lava: bool = false,
+    /// Fire from lava does not get past it.
+    stops_lava: bool = false,
+}
+
+fn read_fuel(sheet: Sheet) -> Fuel fails { pack.BadPack } {
+    let chances: [u8; 2] = [0, 0]
+    let fields: [str; 2] = ["catch_chance", "burn_chance"]
+    for i in 0..2u64 {
+        let chance = sheet.count(fields[i])? ?? 0
+        if chance > 100 { fail sheet.bad(fields[i], "it goes from 0 to 100") }
+        chances[i] = chance.to_u8()
+    }
+    Fuel { catch: chances[0], burn: chances[1], from_lava: sheet.bool("burns_from_lava", false)? }
+}
+
+fn Blocks.mark_fuels(mut blocks: Blocks) {
+    let stops = blocks.in_tag("minecraft:blocks_lava_fire_spread")
+    for i in 0..stops.len() { blocks.fuels[i].stops_lava = stops[i] }
+}
+
+fn Blocks.fuel(blocks: Blocks, state: BlockState) -> Fuel { blocks.fuels[blocks.block_of(state).to_u64()] }
+
+/// Water in the same place keeps a block from burning.
+fn Blocks.fuel_for_fire(blocks: Blocks, state: BlockState) -> Fuel { if blocks.facts(state).fluid == .None { blocks.fuel(state) } else { Fuel {} } }
+
+/// How well fire at this place can burn: as well as the best of its neighbours.
+fn World.catch_around(w: World, blocks: Blocks, pos: BlockPos) -> u8 {
+    let best: u8 = 0
+    for side in ALL_FACES { best = std.num.max(best, blocks.fuel_for_fire(w.chunks.get(pos.step(side))).catch) }
+    best
+}
+
+fn World.holds_fire(w: World, blocks: Blocks, pos: BlockPos) -> bool { w.is_firm_at(blocks, pos.step(.Down), .Up) || w.catch_around(blocks, pos) > 0 }
+
+/// The fire that belongs to a place: that of souls above their ground, and otherwise one that reaches out to what burns.
+fn World.fire_for(w: World, blocks: Blocks, pos: BlockPos, age: u8) -> BlockState {
+    let kind = blocks.kind(blocks.products.fire)
+    let souls = blocks.kind_at(kind.partner).default
+    if kind.partner != 0 && w.is_held(blocks, pos, souls) { return souls }
+    w.reaching(blocks, pos, kind.with(kind.default, kind.steps, age))
+}
+
+/// Without firm or burning ground the fire shows at the sides that burn.
+fn World.reaching(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> BlockState {
+    let kind = blocks.kind(state)
+    let is_grounded = w.is_firm_at(blocks, pos.step(.Down), .Up) || blocks.fuel_for_fire(w.chunks.get(pos.step(.Down))).catch > 0
+    let next = state
+    for side in ALL_FACES {
+        if side == .Down { continue }
+        let property = if side == .Up { kind.post } else { kind.sides[side_index(side)] }
+        next = kind.with_flag(next, property, !is_grounded && blocks.fuel_for_fire(w.chunks.get(pos.step(side))).catch > 0)
+    }
+    next
+}
+
+/// Fire is new here, or it looks different now.
+fn World.feel_fire(mut w: World, blocks: Blocks, pos: BlockPos, arrives: bool) {
+    let state = w.chunks.get(pos)
+    if arrives && !w.is_held(blocks, pos, state) { w.change(blocks, pos, BlockState.AIR, .Ordinary) }
+    w.plan_fire(blocks, pos, state)
+}
+
+/// The delay is drawn even when the fire waits already, or is gone again.
+fn World.plan_fire(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let kind = blocks.kind(state)
+    if kind.behavior == .Fire { w.schedule_tick(pos, kind.block, FIRE_DELAY + w.random.below(FIRE_DELAY_MORE).to_u32(), PRIORITY_NORMAL) }
+}
+
+/// Whether a player is near enough for fire to do something.
+fn World.lets_fire_spread(w: World, pos: BlockPos) -> bool {
+    if w.fire_radius < 0 { return true }
+    let radius = w.fire_radius.to_f64()
+    let corner = Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    w.players.any({ p => p.mode != .Spectator && p.spot().distance(corner) < radius })
+}
+
+/// It rarely goes out by itself here.
+fn World.burns_forever(w: World, blocks: Blocks, ground: BlockState) -> bool {
+    std.slice.any(blocks.tags.get(w.climate.eternal) ?? [], { block => block == blocks.block_of(ground).to_u32() })
+}
+
+fn World.burn(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    w.plan_fire(blocks, pos, state)
+    if !w.lets_fire_spread(pos) { return }
+    let kind = blocks.kind(state)
+    let age = kind.get(kind.steps, state)
+    if !w.holds_fire(blocks, pos) { w.change(blocks, pos, BlockState.AIR, .Ordinary) }
+    let is_eternal = w.burns_forever(blocks, w.chunks.get(pos.step(.Down)))
+    if w.random.below(3) == 2 && age < OLDEST_FIRE {
+        w.change(blocks, pos, kind.with(state, kind.steps, age + 1), .Quiet, Reach { hidden: true })
+    }
+    if !is_eternal {
+        if w.catch_around(blocks, pos) == 0 {
+            if age > LONELY_FIRE || !w.is_firm_at(blocks, pos.step(.Down), .Up) { w.change(blocks, pos, BlockState.AIR, .Ordinary) }
+            return
+        }
+        if age == OLDEST_FIRE && w.random.below(4) == 0 && blocks.fuel_for_fire(w.chunks.get(pos.step(.Down))).catch == 0 {
+            w.change(blocks, pos, BlockState.AIR, .Ordinary)
+            return
+        }
+    }
+    let is_damp = w.is_damp(pos)
+    for (side, chances) in EATING_ORDER { w.eat(blocks, pos.step(side), if is_damp { chances - DAMP } else { chances }, age) }
+    w.jump_over(blocks, pos, age, is_damp)
+}
+
+/// The age of fire that comes from older fire.
+fn World.next_age(mut w: World, age: u8) -> u8 { if w.random.below(5) == 4 { std.num.min(age + 1, OLDEST_FIRE) } else { age } }
+
+fn World.eat(mut w: World, blocks: Blocks, pos: BlockPos, chances: i32, age: u8) {
+    let state = w.chunks.get(pos)
+    if w.random.below(chances) >= blocks.fuel_for_fire(state).burn.to_i32() { return }
+    let next = if w.random.below(age.to_i32() + 10) < 5 { w.fire_for(blocks, pos, w.next_age(age)) } else { BlockState.AIR }
+    w.change(blocks, pos, next, .Ordinary)
+    // The direction in which primed TNT hops, which does not exist here yet.
+    if blocks.kind(state).behavior == .Tnt { let _ = w.random.double() }
+}
+
+fn seen_at(x: i32, y: i32, z: i32) -> u64 { (((y + SEEN_SIDE) * SEEN_WIDTH + z + SEEN_SIDE) * SEEN_WIDTH + x + SEEN_SIDE).to_u64() }
+
+/// How well everything burns that matters for the places to which this fire can jump, with `NO_BLOCK` for air. False if
+/// nothing does.
+fn World.wood_around(w: World, blocks: Blocks, pos: BlockPos, mut seen: [u8; 200]) -> bool {
+    let has_wood = false
+    let (corner, section) = (pos, w.chunks.section_at(pos))
+    for y in -SEEN_SIDE..=JUMPS_UP + 1 {
+        for z in -SEEN_SIDE..=SEEN_SIDE {
+            for x in -SEEN_SIDE..=SEEN_SIDE {
+                let there = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+                if there.x >> 4 != corner.x >> 4 || there.y >> 4 != corner.y >> 4 || there.z >> 4 != corner.z >> 4 {
+                    corner = there
+                    section = w.chunks.section_at(there)
+                }
+                let state = w.chunks.read(section, there)
+                let catch = if blocks.facts(state).is_air() { NO_BLOCK } else { blocks.fuel_for_fire(state).catch }
+                seen[seen_at(x, y, z)] = catch
+                has_wood = has_wood || catch != NO_BLOCK && catch > 0
+            }
+        }
+    }
+    has_wood
+}
+
+fn World.jump_over(mut w: World, blocks: Blocks, pos: BlockPos, age: u8, is_damp: bool) {
+    let ease = 40 + 7 * w.difficulty.number()
+    let seen: [u8; 200] = [0; 200]
+    if !w.wood_around(blocks, pos, mut seen) { return }
+    for x in -1..=1i32 {
+        for z in -1..=1i32 {
+            for y in -1..=JUMPS_UP {
+                if x == 0 && y == 0 && z == 0 { continue }
+                if seen[seen_at(x, y, z)] != NO_BLOCK { continue }
+                let best: u8 = 0
+                for (dx, dy, dz) in SIDES_SEEN {
+                    let catch = seen[seen_at(x + dx, y + dy, z + dz)]
+                    if catch != NO_BLOCK { best = std.num.max(best, catch) }
+                }
+                if best == 0 { continue }
+                let catch = best.to_i32()
+                let odds = (catch + ease) / (age.to_i32() + 30)
+                if is_damp { odds /= 2 }
+                if odds > 0 && w.random.below(if y > 1 { 100 * y } else { 100 }) <= odds {
+                    let there = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
+                    w.change(blocks, there, w.fire_for(blocks, there, w.next_age(age)), .Ordinary)
+                    let _ = w.wood_around(blocks, pos, mut seen)
+                }
+            }
+        }
+    }
+}
+
+/// Notes that there may be lava in the section of `pos`.
+fn World.note_lava(mut w: World, pos: BlockPos) {
+    let corner = section_origin(pos)
+    if w.known_lava.insert(corner) { w.lava_sections.push(corner) }
+}
+
+fn World.look_for_lava(mut w: World, blocks: Blocks, pos: ChunkPos) {
+    let lava = blocks.products.lava
+    if lava == BlockState.AIR { return }
+    for i in 0..w.chunks.heights.count.to_u64() {
+        let corner = w.chunks.heights.section_corner(pos, i)
+        if w.chunks.may_have(corner, lava.id, lava.id + FALLING_LAVA_STATES) { w.note_lava(corner) }
+    }
+}
+
+/// Random ticks: in each section some places are drawn, and only lava does something with that so far.
+fn World.run_random_ticks(mut w: World, blocks: Blocks) {
+    if w.random_ticks == 0 { return }
+    let last: Option<ChunkPos> = .None
+    let runs = false
+    for i in 0..w.lava_sections.len() {
+        let corner = w.lava_sections[i]
+        let chunk = ChunkPos.of(corner)
+        if last != .Some(chunk) {
+            last = .Some(chunk)
+            runs = w.chunks.runs_blocks(chunk)
+        }
+        if !runs { continue }
+        for _ in 0..w.random_ticks {
+            let cell = w.random.below(SECTION_CELLS.to_i32())
+            let pos = BlockPos { x: corner.x + (cell & 15), y: corner.y + (cell >> 8), z: corner.z + (cell >> 4 & 15) }
+            if blocks.facts(w.chunks.get(pos)).fluid is .Lava | .FlowingLava { w.heat(blocks, pos) }
+        }
+    }
+}
+
+/// The random tick of lava: now and then something near it begins to burn.
+fn World.heat(mut w: World, blocks: Blocks, pos: BlockPos) {
+    if !w.lets_fire_spread(pos) { return }
+    let steps = w.random.below(3)
+    if steps == 0 {
+        for _ in 0..3u8 {
+            let (x, z) = (w.random.below(3) - 1, w.random.below(3) - 1)
+            let there = BlockPos { x: pos.x + x, y: pos.y, z: pos.z + z }
+            if !w.chunks.holds(there) { return }
+            let above = there.step(.Up)
+            if !blocks.fuel(w.chunks.get(there)).from_lava || !blocks.facts(w.chunks.get(above)).is_air() { continue }
+            // As in vanilla the fire is one for the place of what burns, not for its own.
+            w.change(blocks, above, w.fire_for(blocks, there, 0), .Ordinary)
+        }
+        return
+    }
+    let there = pos
+    for _ in 0..steps {
+        let (x, z) = (w.random.below(3) - 1, w.random.below(3) - 1)
+        there = BlockPos { x: there.x + x, y: there.y + 1, z: there.z + z }
+        if !w.chunks.holds(there) { return }
+        let state = w.chunks.get(there)
+        if blocks.facts(state).is_air() {
+            if std.slice.any(ALL_FACES, { side => blocks.fuel(w.chunks.get(there.step(side))).from_lava }) {
+                w.change(blocks, there, w.fire_for(blocks, there, 0), .Ordinary)
+                return
+            }
+        } else if blocks.fuel(state).stops_lava { return }
+    }
+}
