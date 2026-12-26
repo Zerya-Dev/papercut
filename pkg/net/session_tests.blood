@@ -467,6 +467,66 @@ test "others learn the attributes of a player who has just come" {
     }
 }
 
+/// Brings a connection to the last packet before it enters the world, and takes that in.
+priv fn Io.let_enter(mut io: Io, n: Network, data: GameData, id: u32, name: str) needs { std.sys.Net, std.sys.Poll } fails { BadPacket } {
+    let .Some(s) = io.sessions.remove(id) else { assert false }
+    s.phase = .ConfigEnding
+    s.profile = Profile.offline(name)
+    let packet = std.bytes.Bytes.new()
+    data.packets.configuration_in.put(mut packet, .FinishConfiguration)
+    let .Packet { from, to } = next_frame(packet, 0)? else { assert false }
+    io.before_play(n, data, id, mut s, packet.view_range(from, to), 0)?
+    io.sessions.insert(id, move s)
+}
+
+/// A tick, and what the network thread does with it.
+priv fn Io.tick(mut io: Io, n: Network, data: GameData, mut engine: world.Engine) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, world.Journal } fails { std.sys.IoError } {
+    engine.tick(n.take_inputs(.None))?
+    n.publish(engine, engine.take_outputs())
+    while n.parcels.try_recv() is .Ok(parcel) { if move parcel is .Tick { frame } { io.deliver(data, n.options, frame, 0) } }
+}
+
+test "others still know who logged in twice when a tick comes right after the second login" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        let io = Io {
+            poll: std.sys.Poll.open()?, sessions: Map.new(), next_id: 1, listed: Map.new(), received: std.bytes.Bytes.new(), load: NetworkLoad {},
+        }
+        let alice = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move alice.fd)
+        let first = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move first.fd)
+        let second = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move second.fd)
+        while io.sessions.len() < 3 { io.accept_all(network.listener, 0) }
+        io.let_enter(network, data, 1, "Alice")?
+        io.let_enter(network, data, 2, "Twin")?
+        io.tick(network, data, mut engine)?
+        io.let_enter(network, data, 3, "Twin")?
+        // Only now the network thread closes the first connection.
+        io.tick(network, data, mut engine)?
+        io.sweep(network)
+        io.tick(network, data, mut engine)?
+
+        let known: Set<str> = Set.new()
+        for _ in 0..3u8 {
+            for packet in alice.tick(data)?.0 {
+                match packet {
+                    .PlayerInfoUpdate { players: .New { players } } => for who in players { let _ = known.insert("${who.uuid}") },
+                    .PlayerInfoRemove { players } => for uuid in players { let _ = known.remove("$uuid") },
+                    _ => (),
+                }
+            }
+        }
+        io.shut_down(network)
+        assert engine.world.players.len() == 2
+        assert known.contains("${Profile.offline("Twin").uuid}")
+    }
+}
+
 test "whoever comes back from death loses sight of everything first" {
     provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
         let data = fake_data()?
