@@ -85,7 +85,7 @@ async function entitiesInFile({ server }: Context): Promise<Record<string, strin
 }
 
 /** What makes one of them different from another. */
-const FIELDS = /^[\d ]+\.(id|Age|Air|CustomName|CustomNameVisible|ForcedAge|Health|HurtTime|InLove|Item\..*|NoAI|OnGround|Owner|PickupDelay|Pos\..|Rotation\..|Silent|Thrower|variant)$/
+const FIELDS = /^[\d ]+\.(id|Age|Air|CustomName|CustomNameVisible|ForcedAge|Health|HurtTime|InLove|Item\..*|NoAI|NoGravity|OnGround|Owner|PickupDelay|Pos\..|Rotation\..|Silent|Thrower|variant)$/
 
 /**
  * The order in which a player learns about entities means nothing, and neither do the numbers in their names. A player
@@ -131,6 +131,15 @@ test("entity: items on the ground go through restarts as they are", { timeout: 6
     "Item:{id:iron_sword,components:{damage:7}},PickupDelay:32767,Age:-32768",
   ]
   for (const [index, data] of items.entries()) await scene.spawn("item", `${2 * index - 3} 0 3`, `{${uuid(20 + index)},Motion:[0d,0d,0d],${data}}`)
+  await goThrough(context)
+})
+
+test("entity: what floats over the void goes through restarts as it is", { timeout: 60_000 }, async (context) => {
+  const { scene } = context
+  // A test server only opens chunks that have a block.
+  await scene.place({ "10 0 10": "stone", "-10 0 -12": "stone" })
+  await scene.spawn("item", "2.5 0 2.5", `{${uuid(30)},Item:{id:diamond,count:11},PickupDelay:32767,Age:-32768,NoGravity:1b,Motion:[0d,0d,0d]}`)
+  await scene.spawn("experience_orb", "-2.5 0 -14.5", `{${uuid(31)},Value:7s,NoGravity:1b}`)
   await goThrough(context)
 })
 

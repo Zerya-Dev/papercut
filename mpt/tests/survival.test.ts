@@ -236,6 +236,21 @@ for (const [name, blocks] of [
   })
 }
 
+for (const [name, pos, motion, blocks] of [
+  ["in the air", "2.5 2.5 2.5", "0d,0d,0d", {}], ["thrown", "0.5 2.5 0.5", "0.3d,0.2d,0.1d", {}], ["down to stone", "2.5 1.5 2.5", "0.1d,-0.3d,0d", {}],
+  ["down to slime", "2.5 1.5 2.5", "0.1d,-0.3d,0d", { "2 0 2": "slime_block", "3 0 2": "slime_block" }], ["on stone", "2.5 1 2.5", "0d,0d,0d", {}],
+  ["in water", "2.5 0.1 2.5", "0d,0d,0d", { "2 0 2": "water", "2 -1 2": "stone" }], ["in a block", "2.3 1.2 2.5", "0d,0d,0d", { "2 1 2": "stone" }],
+] as const) {
+  test(`item: without gravity (${name})`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await scene.place(blocks)
+    await player.moveTo("-3.5 2 -3.5")
+    await scene.spawn("item", pos, `{Item:{id:"diamond",count:1},NoGravity:1b,Motion:[${motion}]}`, { seed: "42" })
+    check("each tick", await follow(server, step, 45))
+    check("packets", player.saw("entity"))
+  })
+}
+
 for (const [name, ...counts] of [["more and fewer", 10, 20], ["equal", 5, 5], ["too many together", 40, 40]] as const) {
   test(`item: two stacks lie side by side (${name})`, async ({ scene, player, server, step, check }) => {
     await scene.floor("stone", { size: 9 })

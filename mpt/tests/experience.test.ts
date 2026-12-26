@@ -196,6 +196,8 @@ for (const [name, pos, blocks, data] of [
   ["against a wall", "0.5 1 0.5", { "2 1 0": "stone" }, "{Value:3s,Motion:[0.4d,0.1d,0.1d]}"],
   ["in water", "2.5 1 2.5", { "2 1 2": "water", "2 2 2": "water", "1 1 2": "glass", "3 1 2": "glass", "2 1 1": "glass", "2 1 3": "glass", "1 2 2": "glass", "3 2 2": "glass", "2 2 1": "glass", "2 2 3": "glass" }, "{Value:3s}"],
   ["in a stream", "2.5 1 0.5", Object.fromEntries([0, 1, 2, 3, 4, 5, 6, 7].flatMap((x) => [[`${x} 1 0`, `water[level=${x}]`], [`${x} 1 -1`, "glass"], [`${x} 1 1`, "glass"]]).concat([["-1 1 0", "glass"], ["8 1 0", "glass"]])), "{Value:3s}"],
+  ["without gravity", "2.5 2.5 2.5", {}, "{Value:3s,NoGravity:1b,Motion:[0.1d,0.0d,0.05d]}"], ["without gravity, down to stone", "2.5 1.5 2.5", {}, "{Value:3s,NoGravity:1b,Motion:[0.1d,-0.3d,0d]}"],
+  ["without gravity, down to slime", "2.5 1.5 2.5", { "2 0 2": "slime_block" }, "{Value:3s,NoGravity:1b,Motion:[0d,-0.3d,0d]}"],
   ["in a block with a free side", "2.3 1.2 2.5", { "2 1 2": "stone", "2 2 2": "stone", "3 1 2": "stone", "2 1 1": "stone", "2 1 3": "stone" }, "{Value:3s}"],
 ] as const) {
   test(`experience orb: nobody is near (${name})`, async (context) => {

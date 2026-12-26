@@ -353,7 +353,7 @@ for (const [name, y, age, more] of [["below the world", -120, 95, ""], ["above t
 
 for (const [name, block, more, below] of [
   ["no data", "", "", "stone"], ["unknown block", '{Name:"minecraft:stone"}', "", "stone"], ["poppy, stone", '"minecraft:poppy"', "", "stone"], ["poppy, grass", '"minecraft:poppy"', "", "grass_block"],
-  ["half a door", '"minecraft:oak_door"', "", "stone"], ["CancelDrop", '"minecraft:sand"', "CancelDrop:1b", "stone"], ["east", '"minecraft:sand"', "Motion:[0.1d,0.2d,0d]", "stone"],
+  ["half a door", '"minecraft:oak_door"', "", "stone"], ["without gravity, slime", '"minecraft:sand"', "NoGravity:1b,Motion:[0d,-0.3d,0d]", "slime_block"], ["CancelDrop", '"minecraft:sand"', "CancelDrop:1b", "stone"], ["east", '"minecraft:sand"', "Motion:[0.1d,0.2d,0d]", "stone"],
 ] as const) {
   test(`entity: summoned falling block (${name})`, async ({ scene, player, step, check }) => {
     await scene.place({ ...STONE, "2 0 0": below, "3 0 0": "stone", "4 0 0": "stone" })
