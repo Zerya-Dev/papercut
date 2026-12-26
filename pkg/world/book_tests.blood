@@ -1,0 +1,138 @@
+namespace world
+
+fn known(e: Engine) -> Vec<str> { [short_name(e.blocks.recipes.list[recipe.to_u64()].id) for recipe in e.world.players[0].book.known.list()] }
+
+/// What somebody learned since the last call.
+fn learned(mut e: Engine) -> Vec<str> {
+    let names: Vec<str> = []
+    for output in e.take_outputs() {
+        if output is .RecipesLearned { recipes, .. } { for recipe in recipes { names.push(short_name(e.blocks.recipes.list[recipe.to_u64()].id)) } }
+    }
+    names.sort()
+    names
+}
+
+fn field(e: Engine) -> str {
+    let bag = e.world.players[0].bag
+    let words: Vec<str> = []
+    for stack in bag.slots[item.CRAFTING.to_u64()..] { words.push(if stack.is_empty() { "-" } else { "${stack.count} ${short_name(e.blocks.items.get(stack.item).name)}" }) }
+    words.push(if bag.made.is_empty() { "nothing" } else { "${bag.made.count} ${short_name(e.blocks.items.get(bag.made.item).name)}" })
+    std.text.join(words, ", ")
+}
+
+fn press(slot: i32, button: u8, kind: u8) -> Input { .ClickBag { player: CLICKER, click: item.Click { slot, button, kind } } }
+
+fn lay(mut e: Engine, recipe: str, all: bool) -> str needs { Journal } fails { std.sys.IoError } {
+    let _ = e.take_outputs()
+    e.tick([.LayRecipe { player: CLICKER, recipe: e.blocks.recipes.find_id("minecraft:$recipe") ?? 0, all }])?
+    let is_missing = false
+    for output in e.take_outputs() { if output is .RecipeMissing { .. } { is_missing = true } }
+    if is_missing { "missing, ${field(e)}" } else { field(e) }
+}
+
+@tag("minecraft")
+test "things in the bag, water and making teach recipes" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("water")?
+        assert known(e) == ["crafting_table"]
+        let _ = learned(mut e)
+        let _ = after(mut e, "gamerule limited_crafting true")?
+        e.tick([.FillSlot { player: CLICKER, slot: 36, stack: item.Plain {} }])?
+        assert learned(mut e).is_empty()
+        hold(mut e, "string")?
+        assert known(e).contains("loom")
+        assert !known(e).contains("oak_boat")
+        e.tick([walk(2.5, 64.0, 0.5)])?
+        let boats = learned(mut e)
+        assert boats.contains("oak_boat")
+        assert !boats.contains("loom")
+        e.tick([walk(0.5, 64.0, 0.5), walk(2.5, 64.0, 0.5)])?
+        assert learned(mut e).is_empty()
+    }
+}
+
+@tag("minecraft")
+test "with limited crafting only known recipes give something" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        hold(mut e, "oak_log 2")?
+        let _ = after(mut e, "recipe take @s *")?
+        assert known(e).is_empty()
+        let _ = after(mut e, "gamerule limited_crafting true")?
+        e.tick([press(36, 0, 0), press(1, 1, 0)])?
+        assert field(e) == "1 oak_log, -, -, -, nothing"
+        assert after(mut e, "recipe give @s oak_planks")?.ends_with("commands.recipe.give.success.single 1,Clicker")
+        assert field(e) == "1 oak_log, -, -, -, nothing"
+        e.tick([press(1, 0, 0), press(1, 1, 0)])?
+        assert field(e) == "1 oak_log, -, -, -, 4 oak_planks"
+        assert after(mut e, "recipe take @s oak_planks")?.ends_with("commands.recipe.take.success.single 1,Clicker")
+        let _ = learned(mut e)
+        e.tick([press(0, 0, 1)])?
+        assert learned(mut e).contains("oak_planks")
+    }
+}
+
+@tag("minecraft")
+test "/recipe says what changed" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        assert after(mut e, "recipe give @s crafting_table")? == "failed commands.recipe.give.failed"
+        assert after(mut e, "recipe give @s stick")? == "commands.recipe.give.success.single 1,Clicker"
+        assert after(mut e, "recipe give @s nothing")? == "argument.resource.not_found minecraft:nothing,minecraft:recipe at ''"
+        let all = after(mut e, "recipe give @s *")?
+        let number_before = known(e).len()
+        assert known(e).len() > 1500
+        assert all.ends_with("commands.recipe.give.success.single ${known(e).len() - 2},Clicker")
+        assert after(mut e, "recipe take @s *")?.ends_with("commands.recipe.take.success.single ${number_before},Clicker")
+        assert after(mut e, "recipe take @s *")? == "failed commands.recipe.take.failed"
+    }
+}
+
+@tag("minecraft")
+test "a click in the book lays a recipe out of the bag" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let _ = after(mut e, "recipe give @s *")?
+        assert lay(mut e, "crafting_table", false)? == "missing, -, -, -, -, nothing"
+        hold(mut e, "oak_planks 7")?
+        let _ = after(mut e, "give @s birch_planks 64")?
+        assert lay(mut e, "stick", false)? == "1 oak_planks, -, 1 oak_planks, -, 4 stick"
+        assert lay(mut e, "stick", false)? == "2 oak_planks, -, 2 oak_planks, -, 4 stick"
+        let all = lay(mut e, "stick", true)?
+        assert all == "32 birch_planks, -, 32 birch_planks, -, 4 stick"
+        assert lay(mut e, "stick", true)? == all
+        assert lay(mut e, "oak_boat", false)? == all
+        assert lay(mut e, "torch", false)? == "missing, -, -, -, -, nothing"
+        assert e.world.players[0].bag.count() == 71
+        let _ = after(mut e, "recipe take @s stick")?
+        assert lay(mut e, "stick", false)? == "-, -, -, -, nothing"
+    }
+}
+
+/// Blocks with these recipes, each of which a redstone torch teaches.
+fn teaching(names: [str]) -> Blocks fails { pack.BadPack } {
+    let recipe = r#"{"type":"crafting_shapeless","ingredients":["redstone_torch"],"result":{"id":"redstone_torch"}}"#
+    let files: Vec<(str, str)> = []
+    for name in names {
+        files.push(("recipe/$name.json", recipe.clone()))
+        files.push(("advancement/$name.json", "{\"criteria\":{\"it\":{\"trigger\":\"inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"redstone_torch\"}]}}},\"requirements\":[[\"it\"]],\"rewards\":{\"recipes\":[\"$name\"]}}"))
+    }
+    let (blocks, notes) = Blocks.after_sample(Numbering {}, files)?
+    assert notes.is_empty()
+    blocks
+}
+
+test "a book keeps what it knows when recipes get other numbers" {
+    let before = teaching(["a", "b", "c"])?
+    let after = teaching(["b", "bb", "c"])?
+    let bag = item.Bag.new()
+    bag.slots[3] = item.Stack { item: before.items.find("minecraft:redstone_torch") ?? 0, count: 1 }
+    let book = item.Book.new()
+    assert book.meet(before.lessons, bag) == [0, 1, 2]
+    assert book.forget(1)
+    let _ = book.fresh.put(2, false)
+    book.renumber((before.recipes, before.lessons), after.recipes, after.lessons)
+    assert book.known.list() == [2]
+    assert book.fresh.list().is_empty()
+    assert book.meet(after.lessons, bag) == [1]
+}

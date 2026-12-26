@@ -1,0 +1,221 @@
+namespace item
+
+/// Numbers from 0 on, few enough that a copy costs little.
+@derive(Eq, Show)
+pub struct Numbers { words: Vec<u64> = [] }
+
+pub fn Numbers.has(n: Numbers, number: u32) -> bool {
+    let word = (number >> 6).to_u64()
+    word < n.words.len() && n.words[word] >> (number & 63).to_u8() & 1 == 1
+}
+
+/// Whether that changed anything.
+pub fn Numbers.put(mut n: Numbers, number: u32, there: bool) -> bool {
+    if n.has(number) == there { return false }
+    let word = (number >> 6).to_u64()
+    while n.words.len() <= word { n.words.push(0) }
+    n.words[word] = n.words[word] ^ 1u64 << (number & 63).to_u8()
+    true
+}
+
+pub fn Numbers.list(n: Numbers) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for i in 0..n.words.len() {
+        let left = n.words[i]
+        while left != 0 {
+            all.push(i.to_u32() * 64 + left.trailing_zeros().to_u32())
+            left = left & left - 1
+        }
+    }
+    all
+}
+
+fn Numbers.code(n: Numbers, mix: (u64, u64) -> u64) -> u64 { n.words.fold(0, { sum, word => if word == 0 { sum } else { mix(sum, word) } }) }
+
+/// What a player knows about recipes. The numbers are places in `Recipes.list`.
+@derive(Eq, Show)
+pub struct Book {
+    pub known: Numbers = Numbers {},
+    /// Those that he has not looked at yet.
+    pub fresh: Numbers = Numbers {},
+    /// Lessons that taught him something. They never do it twice.
+    priv done: Numbers = Numbers {},
+    /// Items that were in his bag already.
+    priv met: Numbers = Numbers {},
+    /// For the crafting table, the furnace, the blast furnace and the smoker: whether the book is open, and shows only what
+    /// can be made now.
+    pub looks: [BookLook; 4] = [BookLook {}; 4],
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct BookLook { pub is_open: bool = false, pub is_filtered: bool = false }
+
+pub fn Book.new() -> Book { Book {} }
+
+pub fn Book.code(b: Book, mix: (u64, u64) -> u64) -> u64 {
+    let sum = mix(mix(b.known.code(mix), b.fresh.code(mix)), mix(b.done.code(mix), b.met.code(mix)))
+    for look in b.looks { sum = mix(sum, (if look.is_open { 1 } else { 0 }) | (if look.is_filtered { 2 } else { 0 })) }
+    sum
+}
+
+/// Says what teaches a player recipes.
+pub struct Lessons {
+    priv ids: Vec<str> = [],
+    priv by_id: Map<str, u32> = Map.new(),
+    /// The recipes that each one teaches.
+    priv teaches: Vec<Vec<u32>> = [],
+    priv by_item: Map<u16, Vec<u32>> = Map.new(),
+    /// By the number of a block that a player is in.
+    pub by_block: Map<u16, Vec<u32>> = Map.new(),
+    priv by_recipe: Map<u32, Vec<u32>> = Map.new(),
+    priv at_once: Vec<u32> = [],
+    /// With so many slots in use.
+    priv by_slots: Vec<(u64, u32)> = [],
+    pub fingerprint: u64 = 0,
+}
+
+pub fn Lessons.new() -> Lessons { Lessons {} }
+
+const ADVANCEMENTS: str = "advancement"
+
+/// Of all advancements it takes those that give recipes and that one thing is enough for.
+pub fn Lessons.load(packs: pack.Packs, items: Items, recipes: Recipes, mut notes: Vec<str>) -> Lessons needs { std.sys.Fs } fails { pack.BadPack } {
+    let l = Lessons {}
+    for id in packs.list(ADVANCEMENTS) {
+        let file = packs.read(ADVANCEMENTS, id)?
+        if std.bytes.find(file.text, 0, file.text.len(), "\"recipes\"") == file.text.len() { continue }
+        l.fingerprint = nbt.mix_codes(l.fingerprint, std.hash.xxh64(file.text, 0))
+        try { l.read(id, file, items, recipes)? } catch { bad => notes.push(bad.text()) }
+    }
+    l
+}
+
+fn Lessons.read(mut l: Lessons, id: str, file: pack.File, items: Items, recipes: Recipes) fails { pack.BadPack } {
+    let doc = file.json()?
+    let root = doc.root()
+    let rewards = root.get("rewards") ?? { return }
+    let given = rewards.get("recipes") ?? { return }
+    let criteria = root.get("criteria") ?? fail file.bad("criteria: it is missing")
+    if !is_one_enough(root) { return }
+    let taught: Vec<u32> = []
+    let elements = given.elems()
+    while elements.next(given) is .Some(element) {
+        let id = pack.full_id(element.as_str() ?? "")
+        // One with a fault is missing, too, and has a note of its own.
+        if recipes.find_id(id) is .Some(number) { taught.push(number) }
+    }
+    if taught.is_empty() { return }
+    let lesson = l.teaches.len().to_u32()
+    for recipe in taught { add_to(mut l.by_recipe, recipe, lesson) }
+    l.teaches.push(taught)
+    l.ids.push(id.clone())
+    l.by_id.insert(id.clone(), lesson)
+    let reader = RecipeReader { items, file }
+    let fields = criteria.fields()
+    while fields.next(criteria) is .Some(field) {
+        let trigger = if field.value.get("trigger") is .Some(name) { pack.full_id(name.as_str() ?? "") } else { "" }
+        let conditions = field.value.get("conditions")
+        match trigger[..] {
+            "minecraft:tick" => l.at_once.push(lesson),
+            "minecraft:inventory_changed" => l.read_things(reader, conditions ?? { continue }, lesson)?,
+            "minecraft:enter_block" => {
+                let named = (conditions ?? { continue }).get("blocks") ?? continue
+                for block in reader.members("block", named) { if !l.by_block.modify(block.to_u16(), { mut list => list.push(lesson) }) { l.by_block.insert(block.to_u16(), [lesson]) } }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn Lessons.read_things(mut l: Lessons, reader: RecipeReader, conditions: std.json.DocNode, lesson: u32) fails { pack.BadPack } {
+    if conditions.get("slots") is .Some(slots) {
+        let occupied = slots.get("occupied") ?? { return }
+        let least = occupied.get("min") ?? { return }
+        l.by_slots.push((reader.file.whole("criteria", least, 0, 100)?.to_u64(), lesson))
+        return
+    }
+    let things = conditions.get("items") ?? { return }
+    let elements = things.elems()
+    let first = elements.next(things) ?? { return }
+    // More than one thing at once, or things with certain components, teach no recipe in vanilla.
+    if elements.next(things).is_some() || first.get("components").is_some() || first.get("count").is_some() || first.get("predicates").is_some() { return }
+    let named = first.get("items") ?? { return }
+    for item in reader.members("item", named) {
+        if !l.by_item.modify(item.to_u16(), { mut list => list.push(lesson) }) { l.by_item.insert(item.to_u16(), [lesson]) }
+    }
+}
+
+/// Whether the requirements ask for only one of the criteria.
+fn is_one_enough(root: std.json.DocNode) -> bool {
+    let requirements = root.get("requirements") ?? { return false }
+    let groups = requirements.elems()
+    groups.next(requirements).is_some() && groups.next(requirements).is_none()
+}
+
+/// The numbers in a registry of an element, a tag or a list. What is not there is left out.
+fn RecipeReader.members(r: RecipeReader, registry: str, node: std.json.DocNode) -> Vec<u32> {
+    let names: Vec<str> = []
+    if node.is_array() {
+        let elements = node.elems()
+        while elements.next(node) is .Some(element) { if element.as_str() is .Some(name) { names.push(name) } }
+    } else if node.as_str() is .Some(name) { names.push(name) }
+    let numbers: Vec<u32> = []
+    for name in names {
+        let known = r.items.components.registries
+        if name.starts_with("#") {
+            for member in known.members(registry, pack.full_id(name[1..].clone())) ?? [] { numbers.push(member) }
+        } else if registry == "item" { if r.items.find(pack.full_id(name)) is .Some(item) { numbers.push(item.to_u32()) } } else if known.number(registry, pack.full_id(name)) is .Some(number) { numbers.push(number) }
+    }
+    numbers
+}
+
+/// A player learns a recipe. False if he knew it.
+pub fn Book.learn(mut b: Book, lessons: Lessons, recipe: u32) -> bool {
+    if !b.known.put(recipe, true) { return false }
+    let _ = b.fresh.put(recipe, true)
+    if lessons.by_recipe.get_view(recipe) is .Some(taught) { for lesson in taught.view_of() { let _ = b.done.put(lesson, true) } }
+    true
+}
+
+/// False if he did not know it.
+pub fn Book.forget(mut b: Book, recipe: u32) -> bool {
+    let _ = b.fresh.put(recipe, false)
+    b.known.put(recipe, false)
+}
+
+/// What these lessons teach that he did not know.
+pub fn Book.take_lessons(mut b: Book, lessons: Lessons, taken: [u32]) -> Vec<u32> {
+    let learned: Vec<u32> = []
+    for lesson in taken {
+        if !b.done.put(lesson, true) { continue }
+        for recipe in lessons.teaches[lesson.to_u64()] { if b.learn(lessons, recipe) { learned.push(recipe) } }
+    }
+    learned
+}
+
+pub fn Book.begin(mut b: Book, lessons: Lessons) -> Vec<u32> { b.take_lessons(lessons, lessons.at_once) }
+
+/// What the things in a bag teach. Only things that were never in it cost something.
+pub fn Book.meet(mut b: Book, lessons: Lessons, bag: Bag) -> Vec<u32> {
+    let learned: Vec<u32> = []
+    let used: u64 = 0
+    for stack in bag.slots[..CRAFTING.to_u64()] {
+        if stack.is_empty() { continue }
+        used += 1
+        if !b.met.put(stack.item.to_u32(), true) { continue }
+        if lessons.by_item.get_view(stack.item) is .Some(taught) { learned.append_move(b.take_lessons(lessons, taught.view_of())) }
+    }
+    for (least, lesson) in lessons.by_slots { if used >= least { learned.append_move(b.take_lessons(lessons, [lesson])) } }
+    learned
+}
+
+/// After other packs were loaded: recipes and lessons keep their names, but not their places.
+pub fn Book.renumber(mut b: Book, before: (view Recipes, view Lessons), recipes: Recipes, lessons: Lessons) {
+    let old = std.mem.replace(mut b, Book { looks: b.looks })
+    for recipe in old.known.list() {
+        let number = recipes.find_id(before.0.list[recipe.to_u64()].id) ?? continue
+        let _ = b.learn(lessons, number)
+        let _ = b.fresh.put(number, old.fresh.has(recipe))
+    }
+    for lesson in old.done.list() { if lessons.by_id.get_cloned_str(before.1.ids[lesson.to_u64()]) is .Some(number) { let _ = b.done.put(number, true) } }
+}

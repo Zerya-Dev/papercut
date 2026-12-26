@@ -1,0 +1,231 @@
+namespace net
+
+/// What clients learn about recipes, ready to send. They know recipes by their places in `item.Recipes.list`.
+pub struct RecipePages {
+    /// The page of each recipe, one after the other. Empty for those that are in no book.
+    priv pages: Vec<u8> = [],
+    priv ends: Vec<u64> = [],
+    /// How each recipe looks, which is a part of its page.
+    priv looks: Vec<(u64, u64)> = [],
+    /// Whether a message says that a player learned it.
+    priv is_announced: Vec<bool> = [],
+}
+
+priv const SHOWS_MESSAGE: u8 = 1
+priv const IS_FRESH: u8 = 2
+
+/// The ways in which clients show something in a slot of a recipe. The numbers are those of `slot_display`.
+priv enum ItemSight { Empty, AnyFuel, Item(u16), Stack(Slot), Dyed(std.Box<ItemSight>, std.Box<ItemSight>), Trimmed(std.Box<ItemSight>, std.Box<ItemSight>, i32), Leaving(std.Box<ItemSight>, std.Box<ItemSight>), OneOf(Vec<ItemSight>) }
+
+priv fn ItemSight.put(sight: ItemSight, mut out: std.bytes.Bytes) {
+    match sight {
+        .Empty => put_varint(mut out, 0),
+        .AnyFuel => put_varint(mut out, 1),
+        .Item(item) => {
+            put_varint(mut out, 4)
+            put_varint(mut out, item.to_i32())
+        },
+        .Stack(slot) => {
+            put_varint(mut out, 5)
+            Wire.put(slot, mut out)
+        },
+        .Dyed(dye, target) => {
+            put_varint(mut out, 7)
+            std.Box.view(dye).put(mut out)
+            std.Box.view(target).put(mut out)
+        },
+        .Trimmed(base, material, pattern) => {
+            put_varint(mut out, 8)
+            std.Box.view(base).put(mut out)
+            std.Box.view(material).put(mut out)
+            put_varint(mut out, pattern + 1)
+        },
+        .Leaving(thing, rest) => {
+            put_varint(mut out, 9)
+            std.Box.view(thing).put(mut out)
+            std.Box.view(rest).put(mut out)
+        },
+        .OneOf(all) => {
+            put_varint(mut out, 10)
+            put_varint(mut out, all.len().to_i32())
+            for one in all { one.put(mut out) }
+        },
+    }
+}
+
+/// Clients sort recipes by these. The numbers are those of `recipe_book_category`.
+priv fn tab_of(recipe: item.Recipe) -> str {
+    let kind = recipe.category[..]
+    match recipe.way {
+        .Cook { station: .Campfire, .. } => "campfire",
+        .Cook { station: .Smoker, .. } => "smoker_food",
+        .Cook { station: .BlastFurnace, .. } => if kind == "blocks" { "blast_furnace_blocks" } else { "blast_furnace_misc" },
+        .Cook { .. } => if kind == "blocks" { "furnace_blocks" } else if kind == "food" { "furnace_food" } else { "furnace_misc" },
+        .Cut { .. } => "stonecutter",
+        .Smith { .. } => "smithing",
+        _ => match kind { "building" => "crafting_building_blocks", "redstone" => "crafting_redstone", "equipment" => "crafting_equipment", _ => "crafting_misc" },
+    }
+}
+
+/// Draws the pages of recipes.
+priv struct Painter { blocks: view world.Blocks, variants: item.Variants = item.Variants.new(), worn_component: i32 }
+
+priv fn Painter.stack(mut p: Painter, stack: item.Stack) -> ItemSight {
+    let shelf = item.Shelf { items: p.blocks.items, variants: p.variants }
+    let parts: Vec<u8> = if stack.extra == 0 { [] } else { item.sent_after(stack, .Some(shelf.look(stack.extra)), p.worn_component) }
+    .Stack(Slot { stack, parts })
+}
+
+priv fn Painter.product(mut p: Painter, product: item.Product) -> ItemSight { p.stack(product.stack(p.blocks.items, mut p.variants)) }
+
+priv fn Painter.item(mut p: Painter, item: u16) -> ItemSight {
+    if p.blocks.recipes.left_of(item) is .Some(rest) { .Leaving(std.Box.new(.Item(item)), std.Box.new(p.stack(item.Stack { item: rest, count: 1 }))) } else { .Item(item) }
+}
+
+priv fn Painter.ingredient(mut p: Painter, ingredient: u32) -> ItemSight {
+    let items = p.blocks.recipes.items_for(ingredient)
+    if items.is_empty() { return .Empty }
+    if items.len() == 1 { return p.item(items[0]) }
+    .OneOf([p.item(item) for item in items])
+}
+
+priv fn Painter.named(mut p: Painter, name: str) -> ItemSight { if p.blocks.items.find("minecraft:$name") is .Some(item) { .Item(item) } else { .Empty } }
+
+/// How a recipe looks, and what it needs if clients can lay it out.
+priv fn Painter.paint(mut p: Painter, recipe: item.Recipe, mut out: std.bytes.Bytes) -> Option<Vec<u32>> {
+    let table = p.named("crafting_table")
+    match recipe.way {
+        .Shaped { width, height, cells, result } => {
+            put_varint(mut out, 1)
+            put_varint(mut out, width.to_i32())
+            put_varint(mut out, height.to_i32())
+            put_varint(mut out, cells.len().to_i32())
+            for cell in cells { p.ingredient(cell).put(mut out) }
+            p.product(result).put(mut out)
+            table.put(mut out)
+            .Some([cell for cell in cells if cell != 0])
+        },
+        .Shapeless { parts, result } => p.shapeless(parts, p.product(result), table, mut out),
+        .Transmute { input, material, least, result, .. } => {
+            let parts: Vec<u32> = [input]
+            for _ in 0..least { parts.push(material) }
+            p.shapeless(parts, p.product(result), table, mut out)
+        },
+        .Dye { target, dye, .. } => {
+            let result: ItemSight = .Dyed(std.Box.new(p.ingredient(dye)), std.Box.new(p.ingredient(target)))
+            p.shapeless([target, dye], result, table, mut out)
+        },
+        .Imbue { source, material, result } => {
+            for number in [1i32, 3, 3, 9] { put_varint(mut out, number) }
+            let cells = [if i == 4 { source } else { material } for i in 0..9u64]
+            for cell in cells { p.ingredient(cell).put(mut out) }
+            p.product(result).put(mut out)
+            table.put(mut out)
+            .Some(cells)
+        },
+        .Cook { station, input, ticks, experience, result } => {
+            put_varint(mut out, 2)
+            p.ingredient(input).put(mut out)
+            ItemSight.AnyFuel.put(mut out)
+            p.product(result).put(mut out)
+            p.named(match station { .BlastFurnace => "blast_furnace", .Smoker => "smoker", .Campfire => "campfire", _ => "furnace" }).put(mut out)
+            put_varint(mut out, ticks.to_i32())
+            Wire.put(experience, mut out)
+            .Some([input])
+        },
+        .Cut { input, result } => {
+            put_varint(mut out, 3)
+            p.ingredient(input).put(mut out)
+            p.product(result).put(mut out)
+            p.named("stonecutter").put(mut out)
+            .Some([input])
+        },
+        .Smith { template, base, addition, result, pattern } => {
+            put_varint(mut out, 4)
+            for ingredient in [template, base, addition] { p.ingredient(ingredient).put(mut out) }
+            if result.item != 0 { p.product(result).put(mut out) } else {
+                let number = p.blocks.items.components.registries.number("trim_pattern", pattern) ?? 0
+                ItemSight.Trimmed(std.Box.new(p.ingredient(base)), std.Box.new(p.ingredient(addition)), number.to_i32()).put(mut out)
+            }
+            p.named("smithing_table").put(mut out)
+            .Some([ingredient for ingredient in [template, base, addition] if ingredient != 0])
+        },
+        _ => .None,
+    }
+}
+
+priv fn Painter.shapeless(mut p: Painter, parts: Vec<u32>, result: ItemSight, table: ItemSight, mut out: std.bytes.Bytes) -> Option<Vec<u32>> {
+    put_varint(mut out, 0)
+    put_varint(mut out, parts.len().to_i32())
+    for part in parts { p.ingredient(part).put(mut out) }
+    result.put(mut out)
+    table.put(mut out)
+    .Some(parts.clone())
+}
+
+/// A set of items, one by one.
+priv fn put_items(mut out: std.bytes.Bytes, items: [u16]) {
+    put_varint(mut out, items.len().to_i32() + 1)
+    for item in items { put_varint(mut out, item.to_i32()) }
+}
+
+fn RecipePages.of(blocks: world.Blocks, tabs: Map<str, i32>, worn_component: i32) -> RecipePages {
+    let pages = RecipePages {}
+    let painter = Painter { blocks, worn_component }
+    let groups: Map<str, i32> = Map.new()
+    let out = std.bytes.Bytes.new()
+    for i in 0..blocks.recipes.list.len() {
+        let recipe = blocks.recipes.list[i]
+        pages.is_announced.push(recipe.is_announced)
+        if recipe.is_in_book() {
+            put_varint(mut out, i.to_i32())
+            let from = out.len()
+            let needs = painter.paint(recipe, mut out)
+            pages.looks.push((from, out.len()))
+            if recipe.group.is_empty() { put_varint(mut out, 0) } else {
+                let known = groups.get_cloned(recipe.group) ?? groups.len().to_i32()
+                groups.insert(recipe.group.clone(), known)
+                put_varint(mut out, known + 1)
+            }
+            put_varint(mut out, tabs.get_cloned_str(tab_of(recipe)) ?? 0)
+            Wire.put(needs.is_some(), mut out)
+            if needs is .Some(parts) {
+                put_varint(mut out, parts.len().to_i32())
+                for part in parts { put_items(mut out, blocks.recipes.items_for(part)) }
+            }
+        } else { pages.looks.push((0, 0)) }
+        pages.ends.push(out.len())
+    }
+    pages.pages = out.into_vec()
+    pages
+}
+
+/// The body of the packet `recipe_book_add` with these recipes. With `fresh` they replace all that the client knows, and
+/// only those in there are new to the player.
+fn RecipePages.told(r: RecipePages, recipes: [u32], fresh: Option<[u32]>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let shown = [recipe for recipe in recipes if recipe.to_u64() < r.ends.len()]
+    put_varint(mut out, shown.len().to_i32())
+    for recipe in shown {
+        let i = recipe.to_u64()
+        let from: u64 = if i == 0 { 0 } else { r.ends[i - 1] }
+        out.push_bytes(r.pages[from..r.ends[i]])
+        let is_fresh = if fresh is .Some(some) { std.slice.any(some, { one => one == recipe }) } else { true }
+        out.push_byte((if fresh.is_none() && r.is_announced[i] { SHOWS_MESSAGE } else { 0 }) | (if is_fresh { IS_FRESH } else { 0 }))
+    }
+    Wire.put(fresh.is_some(), mut out)
+    out.into_vec()
+}
+
+/// How a recipe looks, for the packet that shows what is missing.
+pub fn RecipePages.look(r: RecipePages, recipe: u32) -> [u8] from { r } {
+    let (from, to) = r.looks[recipe.to_u64()]
+    r.pages[from..to]
+}
+
+/// Everything that a client has to know about the book of its player.
+fn put_book(mut out: std.bytes.Bytes, data: GameData, book: item.Book) {
+    let looks = [ShownBook { is_open: look.is_open, is_filtered: look.is_filtered } for look in book.looks]
+    data.packets.play_out.put(mut out, .RecipeBookSettings { crafting: looks[0], furnace: looks[1], blast_furnace: looks[2], smoker: looks[3] })
+    data.packets.play_out.put(mut out, .RecipeBookAdd { recipes: Rest { bytes: data.recipes.told(book.known.list(), .Some(book.fresh.list())) } })
+}
