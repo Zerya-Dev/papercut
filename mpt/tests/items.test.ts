@@ -77,6 +77,17 @@ test("command: clear takes from slots in order", async (context) => {
   check("empty", player.inventory)
 })
 
+test("command: item replace, fill and override a chest", async (context) => {
+  const { check, player, scene } = context
+  await scene.place({ "1 0 0": "chest[facing=west]", "3 0 0": "barrel", "5 0 0": "furnace" })
+  check("answers", await answers(context, [
+    "item replace block 2 64 1 container.0 with diamond 5", "item fill block 2 64 1 container.* with stick 2", "item replace block 2 64 1 container.27 with diamond", "item replace block 2 64 1 hotbar.3 with diamond", "item replace block 2 64 1 inventory.3 with diamond", "item replace block 3 64 1 container.0 with diamond", "item replace block 6 64 1 container.2 with diamond_sword",
+    "item override block 4 64 1 container.* from block 2 64 1 container.*", "item replace block 4 64 1 container.* from block 2 64 1 container.3", "item replace entity @s hotbar.0 from block 6 64 1 container.2", "item replace entity @s hotbar.0 from block 6 64 1 container.27",
+  ]))
+  check("the hand", player.inventory)
+  check("the barrel", await player.open("3 0 0"))
+})
+
 test("command: give fills stacks and drops the rest", async (context) => {
   const { check, player, scene } = context
   await scene.floor("stone", { size: 9 })

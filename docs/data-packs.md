@@ -214,9 +214,28 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | `unread` | `[]` | fields that show something and cannot be brought |
 | `is_container` | true | whether `/item` finds its slots |
 | `sent` | `[]` | the fields that clients see, or `all` |
+| `resolves_books` | false | names and scores in a written book are worked out when it is put in |
 
 The server only stores what differs from a new block. A field that nobody named here goes away when a command brings it and
 stays when it comes from a saved world.
+
+## `window/<name>.json`
+
+What opens when a player clicks a block.
+
+| field | default | meaning |
+| --- | --- | --- |
+| `type`, `title` | | the client's names for the window and its title. The block's own name replaces the title |
+| `double_type`, `double_title` | | the same for a double chest |
+| `stacks` | `block` | whose items it shows: `block`, `lectern` (its only one), `ender_chest` (the player's own) or `table` (they lie there while the window is open) |
+| `slots` | 0 | how many a `table` has. For a `block` its data says it. A `table` without `lacks` is a crafting table |
+| `keeps_boxes_out` | false | shulker boxes do not go in |
+| `values` | `[]` | the numbers that the client draws, like a flame: each is a number or the name of a field of the block |
+| `room` | `""` | what must be free to open it: `above` for a chest, `lid` for a shulker box |
+| `lid` | `""` | its sounds without `.open` and `.close`. A block with a lid shows clients how many look into it |
+| `gives_power` | false | one level for each player who looks into it |
+| `lacks` | `""` | what is still missing. The items are shown, a click only says "Papercut has no ... yet" |
+| `blocks` | | blocks that open it, `*` stands for any text |
 
 ## `mob/<name>.json`
 

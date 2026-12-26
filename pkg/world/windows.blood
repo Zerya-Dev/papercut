@@ -1,0 +1,428 @@
+/// What opens when a player clicks a block, and what he does in there.
+namespace world
+
+const WINDOWS: str = "papercut/window"
+const NO_WINDOW: u8 = 255
+/// They count from 1 for each player. The own window is always 0.
+const LAST_WINDOW: u8 = 100
+/// How much farther than for a click a player can go before it closes.
+const WINDOW_REACH: f64 = 4.0 - PATIENCE
+const NAME_FIELD: str = "CustomName"
+const LOCK_FIELD: str = "lock"
+const BUNDLES: str = "minecraft:bundles"
+const PAGE_BACK: i32 = 1
+const PAGE_ON: i32 = 2
+const TAKE_BOOK: i32 = 3
+const FIRST_PAGE: i32 = 100
+const PAGE_TURNED: i32 = 1043
+const PAGE_TICKS: u32 = 2
+
+/// Whose stacks a window shows.
+@derive(Copy, Eq, Show)
+enum Contents {
+    Block,
+    /// The only stack of the block, and nothing of the player.
+    Lectern,
+    /// What every player has for himself.
+    EnderChest,
+    /// They lie there only while the window is open.
+    Table,
+}
+
+/// What has to be free, or the block does not open.
+@derive(Copy, Eq, Show)
+enum Headroom { Anywhere, Above, Lid }
+
+/// A number that the client shows in a window.
+@derive(Eq, Show)
+enum Gauge { Fixed { value: i16 }, Field { name: str } }
+
+@derive(Eq, Show)
+struct WindowType {
+    /// The client's names for its look and its title, alone and as a double chest.
+    look: str,
+    title: str,
+    double_look: str,
+    double_title: str,
+    contents: Contents,
+    /// For a table.
+    slots: u8,
+    keeps_boxes_out: bool,
+    gauges: Vec<Gauge>,
+    room: Headroom,
+    /// The sounds of the lid, without `.open` and `.close`, or nothing for a block that does not show that it is open.
+    lid: str,
+    gives_power: bool,
+    /// Then the window shows what there is, but nobody can do anything in it.
+    lacks: str,
+}
+
+pub struct Window {
+    pub number: u8,
+    pub layout: item.Layout,
+    pub look: str,
+    pub title: item.Called,
+    priv type: u8,
+    /// What was clicked, and the block that it was.
+    priv pos: BlockPos,
+    priv state: BlockState,
+    /// The blocks whose stacks these are, in the order of the slots.
+    priv halves: Vec<BlockPos>,
+    /// What lies on a table.
+    priv own: Vec<item.Stack> = [],
+    priv own_sum: u64 = 0,
+    /// Stands for what the player was told last.
+    priv told: u64 = 0,
+}
+
+fn Blocks.read_windows(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
+    blocks.window_types = Vec.filled(sheets.len(), NO_WINDOW)
+    for id in packs.list(WINDOWS) {
+        let sheet = Sheet.read(packs, WINDOWS, id)?
+        blocks.sign(sheet)
+        let number = blocks.windows.len()
+        if number >= NO_WINDOW.to_u64() { fail sheet.bad("blocks", "there are too many windows") }
+        blocks.windows.push(read_window(sheet)?)
+        for name in sheet.texts("blocks")? {
+            let full = pack.full_id(name)
+            let members: Vec<u64> = if full.contains("*") { [i for i in 0..sheets.len() if fits_pattern(sheets[i].id, full, full.find("*") ?? 0)] } else {
+                [(numbers.get_cloned_str(full) ?? fail sheet.bad("blocks", "there is no block $full")).to_u64()]
+            }
+            for i in members {
+                if blocks.window_types[i] != NO_WINDOW { fail sheet.bad("blocks", "${sheets[i].id} has a window already") }
+                blocks.window_types[i] = number.to_u8()
+            }
+        }
+    }
+}
+
+fn read_window(sheet: Sheet) -> WindowType fails { pack.BadPack } {
+    let gauges: Vec<Gauge> = []
+    if sheet.get("values") is .Some(value) {
+        let .List { items } = value else { fail sheet.bad("values", "it is no list") }
+        for i in 0..items.len() {
+            gauges.push(if items[i].as_str() is .Some(name) { .Field { name } } else { .Fixed { value: (items[i].as_f64() ?? fail sheet.bad("values", "a value is a number or the name of a field")).to_i16() } })
+        }
+    }
+    WindowType {
+        look: sheet.text("type", "")?, title: sheet.text("title", "")?,
+        double_look: sheet.text("double_type", "")?, double_title: sheet.text("double_title", "")?,
+        contents: match sheet.text("stacks", "block")? {
+            "block" => .Block,
+            "lectern" => .Lectern,
+            "ender_chest" => .EnderChest,
+            "table" => .Table,
+            _ => fail sheet.bad("stacks", "nobody has them"),
+        },
+        slots: (sheet.count("slots")? ?? 0).to_u8(), keeps_boxes_out: sheet.bool("keeps_boxes_out", false)?, gauges,
+        room: match sheet.text("room", "")? {
+            "" => .Anywhere,
+            "above" => .Above,
+            "lid" => .Lid,
+            _ => fail sheet.bad("room", "it is no place"),
+        },
+        lid: sheet.text("lid", "")?, gives_power: sheet.bool("gives_power", false)?, lacks: sheet.text("lacks", "")?,
+    }
+}
+
+fn Blocks.window_of(blocks: Blocks, state: BlockState) -> Option<u8> {
+    let number = blocks.window_types[blocks.block_of(state).to_u64()]
+    if number == NO_WINDOW || blocks.windows[number.to_u64()].contents == .Lectern && blocks.property(state, "has_book") != .Some("true") { .None } else { .Some(number) }
+}
+
+/// Whether it gives as much power as players look into it.
+fn Blocks.gives_power_open(blocks: Blocks, state: BlockState) -> bool {
+    let number = blocks.window_types[blocks.block_of(state).to_u64()]
+    number != NO_WINDOW && blocks.windows[number.to_u64()].gives_power
+}
+
+/// Whether the click is over. False for a block without a window.
+fn World.open_window(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> bool {
+    let state = w.chunks.get(pos)
+    let .Some(number) = blocks.window_of(state) else { return false }
+    let type = blocks.windows[number.to_u64()].clone()
+    let halves = w.halves_of(blocks, pos)
+    for half in halves { if !w.can_lift_lid(blocks, type.room, half) { return true } }
+    w.close_window(blocks, i, true)
+    w.players[i].windows = w.players[i].windows % LAST_WINDOW + 1
+    w.players[i].changed = true
+    let is_double = halves.len() > 1
+    let title: item.Called = .Key { key: if is_double { type.double_title } else { type.title } }
+    for half in halves {
+        if w.name_kept(half) is .Some(value) {
+            title = .Text { value, is_own: false }
+            break
+        }
+    }
+    if !w.may_open(blocks, i, halves, title) { return true }
+    let layout: item.Layout = match type.contents {
+        .Lectern => .Lectern,
+        .Table => if type.lacks.is_empty() { .Crafting } else { .Container { slots: type.slots } },
+        .EnderChest => .Container { slots: ENDER_CHEST_SIZE.to_u8() },
+        .Block => {
+            let slots: u8 = 0
+            for half in halves { slots += w.slots_of(blocks, half).to_u8() }
+            if type.keeps_boxes_out { .Boxless { slots } } else { .Container { slots } }
+        },
+    }
+    let own: Vec<item.Stack> = if type.contents == .Table { layout.empty_slots() } else { [] }
+    w.players[i].window = .Some(Window { number: w.players[i].windows, layout, look: if is_double { type.double_look } else { type.look }, title, type: number, pos, state, halves: halves.clone(), own })
+    w.lookers.tick = .None
+    for half in halves { w.look_at_lid(blocks, half, false) }
+    w.bag_changed(blocks, i)
+    true
+}
+
+/// Spectators only see what is there, but no lock keeps them out.
+fn World.may_open(mut w: World, blocks: Blocks, i: u64, halves: [BlockPos], title: item.Called) -> bool {
+    let player = w.players[i].id
+    let is_spectator = w.players[i].mode == .Spectator
+    for half in halves {
+        let .Some(own) = w.chunks.kept_data(half) else { continue }
+        if own.fields.get(LOCK_FIELD) is .Some(.Compound(lock)) && !is_spectator && !blocks.shelf(w.variants).passes_lock(w.players[i].bag.held(), lock) {
+            w.outputs.push(.Refused { player, key: "container.isLocked", words: [.Called { name: title.clone() }], is_red: false })
+            w.outputs.push(.BlockHeard { pos: half, sound: "block.chest.locked", volume: 1.0, pitch: 1.0 })
+            return false
+        }
+        if own.fields.has(LOOT_FIELD) {
+            if is_spectator {
+                w.outputs.push(.Refused { player, key: "container.spectatorCantOpen", words: [] })
+                return false
+            }
+            w.outputs.push(.Message { player, text: "${LACKS}loot in chests yet" })
+        }
+    }
+    true
+}
+
+/// The block, or both halves of a double chest in the order of their slots.
+fn World.halves_of(w: World, blocks: Blocks, pos: BlockPos) -> Vec<BlockPos> {
+    let .Some(other) = w.other_half(blocks, pos) else { return [pos] }
+    if blocks.property(w.chunks.get(pos), "type") == .Some("right") { [pos, other] } else { [other, pos] }
+}
+
+fn World.name_kept(w: World, pos: BlockPos) -> Option<nbt.Value> {
+    match w.chunks.kept_data(pos)?.fields.get(NAME_FIELD) { .Some(name) => .Some(name.to_owned()), .None => .None }
+}
+
+fn World.can_lift_lid(w: World, blocks: Blocks, room: Headroom, pos: BlockPos) -> bool {
+    match room {
+        .Anywhere => true,
+        .Above => !blocks.is_solid(w.chunks.get(pos.step(.Up))),
+        .Lid => {
+            if w.lids.contains(pos.pack()) { return true }
+            let state = w.chunks.get(pos)
+            let facing = blocks.kind(state).face(state)
+            !blocks.reaches_into(w.chunks.get(pos.step(facing)), facing.opposite(), 0.5)
+        },
+    }
+}
+
+/// Whether something of the block is nearer to its side than this.
+fn Blocks.reaches_into(blocks: Blocks, state: BlockState, side: Face, depth: f64) -> bool {
+    blocks.solid_parts(state).any({ b =>
+        match side {
+            .Down => b.low.y < depth,
+            .Up => b.high.y > 1.0 - depth,
+            .North => b.low.z < depth,
+            .South => b.high.z > 1.0 - depth,
+            .West => b.low.x < depth,
+            .East => b.high.x > 1.0 - depth,
+        }
+    })
+}
+
+/// The stacks that belong to the window and not to the bag of the player who has it open.
+pub fn World.window_stacks(w: World, blocks: Blocks, i: u64) -> Vec<item.Stack> {
+    let .Some(open) = w.players[i].window else { return [] }
+    let stacks: Vec<item.Stack> = match blocks.windows[open.type.to_u64()].contents {
+        .Block | .Lectern => {
+            let all: Vec<item.Stack> = []
+            for half in open.halves { all.append_move(w.stacks_at(blocks, half)) }
+            all
+        },
+        .EnderChest => w.players[i].ender_chest.clone(),
+        .Table => open.own.clone(),
+    }
+    let count = open.layout.empty_slots().len()
+    while stacks.len() < count { stacks.push(item.Stack {}) }
+    stacks
+}
+
+fn World.put_window_stacks(mut w: World, blocks: Blocks, i: u64, move stacks: Vec<item.Stack>) {
+    let .Some(open) = w.players[i].window else { return }
+    let halves = open.halves.clone()
+    match blocks.windows[open.type.to_u64()].contents {
+        .Block => {
+            let from: u64 = 0
+            for half in halves {
+                let to = from + w.slots_of(blocks, half)
+                if w.set_stacks(blocks, half, stacks[from..to].to_vec()) { w.tell_data_readers(blocks, half) }
+                from = to
+            }
+        },
+        .Lectern => w.leave_on_lectern(blocks, halves[0], stacks),
+        .EnderChest => {
+            w.players[i].ender_chest = stacks
+            w.players[i].chest_sum = w.variants.code_of_all(w.players[i].ender_chest)
+        },
+        .Table => {
+            let sum = w.variants.code_of_all(stacks)
+            if std.mem.take(mut w.players[i].window) is .Some(table) {
+                table.own = stacks
+                table.own_sum = sum
+                w.players[i].window = .Some(move table)
+            }
+        },
+    }
+}
+
+/// A lectern without its book closes for all, see `World.is_window_valid`.
+fn World.leave_on_lectern(mut w: World, blocks: Blocks, pos: BlockPos, move stacks: Vec<item.Stack>) {
+    let state = w.chunks.get(pos)
+    if stacks.all({ stack => stack.is_empty() }) {
+        let _ = w.keep_field(pos, PAGE_FIELD, .Int(0))
+        state = blocks.with_text(state, "has_book=false")
+    }
+    w.put_stacks(blocks, pos, stacks, state)
+}
+
+/// The numbers that the client shows in it.
+pub fn World.window_values(w: World, blocks: Blocks, i: u64) -> Vec<i16> {
+    let .Some(open) = w.players[i].window else { return [] }
+    let values: Vec<i16> = []
+    for gauge in blocks.windows[open.type.to_u64()].gauges {
+        values.push(match gauge {
+            .Fixed { value } => value,
+            .Field { name } => std.num.clamp(w.kept_number(open.pos, name) ?? 0, -32768, 32767).to_i16(),
+        })
+    }
+    values
+}
+
+/// Clicks into a window that is not open any more mean nothing. Its block can also have gone earlier in the same tick.
+fn World.click_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, click: item.Click) {
+    let (open, type, layout) = match w.players[i].window { .Some(window) => (window.number, window.type.to_u64(), window.layout), .None => (0u8, 0u64, item.Layout.Own) }
+    if number != open || !w.is_window_valid(blocks, i) { return }
+    let mode = w.players[i].mode
+    let lack = if open == 0 || blocks.windows[type].lacks.is_empty() { w.missing_in_click(blocks, i, layout, click) } else { blocks.windows[type].lacks }
+    if w.waits_for_loot(i) { lack = "loot in chests" }
+    if !lack.is_empty() {
+        w.outputs.push(.Message { player: w.players[i].id, text: "$LACKS$lack yet" })
+    } else if mode != .Spectator && w.players[i].health > 0.0 {
+        let own = w.window_stacks(blocks, i)
+        if w.click_window(blocks, i, layout, mut own, click) { w.put_window_stacks(blocks, i, own) }
+    }
+    w.bag_changed(blocks, i)
+}
+
+/// What somebody lays into such a chest would be gone with the loot.
+fn World.waits_for_loot(w: World, i: u64) -> bool {
+    let .Some(open) = w.players[i].window else { return false }
+    open.halves.any({ half => w.chunks.kept_data(half) is .Some(own) && own.fields.has(LOOT_FIELD) })
+}
+
+/// Bundles take and give stacks by a click. Nothing if this one has nothing to do with them.
+fn World.missing_in_click(w: World, blocks: Blocks, i: u64, layout: item.Layout, click: item.Click) -> str {
+    if click.kind != 0 { return "" }
+    let own = w.window_stacks(blocks, i)
+    let there: item.Stack = match layout.place(click.slot) {
+        .Some(.Bag { at }) => w.players[i].bag.slots[at.to_u64()],
+        .Some(.Own { at }) => own[at.to_u64()],
+        _ => { return "" },
+    }
+    let carried = w.players[i].bag.carried
+    let (is_under, is_over) = (blocks.is_tagged(there, BUNDLES), blocks.is_tagged(carried, BUNDLES))
+    let is_used = if click.button == 0 { (is_under || is_over) && !there.is_empty() && !carried.is_empty() } else { is_over && there.is_empty() || is_under && carried.is_empty() }
+    if is_used { "bundles that take items" } else { "" }
+}
+
+/// A button inside of the window: those of a lectern.
+fn World.press_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, button: i32) {
+    let .Some(open) = w.players[i].window else { return }
+    if open.number != number || open.layout != .Lectern || w.players[i].mode == .Spectator || !w.is_window_valid(blocks, i) { return }
+    let pos = open.pos
+    let book = w.stacks_at(blocks, pos)[0]
+    if button == TAKE_BOOK {
+        if book.is_empty() || w.players[i].mode == .Adventure { return }
+        w.leave_on_lectern(blocks, pos, [item.Stack {}])
+        w.hand_over(blocks, i, book)
+        return
+    }
+    let page = w.kept_number(pos, PAGE_FIELD) ?? 0
+    let wanted: i64 = match button {
+        PAGE_BACK => page - 1,
+        PAGE_ON => page + 1,
+        _ => if button >= FIRST_PAGE { (button - FIRST_PAGE).to_i64() } else { return },
+    }
+    wanted = std.num.clamp(wanted, 0, std.num.max(w.pages_of(blocks, book).to_i64() - 1, 0))
+    if wanted == page { return }
+    let _ = w.keep_field(pos, PAGE_FIELD, .Int(wanted.to_i32()))
+    w.outputs.push(.Happened { pos, event: PAGE_TURNED, detail: 0 })
+    let state = w.chunks.get(pos)
+    w.set_switch(blocks, pos, state, true)
+    w.schedule_tick(pos, blocks.block_of(state), PAGE_TICKS, PRIORITY_NORMAL)
+    w.tell_data_readers(blocks, pos)
+}
+
+/// The client does not close it by itself if it `is_told`.
+fn World.close_window(mut w: World, blocks: Blocks, i: u64, is_told: bool) {
+    let .Some(window) = std.mem.take(mut w.players[i].window) else { return }
+    w.lookers.tick = .None
+    if is_told { w.outputs.push(.WindowClosed { player: w.players[i].id, number: window.number }) }
+    for stack in window.layout.close(mut w.players[i].bag, mut window.own, blocks.shelf(w.variants)) { w.throw(blocks, i, stack) }
+    for half in window.halves { w.look_at_lid(blocks, half, false) }
+    w.bag_changed(blocks, i)
+}
+
+/// For somebody who died or leaves. What lay on the table falls where he is.
+fn World.lose_window(mut w: World, blocks: Blocks, i: u64) -> Vec<BlockPos> {
+    let .Some(window) = std.mem.take(mut w.players[i].window) else { return [] }
+    w.lookers.tick = .None
+    if window.layout == .Crafting {
+        // The last one is only what could be made.
+        for k in 0..window.own.len() - 1 { w.throw(blocks, i, window.own[k]) }
+    }
+    window.halves
+}
+
+fn World.is_window_valid(w: World, blocks: Blocks, i: u64) -> bool {
+    let .Some(open) = w.players[i].window else { return true }
+    if !w.players[i].can_reach(open.pos, WINDOW_REACH) { return false }
+    if open.layout == .Lectern { return blocks.window_of(w.chunks.get(open.pos)) == .Some(open.type) }
+    open.halves.all({ half => blocks.keeps_the_same(open.state, w.chunks.get(half)) })
+}
+
+/// Whether what one block keeps would stay if it became the other one.
+fn Blocks.keeps_the_same(blocks: Blocks, a: BlockState, b: BlockState) -> bool {
+    match (blocks.data_types.of(a), blocks.data_types.of(b)) {
+        (.Some(before), .Some(now)) => before.name == now.name,
+        (.None, .None) => blocks.block_of(a) == blocks.block_of(b),
+        _ => false,
+    }
+}
+
+/// Closes what is too far away or gone, and tells players what others changed.
+fn World.watch_windows(mut w: World, blocks: Blocks) {
+    for i in 0..w.players.len() {
+        let .Some(open) = w.players[i].window else { continue }
+        if !w.is_window_valid(blocks, i) {
+            w.close_window(blocks, i, true)
+            continue
+        }
+        let code = w.players[i].chest_sum
+        for half in open.halves { if w.chunks.kept_cell(half) is .Some(own) { code = mix2(code, own.code) } else { code = mix2(code, 0) } }
+        if code == open.told { continue }
+        w.outputs.push(.BagChanged { player: w.players[i].id })
+        if std.mem.take(mut w.players[i].window) is .Some(window) {
+            window.told = code
+            w.players[i].window = .Some(move window)
+        }
+    }
+}
+
+fn Window.code(window: Window) -> u64 {
+    let hash = mix2(window.number.to_u64() << 8 | window.type.to_u64(), window.own_sum)
+    for half in window.halves { hash = mix2(hash, half.pack()) }
+    hash
+}
