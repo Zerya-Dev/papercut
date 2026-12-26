@@ -53,6 +53,24 @@ test("item: components go through restarts, clicks and splits", { timeout: 60_00
   check("on the ground", Object.fromEntries(linesOf(world.chunk(-1, 0, "entities")!).filter(([path]) => path.includes("Item"))))
 })
 
+test("item: components in the hotbar and on the ground go through restarts", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {
+  await scene.floor("stone", { size: 5, y: -1 })
+  for (const [slot, item] of ITEMS.entries()) await player.give(item, item.startsWith("stone") ? 9 : 1, { slot: `hotbar.${slot}` })
+  await scene.spawn("item", "-1.5 0 0.5", `{Item:{id:diamond_axe,components:{damage:5,custom_name:"Lies"}},PickupDelay:32767,Age:-32768}`)
+  await step(1)
+  for (const time of ["first", "second"]) {
+    await server.restart()
+    await player.join()
+    await step(1)
+    check(`seen after the ${time} restart`, player.inventory)
+  }
+  await server.stop()
+  const world = new SavedWorld(server.world)
+  check("in the player's file", inFile(world, playerFile(world), /^Inventory/))
+  // Without its random UUID, which linesOf puts before it.
+  check("on the ground", Object.fromEntries(linesOf(world.chunk(-1, 0, "entities")!).filter(([path]) => path.includes(".Item.")).map(([path, value]) => [path.slice(path.indexOf("Item")), value])))
+})
+
 async function ride({ scene, player, server, step }: Context): Promise<void> {
   await scene.floor("stone", { size: 7, y: -1 })
   const boat = await scene.spawn("oak_boat", "2.5 0 0.5", "{UUID:[I;7,7,7,1],Passengers:[{id:pig,NoAI:1b,UUID:[I;7,7,7,2]}]}")
