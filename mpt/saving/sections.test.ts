@@ -29,7 +29,7 @@ const SECTIONS: Record<string, [y: number, states: string[]]> = {
   "17 states": [-80, STATES.slice(0, 17)],
   "33 states": [-64, NOTES.slice(0, 33)],
   "300 states": [32, NOTES],
-  "2 states at the top of the world": [240, ["oak_log[axis=y]", "hopper[enabled=true,facing=down]"]],
+  "2 states at the top of the world": [240, ["oak_log[axis=y]", "loom[facing=east]"]],
 }
 
 test("chunk: sections with 1 to 300 states go through restarts", { timeout: 60_000 }, async (context) => {

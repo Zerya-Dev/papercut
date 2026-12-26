@@ -1,36 +1,62 @@
 import { randomBytes } from "node:crypto"
 import { setTimeout as sleep } from "node:timers/promises"
-import { test } from "mpt"
-import { compound, get, int, linesOf, list, type Packing, SavedWorld, set, type Tag, text, byte } from "mpt/saved"
+import { type Context, test } from "mpt"
+import { byte, compound, find, get, int, linesOf, list, type Packing, SavedWorld, set, type Tag, text } from "mpt/saved"
 
 /** A scene begins at this block of the world. */
 const [X, Y, Z] = [1, 64, 1]
 
-test("chunk: the least that a file needs is enough", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {
-  const blocks = { "0 0 0": "stone", "1 3 0": "glowstone", "-3 1 -4": "oak_leaves[distance=7,persistent=true]", "5 -60 5": "stone", "3 90 7": "glass", "-20 4 9": "torch" }
-  await scene.place({ ...blocks, "-20 3 9": "stone" })
+/** What a server works out from the blocks of a chunk, by a name that does not depend on the order of the sections. */
+function workedOut(chunk: Tag): Record<string, string> {
+  const values = Object.fromEntries(linesOf(chunk).filter(([path]) => /^(Heightmaps|isLightOn)/.test(path)))
+  for (const section of get(chunk, "sections", "list")) {
+    for (const [path, value] of linesOf(section)) if (/^(BlockLight|SkyLight|biomes)/.test(path)) values[`${get(section, "Y", "byte")} ${path}`] = value
+  }
+  return values
+}
+
+const LEAST = { "0 0 0": "stone", "1 3 0": "glowstone", "-3 1 -4": "oak_leaves[distance=7,persistent=true]", "5 -60 5": "stone", "3 90 7": "glass", "-20 4 9": "torch" }
+
+/** The next server gets chunks with nothing but blocks, and saves the one at 0 0. Returns its values from before and after. */
+async function leaveOut({ scene, player, server, step }: Context, look = async () => {}): Promise<[Record<string, string>, Record<string, string>]> {
+  await scene.place({ ...LEAST, "-20 3 9": "stone" })
   await step(1)
   await server.stop()
   const world = new SavedWorld(server.world)
+  const before = workedOut(world.chunk(0, 0)!)
   for (let x = -2; x <= 1; x++) {
     for (let z = -2; z <= 1; z++) {
-      const { DataVersion, xPos, yPos, zPos, sections } = Object.fromEntries(world.chunk(x, z)!.value) as Record<string, Tag>
-      const least = get(compound({ sections: sections! }), "sections", "list").map((section) => {
-        const { Y, block_states } = Object.fromEntries((section as Extract<Tag, { type: "compound" }>).value) as Record<string, Tag>
-        return compound({ Y: Y!, block_states: block_states! })
+      const chunk = world.chunk(x, z)
+      if (!chunk) continue
+      const { DataVersion, xPos, yPos, zPos } = Object.fromEntries(chunk.value) as Record<string, Tag>
+      const sections = get(chunk, "sections", "list").flatMap((section) => {
+        const states = find(section, "block_states")
+        return states ? [compound({ Y: byte(get(section, "Y", "byte")), block_states: states })] : []
       })
-      world.writeChunk(x, z, compound({ DataVersion: DataVersion!, status: text("minecraft:full"), xPos: xPos!, yPos: yPos!, zPos: zPos!, sections: list(least) }))
+      world.writeChunk(x, z, compound({ DataVersion: DataVersion!, status: text("minecraft:full"), xPos: xPos!, yPos: yPos!, zPos: zPos!, sections: list(sections) }))
     }
   }
   await server.start()
   await player.join()
-  check("blocks", Object.fromEntries(Object.keys(blocks).map((pos) => [pos, player.block(pos)])))
+  await look()
   // Only a chunk that has changed is saved again.
-  await player.command(`setblock ${X + 1} ${Y - 60} ${Z + 1} stone`)
+  for (const block of ["air", "stone"]) await player.command(`setblock ${X + 5} ${Y - 60} ${Z + 5} ${block}`)
   await step(1)
   await server.stop()
-  const saved = linesOf(world.chunk(0, 0)!).filter(([path]) => /Heightmaps|Light|biomes/.test(path))
-  check("what the server worked out", Object.fromEntries(saved))
+  return [before, workedOut(world.chunk(0, 0)!)]
+}
+
+// A server may leave out what it has not worked out, because the next one does it then. A wrong value would be believed.
+test("chunk: the least that a file needs is enough", { timeout: 60_000 }, async (context) => {
+  const { player, check } = context
+  const [before, after] = await leaveOut(context, async () => check("blocks", Object.fromEntries(Object.keys(LEAST).map((pos) => [pos, player.block(pos)]))))
+  check("wrong heights, light and biomes", Object.fromEntries(Object.entries(after).filter(([name, value]) => value !== before[name]).map(([name, value]) => [name, `${before[name]} -> ${value}`])))
+})
+
+test("chunk: heights and light that a file lacks are in it again", { timeout: 60_000 }, async (context) => {
+  const [before, after] = await leaveOut(context)
+  context.check("missing", Object.keys(before).filter((name) => !(name in after)))
+  context.check("in the file", after)
 })
 
 test("chunk: one file holds chunks that are packed in four ways", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {

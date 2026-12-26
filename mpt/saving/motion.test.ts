@@ -67,11 +67,14 @@ async function entitiesInFile({ server }: Context): Promise<Record<string, strin
 }
 
 /** What makes one of them different from another. */
-const FIELDS = /^[\d ]+\.(id|Age|Air|CustomName|CustomNameVisible|ForcedAge|Health|HurtTime|InLove|Item\..*|NoAI|Owner|PickupDelay|Pos\..|Rotation\..|Silent|Thrower|variant)$/
+const FIELDS = /^[\d ]+\.(id|Age|Air|CustomName|CustomNameVisible|ForcedAge|Health|HurtTime|InLove|Item\..*|NoAI|OnGround|Owner|PickupDelay|Pos\..|Rotation\..|Silent|Thrower|variant)$/
 
-/** The order in which a player learns about entities means nothing, and neither do the numbers in their names. */
+/**
+ * The order in which a player learns about entities means nothing, and neither do the numbers in their names. A player
+ * hears of `ground` only with a move, which depends on the tick in which the entity came. The file has it, too.
+ */
 const seen = (player: Player) =>
-  player.entities().filter(({ type }) => type !== "player").map(({ name, ...entity }) => entity).sort((a, b) => a.pos.localeCompare(b.pos))
+  player.entities().filter(({ type }) => type !== "player").map(({ name, ground, ...entity }) => entity).sort((a, b) => a.pos.localeCompare(b.pos))
 
 /** Each server adds the same number of ticks to an age, so the end is the same for every chain. */
 async function goThrough(context: Context): Promise<void> {
@@ -90,8 +93,15 @@ async function goThrough(context: Context): Promise<void> {
 test("entity: cows go through restarts as they are", { timeout: 60_000 }, async (context) => {
   const { scene } = context
   await scene.floor("stone", { size: 9, y: -1 })
-  const cows = ["Age:-23000", "Age:0,InLove:600", "Age:6000,Health:3f", "Silent:1b,Air:120s", "Age:0,CustomName:Bessie,CustomNameVisible:1b", 'variant:"minecraft:cold"']
+  const cows = ["Age:-23000", "Age:0,InLove:600", "Age:6000,Health:3f", "Silent:1b,Air:120s", "Age:0,CustomName:Bessie,CustomNameVisible:1b"]
   for (const [index, data] of cows.entries()) await scene.spawn("cow", `${index - 2.5} 0 ${index % 2 ? 2.5 : -2.5}`, `{NoAI:1b,${uuid(index)},Rotation:[${index * 30}f,0f],${data}}`)
+  await goThrough(context)
+})
+
+test("entity: a cow keeps its variant through restarts", async (context) => {
+  const { scene } = context
+  await scene.floor("stone", { size: 3, y: -1 })
+  await scene.spawn("cow", "0.5 0 0.5", `{NoAI:1b,${uuid(10)},variant:"minecraft:cold"}`)
   await goThrough(context)
 })
 
