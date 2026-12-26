@@ -105,7 +105,7 @@ struct ExportReport {
 }
 
 fn Call.export(call: Call, setup: Setup) -> (str, u8)
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Trouble, std.sys.IoError }
 {
     call.expect_words(0, 1, "export [FILE] --tick FROM [TO] --area X Y Z X Y Z")?
     if call.tick is .None || call.area.is_empty() {
@@ -113,6 +113,7 @@ fn Call.export(call: Call, setup: Setup) -> (str, u8)
     }
     let from = call.tick ?? 0
     let past = call.open_past(setup)?
+    defer Past.release(move past)
     let run = past.contents.choose(call.run)?
     let to = call.last_tick ?? run.ticks
     if from >= to || to > run.ticks {
@@ -121,25 +122,25 @@ fn Call.export(call: Call, setup: Setup) -> (str, u8)
     let scenario = past.scenario(run, from, to, Box.around(call.area))?
     if !past.waiting_in(scenario.box).is_empty() {
         let again = read_past(past.path, past.bytes.clone(), past.packs.clone())?
+        defer Past.release(move again)
         again.is_warned = past.is_warned
         scenario.notes.push(again.quiet_note(run, from, scenario.box)?)
     }
     past.follow(mut scenario)?
 
     let path = if call.words.is_empty() { DEFAULT_RUN_FILE.clone() } else { call.words[0].clone() }
-    let Past { path: recording, replay, end, packs, .. } = move past
-    let engine = world.Replay.into_engine(move replay)
-    let run = scenario.play(engine.blocks)
+    let blocks = past.replay.engine.blocks
+    let run = scenario.play(blocks)
     if run.is_holding() {
-        run.name_items(try { world.items_that_place(packs)? } catch { bad => fail Trouble { message: bad.text() } })
+        run.name_items(try { world.items_that_place(past.packs)? } catch { bad => fail Trouble { message: bad.text() } })
     }
     let players = [a.name.clone() for a in run.actors]
     let observed: Map<str, Vec<Seen>> = Map.new()
-    for name in players { observed.insert(name.clone(), scenario.seen_by(name, engine.blocks)) }
-    let difference = provide { world.Journal.Off } { scenario.play_again(run, move engine)? }
+    for name in players { observed.insert(name.clone(), scenario.seen_by(name, blocks)) }
+    let difference = provide { world.Journal.Off } { scenario.play_again(run, blocks)? }
     let actions = run.operations.count({ o => o is .Act { .. } })
     let file = RunFile {
-        test_name: TestName { file: "recording.test.ts", name: "${file_name(recording)} ticks $from to $to" },
+        test_name: TestName { file: "recording.test.ts", name: "${file_name(past.path)} ticks $from to $to" },
         engine: driver.Hello {
             engine_version: setup.version.clone(), minecraft: setup.minecraft.clone(), capabilities: ["exact-step"], extensions: [],
         },
@@ -163,7 +164,7 @@ fn Call.export(call: Call, setup: Setup) -> (str, u8)
         difference,
     }
     let status: u8 = if report.difference is .None { 0 } else { 1 }
-    (if call.is_json { json_answer(end, std.json.encode(report)) } else { report.text() }, status)
+    (if call.is_json { json_answer(past.end, std.json.encode(report)) } else { report.text() }, status)
 }
 
 fn ExportReport.text(r: ExportReport) -> str {
@@ -253,17 +254,25 @@ fn some_of(names: Vec<str>) -> str {
     "${std.text.join(names[..shown].to_vec(), ", ")}$rest"
 }
 
+/// All places outside that touch the box.
+fn Box.sides(box: Box) -> Vec<world.BlockPos> {
+    let (low, high) = (box.low, box.high)
+    let sides: Vec<world.BlockPos> = []
+    for x in low.x..=high.x { for y in low.y..=high.y { for z in [low.z - 1, high.z + 1] { sides.push(world.BlockPos { x, y, z }) } } }
+    for x in low.x..=high.x { for z in low.z..=high.z { for y in [low.y - 1, high.y + 1] { sides.push(world.BlockPos { x, y, z }) } } }
+    for y in low.y..=high.y { for z in low.z..=high.z { for x in [low.x - 1, high.x + 1] { sides.push(world.BlockPos { x, y, z }) } } }
+    sides
+}
+
 /// The names of the blocks around the box, with how often each is there.
 fn blocks_beside(engine: world.Engine, box: Box) -> Vec<str> {
     let counts: Map<str, u64> = Map.new()
-    for pos in engine.world.chunks.placed() {
-        if box.has(pos) { continue }
-        let touches = [pos.step(world.Face.from_index(i)) for i in 0..6u8].any({ beside => box.has(beside) })
-        if touches {
-            let name = "${engine.blocks.name_of(engine.blocks.block_of(engine.block(pos)))}"
-            let count = (counts.get_cloned_str(name) ?? 0) + 1
-            counts.insert(name, count)
-        }
+    for pos in box.sides() {
+        let state = engine.block(pos)
+        if state == world.BlockState.AIR { continue }
+        let name = "${engine.blocks.name_of(engine.blocks.block_of(state))}"
+        let count = (counts.get_cloned_str(name) ?? 0) + 1
+        counts.insert(name, count)
     }
     ["${counts.values_view()[i]} ${counts.keys_view()[i]}" for i in 0..counts.len()]
 }
@@ -652,11 +661,10 @@ fn Scenario.seen_by(s: Scenario, name: str, blocks: world.Blocks) -> Vec<Seen> {
 
 /// Plays the run as MPT would and names the first difference from the recording. This finds what the notes cannot
 /// know, for example a wire that updates its neighbours in another order at the new position.
-fn Scenario.play_again(s: Scenario, run: Played, move engine: world.Engine) -> Option<str>
+fn Scenario.play_again(s: Scenario, run: Played, blocks: world.Blocks) -> Option<str>
     needs { world.Journal } fails { Trouble, std.sys.IoError }
 {
-    let first: Vec<world.Input> = [.Leave { player: p.id } for p in engine.world.players]
-    engine.tick(first)?
+    let engine = world.Engine.new(blocks.clone(), 0)?
     engine.tick([
         .Join { player: player_of(i), uuid_high: 0, uuid_low: i, name: run.actors[i].name.clone(), level: 4 }
         for i in 0..run.actors.len()

@@ -1,20 +1,20 @@
 namespace worldgen
 
 /// Whether something of a set can begin in this chunk. Whether it does depends on the biome and the ground.
-fn Generator.is_place(g: Generator, number: u32, x: i32, z: i32) -> bool {
+fn Worker.is_place(mut w: Worker, g: Generator, number: u32, x: i32, z: i32) -> bool {
     let set = g.dimension.structures.sets[number.to_u64()]
     let on_grid = match set.placement {
         .Spread { spacing, separation, is_triangular } => {
             let grid = (floor_div(x, spacing), floor_div(z, spacing))
             grid_place(g.seeds.seed, set.salt, grid, spacing, separation, is_triangular) == (x, z)
         },
-        .Rings { .. } => g.ring_places[number.to_u64()].contains((x, z)),
+        .Rings { .. } => !w.ring_places(g, number, x, z, 0).is_empty(),
         .Origin => x == 0 && z == 0,
     }
     if !on_grid || !set.keeps(g.seeds.seed, x, z) { return false }
     let .Some((other, reach)) = set.zone else { return true }
     for i in x - reach..=x + reach {
-        for k in z - reach..=z + reach { if g.is_place(other, i, k) { return false } }
+        for k in z - reach..=z + reach { if w.is_place(g, other, i, k) { return false } }
     }
     true
 }
@@ -97,33 +97,36 @@ fn StructureOrder.next(mut order: StructureOrder) -> Option<u32> {
 /// How far from the first guess a biome is looked for, in cells.
 const RING_REACH: i32 = 28
 const RING_WIDTH: i32 = 2 * RING_REACH + 1
+/// The same in chunks: no place is farther from its guess.
+const RING_SHIFT: i32 = RING_REACH / 4 + 1
 
 fn ring_line(cell: i32) -> Line { Line { from: (cell - RING_REACH) * 4, count: RING_WIDTH.to_u64(), step: 4 } }
 
-/// Finds the places of the sets that lie in rings around the origin. They are the same in the whole world, and the search
-/// takes too long to do it for each worker.
-pub fn Generator.find_rings(mut g: Generator) {
-    let evaluator = Evaluator.new()
-    let places: Vec<Vec<(i32, i32)>> = []
-    for set in g.dimension.structures.sets {
-        places.push(match set.placement {
-            .Rings { distance, spread, count, preferred } if set.can_begin => g.rings(mut evaluator, distance, spread, count, preferred),
+/// A first guess for a structure in a ring around the origin. The search for a biome near it takes long, so it waits until a
+/// chunk close to the guess is made.
+struct RingGuess { chunk: (i32, i32), seed: i64 }
+
+/// For each set of structures its guesses, if it lies in rings.
+fn ring_guesses(structures: Structures, seed: i64) -> Vec<Vec<RingGuess>> {
+    let guesses: Vec<Vec<RingGuess>> = []
+    for set in structures.sets {
+        guesses.push(match set.placement {
+            .Rings { distance, spread, count, .. } if set.can_begin => guesses_in_rings(seed, distance, spread, count),
             _ => [],
         })
     }
-    g.ring_places = places
+    guesses
 }
 
-fn Generator.rings(g: Generator, mut evaluator: Evaluator, distance: i32, first_spread: i32, count: i32, preferred: Vec<bool>) -> Vec<(i32, i32)> {
-    let places: Vec<(i32, i32)> = []
-    let random = StageRandom.new(rng.Random.legacy(g.seeds.seed))
+fn guesses_in_rings(seed: i64, distance: i32, first_spread: i32, count: i32) -> Vec<RingGuess> {
+    let guesses: Vec<RingGuess> = []
+    let random = StageRandom.new(rng.Random.legacy(seed))
     let angle = random.double() * RING_PI * 2.0
     let (ring, on_ring, spread) = (0i32, 0i32, first_spread)
     for i in 0..count {
         let away = (4 * distance + distance * ring * 6).to_f64() + (random.double() - 0.5) * (distance.to_f64() * 2.5)
-        let guess = (floor_int(std.f64.cos(angle) * away + 0.5), floor_int(std.f64.sin(angle) * away + 0.5))
-        let own = StageRandom.new(rng.Random.legacy(random.long()))
-        places.push(g.preferred_near(mut evaluator, mut own, guess, preferred))
+        let chunk = (floor_int(std.f64.cos(angle) * away + 0.5), floor_int(std.f64.sin(angle) * away + 0.5))
+        guesses.push(RingGuess { chunk, seed: random.long() })
         angle += RING_PI * 2.0 / spread.to_f64()
         on_ring += 1
         if on_ring == spread {
@@ -133,13 +136,35 @@ fn Generator.rings(g: Generator, mut evaluator: Evaluator, distance: i32, first_
             angle += random.double() * RING_PI * 2.0
         }
     }
+    guesses
+}
+
+/// The places of a set in rings that are at most `reach` chunks away.
+fn Worker.ring_places(mut w: Worker, g: Generator, number: u32, x: i32, z: i32, reach: i32) -> Vec<(i32, i32)> {
+    let places: Vec<(i32, i32)> = []
+    let .Rings { preferred, .. } = g.dimension.structures.sets[number.to_u64()].placement else { return places }
+    let guesses = g.ring_guesses[number.to_u64()]
+    for i in 0..guesses.len() {
+        if !is_within(guesses[i].chunk, x, z, reach + RING_SHIFT) { continue }
+        let place = w.found_in_rings.get_cloned((number, i)) ?? {
+            let found = g.preferred_near(guesses[i], preferred)
+            w.found_in_rings.insert((number, i), found)
+            found
+        }
+        if is_within(place, x, z, reach) { places.push(place) }
+    }
     places
 }
+
+fn is_within(at: (i32, i32), x: i32, z: i32, reach: i32) -> bool { (at.0 - x).abs() <= reach && (at.1 - z).abs() <= reach }
 
 const RING_PI: f64 = 3.141592653589793
 
 /// A chunk near `guess` with one of the biomes, or `guess` if there is none.
-fn Generator.preferred_near(g: Generator, mut evaluator: Evaluator, mut random: StageRandom, guess: (i32, i32), preferred: Vec<bool>) -> (i32, i32) {
+fn Generator.preferred_near(g: Generator, near: RingGuess, preferred: Vec<bool>) -> (i32, i32) {
+    let (guess, random) = (near.chunk, StageRandom.new(rng.Random.legacy(near.seed)))
+    // Not that of the worker, which would keep the memory for this large area.
+    let evaluator = Evaluator.new()
     let (cell_x, cell_z) = ((guess.0 * 16 + 8) >> 2, (guess.1 * 16 + 8) >> 2)
     let width = RING_WIDTH
     let biomes: Vec<u16> = []
@@ -166,16 +191,29 @@ struct StartCache {
     touching: Vec<u32> = [],
 }
 
+fn StartCache.bytes(cache: StartCache) -> u64 {
+    let bytes = cache.known.len() * 40 + cache.starts.cap() * std.mem.size_of<StructureStart>()
+    for start in cache.starts {
+        bytes += start.pieces.cap() * std.mem.size_of<Piece>()
+        for piece in start.pieces { if piece.kind is .Jigsaw { part } { bytes += part.junctions.cap() * std.mem.size_of<Junction>() } }
+    }
+    bytes
+}
+
 /// How many chunks a structure reaches from its start.
 const START_REACH: i32 = 8
-/// With so many starts a cache begins anew.
-const MOST_STARTS: u64 = 1024
+/// With so many starts a cache begins anew. Around a chunk there are only a few.
+const MOST_STARTS: u64 = 128
 
 /// Switches sets of structures on, all others off.
 pub fn Generator.use_sets(mut g: Generator, names: Vec<str>) {
     g.has_set = [set.can_begin && names.contains(set.id) for set in g.dimension.structures.sets]
-    if g.ring_places.is_empty() && std.slice.any(g.has_set, { on => on }) { g.find_rings() }
 }
+
+/// What the packs of the structures lack.
+pub fn Dimension.missing_of_structures(d: Dimension) -> Vec<str> { d.structures.notes.clone() }
+
+pub fn Generator.use_all_sets(mut g: Generator) { g.use_sets([set.id.clone() for set in g.dimension.structures.sets]) }
 
 /// Finds all structures that touch a chunk, and how the ground adapts to them.
 pub fn Worker.find_structures(mut w: Worker, g: Generator, x: i32, z: i32) {
@@ -188,7 +226,7 @@ pub fn Worker.find_structures(mut w: Worker, g: Generator, x: i32, z: i32) {
     for set in 0..g.has_set.len() {
         if !g.has_set[set] { continue }
         places.clear()
-        g.places_near(set, x, z, mut places)
+        w.places_near(g, set, x, z, mut places)
         for (i, k) in places {
             if w.start_at(g, set.to_u32(), i, k) is .Some(start) { if w.starts.starts[start.to_u64()].box.touches(columns) { w.starts.touching.push(start) } }
         }
@@ -229,24 +267,20 @@ fn compare_starts(a: StructureStart, b: StructureStart) -> std.Ordering {
 }
 
 /// The places of a set whose structures can reach a chunk.
-fn Generator.places_near(g: Generator, number: u64, x: i32, z: i32, mut out: Vec<(i32, i32)>) {
+fn Worker.places_near(mut w: Worker, g: Generator, number: u64, x: i32, z: i32, mut out: Vec<(i32, i32)>) {
     let set = g.dimension.structures.sets[number]
     match set.placement {
         .Spread { spacing, separation, is_triangular } => {
             for i in floor_div(x - START_REACH, spacing)..=floor_div(x + START_REACH, spacing) {
                 for k in floor_div(z - START_REACH, spacing)..=floor_div(z + START_REACH, spacing) {
                     let at = grid_place(g.seeds.seed, set.salt, (i, k), spacing, separation, is_triangular)
-                    if is_reached(at, x, z) && g.is_place(number.to_u32(), at.0, at.1) { out.push(at) }
+                    if is_within(at, x, z, START_REACH) && w.is_place(g, number.to_u32(), at.0, at.1) { out.push(at) }
                 }
             }
         },
-        .Rings { .. } => { for at in g.ring_places[number] { if is_reached(at, x, z) && g.is_place(number.to_u32(), at.0, at.1) { out.push(at) } } },
-        .Origin => { if is_reached((0, 0), x, z) && g.is_place(number.to_u32(), 0, 0) { out.push((0, 0)) } },
+        .Rings { .. } => { for at in w.ring_places(g, number.to_u32(), x, z, START_REACH) { if w.is_place(g, number.to_u32(), at.0, at.1) { out.push(at) } } },
+        .Origin => { if is_within((0, 0), x, z, START_REACH) && w.is_place(g, number.to_u32(), 0, 0) { out.push((0, 0)) } },
     }
-}
-
-fn is_reached(at: (i32, i32), x: i32, z: i32) -> bool {
-    at.0 >= x - START_REACH && at.0 <= x + START_REACH && at.1 >= z - START_REACH && at.1 <= z + START_REACH
 }
 
 /// The structure of a set that begins at one of its places.

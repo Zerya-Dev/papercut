@@ -1,0 +1,142 @@
+namespace measure
+
+/// Hills over stone with ores and caves in every section, about as many different blocks as in the overworld.
+layer world.ChunkSource.Terrain(states: Vec<u16>): world.ChunkSource {
+    fn chunk(seed: i64, pos: world.ChunkPos) -> world.Chunk { terrain(states, seed, pos) }
+    fn heights() -> world.Heights { world.OVERWORLD }
+    fn climate() -> world.Climate { world.Climate {} }
+    fn kind() -> world.SourceKind { .Generated { dimension: "measure", version: 1 } }
+    fn memory() -> Vec<world.Holder> { [] }
+    fn stay_near(_centers: Vec<world.ChunkPos>, _radius: i32) {}
+}
+
+/// Air, then what lies near the surface, then everything that is spread in the stone.
+const TERRAIN: [str; 24] = [
+    "air", "stone", "grass_block[snowy=false]", "dirt", "deepslate[axis=y]", "granite", "diorite", "andesite", "tuff", "gravel", "coal_ore",
+    "iron_ore", "copper_ore", "gold_ore", "lapis_ore", "redstone_ore[lit=false]", "diamond_ore", "deepslate_iron_ore", "deepslate_gold_ore",
+    "deepslate_redstone_ore[lit=false]", "deepslate_lapis_ore", "deepslate_diamond_ore", "clay", "bedrock",
+]
+
+fn terrain(states: Vec<u16>, seed: i64, pos: world.ChunkPos) -> world.Chunk {
+    let sections: Vec<world.Section> = []
+    let base = world.OVERWORLD.min_y()
+    let chance = world.scramble(world.BlockPos { x: pos.x, y: 0, z: pos.z }, seed)
+    let heights: Vec<i32> = []
+    for z in 0..16i32 {
+        for x in 0..16i32 {
+            let (fx, fz) = ((pos.x * 16 + x).to_f64() / 37.0, (pos.z * 16 + z).to_f64() / 53.0)
+            heights.push(72 + ((fx.sin() + fz.cos()) * 12.0).to_i32())
+        }
+    }
+    for i in 0..24i32 {
+        let bottom = base + i * 16
+        if bottom > 100 {
+            sections.push(world.Section { blocks: world.Cells.filled(states[0]), biomes: world.Cells.filled(1) })
+            continue
+        }
+        let blocks: Vec<u16> = []
+        for cell in 0..4096i32 {
+            let y = bottom + (cell >> 8)
+            let top = heights[(cell & 255).to_u64()]
+            chance = chance.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let roll = chance >> 56
+            let kind: u64 = if y > top { 0 } else if y == top { 2 } else if y > top - 4 { 3 } else if roll < 12 { 5 + (chance >> 40) % 18 }
+                else if roll < 30 { 0 } else if y < 0 { 4 } else { 1 }
+            blocks.push(states[kind])
+        }
+        let biomes: Vec<u16> = [if (cell & 15) + pos.x % 3 > 9 { 2u16 } else { 1 } for cell in 0..4096i32]
+        sections.push(world.Section { blocks: world.Cells.from_blocks(blocks), biomes: world.Cells.from_biomes(biomes) })
+    }
+    world.Chunk { pos, sections }
+}
+
+@derive(Copy)
+struct Flight { players: u32, apart: f64, view: i32, speed: f64 }
+
+/// Loading, memory and ticks with players in a world with a source.
+fn measure_streaming() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, world.BadState, std.sys.IoError } {
+    let blocks = load()?
+    let states: Vec<u16> = [blocks.parse(name)?.id for name in TERRAIN]
+    provide { world.Journal.Off, world.ChunkSource.Terrain(states) } {
+        for flight in [
+            Flight { players: 1, apart: 0.0, view: 10, speed: 1.0 }, Flight { players: 1, apart: 0.0, view: 32, speed: 1.0 },
+            Flight { players: 40, apart: 2.0, view: 10, speed: 1.0 }, Flight { players: 40, apart: 2000.0, view: 10, speed: 1.0 },
+            Flight { players: 8, apart: 2000.0, view: 32, speed: 1.0 },
+        ] { fly(flight)? }
+    }
+}
+
+fn fly(f: Flight) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, world.Journal, world.ChunkSource }
+    fails { pack.BadPack, std.sys.IoError }
+{
+    std.sys.Stdio.write_out("\n${f.players} players, ${f.apart} blocks apart, view ${f.view}\n")?
+    let e = world.Engine.streamed(load()?, 1, world.Distances { view: f.view, simulation: 10 })?
+    let loader = world.Loader.new()
+    defer world.Loader.release(move loader)
+    scope {
+        let makers = fork { std.tasks.par_for(Vec.from_fn(12, { i => i }), { _ => loader.run() }) }
+        defer std.tasks.Task.join_ok(move makers)
+        defer loader.stop()
+        let joining: Vec<world.Input> = []
+        for i in 0..f.players {
+            let player = world.PlayerId { raw: i }
+            joining.push(.Join { player, uuid_high: 0, uuid_low: i.to_u64(), name: "Player$i", level: 4 })
+            joining.push(.Command { player, text: "tp @s ${i.to_f64() * f.apart} 150 0" })
+        }
+        let began = std.perf.now_ns()
+        let filling = Ticks { samples: [] }
+        filling.run(mut e, loader, joining)?
+        let quiet: u8 = 0
+        while quiet < 2 {
+            let before = e.world.chunks.count_loaded()
+            loader.wait()
+            filling.run(mut e, loader, [])?
+            quiet = if e.world.chunks.count_loaded() == before { quiet + 1 } else { 0 }
+        }
+        std.sys.Stdio.write_out("loaded ${e.world.chunks.count_loaded()} chunks in ${(std.perf.now_ns() - began) / 1000000} ms, ")?
+        filling.show("ticks")?
+        let used = e.memory().parts[0].room
+        let chunks = e.world.chunks.count_loaded()
+        std.sys.Stdio.write_out("memory: ${used.held / chunks} bytes a chunk (${used.used / chunks} used), ${used.held / f.players.to_u64() / 1024} KiB a player\n")?
+        let standing = Ticks { samples: [] }
+        for _ in 0..200u8 { standing.run(mut e, loader, [])? }
+        standing.show("standing")?
+        let flying = Ticks { samples: [] }
+        for tick in 0..400u64 {
+            let moves: Vec<world.Input> = []
+            for p in e.world.players {
+                moves.push(.Move { player: p.id, x: p.x, y: p.y, z: p.z + f.speed, yaw: 0.0, pitch: 0.0, on_ground: false, flying: true })
+            }
+            flying.run(mut e, loader, moves)?
+            std.tasks.sleep(std.time.millis(5)) ?? ()
+        }
+        flying.show("flying at ${f.speed} blocks a tick")?
+        let jumping = Ticks { samples: [] }
+        for round in 1..=10i32 {
+            let jumps: Vec<world.Input> = []
+            for p in e.world.players { jumps.push(.Command { player: p.id, text: "tp @s ${p.x} 150 ${round * 5000}" }) }
+            jumping.run(mut e, loader, jumps)?
+        }
+        jumping.show("everybody jumps 5000 blocks in each tick")?
+    }
+}
+
+struct Ticks { samples: Vec<u64> }
+
+/// The time of one tick with all its work for chunks, which is what the thread of the world does.
+fn Ticks.run(mut t: Ticks, mut e: world.Engine, loader: world.Loader, inputs: [world.Input]) needs { world.ChunkSource, world.Journal } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    e.bring(loader.take())?
+    e.tick(inputs)?
+    loader.order(e.take_orders())
+    let _ = e.take_outputs()
+    t.samples.push(std.perf.now_ns() - start)
+}
+
+fn Ticks.show(t: Ticks, name: str) needs { world.ChunkSource, std.sys.Stdio } fails { std.sys.IoError } {
+    let sorted = t.samples.clone()
+    sorted.sort()
+    let last = sorted.len() - 1
+    let (middle, most, longest) = (sorted[last / 2] / 1000, sorted[last * 99 / 100] / 1000, sorted[last] / 1000)
+    std.sys.Stdio.write_out("$name: median $middle us, 99 of 100 below $most us, longest $longest us\n")?
+}

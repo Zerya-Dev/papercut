@@ -1,0 +1,131 @@
+namespace light
+
+/// The kinds of the blocks in a section, as numbers into a palette. The rows of bit b of these numbers start at
+/// `planes[b * SECTION_ROWS]`, so a question about all cells takes a few operations for many of them. No planes: all are the
+/// same.
+struct Grid {
+    palette: Vec<u16>,
+    planes: Vec<u16>,
+    /// How many cells are not air.
+    filled: u64,
+}
+
+fn Grid.even(table: Table, kind: u16) -> Grid {
+    Grid { palette: [kind], planes: [], filled: if table.kinds[kind.to_u64()].is_air { 0 } else { SECTION_CELLS } }
+}
+
+/// `numbers` has the place of each cell in the palette, and `high` what is above 8 bits of it, if there is so much.
+fn Grid.from_numbers(table: Table, move palette: Vec<u16>, numbers: [u8], high: [u8]) -> Grid requires numbers.len() == SECTION_CELLS {
+    if palette.len() == 1 { return Grid.even(table, palette[0]) }
+    let grid = Grid { palette, planes: [], filled: 0 }
+    let planes = planes_for(grid.palette.len())
+    grid.add_planes(numbers, std.num.min(planes, 8))
+    if planes > 8 { grid.add_planes(high, planes - 8) }
+    grid.count(table)
+    grid
+}
+
+fn Grid.add_planes(mut g: Grid, numbers: [u8], count: u64) requires numbers.len() == SECTION_CELLS && count <= 8 {
+    for bit in 0..count {
+        let wanted = std.simd.u8x32.splat(1u8 << bit.to_u8())
+        for pair in 0..SECTION_ROWS / 2 {
+            let rows = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(numbers, pair * 32) & wanted == wanted)
+            g.planes.push((rows & 65535).to_u16())
+            g.planes.push((rows >> 16).to_u16())
+        }
+    }
+}
+
+/// The same for numbers of 4 bits, 16 in each word. They count in `merged`, which has the places in the palette.
+fn Grid.from_words(table: Table, move palette: Vec<u16>, merged: Vec<u8>, words: [u64]) -> Grid requires words.len() == SECTION_ROWS {
+    let bits: [u16; 1024] = [0; 1024]
+    for row in 0..SECTION_ROWS {
+        for bit in 0..4u64 { bits[bit * SECTION_ROWS + row] = every_fourth(words[row] >> bit.to_u32()) }
+    }
+    let count = planes_for(palette.len())
+    let grid = Grid { palette, planes: Vec.filled(count * SECTION_ROWS, 0u16), filled: 0 }
+    for y in 0..16u64 {
+        for number in 0..merged.len() {
+            if merged[number] == 0 { continue }
+            let cells = cells_with(bits, y, number)
+            for plane in 0..count { if merged[number] >> plane.to_u8() & 1 == 1 { add_to(mut grid.planes, plane * 16 + y, cells) } }
+        }
+    }
+    grid.count(table)
+    grid
+}
+
+/// Moves the lowest of each 4 bits together.
+@inline
+fn every_fourth(word: u64) -> u16 {
+    let ones = word & 1229782938247303441
+    let pairs = (ones | ones >> 3) & 217020518514230019
+    let fours = (pairs | pairs >> 6) & 4222189076152335
+    let eights = (fours | fours >> 12) & 1095216660735
+    ((eights | eights >> 24) & 65535).to_u16()
+}
+
+fn planes_for(kinds: u64) -> u64 {
+    let planes: u64 = 0
+    while (1u64 << planes.to_u32()) < kinds { planes += 1 }
+    planes
+}
+
+fn Grid.count(mut g: Grid, table: Table) {
+    let cells = g.where_kind(table, { kind => !kind.is_air })
+    g.filled = 0
+    for y in 0..16u64 { g.filled += std.simd.u16x16.reduce_add(std.simd.u16x16.popcount(sheet_at(cells, y))).to_u64() }
+}
+
+fn Grid.get(g: Grid, cell: u64) -> u16 {
+    let number: u64 = 0
+    for plane in 0..g.planes.len() / SECTION_ROWS { number |= (g.planes[plane * SECTION_ROWS + cell / 16] >> (cell % 16).to_u16() & 1).to_u64() << plane.to_u32() }
+    g.palette[number]
+}
+
+fn Grid.set(mut g: Grid, table: Table, cell: u64, kind: u16) {
+    let (was_air, is_air) = (table.kinds[g.get(cell).to_u64()].is_air, table.kinds[kind.to_u64()].is_air)
+    if was_air && !is_air { g.filled += 1 }
+    if !was_air && is_air { g.filled -= 1 }
+    if g.filled == 0 {
+        g = Grid.even(table, kind)
+        return
+    }
+    let number = number_of(mut g.palette, kind).to_u64()
+    while g.planes.len() < planes_for(g.palette.len()) * SECTION_ROWS { for _ in 0..SECTION_ROWS { g.planes.push(0) } }
+    let bit = 1u16 << (cell % 16).to_u16()
+    for plane in 0..g.planes.len() / SECTION_ROWS {
+        let at = plane * SECTION_ROWS + cell / 16
+        g.planes[at] = if (number >> plane.to_u32()) & 1 == 1 { g.planes[at] | bit } else { g.planes[at] & ~bit }
+    }
+}
+
+/// The cells whose kind fits.
+@inline
+fn Grid.where_kind(g: Grid, table: Table, fits: (Kind) -> bool) -> [u16; 256] {
+    let cells: [u16; 256] = [0; 256]
+    let fitting: u64 = 0
+    for number in 0..g.palette.len() {
+        if !fits(table.kinds[g.palette[number].to_u64()]) { continue }
+        fitting += 1
+        g.add_cells(mut cells, number)
+    }
+    if fitting == g.palette.len() { [65535; 256] } else { cells }
+}
+
+fn Grid.any_kind(g: Grid, table: Table, fits: (Kind) -> bool) -> bool {
+    for kind in g.palette { if fits(table.kinds[kind.to_u64()]) { return true } }
+    false
+}
+
+/// Adds the cells that have this number.
+fn Grid.add_cells(g: Grid, mut cells: [u16; 256], number: u64) {
+    let planes = g.planes.len() / SECTION_ROWS
+    for y in 0..16u64 {
+        let found = all_cells()
+        for plane in 0..planes { found = found & (sheet_at(g.planes, plane * 16 + y) ^ ~if_bit(number, plane.to_u32())) }
+        add_to(mut cells, y, found)
+    }
+}
+
+fn Grid.bytes(g: Grid) -> u64 { (g.palette.cap() + g.planes.cap()) * 2 }

@@ -1,15 +1,28 @@
 namespace world
 
 const NOON: i64 = 6000
+/// What a chunk brings along has lower numbers, so it goes first.
+const FIRST_REQUEST: u64 = 4294967296
 
 /// Everything that decides how the game goes on, and what happened since the outputs were last taken.
 pub struct World {
     pub seed: i64,
     pub tick: u64 = 0,
+    /// Players join here.
+    pub spawn: BlockPos = SPAWN,
     /// What `/time` sets. It stands still, so redstone is always built in daylight.
     pub day_time: i64 = NOON,
-    pub chunks: Chunks = Chunks.new(),
+    pub chunks: Chunks = Chunks.new(OVERWORLD),
+    pub climate: Climate = Climate {},
     pub schedule: Schedule = Schedule.new(),
+    /// The same for fluids. Its blocks are always `water` and `lava`, also when the water is in another block.
+    pub flows: Schedule = Schedule.new(),
+    priv requests: u64 = FIRST_REQUEST,
+    priv loading: Loading = Loading {},
+    /// Chunks that run for the first time since they came.
+    priv young: Vec<ChunkPos> = [],
+    /// Where players were who left since the chunks were looked at.
+    priv lost_anchors: Vec<ChunkPos> = [],
     pub players: Vec<Player> = [],
     pub herd: entity.Entities = entity.Entities.new(FIRST_MOB),
     /// Items that lie around. They count with the numbers of `herd`.
@@ -25,6 +38,9 @@ pub struct World {
     pub drops_entities: bool = true,
     /// Vanilla's number until somebody sets 0, though everybody comes back at the same place in any case.
     pub respawn_radius: i32 = 10,
+    /// Whether water, or lava, between two springs becomes one.
+    priv water_springs: bool = true,
+    priv lava_springs: bool = false,
     /// The rule `natural_health_regeneration`.
     pub heals: bool = true,
     pub difficulty: Difficulty = .Easy,
@@ -32,6 +48,9 @@ pub struct World {
     priv players_hash: u64 = 0,
     priv changed: Vec<BlockPos> = [],
     priv changed_keys: Set<BlockPos> = Set.new(),
+    /// Since the last tick ended, and what it changed itself.
+    priv changes: Vec<Change> = [],
+    priv last_changes: Vec<Change> = [],
     /// Where a change was kept from the players, who may still see an older block there.
     priv unseen: Set<BlockPos> = Set.new(),
     priv outputs: Vec<Output> = [],
@@ -53,13 +72,14 @@ pub struct World {
     priv told_lacks: Vec<(Answers, str)> = [],
     /// See `Engine.take_reload_wishes`.
     priv reload_wishes: Vec<Answers> = [],
-    /// Not part of the game: it only watches.
+    /// These two are not part of the game: they only watch.
+    pub edge: Edge = Edge {},
     priv meter: Meter = Meter {},
 }
 
 /// Places a block as a tool does: no reactions, but observers are told even when nothing changed.
 fn World.put_block(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
-    if pos.in_world() && blocks.is_supported(state) {
+    if w.chunks.holds(pos) && blocks.is_supported(state) {
         w.replace(blocks, pos, state, true)
     }
 }
@@ -73,17 +93,26 @@ fn World.forget_blocks(mut w: World) {
     w.told_lacks.clear()
 }
 
+/// A block changed, and this is what was there before.
+@derive(Copy, Eq, Show)
+pub struct Change { pub pos: BlockPos, pub before: BlockState }
+
+/// Every change from the end of the tick before to the end of the last one, in order. Also those that players hear of
+/// later or never. A place can be there more than once.
+pub fn World.last_changes(w: World) -> [Change] { w.last_changes }
+
 fn World.mark_changed(mut w: World, pos: BlockPos) {
     if w.changed_keys.insert(pos) { w.changed.push(pos) }
 }
 
 fn World.schedule_tick(mut w: World, pos: BlockPos, block: u16, delay: u32, priority: i8) {
-    w.schedule.add(pos, block, w.tick + delay.to_u64(), priority)
+    w.requests += 1
+    w.schedule.add(pos, block, w.tick + delay.to_u64(), priority, w.requests)
 }
 
 fn World.run_scheduled(mut w: World, blocks: Blocks) {
     w.burnouts.forget_old(w.tick)
-    w.schedule.start(w.tick)
+    w.schedule.start(w.tick, w.chunks)
     while w.schedule.next() is .Some(due) {
         let state = w.chunks.get(due.pos)
         if blocks.block_of(state) == due.block {

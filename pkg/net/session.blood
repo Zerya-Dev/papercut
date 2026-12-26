@@ -61,7 +61,7 @@ priv struct Session {
     /// Which commands the player may use.
     level: u8 = 0,
     settings: Settings,
-    chunks: Set<ChunkPos>,
+    chunks: Set<world.ChunkPos>,
     awaits_keep_alive: bool,
     /// Is in the world already and only gets other registries.
     returns: bool = false,
@@ -74,13 +74,14 @@ priv struct Session {
 /// An entry of the player list.
 priv struct Listed { profile: Profile, skin: u8, mode: world.Mode }
 
-priv struct Io {
+struct Io {
     poll: std.sys.Poller,
     sessions: Map<u32, Session>,
     next_id: u32,
+    /// From the first chunk that a player sees, until blocks mean something else.
+    lights: Option<light.Lights> = .None,
     /// Everyone in the player list of the clients.
     listed: Map<u32, Listed>,
-    writer: ChunkWriter,
     /// Lent to one session after the other, and empty in between.
     received: std.bytes.Bytes,
     /// Since the last wake-up.
@@ -143,8 +144,8 @@ priv fn Io.take_load(mut io: Io, woke: Option<Woke>) -> NetworkLoad {
 }
 
 /// Serves the connections until `stop`, and starts with the first `load`. Give it a thread of its own.
-pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let .Data { data } = n.parcels.recv() ?? { return } else { return }
+pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let .Data { data, .. } = n.parcels.recv() ?? { return } else { return }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, n.listener, token(LISTENER), std.sys.Interest.of(.Readable))?
     let waker = std.sys.Poller.waker(mut poll, token(WAKER))?
@@ -153,7 +154,7 @@ pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock 
     std.sys.Waker.release(move waker)
 
     let io = Io {
-        poll, sessions: Map.new(), next_id: 1, listed: Map.new(), writer: ChunkWriter.new(data.blocks),
+        poll, sessions: Map.new(), next_id: 1, listed: Map.new(),
         received: std.bytes.Bytes.new(), load: NetworkLoad {},
     }
     let unpacker = Unpacker.new()
@@ -187,7 +188,8 @@ pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock 
                     io.deliver(data, n.options, frame, now)
                     if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.sub(copies) } }
                 }
-                .Data { data: next } => {
+                .Data { data: next, looks_anew } => {
+                    if looks_anew { io.lights = .None }
                     io.renew(data, next, now)
                     data = next
                     data_room = data.room()
@@ -224,7 +226,7 @@ pub fn Network.run(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock 
 
 priv fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
 
-priv fn Io.shut_down(mut io: Io, n: Network) needs { std.sys.Net, std.sys.Poll } {
+fn Io.shut_down(mut io: Io, n: Network) needs { std.sys.Net, std.sys.Poll } {
     std.sync.Channel.close(n.parcels)
     io.sessions.for_each_mut { _, mut s => s.dead = true }
     io.sweep(n)
@@ -240,7 +242,7 @@ priv fn Io.say_goodbye(mut io: Io, data: GameData, now: u64) needs { std.sys.Net
     io.sessions = sessions
 }
 
-priv fn Io.accept_all(mut io: Io, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Io.accept_all(mut io: Io, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll } {
     loop {
         let borrowed = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(borrowed)?) } catch {
@@ -368,7 +370,7 @@ priv fn merged(first: Request, second: Request) -> Option<Request> {
 }
 
 /// Handles one packet of a client that is not in the game yet.
-priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) fails { BadPacket } {
+fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) fails { BadPacket } {
     match s.phase {
         .Handshake => {
             let .Some(.Intention { protocol, next, .. }) = data.packets.handshake_in.read(body)? else {
@@ -447,10 +449,14 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
             s.phase = .Entering
             s.deadline = now + KEEP_ALIVE_EVERY
             s.level = n.options.rights.level_of(s.profile.uuid)
-            n.inbox.with { mut inbox => inbox.mailboxes.push(Mailbox {
-                player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
-                received: 0, letters: [], bytes: 0, announced: false, gone: false,
-            }) }
+            n.inbox.with { mut inbox =>
+                // If the first left a tick after the second came, the others would lose the name of both.
+                for m in mut inbox.mailboxes { if m.profile.uuid == s.profile.uuid { m.gone = true } }
+                inbox.mailboxes.push(Mailbox {
+                    player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
+                    received: 0, letters: [], bytes: 0, announced: false, gone: false,
+                })
+            }
         },
         .Leaving => if data.packets.play_in.read(body)? == .Some(.ConfigurationAcknowledged) {
             put_known_packs(mut s.outbox, data)
@@ -464,7 +470,7 @@ priv fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: S
 priv struct News {
     player: Option<world.PlayerId>,
     not: Option<world.PlayerId> = .None,
-    chunk: Option<ChunkPos>,
+    chunk: Option<world.ChunkPos>,
     near: Option<Near> = .None,
     /// One of `HerdNews.audiences`.
     audience: Option<u32> = .None,
@@ -521,7 +527,7 @@ priv fn place_of(frame: Frame, player: world.PlayerId) -> Place {
 priv fn return_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.returned.find_index({ r => r.player == player }) }
 
 /// Sends one finished tick to every player.
-priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let packets = data.packets.play_out
     let news = std.bytes.Bytes.new()
     let pieces: Vec<News> = []
@@ -536,11 +542,11 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
         match output {
             .BlockChanged { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
-                pieces.push(News { player: .None, chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .BlockShown { player, pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
-                pieces.push(News { player: .Some(player), chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .Some(player), chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .Message { player, text } => {
                 packets.put(mut news, PlayOut.message(Text.plain(text)))
@@ -692,7 +698,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
             .BlockLanded { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
                 packets.put(mut news, .AddTransientBlock { pos, state: VarInt(data.blocks.shown(state.id)) })
-                pieces.push(News { player: .None, chunk: .Some(ChunkPos.of(pos)), from, to: news.len() })
+                pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
             .Happened { pos, event, detail } => {
                 packets.put(mut news, .LevelEvent { event, pos, detail, is_global: false })
@@ -750,17 +756,13 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
                 }
             },
             .BagChanged { .. } | .ItemThrown { .. } | .ToolBroke { .. } | .PlayerRespawned { .. } => (),
-            .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } => (),
+            .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } => (),
         }
     }
-    let chunks = std.bytes.Bytes.new()
-    let chunk_ends: Vec<u64> = []
-    let light = Light.of(data.blocks, frame.chunks, frame.around)
-    for chunk in frame.chunks {
-        packets.put(mut chunks, io.writer.packet(data, chunk, light))
-        chunk_ends.push(chunks.len())
-    }
-
+    let lights = move io.lights.take() ?? light.Lights.new(data.blocks.light.clone(), frame.light.has_sky)
+    let relit = frame.light.apply(data.blocks.light, frame.chunks, mut lights)
+    let updates: Vec<Option<std.bytes.Bytes>> = [.None for _ in relit]
+    let chunks = encode_chunks(data, frame.chunks, lights)
     let sights = io.encode_people(data, frame.people, mut news)
     put_herd(mut news, data, frame.herd, mut sights)
     let marker = std.bytes.Bytes.new()
@@ -773,7 +775,7 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
         let entering = s.phase == .Entering && (if s.returns { returned.is_some() } else { joined.contains(id) })
         if entering {
             s.phase = .Play
-            put_enter(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty, options.view, options.motd)
+            put_enter(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty, options)
             for who in io.listed.values_view() { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
             if returned is .Some(at) {
                 if io.listed.get_view(id) is .Some(own) { put_comeback(mut s.outbox, data, own.mode, frame.returned[at]) }
@@ -795,14 +797,15 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
                 for r in frame.reborn {
                     if r.player == player { for id in r.seen { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) } }
                 }
-                put_respawn(mut s.outbox, data, mode)
+                put_respawn(mut s.outbox, data, mode, options.dimension)
                 s.chunks = Set.new()
             }
             for t in frame.teleports { if t.0 == player { packets.put(mut s.outbox, PlayOut.position(t.1)) } }
-            if reborn is .Some(mode) { put_return(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty) }
+            if reborn is .Some(mode) { put_return(mut s.outbox, data, player, s.level, frame.tick, frame.day_time, frame.difficulty, options.dimension) }
             for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, bag.1) } }
             // Otherwise it would not hear of the blocks that a reset takes away.
-            if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, frame.chunks, chunks, chunk_ends) } } }
+            if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
+            let lacking = [s.lacks_beside(r.pos) for r in relit]
             let place = place_of(frame, player)
             for piece in pieces {
                 let is_mine = piece.player == .None || piece.player == .Some(player)
@@ -811,7 +814,14 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
                     else if piece.audience is .Some(who) { frame.herd.audiences[who.to_u64()].contains(id) } else { true }
                 if is_mine && is_near && piece.not != .Some(player) { s.outbox.push_bytes(news.view_range(piece.from, piece.to)) }
             }
-            if reborn.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, frame.chunks, chunks, chunk_ends) } } }
+            if reborn.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
+            let added: Vec<world.ChunkPos> = []
+            for v in frame.views { if v.0 == player { added = v.1.add.clone() } }
+            for i in 0..relit.len() {
+                if !s.chunks.contains(relit[i].pos) || !lacking[i] && !s.lacks_beside(relit[i].pos) || added.contains(relit[i].pos) { continue }
+                if updates[i].is_none() { updates[i] = .Some(encode_update(data, relit[i], lights)) }
+                if updates[i] is .Some(update) { s.outbox.push_bytes(update) }
+            }
             if sights.get_view(id) is .Some(ranges) {
                 for i in 0..ranges.len() { s.outbox.push_bytes(news.view_range(ranges[i].0, ranges[i].1)) }
             }
@@ -820,13 +830,13 @@ priv fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, n
         }
         s.flush(mut io.poll, id)
     }
+    io.lights = .Some(move lights)
     io.sessions = sessions
 }
 
 /// Brings everybody from the old data to the new. Tags can change while a client plays, but for other registries it
 /// goes back to the configuration, which shows a loading screen.
 priv fn Io.renew(mut io: Io, old: GameData, new: GameData, now: u64) needs { std.sys.Net, std.sys.Poll } {
-    io.writer = ChunkWriter.new(new.blocks)
     let is_configured = old.entries == new.entries
     if is_configured && old.tags.view_of() == new.tags.view_of() { return }
     let sessions = std.mem.replace(mut io.sessions, Map.new())
@@ -878,7 +888,34 @@ priv fn note(mut sights: Map<u32, Vec<(u64, u64)>>, viewer: world.PlayerId, from
     sights.insert(viewer.raw, move ranges)
 }
 
-priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, blocks: Vec<ChunkBlocks>, encoded: std.bytes.Bytes, ends: Vec<u64>) {
+/// The packets of all chunks that go out, each once for everybody who gets it.
+priv fn encode_chunks(data: GameData, news: ChunkNews, lights: light.Lights) -> Map<world.ChunkPos, std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let packets = std.tasks.par_map_dynamic(news.fresh, 1, { pos =>
+        let packet = std.bytes.Bytes.new()
+        if lights.chunk(pos.x, pos.z) is .Some(levels) { data.packets.play_out.put(mut packet, chunk_packet(data, news.copy_of(pos), levels)) }
+        packet
+    })
+    let encoded: Map<world.ChunkPos, std.bytes.Bytes> = Map.new()
+    for i in 0..news.fresh.len() { encoded.insert(news.fresh[i], std.mem.take(mut packets[i])) }
+    encoded
+}
+
+priv fn encode_update(data: GameData, relit: Relit, lights: light.Lights) -> std.bytes.Bytes {
+    let packet = std.bytes.Bytes.new()
+    if relit.packet(lights) is .Some(update) { data.packets.play_out.put(mut packet, update) }
+    packet
+}
+
+/// Whether the client has a chunk, but not all of those beside it. It keeps light up to date itself only between chunks.
+fn Session.lacks_beside(s: Session, chunk: world.ChunkPos) -> bool {
+    if !s.chunks.contains(chunk) { return false }
+    for x in chunk.x - 1..=chunk.x + 1 {
+        for z in chunk.z - 1..=chunk.z + 1 { if !s.chunks.contains(world.ChunkPos { x, z }) { return true } }
+    }
+    false
+}
+
+priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, encoded: Map<world.ChunkPos, std.bytes.Bytes>) {
     let packets = data.packets.play_out
     if change.center is .Some(center) { packets.put(mut s.outbox, .SetChunkCacheCenter { x: VarInt(center.x), z: VarInt(center.z) }) }
     for chunk in change.forget {
@@ -887,11 +924,9 @@ priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, 
     }
     if change.add.is_empty() { return }
     packets.put(mut s.outbox, .ChunkBatchStart)
-    for i in 0..blocks.len() {
-        if change.add.contains(blocks[i].pos) {
-            s.chunks.insert(blocks[i].pos)
-            s.outbox.push_bytes(encoded.view_range(if i == 0 { 0 } else { ends[i - 1] }, ends[i]))
-        }
+    for pos in change.add {
+        s.chunks.insert(pos)
+        if encoded.get_view(pos) is .Some(packet) { s.outbox.push_bytes(packet.view_range(0, packet.len())) }
     }
     packets.put(mut s.outbox, .ChunkBatchFinished { count: varint(change.add.len()) })
 }
@@ -923,7 +958,7 @@ priv fn Io.check_clocks(mut io: Io, data: GameData, kick_silent: bool, now: u64)
 }
 
 /// Closes the dead connections and tells the world about them.
-priv fn Io.sweep(mut io: Io, n: Network) needs { std.sys.Net, std.sys.Poll } {
+fn Io.sweep(mut io: Io, n: Network) needs { std.sys.Net, std.sys.Poll } {
     // A second login ends the first one, whose own socket may stay silent.
     let sessions = std.mem.replace(mut io.sessions, Map.new())
     sessions.for_each_mut { id, mut s =>

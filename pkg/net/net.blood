@@ -2,23 +2,37 @@
 /// world `take_inputs` before a tick and `publish` after it. The rest of the package is codecs.
 namespace net
 
-/// Where players appear, from `mpt/docs/protocol.md`.
+/// Where a player is until the world says so.
 pub const JOINING_PLACE: Place = Place { x: 0.5, y: 66.0, z: 0.5 }
 
 /// Frames the network thread may lag behind before `publish` waits for it.
 priv const FRAMES_IN_FLIGHT: u64 = 64
 
+priv const ALL_CHUNKS: u64 = 1000000
+
 pub struct Options {
     pub motd: str = "Papercut",
     /// How many chunks a player sees in each direction, unless the client asks for less.
     pub view: i32 = 12,
-    pub chunks_per_tick: u64 = 64,
+    /// How far blocks and entities tick. Clients only want to know it.
+    pub simulation: i32 = 12,
+    pub dimension: Dimension = Dimension {},
     /// Sends chunks as fast as each client asks for. Off under a test driver, which wants them all at once.
     pub follow_pace: bool = true,
     pub max_players: u64 = 100,
     /// Off under a test driver, where nothing may depend on real time.
     pub kick_silent: bool = true,
     pub rights: Rights = Rights {},
+}
+
+/// What clients hear about the world that they are in.
+pub struct Dimension {
+    /// Without `minecraft:`. Its type has the same name.
+    pub name: str = "overworld",
+    pub sea_level: i32 = 63,
+    /// Clients draw the horizon of a flat world lower.
+    pub is_flat: bool = true,
+    pub spawn: world.BlockPos = world.SPAWN,
 }
 
 pub struct Network {
@@ -28,6 +42,7 @@ pub struct Network {
     priv inbox: Mutex<Inbox>,
     priv seats: Mutex<Vec<Seat>>,
     priv tracker: Mutex<Tracker>,
+    priv lit: Mutex<LitArea>,
     priv parcels: std.sync.Channel<Parcel>,
     priv waker: Mutex<Option<std.sys.Waker>>,
 }
@@ -61,7 +76,7 @@ priv struct Mailbox {
 priv struct Letter { number: u64, request: Request, bytes: u64 }
 
 /// What goes to the network thread, in this order.
-priv enum Parcel { Tick { frame: Frame }, Data { data: GameData } }
+priv enum Parcel { Tick { frame: Frame }, Data { data: GameData, looks_anew: bool } }
 /// A player who came back from death, and the entities that it saw until then.
 priv struct Reborn { player: world.PlayerId, mode: world.Mode, seen: Vec<i32> }
 
@@ -81,9 +96,8 @@ priv struct Frame {
     arms: Vec<(world.PlayerId, Hand)>,
     acks: Vec<(world.PlayerId, i32)>,
     views: Vec<(world.PlayerId, ViewChange)>,
-    chunks: Vec<ChunkBlocks>,
-    /// Neighbours of `chunks`, whose light reaches into them.
-    around: Vec<ChunkBlocks>,
+    chunks: ChunkNews,
+    light: LightNews,
     people: People,
     herd: HerdNews,
     bags: Vec<(world.PlayerId, BagNews)>,
@@ -116,6 +130,7 @@ pub fn Network.open(address: std.sys.SocketAddr, options: Options) -> Network ne
             inbox: Mutex.new(Inbox { mailboxes: [] }),
             seats: Mutex.new([]),
             tracker: Mutex.new(Tracker {}),
+            lit: Mutex.new(LitArea {}),
             parcels: std.sync.Channel.new(FRAMES_IN_FLIGHT),
             waker: Mutex.new(.None),
         },
@@ -211,10 +226,9 @@ pub fn Network.drop_inputs(n: Network) {
 /// Sends what players learn from the tick that `engine` just ended, and its marker. A player enters the world with
 /// `PlayerJoined`. False once `run` has ended.
 pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
-    let copied: Set<ChunkPos> = Set.new()
     let frame = Frame {
         tick: engine.world.tick.to_i64(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
-        views: [], chunks: [], around: [], people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
+        views: [], chunks: ChunkNews {}, light: LightNews {}, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
         let gone: Vec<(world.PlayerId, world.PlayerId)> = []
@@ -277,6 +291,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                         } else if s.seen.remove(player.raw) { gone.push((s.player, player)) }
                     }
                 },
+                .ChunkReady { pos } => for s in mut seats { if s.in_world && engine.world.chunks.is_ready(pos) { s.chunk_is_ready(pos) } },
                 _ => (),
             }
         }
@@ -314,9 +329,14 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
             }
             frame.places.push((s.player, s.place))
             if s.take_ack() is .Some(sequence) { frame.acks.push((s.player, sequence)) }
-            let most = n.options.chunks_per_tick
-            let change = s.update_view(n.options.view, if n.options.follow_pace { s.pace(most) } else { most })
-            for pos in change.add { if copied.insert(pos) { frame.chunks.push(copy_chunk(engine, pos)) } }
+            let limit = if n.options.follow_pace { s.take_turn() } else { ALL_CHUNKS }
+            let change = s.update_view(engine.world.chunks, n.options.view, limit)
+            for pos in change.add {
+                if !frame.chunks.has(pos) {
+                    frame.chunks.add(engine.world.chunks.copy_chunk(pos, true))
+                    frame.chunks.fresh.push(pos)
+                }
+            }
             frame.views.push((s.player, change))
         }
         n.tracker.with { mut t =>
@@ -326,15 +346,8 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
         frame.people = look_around(mut seats)
         frame.people.gone.append_move(move gone)
     }
-    for i in 0..frame.chunks.len() {
-        let middle = frame.chunks[i].pos
-        for x in middle.x - 1..=middle.x + 1 {
-            for z in middle.z - 1..=middle.z + 1 {
-                let pos = ChunkPos { x, z }
-                if copied.insert(pos) { frame.around.push(copy_chunk(engine, pos)) }
-            }
-        }
-    }
+    let views = n.seats.with { mut seats => [(s.center ?? world.ChunkPos { x: 0, z: 0 }, s.radius) for s in seats if s.in_world && s.center.is_some()] }
+    frame.light = n.lit.with { mut lit => lit.follow(engine.world, views, mut frame.chunks) }
     let copies = room_of_frame(frame)
     if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.add(copies) } }
     let running = n.parcels.send(.Tick { frame: move frame }).is_ok()
@@ -345,8 +358,11 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
 /// What clients learn from the packs, for everything that follows. With `looks_anew` everybody gets the chunks again,
 /// because blocks look or shine differently now.
 pub fn Network.load(n: Network, move data: GameData, looks_anew: bool) {
-    if looks_anew { n.seats.with { mut seats => for s in mut seats { s.forget_chunks() } } }
-    let _ = n.parcels.send(.Data { data })
+    if looks_anew {
+        n.seats.with { mut seats => for s in mut seats { s.forget_chunks() } }
+        n.lit.with { mut lit => lit = LitArea {} }
+    }
+    let _ = n.parcels.send(.Data { data, looks_anew })
     n.wake()
 }
 
@@ -358,17 +374,6 @@ pub fn Network.take_load(n: Network) -> NetworkLoad {
     n.inbox.with { mut inbox => std.mem.take(mut inbox.load) ?? NetworkLoad {} }
 }
 
-priv fn copy_chunk(engine: world.Engine, pos: ChunkPos) -> ChunkBlocks {
-    let sections: Vec<Vec<u16>> = []
-    for i in 0..SECTION_COUNT {
-        let blocks: Vec<u16> = []
-        let y = (MIN_SECTION + i.to_i32()) * 16
-        engine.world.chunks.copy_section(world.BlockPos { x: pos.x * 16, y, z: pos.z * 16 }, mut blocks)
-        sections.push(blocks)
-    }
-    ChunkBlocks { pos, sections }
-}
-
 /// Makes `run` say goodbye to the players and return.
 pub fn Network.stop(n: Network) {
     n.inbox.with { mut inbox => inbox.stopping = true }
@@ -376,10 +381,11 @@ pub fn Network.stop(n: Network) {
 }
 
 pub fn Network.close(move n: Network) needs { std.sys.Net } {
-    let Network { inbox, seats, tracker, parcels, waker, listener, .. } = move n
+    let Network { inbox, seats, tracker, lit, parcels, waker, listener, .. } = move n
     let _ = Mutex.into_inner(move inbox)
     let _ = Mutex.into_inner(move seats)
     let _ = Mutex.into_inner(move tracker)
+    let _ = Mutex.into_inner(move lit)
     if move Mutex.into_inner(move waker) is .Some(w) { std.sys.Waker.release(move w) }
     std.sync.Channel.release(move parcels)
     std.sys.Net.close_quiet(std.os.from_raw(listener))

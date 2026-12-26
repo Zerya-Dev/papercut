@@ -2,7 +2,10 @@ namespace net
 
 /// Where the slots of the hotbar begin in a window.
 priv const HOTBAR_START: i32 = 36
-priv const FIRST_BATCH: u64 = 9
+/// Chunks per tick for a client that has not said what it can take, and the limits for what it says.
+priv const FIRST_RATE: f32 = 9.0
+priv const LEAST_RATE: f32 = 0.01
+priv const MOST_RATE: f32 = 64.0
 priv const MAX_UNANSWERED: u64 = 10
 
 @derive(Copy, Eq, Show)
@@ -51,18 +54,25 @@ pub struct Seat {
     priv confirmed: i32,
     priv ignoring: bool,
     priv ack: Option<i32>,
-    priv center: Option<ChunkPos>,
-    priv has: Set<ChunkPos>,
-    /// Chunks still to send, the nearest last.
-    priv missing: Vec<ChunkPos>,
+    priv center: Option<world.ChunkPos>,
+    priv has: Set<world.ChunkPos>,
+    /// Chunks that the client still shows as they were before a reload.
+    priv outdated: Set<world.ChunkPos>,
+    /// Chunks to send, the nearest first.
+    priv missing: std.BinaryHeap<std.Reverse<Missing>>,
     /// How many chunks per tick the client can take, by its own measure.
-    priv wanted: u64,
+    priv rate: f32,
+    /// How many it can take now.
+    priv budget: f32,
     /// Batches that the client has not confirmed.
     priv unanswered: u64,
     priv has_answered: bool,
 }
 
-pub struct ViewChange { pub center: Option<ChunkPos>, pub forget: Vec<ChunkPos>, pub add: Vec<ChunkPos> }
+@derive(Copy, Eq, Ord)
+priv struct Missing { distance: i64, x: i32, z: i32 }
+
+pub struct ViewChange { pub center: Option<world.ChunkPos>, pub forget: Vec<world.ChunkPos>, pub add: Vec<world.ChunkPos> }
 
 pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
     Seat {
@@ -95,8 +105,10 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
         ack: .None,
         center: .None,
         has: Set.new(),
-        missing: [],
-        wanted: FIRST_BATCH,
+        outdated: Set.new(),
+        missing: std.BinaryHeap.new(),
+        rate: FIRST_RATE,
+        budget: 0.0,
         unanswered: 0,
         has_answered: false,
     }
@@ -124,7 +136,7 @@ pub fn Seat.change_mode(mut s: Seat, mode: world.Mode) {
     s.looks_anew = true
 }
 
-pub fn Seat.has_chunk(s: Seat, chunk: ChunkPos) -> bool { s.has.contains(chunk) }
+pub fn Seat.has_chunk(s: Seat, chunk: world.ChunkPos) -> bool { s.has.contains(chunk) }
 
 /// Drops everything the player sends until they confirm the next teleport.
 pub fn Seat.ignore_until_teleport(mut s: Seat) {
@@ -163,6 +175,7 @@ fn Seat.is_blind(s: Seat) -> bool { s.vanished || s.is_back }
 /// The client starts from nothing after a respawn, and gets everything again.
 pub fn Seat.start_anew(mut s: Seat) {
     s.has = Set.new()
+    s.outdated = Set.new()
     s.seen = Set.new()
     s.center = .None
     s.radius = 0
@@ -216,14 +229,14 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             rest.push(s.movement())
         },
         .UseBlock { main_hand, pos, face, point, sequence } => {
-            if s.ignoring || !settled || !main_hand || !can_exist(pos) {
+            if s.ignoring || !settled || !main_hand {
                 s.acknowledge(sequence)
             } else {
                 rest.push(.UseBlock { player, pos, face, point, sequence })
             }
         },
         .StartBreak { pos, face, sequence } => {
-            if s.ignoring || !can_exist(pos) {
+            if s.ignoring {
                 s.acknowledge(sequence)
             } else {
                 rest.push(.BreakBlock { player, pos, face, sequence })
@@ -231,8 +244,8 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         },
         .FinishBreak { pos, sequence } => if s.ignoring { s.acknowledge(sequence) } else { rest.push(.FinishBreak { player, pos, sequence }) },
         .GiveUpBreak { sequence } => if s.ignoring { s.acknowledge(sequence) } else { rest.push(.GiveUpBreak { player, sequence }) },
-        .UseItem { is_off_hand, sequence } => {
-            if s.ignoring { s.acknowledge(sequence) } else { rest.push(.UseItem { player, is_off_hand, sequence }) }
+        .UseItem { is_off_hand, look, sequence } => {
+            if s.ignoring { s.acknowledge(sequence) } else { rest.push(.UseItem { player, is_off_hand, yaw: look.yaw, pitch: look.pitch, sequence }) }
         },
         .LetGo => if !s.ignoring { rest.push(.LetGo { player }) },
         .OtherAction { sequence } => s.acknowledge(sequence),
@@ -267,8 +280,9 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             s.touched = true
         },
         .ChunksReceived { wanted } => {
-            s.wanted = if wanted >= 64.0 { 64 } else if wanted >= 1.0 { wanted.to_u64() } else { 1 }
-            s.unanswered = if s.unanswered > 0 { s.unanswered - 1 } else { 0 }
+            s.rate = if wanted >= LEAST_RATE { std.num.min(wanted, MOST_RATE) } else { LEAST_RATE }
+            if s.unanswered > 0 { s.unanswered -= 1 }
+            if s.unanswered == 0 { s.budget = 1.0 }
             s.has_answered = true
         },
         .Punch => {
@@ -310,13 +324,6 @@ priv fn Seat.movement(s: Seat) -> world.Input {
     }
 }
 
-priv fn can_exist(pos: world.BlockPos) -> bool {
-    let limit = 30000000
-    let lowest = MIN_SECTION * 16
-    pos.y >= lowest && pos.y < lowest + SECTION_COUNT.to_i32() * 16
-        && pos.x >= -limit && pos.x < limit && pos.z >= -limit && pos.z < limit
-}
-
 /// A client keeps showing its own guess about a block until its click is acknowledged.
 pub fn Seat.acknowledge(mut s: Seat, sequence: i32) {
     s.ack = .Some(std.num.max(s.ack ?? 0, sequence))
@@ -325,10 +332,11 @@ pub fn Seat.acknowledge(mut s: Seat, sequence: i32) {
 /// The highest click since the last call, if any.
 pub fn Seat.take_ack(mut s: Seat) -> Option<i32> { std.mem.replace(mut s.ack, .None) }
 
-/// How many chunks may go out now. A client that is still busy with earlier batches gets none.
-pub fn Seat.pace(s: Seat, most: u64) -> u64 {
-    let allowed = if s.has_answered { MAX_UNANSWERED } else { 1 }
-    if s.unanswered >= allowed { 0 } else { std.num.min(s.wanted, most) }
+/// How many chunks may go out in this tick. A client that is still busy with earlier batches gets none.
+pub fn Seat.take_turn(mut s: Seat) -> u64 {
+    if s.unanswered >= (if s.has_answered { MAX_UNANSWERED } else { 1 }) { return 0 }
+    s.budget = std.num.min(s.budget + s.rate, std.num.max(s.rate, 1.0))
+    s.budget.to_u64()
 }
 
 /// For a client that has forgotten the world. What it sent before is lost.
@@ -340,7 +348,8 @@ pub fn Seat.return_anew(mut s: Seat) {
     s.ignoring = true
     s.unanswered = 0
     s.has_answered = false
-    s.wanted = FIRST_BATCH
+    s.rate = FIRST_RATE
+    s.budget = 0.0
 }
 
 fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {
@@ -359,57 +368,74 @@ fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {
 
 /// The client replaces the chunks that it has with those that come.
 pub fn Seat.forget_chunks(mut s: Seat) {
+    for chunk in s.has.items() { let _ = s.outdated.insert(chunk) }
     s.has.clear()
     s.center = .None
 }
 
-/// Moves the view to where the player is and picks up to `limit` chunks to send. The client sees as far as it asks
-/// for, but not beyond `farthest`.
-pub fn Seat.update_view(mut s: Seat, farthest: i32, limit: u64) -> ViewChange {
+/// The chunk can be sent now, or again because it is another one.
+pub fn Seat.chunk_is_ready(mut s: Seat, chunk: world.ChunkPos) {
+    if s.center is .Some(here) && in_view(chunk, here, s.radius) { s.miss(chunk, here) }
+}
+
+priv fn Seat.miss(mut s: Seat, chunk: world.ChunkPos, here: world.ChunkPos) {
+    let x = (chunk.x - here.x).to_i64()
+    let z = (chunk.z - here.z).to_i64()
+    s.missing.push(std.Reverse { value: Missing { distance: x * x + z * z, x: chunk.x, z: chunk.z } })
+}
+
+/// Moves the view to where the player is and picks up to `limit` chunks to send, of those that are ready in the world.
+/// The client sees as far as it asks for, but not beyond `farthest`.
+pub fn Seat.update_view(mut s: Seat, chunks: world.Chunks, farthest: i32, limit: u64) -> ViewChange {
     let change = ViewChange { center: .None, forget: [], add: [] }
-    let here = ChunkPos.around(s.place)
+    let here = chunk_around(s.place)
     let radius = std.num.min(s.settings.view, farthest)
     if s.center != .Some(here) || s.radius != radius {
+        if s.center != .Some(here) { change.center = .Some(here) }
         s.radius = radius
         s.looks_anew = true
         s.center = .Some(here)
-        change.center = .Some(here)
-        for chunk in s.has.items() {
-            if !in_view(chunk, here, radius) {
-                s.has.remove(chunk)
-                change.forget.push(chunk)
-            }
-        }
+        drop_unseen(mut s.has, here, radius, mut change.forget)
+        drop_unseen(mut s.outdated, here, radius, mut change.forget)
         s.missing.clear()
-        let ring = radius + 1
-        while ring >= 0 {
-            for x in here.x - ring..=here.x + ring {
-                for z in here.z - ring..=here.z + ring {
-                    let chunk = ChunkPos { x, z }
-                    if distance(chunk, here) == ring && in_view(chunk, here, radius) && !s.has.contains(chunk) {
-                        s.missing.push(chunk)
-                    }
-                }
+        for x in here.x - radius - 1..=here.x + radius + 1 {
+            for z in here.z - radius - 1..=here.z + radius + 1 {
+                let chunk = world.ChunkPos { x, z }
+                if in_view(chunk, here, radius) && !s.has.contains(chunk) && chunks.is_ready(chunk) { s.miss(chunk, here) }
             }
-            ring = ring - 1
         }
     }
-    while change.add.len() < limit && !s.missing.is_empty() {
-        let last = s.missing.len() - 1
-        let chunk = s.missing[last]
-        s.missing.truncate(last)
+    while change.add.len() < limit && s.missing.pop() is .Some(next) {
+        let chunk = world.ChunkPos { x: next.value.x, z: next.value.z }
         s.has.insert(chunk)
+        s.outdated.remove(chunk)
         change.add.push(chunk)
     }
     if !change.add.is_empty() {
         s.unanswered += 1
+        s.budget -= change.add.len().to_f32()
         s.looks_anew = true
     }
     change
 }
 
+priv fn drop_unseen(mut chunks: Set<world.ChunkPos>, center: world.ChunkPos, radius: i32, mut into: Vec<world.ChunkPos>) {
+    for chunk in chunks.items() {
+        if in_view(chunk, center, radius) { continue }
+        chunks.remove(chunk)
+        into.push(chunk)
+    }
+}
+
+/// Whether a chunk that is seen from there is beside this one, or is this one.
+fn is_beside_view(chunk: world.ChunkPos, center: world.ChunkPos, radius: i32) -> bool {
+    let x = std.num.max((chunk.x - center.x).abs() - 3, 0)
+    let z = std.num.max((chunk.z - center.z).abs() - 3, 0)
+    x < radius && z < radius && x * x + z * z < radius * radius
+}
+
 /// A circle with a border of two chunks, like vanilla's, so that every chunk the player sees also has its neighbours.
-priv fn in_view(chunk: ChunkPos, center: ChunkPos, radius: i32) -> bool {
+priv fn in_view(chunk: world.ChunkPos, center: world.ChunkPos, radius: i32) -> bool {
     let x = std.num.max((chunk.x - center.x).abs() - 2, 0)
     let z = std.num.max((chunk.z - center.z).abs() - 2, 0)
     // Checked one by one first: after a long way the squares are too large.
@@ -417,9 +443,3 @@ priv fn in_view(chunk: ChunkPos, center: ChunkPos, radius: i32) -> bool {
 }
 
 pub fn block_of(coordinate: f64) -> i32 { std.f64.floor(coordinate).to_i32() }
-
-priv fn distance(a: ChunkPos, b: ChunkPos) -> i32 {
-    let x = if a.x > b.x { a.x - b.x } else { b.x - a.x }
-    let z = if a.z > b.z { a.z - b.z } else { b.z - a.z }
-    std.num.max(x, z)
-}

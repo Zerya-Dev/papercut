@@ -16,8 +16,8 @@ const SPRINT_KNOCKBACK: f64 = 0.5
 impl entity.Terrain for Chunks {
     fn state(chunks: Chunks, x: i32, y: i32, z: i32) -> u16 { chunks.get(BlockPos { x, y, z }).id }
     fn is_bare(chunks: Chunks, low: entity.Cell, top: i32) -> bool { chunks.is_bare(BlockPos { x: low.x, y: low.y, z: low.z }, top) }
-    fn heights(_chunks: Chunks) -> (i32, i32) { (MIN_Y, MAX_Y + 1) }
-    fn is_active(_chunks: Chunks, _x: i32, _z: i32) -> bool { true }
+    fn heights(chunks: Chunks) -> (i32, i32) { (chunks.heights.min_y(), chunks.heights.end_y()) }
+    fn is_active(chunks: Chunks, x: i32, z: i32) -> bool { chunks.runs_entities(ChunkPos { x: x >> 4, z: z >> 4 }) }
     /// The world does not know its light, `pkg/net` works it out for clients only.
     fn light(_chunks: Chunks, _x: i32, _y: i32, _z: i32) -> u8 { 15 }
 }
@@ -37,6 +37,8 @@ fn Blocks.ground(blocks: Blocks) -> entity.Ground {
     let (fences, walls) = (blocks.in_tag("minecraft:fences"), blocks.in_tag("minecraft:walls"))
     let catching = blocks.in_tag("minecraft:fall_damage_resetting")
     let smothering = blocks.in_tag("minecraft:causes_suffocation")
+    let dams = blocks.in_tag("minecraft:blocks_fluid_flow")
+    let ices = [blocks.name_of(i.to_u16()) is "ice" | "frosted_ice" | "brittle_ice" for i in 0..dams.len()]
     for id in 0..blocks.len() {
         let state = BlockState { id: id.to_u16() }
         let number = blocks.block_of(state)
@@ -62,6 +64,9 @@ fn Blocks.ground(blocks: Blocks) -> entity.Ground {
             step,
             water: if is_water { facts.fluid_level } else { 0 },
             lava: if is_lava { facts.fluid_level } else { 0 },
+            falls: facts.flow().level == FALLING,
+            stops_flow: dams[number.to_u64()],
+            clings: if ices[number.to_u64()] { 0 } else { (facts.full >> 2) & 15 },
             is_firm: is_cube && facts.is_opaque(),
             smothers: smothering[block] && is_cube && (facts.is_opaque() || facts.is_conductor())
                 || name == "soul_sand" || name == "mud" || name == "dirt_path" || name == "farmland",
@@ -76,7 +81,7 @@ fn Blocks.ground(blocks: Blocks) -> entity.Ground {
                 is_powder: matter.surface == .Powder,
                 bubbles: if matter.surface != .Bubbles { .None } else if blocks.property(state, "drag") == .Some("true") { .Down } else { .Up },
             },
-        }, solid)
+        }, solid, matter.offset)
     }
     ground
 }
@@ -122,7 +127,8 @@ fn World.spawn_item(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
     let id = w.herd.next_id
     w.herd.next_id += 1
     w.drops.add(id, entity.Fall {
-        at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack: spawn.stack, most: blocks.items.get(spawn.stack.item).most, wait: spawn.wait, age: spawn.age,
+        at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack: spawn.stack, most: blocks.items.get(spawn.stack.item).most,
+        withstands_lava: blocks.items.withstands_lava(spawn.stack.item), wait: spawn.wait, age: spawn.age,
         velocity: .Some(entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }),
         yaw: .Some(spawn.yaw), seed: mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64(), first_draw: spawn.seed,
     })
@@ -131,12 +137,12 @@ fn World.spawn_item(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
 
 /// What a `Scene` needs that is no part of a list.
 @derive(Copy)
-struct Moment { tick: i64, version: u64, has_loot: bool }
+struct Moment { tick: i64, version: u64, has_loot: bool, fast_lava: bool }
 
-fn World.moment(w: World) -> Moment { Moment { tick: w.tick.to_i64(), version: w.shapes_version, has_loot: w.drops_loot } }
+fn World.moment(w: World) -> Moment { Moment { tick: w.tick.to_i64(), version: w.shapes_version, has_loot: w.drops_loot, fast_lava: w.climate.fast_lava } }
 
 fn Blocks.scene(blocks: Blocks, chunks: Chunks, people: Vec<entity.Person>, moving: [entity.Box], now: Moment) -> entity.Scene<Chunks> {
-    entity.Scene { terrain: chunks, rules: blocks.entities, people, tick: now.tick, version: now.version, has_loot: now.has_loot, moving }
+    entity.Scene { terrain: chunks, rules: blocks.entities, people, tick: now.tick, version: now.version, has_loot: now.has_loot, fast_lava: now.fast_lava, moving }
 }
 
 /// Lets all mobs and items with a number below `id` act that did not act yet in this tick.
@@ -176,7 +182,7 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
 fn Player.person(p: Player) -> entity.Person {
     entity.Person {
         id: p.id.raw.to_i32(), at: entity.Spot { x: p.x, y: p.y, z: p.z },
-        eye_height: if p.sneaking { SNEAKING_EYES } else { PERSON_EYES },
+        eye_height: p.eye_height(),
         height: if p.sneaking { BODY_HEIGHTS[1] } else { BODY_HEIGHTS[p.height.to_u64()] },
         is_sneaking: p.sneaking, is_spectator: p.mode == .Spectator, main: p.main_item, off: p.off_item,
     }
@@ -264,7 +270,7 @@ fn World.use_egg(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face
     let item = w.players[i].main_item
     let .Some(kind) = blocks.entities.kinds.find_index({ k => k.spawn_egg == item }) else { return false }
     let place = if blocks.solid_parts(w.chunks.get(pos)).is_empty() { pos } else { pos.step(face) }
-    if !place.in_world() { return true }
+    if !w.chunks.holds(place) { return true }
     let yaw = (mix2(w.seed.to_u64(), w.herd.next_id.to_u64()) % 360).to_f32() - 180.0
     let name = blocks.entities.kinds[kind].name.clone()
     let _ = w.spawn(blocks, Spawn { kind: name, x: place.x.to_f64() + 0.5, y: place.y.to_f64(), z: place.z.to_f64() + 0.5, yaw })

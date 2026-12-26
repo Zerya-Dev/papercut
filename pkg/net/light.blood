@@ -1,225 +1,113 @@
 namespace net
 
-/// Sections of light around the world: one more than the blocks below and above.
-pub const LIGHT_SECTIONS: u64 = SECTION_COUNT + 2
-priv const CHUNK_SIDE: u64 = 16
-priv const FULL: u8 = 15
-priv const OPAQUE: u8 = 15
-
-/// Light of a box of chunks. The outermost chunks only lend their light to the others.
-pub struct Light {
-    priv corner: ChunkPos,
-    /// In chunks.
-    priv width: u64,
-    priv depth: u64,
-    /// In sections of light, from the lowest one that is stored.
-    priv lowest: u64,
-    priv height: u64,
-    /// One bit for each section of light near blocks, for each chunk of the box.
-    priv masks: Vec<u32>,
-    priv ids: Vec<u16>,
-    priv sky: Vec<u8>,
-    priv lamps: Vec<u8>,
+/// What the network thread has to know to keep the light of the chunks that players see, in the order in which it counts.
+struct LightNews {
+    has_sky: bool = true,
+    gone: Vec<world.ChunkPos> = [],
+    /// Their copies are in `ChunkNews`.
+    came: Vec<world.ChunkPos> = [],
+    changes: Vec<Changed> = [],
 }
 
+/// `height` counts from the lowest block of the world.
 @derive(Copy)
-struct Size { x: u64, layer: u64, y: u64 }
+struct Changed { x: i32, height: u32, z: i32, state: u16 }
 
-/// Both lists together must hold every neighbour of the chunks that will be written.
-pub fn Light.of(table: BlockTable, chunks: Vec<ChunkBlocks>, around: Vec<ChunkBlocks>) -> Light {
-    let empty = Light {
-        corner: ChunkPos { x: 0, z: 0 }, width: 0, depth: 0, lowest: 0, height: 0, masks: [], ids: [], sky: [], lamps: [],
-    }
-    if chunks.is_empty() { return empty }
-    let low = chunks[0].pos
-    let high = low
-    let used: u32 = 0
-    for i in 0..chunks.len() + around.len() {
-        let pos = if i < chunks.len() { chunks[i].pos } else { around[i - chunks.len()].pos }
-        low = ChunkPos { x: std.num.min(low.x, pos.x), z: std.num.min(low.z, pos.z) }
-        high = ChunkPos { x: std.num.max(high.x, pos.x), z: std.num.max(high.z, pos.z) }
-        used = used | (if i < chunks.len() { near_sections(chunks[i].sections) } else { near_sections(around[i - chunks.len()].sections) })
-    }
-    if used == 0 { return empty }
-    let lowest: u64 = 0
-    while (used >> lowest.to_u32()) & 1 == 0 { lowest += 1 }
-    let top: u64 = LIGHT_SECTIONS
-    while (used >> (top - 1).to_u32()) & 1 == 0 { top -= 1 }
-    let width = (high.x - low.x).to_u64() + 1
-    let depth = (high.z - low.z).to_u64() + 1
-    let light = Light {
-        corner: low, width, depth, lowest, height: top - lowest,
-        masks: Vec.filled(width * depth, 0u32), ids: [], sky: [], lamps: [],
-    }
-    let size = light.size()
-    let cells = size.layer * size.y
-    light.ids = Vec.filled(cells, 0u16)
-    light.sky = Vec.filled(cells, 0u8)
-    light.lamps = Vec.filled(cells, 0u8)
-    for c in chunks { light.add(c) }
-    for c in around { light.add(c) }
-    light.shine_down(table)
-    light.light_lamps(table)
-    light
+/// The chunks whose light the network thread keeps: those that players see, and those beside them, whose light reaches into
+/// them.
+struct LitArea {
+    chunks: Set<world.ChunkPos> = Set.new(),
+    /// Where the players were who saw them.
+    views: Vec<(world.ChunkPos, i32)> = [],
 }
 
-/// Bit 0 is the section below the world.
-priv fn near_sections(sections: Vec<Vec<u16>>) -> u32 {
-    let near: u32 = 0
-    for i in 0..sections.len() {
-        if sections[i].len() == SECTION_BLOCKS { near = near | (7u32 << i.to_u32()) }
+/// Catches up with the last tick, and adds the copies that are missing to `news`.
+fn LitArea.follow(mut a: LitArea, w: world.World, views: Vec<(world.ChunkPos, i32)>, mut news: ChunkNews) -> LightNews {
+    let found = LightNews { has_sky: w.climate.has_sky }
+    // One that has come back is ready again, so players who see it or a chunk beside it get that once more.
+    for passage in w.last_passages() { if a.chunks.remove(passage.pos) { found.gone.push(passage.pos) } }
+    if views != a.views {
+        for pos in a.chunks.items() { if !std.slice.any(views, { v => is_beside_view(pos, v.0, v.1) }) { found.gone.push(pos) } }
+        for pos in found.gone { a.chunks.remove(pos) }
+        a.views = views.clone()
     }
-    near
-}
-
-fn Light.size(l: Light) -> Size {
-    let x = l.width * CHUNK_SIDE
-    Size { x, layer: x * l.depth * CHUNK_SIDE, y: l.height * CHUNK_SIDE }
-}
-
-priv fn Light.add(mut l: Light, chunk: ChunkBlocks) {
-    let cx = (chunk.pos.x - l.corner.x).to_u64()
-    let cz = (chunk.pos.z - l.corner.z).to_u64()
-    let near = near_sections(chunk.sections)
-    if near == 0 { return }
-    for z in 0..l.depth {
-        for x in 0..l.width {
-            if x + 1 >= cx && x <= cx + 1 && z + 1 >= cz && z <= cz + 1 { l.masks[z * l.width + x] = l.masks[z * l.width + x] | near }
-        }
+    let lowest = w.chunks.heights.min_y()
+    for change in w.last_changes() {
+        if !a.chunks.contains(world.ChunkPos.of(change.pos)) { continue }
+        found.changes.push(Changed { x: change.pos.x, height: (change.pos.y - lowest).to_u32(), z: change.pos.z, state: w.chunks.get(change.pos).id })
     }
-    let size = l.size()
-    for i in 0..chunk.sections.len() {
-        if chunk.sections[i].len() != SECTION_BLOCKS { continue }
-        let base = ((i + 1 - l.lowest) * size.layer + cz * size.x) * CHUNK_SIDE + cx * CHUNK_SIDE
-        for row in 0u64..256 {
-            let to = base + (row >> 4) * size.layer + (row & 15) * size.x
-            for x in 0..CHUNK_SIDE { l.ids[to + x] = chunk.sections[i][row * 16 + x] }
-        }
-    }
-}
-
-/// Fills every column down to the first block that takes light away, then lets the light spread from there.
-priv fn Light.shine_down(mut l: Light, table: BlockTable) {
-    let size = l.size()
-    let ends: Vec<u64> = Vec.filled(size.layer, 0u64)
-    for column in 0..size.layer {
-        let y = size.y
-        let above: u16 = 0
-        while y > 0 {
-            let at = (y - 1) * size.layer + column
-            let id = l.ids[at]
-            if table.dampening(id) > 0 || table.is_closed(above, DOWN) || table.is_closed(id, UP) { break }
-            l.sky[at] = FULL
-            above = id
-            y -= 1
-        }
-        ends[column] = y
-    }
-    let queue: Vec<u64> = []
-    for z in 1..size.layer / size.x - 1 {
-        for x in 1..size.x - 1 {
-            let column = z * size.x + x
-            let end = ends[column]
-            // Only cells beside a column that ends higher have something dark next to them.
-            let around = std.num.max(std.num.max(ends[column - 1], ends[column + 1]), std.num.max(ends[column - size.x], ends[column + size.x]))
-            for y in end..std.num.min(std.num.max(around, end + 1), size.y) { queue.push(y * size.layer + column) }
-        }
-    }
-    spread(table, l.ids, mut l.sky, move queue, size)
-}
-
-priv fn Light.light_lamps(mut l: Light, table: BlockTable) {
-    let queue: Vec<u64> = []
-    for at in 0..l.ids.len() {
-        let emission = table.emission(l.ids[at])
-        if emission > 0 {
-            l.lamps[at] = emission
-            queue.push(at)
-        }
-    }
-    if !queue.is_empty() { spread(table, l.ids, mut l.lamps, move queue, l.size()) }
-}
-
-priv const DOWN: u32 = 0
-priv const UP: u32 = 1
-
-/// Lets light flow from the queued cells to darker neighbours. The faces of the box pass nothing on.
-priv fn spread(table: BlockTable, ids: Vec<u16>, mut levels: Vec<u8>, move queue: Vec<u64>, size: Size) {
-    let next: u64 = 0
-    let depth = size.layer / size.x
-    while next < queue.len() {
-        let from = queue[next]
-        next += 1
-        let level = levels[from]
-        if level < 2 { continue }
-        let x = from % size.x
-        let z = from / size.x % depth
-        let y = from / size.layer
-        for side in 0u32..6 {
-            let to = match side {
-                0 => if y == 0 { continue } else { from - size.layer },
-                1 => if y + 1 == size.y { continue } else { from + size.layer },
-                2 => if z == 0 { continue } else { from - size.x },
-                3 => if z + 1 == depth { continue } else { from + size.x },
-                4 => if x == 0 { continue } else { from - 1 },
-                _ => if x + 1 == size.x { continue } else { from + 1 },
+    for middle in news.fresh.clone() {
+        for x in middle.x - 1..=middle.x + 1 {
+            for z in middle.z - 1..=middle.z + 1 {
+                let pos = world.ChunkPos { x, z }
+                if !a.chunks.insert(pos) { continue }
+                found.came.push(pos)
+                if !news.has(pos) { news.add(w.chunks.copy_chunk(pos, false)) }
             }
-            let id = ids[to]
-            let loss = std.num.max(table.dampening(id), 1)
-            if level <= loss || level - loss <= levels[to] { continue }
-            if table.is_closed(ids[from], side) || table.is_closed(id, side ^ 1) { continue }
-            levels[to] = level - loss
-            queue.push(to)
         }
     }
+    found
 }
 
-/// The light of one chunk, for its packet.
-pub fn Light.packed(l: Light, pos: ChunkPos) -> ChunkLight {
-    let mask: u32 = 0
-    let base: u64 = 0
-    let size = l.size()
-    if l.height > 0 {
-        let cx = (pos.x - l.corner.x).to_u64()
-        let cz = (pos.z - l.corner.z).to_u64()
-        mask = l.masks[cz * l.width + cx]
-        base = cz * CHUNK_SIDE * size.x + cx * CHUNK_SIDE
+/// The sections of a chunk whose light is another one now.
+struct Relit { pos: world.ChunkPos, sections: SectionMask }
+
+/// Brings the light up to date and tells where it changed.
+fn LightNews.apply(news: LightNews, table: light.Table, chunks: ChunkNews, mut lights: light.Lights) -> Vec<Relit> needs { std.tasks.Tasks } {
+    for pos in news.gone { lights.leave(pos.x, pos.z) }
+    let blocks = std.tasks.par_map_dynamic(news.came, 4, { pos => chunks.copy_of(pos).for_light(table) })
+    for i in 0..news.came.len() { lights.arrive(news.came[i].x, news.came[i].z, std.mem.replace(mut blocks[i], light.Blocks.new())) }
+    for c in news.changes { lights.change(c.x, c.height.to_u64(), c.z, c.state) }
+    let relit: Vec<Relit> = []
+    for place in lights.settle() {
+        let pos = world.ChunkPos { x: place.x, z: place.z }
+        if relit.is_empty() || relit[relit.len() - 1].pos != pos { relit.push(Relit { pos, sections: SectionMask { bits: 0 } }) }
+        relit[relit.len() - 1].sections.bits |= 1u32 << place.section.to_u32()
     }
-    let sky = std.bytes.Bytes.new()
-    let lamps = std.bytes.Bytes.new()
-    let bright: u32 = 0
-    let lit: u32 = 0
-    for i in 0..l.height {
-        let bit = 1u32 << (l.lowest + i).to_u32()
-        if mask & bit == 0 { continue }
-        let start = i * CHUNK_SIDE * size.layer + base
-        if put_layer(mut sky, l.sky, start, size) { bright = bright | bit }
-        if put_layer(mut lamps, l.lamps, start, size) { lit = lit | bit }
-    }
-    ChunkLight {
-        sky: SectionMask { bits: bright }, lamps: SectionMask { bits: lit },
-        dark_sky: SectionMask { bits: mask & ~bright }, dark_lamps: SectionMask { bits: mask & ~lit },
-        sky_layers: Layers { bytes: sky.into_vec() }, lamp_layers: Layers { bytes: lamps.into_vec() },
-    }
+    relit
 }
 
-/// Writes the light of one section, or nothing when it is dark.
-priv fn put_layer(mut out: std.bytes.Bytes, levels: Vec<u8>, start: u64, size: Size) -> bool {
-    let before = out.len()
-    let any: u64 = 0
-    for row in 0u64..256 {
-        let at = start + (row >> 4) * size.layer + (row & 15) * size.x
-        let both = halve(std.bytes.load_u64_le(levels, at)) | (halve(std.bytes.load_u64_le(levels, at + 8)) << 32)
-        any = any | both
-        out.push_u64_le(both)
-    }
-    if any == 0 { out.truncate(before) }
-    any != 0
+/// The packet that brings the light of a chunk up to date.
+fn Relit.packet(r: Relit, lights: light.Lights) -> Option<PlayOut> {
+    let .Some(levels) = lights.chunk(r.pos.x, r.pos.z) else { return .None }
+    .Some(.LightUpdate { x: VarInt(r.pos.x), z: VarInt(r.pos.z), light: packed(levels, r.sections) })
 }
 
-/// Pushes the levels of 8 blocks, a byte each, together into 4 bytes.
-priv fn halve(levels: u64) -> u64 {
-    let pairs = (levels | (levels >> 4)) & 71777214294589695
-    let fours = (pairs | (pairs >> 8)) & 281470681808895
-    (fours | (fours >> 16)) & 4294967295
+/// The sections whose light a client must be told. It works out the others.
+fn stored_sections(levels: light.ChunkLight) -> SectionMask {
+    let mask = SectionMask { bits: 0 }
+    for i in 0..levels.sections.len() { if levels.sections[i].is_stored { mask.bits |= 1u32 << i.to_u32() } }
+    mask
+}
+
+/// The light of these sections as in packets. Without a sky they do not speak of it at all.
+fn packed(levels: light.ChunkLight, wanted: SectionMask) -> ChunkLight {
+    let found = ChunkLight {
+        sky: SectionMask { bits: 0 }, lamps: SectionMask { bits: 0 }, dark_sky: SectionMask { bits: 0 }, dark_lamps: SectionMask { bits: 0 },
+        sky_layers: Layers { bytes: [] }, lamp_layers: Layers { bytes: [] },
+    }
+    for i in 0..levels.sections.len() {
+        let bit = 1u32 << i.to_u32()
+        if wanted.bits & bit == 0 { continue }
+        if is_dark(levels.sections[i].lamps) { found.dark_lamps.bits |= bit } else {
+            found.lamps.bits |= bit
+            put_layer(mut found.lamp_layers.bytes, levels.sections[i].lamps)
+        }
+        if !levels.has_sky { continue }
+        let sky = levels.sky_in(i)
+        if is_dark(sky) { found.dark_sky.bits |= bit } else {
+            found.sky.bits |= bit
+            put_layer(mut found.sky_layers.bytes, sky)
+        }
+    }
+    found
+}
+
+fn is_dark(layer: light.Layer) -> bool { layer is .Even { level: 0 } }
+
+fn put_layer(mut out: Vec<u8>, layer: light.Layer) {
+    match layer {
+        .Even { level } => out.append_move(Vec.filled(light.LAYER_BYTES, level << 4 | level)),
+        .Levels { bytes } => out.append_copy(bytes),
+    }
 }

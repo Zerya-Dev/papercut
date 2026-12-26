@@ -3,72 +3,175 @@ namespace net
 priv const GROUND: u64 = 9
 
 /// A chunk whose section `GROUND` is made by `state`, given y, z and x inside it.
-priv fn chunk_of(x: i32, z: i32, state: fn(u64, u64, u64) -> u16) -> ChunkBlocks {
-    let sections: Vec<Vec<u16>> = []
-    for i in 0..SECTION_COUNT {
-        let blocks: Vec<u16> = []
-        if i == GROUND { for at in 0..SECTION_BLOCKS { blocks.push(state(at >> 8, at >> 4 & 15, at & 15)) } }
-        sections.push(blocks)
+priv fn chunk_of(x: i32, z: i32, state: fn(u64, u64, u64) -> u16) -> world.ChunkCopy {
+    let sections: Vec<world.SectionCopy> = []
+    for i in 0u64..24 {
+        let states: Vec<u16> = [state(at >> 8, at >> 4 & 15, at & 15) for at in 0..SECTION_BLOCKS]
+        sections.push(if i != GROUND { .Air } else if x == 0 { .Open { states } } else { .Packed { cells: world.Cells.from_blocks(states) } })
     }
-    ChunkBlocks { pos: ChunkPos { x, z }, sections }
+    world.ChunkCopy { pos: world.ChunkPos { x, z }, sections }
 }
 
-priv fn level(light: Light, levels: Vec<u8>, x: u64, y: u64, z: u64) -> u8 {
-    let size = light.size()
-    // The middle chunk of three, and the section above the lowest one that is stored.
-    levels[(y + 16) * size.layer + (z + 16) * size.x + x + 16]
+/// The light of this chunk between eight empty ones.
+priv fn light_of(data: GameData, chunk: world.ChunkCopy) -> light.ChunkLight {
+    let lights = light.Lights.new(data.blocks.light.clone(), true)
+    let table = data.blocks.light
+    for x in chunk.pos.x - 1..=chunk.pos.x + 1 {
+        for z in chunk.pos.z - 1..=chunk.pos.z + 1 { lights.arrive(x, z, chunk_of(x, z, { _, _, _ => 0u16 }).for_light(table)) }
+    }
+    lights.arrive(chunk.pos.x, chunk.pos.z, chunk.for_light(table))
+    let _ = lights.settle()
+    lights.chunk(chunk.pos.x, chunk.pos.z) ?? light.ChunkLight { has_sky: true, sections: [] }
 }
 
-priv fn ring() -> Vec<ChunkBlocks> {
-    let around: Vec<ChunkBlocks> = []
-    for x in -1i32..=1 { for z in -1i32..=1 { if x != 0 || z != 0 { around.push(chunk_of(x, z, { _, _, _ => 0u16 })) } } }
-    around
-}
-
-test "a roof keeps the sky out and light creeps in from its edges" {
+test "only sections near blocks are in the packet of a chunk" {
     let data = fake_data()?
-    // The roof covers z 0 to 11 at height 10 of the whole chunk.
-    let roof = chunk_of(0, 0, { y, z, _ => if y == 10 && z < 12 { 1u16 } else { 0 } })
-    let light = Light.of(data.blocks, [roof], ring())
-    assert level(light, light.sky, 8, 11, 5) == 15
-    assert level(light, light.sky, 8, 10, 5) == 0
-    assert level(light, light.sky, 8, 9, 12) == 15
-    assert level(light, light.sky, 8, 9, 11) == 14
-    assert level(light, light.sky, 8, 9, 8) == 11
-    assert level(light, light.sky, 0, 9, 5) == 14
-}
-
-test "a lamp shines through air, less through leaves and not through stone" {
-    let data = fake_data()?
-    let room = chunk_of(0, 0, { y, z, x => if y == 5 && z == 8 { if x == 8 { 5u16 } else if x == 10 { 6 } else if x == 6 { 1 } else { 0 } } else { 0 } })
-    let light = Light.of(data.blocks, [room], ring())
-    assert level(light, light.lamps, 8, 5, 8) == 15
-    assert level(light, light.lamps, 9, 5, 8) == 14
-    assert level(light, light.lamps, 10, 5, 8) == 13
-    assert level(light, light.lamps, 6, 5, 8) == 0
-    assert level(light, light.lamps, 8, 12, 8) == 8
-    assert level(light, light.lamps, 8, 5, 0) == 7
-}
-
-test "a block that is closed only at the top casts a shadow" {
-    let data = fake_data()?
-    let slab = chunk_of(0, 0, { y, z, x => if y == 5 && z == 8 && x == 8 { 9u16 } else { 0 } })
-    let light = Light.of(data.blocks, [slab], ring())
-    assert level(light, light.sky, 8, 6, 8) == 15
-    assert level(light, light.sky, 8, 5, 8) == 14
-    assert level(light, light.sky, 8, 4, 8) == 14
-}
-
-test "only sections near blocks carry light" {
-    let data = fake_data()?
-    let floor = chunk_of(0, 0, { y, _, _ => if y == 0 { 1u16 } else { 0 } })
-    let light = Light.of(data.blocks, [floor], ring()).packed(ChunkPos { x: 0, z: 0 })
+    let levels = light_of(data, chunk_of(0, 0, { y, _, _ => if y == 0 { 1u16 } else { 0 } }))
+    let packet = packed(levels, stored_sections(levels))
     // Three sections around the ground, of which the lowest gets light only from the sides.
     let near = 7u32 << GROUND.to_u32()
-    assert light.sky.bits == near && light.dark_lamps.bits == near
-    assert light.lamps.bits == 0 && light.dark_sky.bits == 0
-    assert light.sky_layers.bytes.len() == 3 * LAYER_BYTES && light.lamp_layers.bytes.is_empty()
-
-    let empty = Light.of(data.blocks, [chunk_of(4, 4, { _, _, _ => 0u16 })], []).packed(ChunkPos { x: 4, z: 4 })
-    assert empty.lamp_layers.bytes.is_empty()
+    assert packet.sky.bits == near && packet.dark_lamps.bits == near
+    assert packet.lamps.bits == 0 && packet.dark_sky.bits == 0
+    assert packet.sky_layers.bytes.len() == 3 * LAYER_BYTES && packet.lamp_layers.bytes.is_empty()
+    let empty = light_of(data, chunk_of(4, 4, { _, _, _ => 0u16 }))
+    assert stored_sections(empty).bits == 0
 }
+
+/// A number below `limit`.
+priv fn pick(mut state: u64, limit: u64) -> i32 {
+    state = scramble(state)
+    ((state >> 32) % limit).to_i32()
+}
+
+@tag("slow")
+test "the light follows the world and the players" (seed: u64) {
+    provide { std.tasks.PoolTasks, world.Journal.Off } {
+        let engine = world.Engine.new(world.Blocks.sample_with([("block/stone", r#"{"light_emission":9}"#), ("block/glass", r#"{"light_dampening":1}"#)])?, 0)?
+        let table = engine.blocks.light_table()
+        let (lit, lights) = (LitArea {}, light.Lights.new(table.clone(), true))
+        let state = seed
+        let alice = world.PlayerId { raw: 1 }
+        engine.tick([.Join { player: alice, uuid_high: 0, uuid_low: 0, name: "Alice", level: 4 }])?
+        let views: Vec<(world.ChunkPos, i32)> = [(world.ChunkPos { x: 0, z: 0 }, 1), (world.ChunkPos { x: 3, z: 1 }, 1)]
+        let seen: Set<world.ChunkPos> = Set.new()
+        for round in 0..25u64 {
+            let texts: Vec<str> = []
+            for _ in 0..pick(mut state, 4) {
+                let (x, y, z) = (pick(mut state, 100) - 30, pick(mut state, 20) + 60, pick(mut state, 80) - 40)
+                let name = match pick(mut state, 3) { 0 => "stone", 1 => "glass", _ => "air" }
+                texts.push("fill $x $y $z ${x + 7} ${y + pick(mut state, 9)} ${z + 2} $name")
+            }
+            engine.tick([.Command { player: alice, text: text.clone() } for text in texts])?
+            if pick(mut state, 3) == 0 {
+                let at = pick(mut state, 2).to_u64()
+                views[at].0 = world.ChunkPos { x: pick(mut state, 7) - 1, z: pick(mut state, 5) - 2 }
+            }
+            let news = ChunkNews {}
+            let now: Set<world.ChunkPos> = Set.new()
+            for (center, radius) in views {
+                for x in center.x - 3..=center.x + 3 { for z in center.z - 3..=center.z + 3 {
+                    let pos = world.ChunkPos { x, z }
+                    if in_view(pos, center, radius) && now.insert(pos) && !seen.contains(pos) {
+                        news.fresh.push(pos)
+                        news.add(engine.world.chunks.copy_chunk(pos, false))
+                    }
+                } }
+            }
+            seen = move now
+            let light_news = lit.follow(engine.world, views, mut news)
+            let _ = light_news.apply(table, news, mut lights)
+            assert lights.len() == lit.chunks.len()
+            // To work all of them out from nothing takes long, so only in the end.
+            let checked = [pos for pos in seen.items() if round == 24 || pick(mut state, 20) == 0]
+            for pos in checked {
+                let around: Vec<Option<light.Blocks>> = []
+                for z in pos.z - 1..=pos.z + 1 { for x in pos.x - 1..=pos.x + 1 { around.push(.Some(engine.world.chunks.copy_chunk(world.ChunkPos { x, z }, false).for_light(table))) } }
+                assert (round, lights.chunk(pos.x, pos.z) == .Some(light.Exact.of(table, 3, 3, around, true).chunk(1, 1))) == (round, true)
+            }
+        }
+    }
+}
+
+/// The light in each section that a client was told about, sky and lamps. Nothing stands for dark.
+priv fn by_section(told: ChunkLight, count: u64) -> Vec<Option<(Vec<u8>, Vec<u8>)>> {
+    let found: Vec<Option<(Vec<u8>, Vec<u8>)>> = []
+    let (sky, lamps) = (0u64, 0u64)
+    for i in 0..count {
+        let bit = 1u32 << i.to_u32()
+        let is_told = (told.lamps.bits | told.dark_lamps.bits) & bit != 0
+        let above = next_layer(told.sky, told.sky_layers.bytes, bit, mut sky)
+        let shining = next_layer(told.lamps, told.lamp_layers.bytes, bit, mut lamps)
+        found.push(if is_told { .Some((above, shining)) } else { .None })
+    }
+    found
+}
+
+priv fn next_layer(mask: SectionMask, bytes: Vec<u8>, bit: u32, mut at: u64) -> Vec<u8> {
+    if mask.bits & bit == 0 { return [] }
+    at += light.LAYER_BYTES
+    bytes.view_of()[at - light.LAYER_BYTES..at].to_vec()
+}
+
+/// The light that a client has. It works out changes in chunks between eight others itself, so there this takes the right one.
+struct Sight { chunks: Map<world.ChunkPos, Vec<Option<(Vec<u8>, Vec<u8>)>>> = Map.new() }
+
+fn Sight.is_inside(s: Sight, pos: world.ChunkPos) -> bool {
+    for x in pos.x - 1..=pos.x + 1 { for z in pos.z - 1..=pos.z + 1 { if s.chunks.get_view(world.ChunkPos { x, z }).is_none() { return false } } }
+    true
+}
+
+/// Gives the chunks that came.
+fn Sight.hear(mut s: Sight, seen: Vec<PlayOut>, right: light.Lights) -> Vec<world.ChunkPos> {
+    let inside = [pos for (pos, _) in s.chunks.entries() if s.is_inside(pos)]
+    let came: Vec<world.ChunkPos> = []
+    for packet in seen {
+        match packet {
+            .LevelChunkWithLight { x, z, light: told, .. } => {
+                let pos = world.ChunkPos { x, z }
+                s.chunks.insert(pos, by_section(told, LIT_SECTIONS))
+                came.push(pos)
+            },
+            .LightUpdate { x, z, light: told } => {
+                let news = by_section(told, LIT_SECTIONS)
+                let is_known = s.chunks.modify(world.ChunkPos { x, z }, { mut known => for i in 0..LIT_SECTIONS { if news[i].is_some() { known[i] = news[i].clone() } } })
+                assert is_known
+            },
+            .ForgetLevelChunk { x, z } => { let _ = s.chunks.remove(world.ChunkPos { x, z }) },
+            _ => (),
+        }
+    }
+    for pos in inside {
+        if s.is_inside(pos) && right.chunk(pos.x, pos.z) is .Some(levels) { s.chunks.insert(pos, by_section(packed(levels, stored_sections(levels)), LIT_SECTIONS)) }
+    }
+    came
+}
+
+/// A chunk with other light than the world gives it, and the section.
+fn Sight.first_wrong(s: Sight, w: world.World, right: light.Lights) -> Option<(world.ChunkPos, u64)> {
+    for (pos, known) in s.chunks.entries() {
+        if !w.chunks.is_ready(pos) { continue }
+        let .Some(levels) = right.chunk(pos.x, pos.z) else { return .Some((pos, 0)) }
+        let (all, stored) = (by_section(packed(levels, SectionMask { bits: (1u32 << LIT_SECTIONS.to_u32()) - 1 }), LIT_SECTIONS), stored_sections(levels))
+        for i in 0..LIT_SECTIONS {
+            let is_right = if known[i].is_some() { known[i] == all[i] } else { stored.bits >> i.to_u32() & 1 == 0 }
+            if !is_right { return .Some((pos, i)) }
+        }
+    }
+    .None
+}
+
+/// The light of all chunks that are loaded, worked out from nothing.
+priv fn light_of_world(engine: world.Engine, table: light.Table, center: world.ChunkPos) -> light.Lights {
+    let lights = light.Lights.new(table.clone(), true)
+    for x in center.x - 4..=center.x + 4 {
+        for z in center.z - 4..=center.z + 4 {
+            let pos = world.ChunkPos { x, z }
+            if engine.world.chunks.is_loaded(pos) { lights.arrive(x, z, engine.world.chunks.copy_chunk(pos, false).for_light(table)) }
+        }
+    }
+    let _ = lights.settle()
+    lights
+}
+
+/// One more below the world and one above it.
+priv const LIT_SECTIONS: u64 = 26

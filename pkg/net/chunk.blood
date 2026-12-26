@@ -1,120 +1,156 @@
 namespace net
 
-pub const MIN_SECTION: i32 = -4
-pub const SECTION_COUNT: u64 = 24
 pub const SECTION_BLOCKS: u64 = 4096
-priv const NO_SLOT: u16 = 65535
-
-@derive(Copy, Eq, Hash, Show)
-pub struct ChunkPos { pub x: i32, pub z: i32 }
+priv const LARGEST_PALETTE: u64 = 256
 
 /// Position of a 16x16x16 cube of blocks, in units of 16 blocks.
 @derive(Copy, Eq, Show)
 pub struct SectionPos { pub x: i32, pub y: i32, pub z: i32 }
 
-/// Block state ids of one chunk from the lowest section up, each ordered by y, then z, then x.
-/// An empty section is all air.
-pub struct ChunkBlocks { pub pos: ChunkPos, pub sections: Vec<Vec<u16>> }
+pub fn chunk_around(place: Place) -> world.ChunkPos { world.ChunkPos { x: block_of(place.x) >> 4, z: block_of(place.z) >> 4 } }
 
-pub fn ChunkPos.around(place: Place) -> ChunkPos { ChunkPos { x: block_of(place.x) >> 4, z: block_of(place.z) >> 4 } }
-
-pub fn ChunkPos.of(pos: world.BlockPos) -> ChunkPos { ChunkPos { x: pos.x >> 4, z: pos.z >> 4 } }
-
-/// Turns chunks into packets. It keeps its working memory between calls.
-pub struct ChunkWriter { priv slots: Vec<u16>, priv palette: Vec<u16> }
-
-pub fn ChunkWriter.new(blocks: BlockTable) -> ChunkWriter {
-    ChunkWriter { slots: Vec.filled(blocks.len(), NO_SLOT), palette: [] }
+/// Chunks to send, and copies of them and of others that come into the light. See `LitArea`.
+pub struct ChunkNews {
+    pub fresh: Vec<world.ChunkPos> = [],
+    priv copies: Vec<world.ChunkCopy> = [],
+    priv places: Map<world.ChunkPos, u64> = Map.new(),
 }
 
-pub fn ChunkWriter.packet(mut w: ChunkWriter, data: GameData, chunk: ChunkBlocks, light: Light) -> PlayOut {
-    let sections = std.bytes.Bytes.new()
-    for i in 0..SECTION_COUNT {
-        let blocks: [u16] = if i < chunk.sections.len() { chunk.sections[i] } else { [] }
-        put_section(mut w, mut sections, data.blocks, blocks)
-        sections.push_byte(0)
-        put_varint(mut sections, data.plains)
+pub fn ChunkNews.add(mut news: ChunkNews, move copy: world.ChunkCopy) {
+    news.places.insert(copy.pos, news.copies.len())
+    news.copies.push(copy)
+}
+
+pub fn ChunkNews.has(news: ChunkNews, pos: world.ChunkPos) -> bool { news.places.contains(pos) }
+
+/// Only for a chunk that `has` knows.
+pub fn ChunkNews.copy_of(news: ChunkNews, pos: world.ChunkPos) -> view world.ChunkCopy { news.copies[news.places.lookup(pos) ?? 0] }
+
+fn ChunkNews.room(news: ChunkNews) -> world.Room {
+    let room = world.Room.from_vec(news.copies)
+    for copy in news.copies { room.add(copy.room()) }
+    room
+}
+
+/// Turns the chunk and its light into a packet.
+pub fn chunk_packet(data: GameData, chunk: world.ChunkCopy, levels: light.ChunkLight) -> PlayOut {
+    let bytes = std.bytes.Bytes.new()
+    let states: Vec<Vec<u16>> = []
+    for i in 0..chunk.sections.len() {
+        let unpacked: Vec<u16> = []
+        chunk.sections[i].unpack(mut unpacked)
+        match chunk.sections[i] {
+            .Air => put_blocks(mut bytes, data.blocks, world.Cells.filled(0)),
+            .Packed { cells } => put_blocks(mut bytes, data.blocks, cells),
+            .Open { states } => put_blocks(mut bytes, data.blocks, world.Cells.from_blocks(states)),
+        }
+        if i < chunk.biomes.len() { put_cells(mut bytes, chunk.biomes[i], data.biome_bits, []) } else { put_cells(mut bytes, world.Cells.filled(data.plains.to_u16()), 0, []) }
+        states.push(unpacked)
     }
     .LevelChunkWithLight {
-        x: chunk.pos.x, z: chunk.pos.z, heights: heightmaps(data.blocks, chunk.sections),
-        sections: Blob { bytes: sections.into_vec() }, block_entities: [], light: light.packed(chunk.pos),
+        x: chunk.pos.x, z: chunk.pos.z, heights: heightmaps(data.blocks, states),
+        sections: Blob { bytes: bytes.into_vec() }, block_entities: [], light: packed(levels, stored_sections(levels)),
     }
 }
 
-/// Writes the block part of a section.
-priv fn put_section(mut w: ChunkWriter, mut out: std.bytes.Bytes, table: BlockTable, blocks: [u16]) {
-    if blocks.len() != SECTION_BLOCKS {
-        out.push_u32_be(0)
-        out.push_byte(0)
-        out.push_byte(0)
-        return
-    }
-    let solid: u16 = 0
-    let fluid: u16 = 0
-    w.palette.clear()
-    for raw in blocks {
-        let id = known_state(table, raw)
-        match table.kind(id) {
-            .Air => (),
-            .Solid => { solid = solid + 1 },
-            .Fluid => {
-                solid = solid + 1
-                fluid = fluid + 1
-            },
-        }
-        if w.slots[id.to_u64()] == NO_SLOT {
-            w.slots[id.to_u64()] = w.palette.len().to_u16()
-            w.palette.push(id)
-        }
-    }
+/// How many cells are not air and how many are fluid, and then the states.
+priv fn put_blocks(mut out: std.bytes.Bytes, table: BlockTable, cells: world.Cells) {
+    let (solid, fluid) = count_kinds(table, cells)
     out.push_u16_be(solid)
     out.push_u16_be(fluid)
-    let direct = w.palette.len() > 256
-    let bits: u32 = if direct { table.direct_bits } else { palette_bits(w.palette.len()) }
-    out.push_byte(bits.to_u8())
-    if bits == 0 {
-        put_varint(mut out, table.shown(w.palette[0]))
-    } else if !direct {
-        put_varint(mut out, w.palette.len().to_i32())
-        for id in w.palette { put_varint(mut out, table.shown(id)) }
+    let is_known = cells.palette.find_index({ id => known_state(table, id) != id }).is_none() && known_state(table, cells.one) == cells.one
+    if is_known && cells.palette.len() <= LARGEST_PALETTE { put_cells(mut out, cells, table.direct_bits, table.shown) } else {
+        let states: Vec<u16> = []
+        cells.unpack(mut states)
+        for state in mut states { state = known_state(table, state) }
+        let known = world.Cells.from_blocks(states)
+        put_cells(mut out, known, table.direct_bits, table.shown)
     }
-    if bits > 0 {
-        let word: u64 = 0
-        let used: u32 = 0
-        for raw in blocks {
-            let id = known_state(table, raw)
-            if used + bits > 64 {
-                out.push_u64_be(word)
-                word = 0
-                used = 0
+}
+
+priv fn count_kinds(table: BlockTable, cells: world.Cells) -> (u16, u16) {
+    let whole = SECTION_BLOCKS.to_u16()
+    let first = if cells.palette.is_empty() { table.kind(cells.one) } else { table.kind(cells.palette[0]) }
+    if !cells.words.is_empty() && (cells.palette.is_empty() || cells.palette.find_index({ id => table.kind(id) != first }).is_some()) {
+        let states: Vec<u16> = []
+        cells.unpack(mut states)
+        let solid: u16 = 0
+        let fluid: u16 = 0
+        for id in states {
+            match table.kind(id) {
+                .Air => (),
+                .Solid => solid += 1,
+                .Fluid => {
+                    solid += 1
+                    fluid += 1
+                },
             }
-            word = word | ((if direct { table.shown(id).to_u64() } else { w.slots[id.to_u64()].to_u64() }) << used)
-            used = used + bits
         }
-        out.push_u64_be(word)
+        return (solid, fluid)
     }
-    for id in w.palette { w.slots[id.to_u64()] = NO_SLOT }
+    match first { .Air => (0, 0), .Solid => (whole, 0), .Fluid => (whole, whole) }
+}
+
+/// `shown` has the client's number for each of ours. Without it they are the same.
+fn shown_as(shown: [u16], id: u16) -> u16 { if shown.is_empty() { id } else { shown[id.to_u64()] } }
+
+/// The numbers lie in memory as in the packet, except without a palette, when they have the client's `direct_bits`.
+priv fn put_cells(mut out: std.bytes.Bytes, cells: world.Cells, direct_bits: u32, shown: [u16]) {
+    if cells.words.is_empty() {
+        out.push_byte(0)
+        put_varint(mut out, shown_as(shown, cells.one).to_i32())
+        return
+    }
+    if cells.palette.is_empty() {
+        out.push_byte(direct_bits.to_u8())
+        let values: Vec<u16> = []
+        cells.unpack(mut values)
+        for value in mut values { value = shown_as(shown, value) }
+        put_numbers(mut out, values, direct_bits)
+        return
+    }
+    out.push_byte(cells.bits.to_u8())
+    put_varint(mut out, cells.palette.len().to_i32())
+    for value in cells.palette { put_varint(mut out, shown_as(shown, value).to_i32()) }
+    for word in cells.words { out.push_u64_be(word) }
+}
+
+priv fn put_numbers(mut out: std.bytes.Bytes, values: Vec<u16>, bits: u32) {
+    let word: u64 = 0
+    let used: u32 = 0
+    for value in values {
+        if used + bits > 64 {
+            out.push_u64_be(word)
+            word = 0
+            used = 0
+        }
+        word |= value.to_u64() << used
+        used += bits
+    }
+    out.push_u64_be(word)
 }
 
 priv fn known_state(table: BlockTable, id: u16) -> u16 {
     if id.to_u64() < table.len() { id } else { 0 }
 }
 
-priv fn palette_bits(size: u64) -> u32 {
-    if size <= 1 { return 0 }
-    let bits: u32 = 4
-    while (1u64 << bits) < size { bits = bits + 1 }
+/// The bits for a number below `count`.
+priv fn bits_below(count: u64) -> u32 {
+    let bits: u32 = 0
+    while (1u64 << bits) < count { bits += 1 }
     bits
 }
 
 /// For each column the height above the highest block of three sorts: any, one that stops movement or is a fluid, and
 /// the same without leaves.
 priv fn heightmaps(table: BlockTable, sections: Vec<Vec<u16>>) -> Vec<Heightmap> {
+    let bits = bits_below(sections.len() * 16 + 1)
+    let per_word = (64 / bits).to_u64()
     let maps: Vec<Heightmap> = []
     for (kind, sort) in [(1i32, ANY_BLOCK), (4, STOPS_MOVEMENT), (5, STOPS_MOVEMENT_NOT_LEAVES)] {
         let heights = heights_of(table, sections, sort)
-        let packed: Vec<u64> = Vec.filled(37u64, 0u64)
-        for column in 0u64..256 { packed[column / 7] = packed[column / 7] | (heights[column] << (column % 7 * 9).to_u32()) }
+        let packed: Vec<u64> = Vec.filled((256 + per_word - 1) / per_word, 0u64)
+        for column in 0u64..256 { packed[column / per_word] |= heights[column] << (column % per_word).to_u32() * bits }
         maps.push(Heightmap { kind: VarInt(kind), packed })
     }
     maps

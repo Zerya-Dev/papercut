@@ -16,6 +16,7 @@ import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -29,9 +30,11 @@ final class Chunks {
     private static final Map<BlockState, String> DESCRIPTIONS = new ConcurrentHashMap<>();
 
     private final Map<Long, LevelChunkSection[]> loaded = new HashMap<>();
+    private final Map<Long, Light> lights = new HashMap<>();
     private final PalettedContainerFactory containers;
     private final int minSection;
     private final int sectionCount;
+    private final boolean hasSky;
     private final Faults faults;
     private int[] center = {0, 0};
 
@@ -40,6 +43,7 @@ final class Chunks {
         containers = PalettedContainerFactory.create(registries);
         minSection = SectionPos.blockToSectionCoord(dimension.minY());
         sectionCount = dimension.height() >> 4;
+        hasSky = dimension.hasSkyLight();
     }
 
     void load(ClientboundLevelChunkWithLightPacket packet) {
@@ -61,8 +65,20 @@ final class Chunks {
         if (light.skyUpdates().size() != light.skyYMask().cardinality() || light.blockUpdates().size() != light.blockYMask().cardinality()) {
             faults.add(name(packet.x(), packet.z()) + " has light for other sections than it says");
         }
+        var known = new Light(sectionCount, hasSky);
+        known.take(light);
+        lights.put(ChunkPos.pack(packet.x(), packet.z()), known);
         if (loaded.put(ChunkPos.pack(packet.x(), packet.z()), sections) != null) {
             faults.add(name(packet.x(), packet.z()) + " was sent twice");
+        }
+    }
+
+    void relight(ClientboundLightUpdatePacket packet) {
+        var light = lights.get(ChunkPos.pack(packet.x(), packet.z()));
+        if (light == null) {
+            faults.add(name(packet.x(), packet.z()) + " gets light and was never sent");
+        } else {
+            light.take(packet.lightData());
         }
     }
 
@@ -92,6 +108,7 @@ final class Chunks {
     /** Returns a position in the chunk that is not empty, if there is one. */
     Optional<BlockPos> forget(ChunkPos pos) {
         LevelChunkSection[] sections = loaded.remove(pos.pack());
+        lights.remove(pos.pack());
         if (sections == null) {
             faults.add(name(pos.x(), pos.z()) + " was taken away and never sent");
         }
@@ -185,6 +202,36 @@ final class Chunks {
             }
         });
         return blocks;
+    }
+
+    /**
+     * Runs of equal states with y fastest, then z, then x: a number in `states` and how often it follows, in turns. `light` has
+     * runs, too, see `Light`.
+     */
+    record Column(List<String> states, List<Integer> runs, List<Integer> light) {}
+
+    /** Without states if the player does not have this chunk. */
+    Column column(int x, int z) {
+        LevelChunkSection[] sections = loaded.get(ChunkPos.pack(x, z));
+        var column = new Column(new ArrayList<>(), new ArrayList<>(), sections == null ? List.of() : lights.get(ChunkPos.pack(x, z)).runs());
+        for (int at = 0; sections != null && at < 256 * height(); at++) {
+            int y = at % height();
+            BlockState state = sections[y >> 4].getBlockState(at / height() >> 4, y & 15, at / height() & 15);
+            String name = describe(state);
+            int number = column.states.indexOf(name);
+            if (number < 0) {
+                number = column.states.size();
+                column.states.add(name);
+            }
+            int last = column.runs.size() - 1;
+            if (last > 0 && column.runs.get(last - 1) == number) {
+                column.runs.set(last, column.runs.get(last) + 1);
+            } else {
+                column.runs.add(number);
+                column.runs.add(1);
+            }
+        }
+        return column;
     }
 
     /** `lever[face=floor,facing=north,powered=false]` */

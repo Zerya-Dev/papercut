@@ -1,8 +1,7 @@
 namespace world
 
-const SPAWN_X: f64 = 0.5
-const SPAWN_Y: f64 = 66.0
-const SPAWN_Z: f64 = 0.5
+/// Where players join a world without a source.
+pub const SPAWN: BlockPos = BlockPos { x: 0, y: 66, z: 0 }
 
 /// The fields below `held` only collect what to send after this tick.
 pub struct Player {
@@ -12,9 +11,9 @@ pub struct Player {
     pub name: str,
     /// Which commands the player may use, from 0 to 4.
     pub level: u8,
-    pub x: f64 = SPAWN_X,
-    pub y: f64 = SPAWN_Y,
-    pub z: f64 = SPAWN_Z,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
     pub yaw: f32 = 0.0,
     /// Follows `yaw` at the end of each tick, and it decides which way most blocks are placed.
     pub head_yaw: f32 = 0.0,
@@ -60,6 +59,8 @@ pub struct Player {
     pub mode: Mode = .Creative,
     /// Then a click uses the held block and not the clicked one.
     pub sneaking: bool = false,
+    /// As of the last move.
+    priv flying: bool = false,
     pub sprinting: bool = false,
     /// What mobs see in the hands, as places in `entity.Rules.items`.
     pub main_item: u16 = 0,
@@ -76,7 +77,7 @@ pub struct Player {
     priv teleported: bool = false,
     priv leap: Leap = .None,
     /// Where the player was when the tick began, or where a command put them since.
-    priv tick_start: Spot = Spot { x: SPAWN_X, y: SPAWN_Y, z: SPAWN_Z },
+    priv tick_start: Spot,
     /// Moves in this tick so far.
     priv moves: u32 = 0,
     /// How far these moves led, for `LONGEST_WALK`.
@@ -86,7 +87,7 @@ pub struct Player {
     /// Which of `BODY_HEIGHTS` the player has during this tick.
     priv height: u8 = 0,
     /// This only saves work, so the hash leaves it out.
-    priv fitted: Fitted = Fitted { version: 0, at: Spot { x: SPAWN_X, y: SPAWN_Y, z: SPAWN_Z }, mode: .Creative },
+    priv fitted: Fitted,
     /// The hash of what never changes, so that a move does not go through the name again.
     priv identity: u64 = 0,
     /// What `players_hash` contains for this player. It is out of date while `changed`, until the tick ends.
@@ -97,14 +98,25 @@ pub struct Player {
     pub rested: Option<u64> = .None,
     priv moved: bool = false,
     priv acknowledged: i32 = -1,
+    /// The middle of the chunks that are loaded for this player.
+    priv anchor: Option<ChunkPos> = .None,
+    /// The tick in which all moves of the view so far are paid for, times the chunks in a view. See `VIEW_TICKS`.
+    priv view_debt: u64 = 0,
 }
 
-fn Player.new(id: PlayerId, uuid_high: u64, uuid_low: u64, move name: str, level: u8) -> Player {
+fn Player.new(id: PlayerId, uuid_high: u64, uuid_low: u64, move name: str, level: u8, spawn: BlockPos) -> Player {
     let identity = identity_of(id, uuid_high, uuid_low, name)
     let tuning = fresh_tuning()
     let told_tuning = tuning.changes
-    Player { id, uuid_high, uuid_low, name, level, identity, tuning, told_tuning }
+    let at = spawn.standing()
+    Player {
+        id, uuid_high, uuid_low, name, level, identity, tuning, told_tuning, x: at.x, y: at.y, z: at.z, tick_start: at,
+        fitted: Fitted { version: 0, at, mode: .Creative },
+    }
 }
+
+/// Where somebody stands who comes to this block.
+fn BlockPos.standing(pos: BlockPos) -> Spot { Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 } }
 
 fn identity_of(id: PlayerId, uuid_high: u64, uuid_low: u64, name: str) -> u64 {
     let letters: u64 = 0
@@ -113,6 +125,9 @@ fn identity_of(id: PlayerId, uuid_high: u64, uuid_low: u64, name: str) -> u64 {
     mix2(mix2(id.raw.to_u64(), uuid_high), mix2(uuid_low, letters))
 }
 
+/// How high the eyes are over the feet. They stay up when somebody sneaks while flying.
+fn Player.eye_height(p: Player) -> f64 { if p.sneaking && !p.flying { SNEAKING_EYES } else { PERSON_EYES } }
+
 fn Player.entry(p: Player) -> u64 {
     let hash = mix2(p.identity, p.x.to_bits())
     hash = mix2(hash, p.y.to_bits())
@@ -120,7 +135,7 @@ fn Player.entry(p: Player) -> u64 {
     hash = mix2(hash, p.yaw.to_bits().to_u64() << 32 | p.pitch.to_bits().to_u64())
     hash = mix2(hash, p.head_yaw.to_bits().to_u64())
     let flags = (if p.on_ground { 1u64 } else { 0 }) | (if p.mode == .Spectator { 2 } else { 0 }) | p.leap.code() << 2 | p.height.to_u64() << 4
-        | (if p.sneaking { 64 } else { 0 }) | (if p.sprinting { 128 } else { 0 })
+        | (if p.sneaking { 64 } else { 0 }) | (if p.sprinting { 128 } else { 0 }) | (if p.flying { 1u64 << 32 } else { 0 })
     hash = mix2(hash, p.held.id.to_u64() << 8 | flags)
     if p.drift.square() != 0.0 { hash = mix2(mix2(hash, p.drift.x.to_bits()), p.drift.z.to_bits()) }
     hash = mix2(hash, p.swung_at)
@@ -168,6 +183,10 @@ fn World.end_player_ticks(mut w: World) {
 fn World.leave(mut w: World, i: u64) {
     let .Some(player) = w.players.try_remove(i) else { return }
     w.players_hash = replaced(w.players_hash, player.hash, 0)
+    if player.anchor is .Some(anchor) {
+        w.lost_anchors.push(anchor)
+        w.loading.centers.push((player.id, .None))
+    }
     w.outputs.push(.PlayerLeft { player: player.id })
 }
 
@@ -180,7 +199,7 @@ fn World.rehash_player(mut w: World, i: u64) {
 }
 
 fn World.use_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face, point: Point) {
-    if w.players[i].mode == .Spectator || !pos.in_world() { return }
+    if w.players[i].mode == .Spectator || !w.chunks.holds(pos) { return }
     if !w.players[i].teleported && !w.click_block(blocks, i, pos, face, point) { return }
     let player = w.players[i].id
     for shown in [pos, pos.step(face)] {

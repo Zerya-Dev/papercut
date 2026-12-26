@@ -94,6 +94,7 @@ different shapes. All fields are facts:
 | `interaction` | `[]` | a further shape to aim at |
 | `sturdy_full` | the sides that `support` covers completely | sides with full support |
 | `sturdy_center`, `sturdy_rigid` | `sturdy_full` | sides with support in the middle, or at the rim |
+| `follows_offset` | false | the shapes move with `random_offset`, always in all states |
 
 The vanilla pack writes `closed_faces` and `sturdy_full` also where the rule gives the same, except for no side in
 the first and all sides in the second.
@@ -115,6 +116,7 @@ Every item has one. The fields of blocks are only there if the item places one.
 | `wear_by_hit` | 0 | how much a hit wears it |
 | `worn_on` | | the slot for armor |
 | `food`, `consumable` | | how much it feeds, and how long one eats it, as in the game's components of these names. What `on_consume_effects` says is missing |
+| `resists` | | the tag with the kinds of damage that do nothing to it while it lies around |
 | `leaves` | | the item that stays after a meal, like a bowl |
 | `attack_damage`, `attack_speed` | 0 | what it adds to the player's own |
 | `places` | | the block |
@@ -152,6 +154,7 @@ Our own families are in `packs/papercut/`.
 | `any_side` | false | looks at its support again when any neighbour changes, not only when the support does |
 | `stays` | false | asks for support only when it is placed |
 | `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |
+| `keeps_dry` | false | no fluid flows into it, and a bucket changes it only for creative players, if it can be `waterlogged` |
 | `placed` | `""` | what differs from the default state when an item places it, like `age=4` |
 | `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |

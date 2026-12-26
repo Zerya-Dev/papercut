@@ -1,33 +1,29 @@
 namespace world
 
-const SECTION_CELLS: u64 = 4096
 const OUTPUT_SALT: u64 = 0x6f757470
 
-const NEAR_SLOTS: u64 = 8192
-
-/// 16 x 16 x 16 sections, made when the first block is placed in them. A missing section is air.
+/// All blocks that are loaded. A section that is missing is air.
 pub struct Chunks {
-    /// The cells of all sections, one section after the other.
-    priv cells: Vec<BlockState>,
-    priv origins: Vec<BlockPos>,
-    /// The number of a section plus 1, by its coordinates modulo 256 blocks. Of sections that share a slot, only the
-    /// first is here and the others are in `far`.
-    priv near: Vec<u32>,
-    priv far: Map<u64, u32>,
-    priv outputs: Map<u64, u8>,
-    priv hash: u64,
+    /// The lowest and the highest block that can exist.
+    pub heights: Heights,
+    priv sections: SectionTable = SectionTable {},
+    /// The cells of all open sections, one section after the other.
+    priv open: Vec<BlockState> = [],
+    priv origins: Vec<BlockPos> = [],
+    /// What changes since then have added to `hash`, for each open section.
+    priv open_hashes: Vec<u64> = [],
+    priv packed: Vec<Cells> = [],
+    /// Numbers of `open` and `packed` that can be used again.
+    priv free_open: Vec<u64> = [],
+    priv free_packed: Vec<u64> = [],
+    priv outputs: Map<u64, u8> = Map.new(),
+    priv hash: u64 = 0,
+    /// Without a source: everything is loaded and runs, and all of it was air once.
+    priv is_endless: bool = true,
+    priv columns: Map<ChunkPos, Column> = Map.new(),
 }
 
-pub fn Chunks.new() -> Chunks { 
-    Chunks {
-        cells: [],
-        origins: [],
-        near: Vec.filled(NEAR_SLOTS, 0),
-        far: Map.new(),
-        outputs: Map.new(),
-        hash: 0,
-    }
- }
+pub fn Chunks.new(heights: Heights) -> Chunks { Chunks { heights } }
 
 fn section_origin(pos: BlockPos) -> BlockPos {
     BlockPos { x: pos.x & -16, y: pos.y & -16, z: pos.z & -16 }
@@ -40,25 +36,22 @@ fn cell_of(pos: BlockPos) -> u64 {
     (y << 8 | z << 4 | x).to_u64()
 }
 
-fn near_slot(origin: BlockPos) -> u64 { (((origin.x >> 4) & 15) | (origin.z & 0xf0) | ((origin.y & 0x1f0) << 4)).to_u64() }
-
-/// The number of the section that holds `pos` plus 1, or 0. Coordinates outside the world never have one.
-fn Chunks.section_of(chunks: Chunks, pos: BlockPos) -> u64 {
-    let origin = section_origin(pos)
-    let number = chunks.near[near_slot(origin)]
-    if number == 0 { return 0 }
-    if chunks.origins[number.to_u64() - 1] == origin { return number.to_u64() }
-    if chunks.far.is_empty() { return 0 }
-    (chunks.far.lookup(origin.pack()) ?? 0).to_u64()
-}
-
 fn block_entry(pos: BlockPos, state: BlockState) -> u64 {
     if state == BlockState.AIR { 0 } else { mix2(pos.pack(), state.id.to_u64()) }
 }
 
-pub fn Chunks.get(chunks: Chunks, pos: BlockPos) -> BlockState {
-    let number = chunks.section_of(pos)
-    if number == 0 { BlockState.AIR } else { chunks.cells[(number - 1) * SECTION_CELLS + cell_of(pos)] }
+pub fn Chunks.get(chunks: Chunks, pos: BlockPos) -> BlockState { chunks.read(chunks.section_at(pos), pos) }
+
+/// For many reads in one section. Counts only until the next change of a block or chunk.
+pub fn Chunks.section_at(chunks: Chunks, pos: BlockPos) -> SectionPlace { chunks.sections.find(section_key(pos)) }
+
+/// `place` is what `section_at` gave for the section of `pos`.
+pub fn Chunks.read(chunks: Chunks, place: SectionPlace, pos: BlockPos) -> BlockState {
+    if place == MISSING { BlockState.AIR } else { chunks.cell(place, cell_of(pos)) }
+}
+
+fn Chunks.cell(chunks: Chunks, place: SectionPlace, cell: u64) -> BlockState {
+    if place.is_open() { chunks.open[place.number() * SECTION_CELLS + cell] } else { BlockState { id: chunks.packed[place.number()].get(cell) } }
 }
 
 /// Whether there is only air in the column from `low` up to the height `top` and in the four beside it.
@@ -76,11 +69,11 @@ fn Chunks.is_bare_part(chunks: Chunks, low: BlockPos, top: i32, columns: [u64]) 
     let pos = low
     while pos.y <= top {
         let highest = std.num.min(pos.y | 15, top)
-        let number = chunks.section_of(pos)
-        if number != 0 {
-            let base = (number - 1) * SECTION_CELLS + cell_of(pos)
+        let place = chunks.section_at(pos)
+        if place != MISSING {
+            let base = cell_of(pos)
             for layer in 0..=(highest - pos.y).to_u64() {
-                for column in columns { if chunks.cells[base + layer * 256 + column] != BlockState.AIR { return false } }
+                for column in columns { if chunks.cell(place, base + layer * 256 + column) != BlockState.AIR { return false } }
             }
         }
         pos.y = highest + 1
@@ -103,53 +96,130 @@ fn Chunks.set_output(mut chunks: Chunks, pos: BlockPos, strength: u8) {
     if strength == 0 { let _ = chunks.outputs.remove(key) } else { let _ = chunks.outputs.insert(key, strength) }
 }
 
-/// Appends the 4096 states of the section that holds `pos`, ordered by y, then z, then x. Nothing when it is all air.
-pub fn Chunks.copy_section(chunks: Chunks, pos: BlockPos, mut into: Vec<u16>) {
-    let number = chunks.section_of(pos)
-    if number == 0 { return }
-    for i in (number - 1) * SECTION_CELLS..number * SECTION_CELLS { into.push(chunks.cells[i].id) }
+/// Whether a block can be here now.
+pub fn Chunks.holds(chunks: Chunks, pos: BlockPos) -> bool {
+    chunks.heights.has(pos) && (chunks.is_endless || chunks.sections.find(section_key(pos)) != MISSING || chunks.is_loaded(ChunkPos.of(pos)))
 }
 
-/// Returns the state that was there.
-fn Chunks.set(mut chunks: Chunks, pos: BlockPos, state: BlockState) -> BlockState requires pos.in_world() {
-    let number = chunks.section_of(pos)
-    if number == 0 {
-        if state == BlockState.AIR { return BlockState.AIR }
-        number = chunks.add_section(section_origin(pos))
+/// Appends the 4096 states of the section that holds `pos`, ordered by y, then z, then x. Nothing when it is all air.
+pub fn Chunks.copy_section(chunks: Chunks, pos: BlockPos, mut into: Vec<u16>) {
+    let place = chunks.sections.find(section_key(pos))
+    if place == MISSING { return }
+    if place.is_open() {
+        let start = place.number() * SECTION_CELLS
+        for i in start..start + SECTION_CELLS { into.push(chunks.open[i].id) }
+    } else {
+        chunks.packed[place.number()].unpack(mut into)
     }
-    let cell = (number - 1) * SECTION_CELLS + cell_of(pos)
-    let old = chunks.cells[cell]
+}
+
+/// Returns the state that was there. Only for places that `holds` allows.
+fn Chunks.set(mut chunks: Chunks, pos: BlockPos, state: BlockState) -> BlockState {
+    let key = section_key(pos)
+    let place = chunks.sections.find(key)
+    if place == MISSING {
+        if state == BlockState.AIR { return BlockState.AIR }
+        place = chunks.open_section(key, section_origin(pos))
+    } else if !place.is_open() {
+        let old = BlockState { id: chunks.packed[place.number()].get(cell_of(pos)) }
+        if old == state { return old }
+        place = chunks.unpack_section(key, section_origin(pos), place)
+    }
+    let cell = place.number() * SECTION_CELLS + cell_of(pos)
+    let old = chunks.open[cell]
     if old != state {
-        chunks.cells[cell] = state
-        chunks.hash = replaced(chunks.hash, block_entry(pos, old), block_entry(pos, state))
+        chunks.open[cell] = state
+        let before = block_entry(pos, old)
+        let after = block_entry(pos, state)
+        chunks.hash = replaced(chunks.hash, before, after)
+        chunks.open_hashes[place.number()] = replaced(chunks.open_hashes[place.number()], before, after)
     }
     old
 }
 
-fn Chunks.add_section(mut chunks: Chunks, origin: BlockPos) -> u64 {
-    chunks.origins.push(origin)
-    let number = chunks.origins.len()
-    chunks.cells.reserve(SECTION_CELLS)
-    for _ in 0..SECTION_CELLS { chunks.cells.push(BlockState.AIR) }
-    let slot = near_slot(origin)
-    if chunks.near[slot] == 0 {
-        chunks.near[slot] = number.to_u32()
-    } else {
-        chunks.far.insert(origin.pack(), number.to_u32())
-    }
-    number
+/// An open section full of air.
+fn Chunks.open_section(mut chunks: Chunks, key: u64, origin: BlockPos) -> SectionPlace {
+    let place = chunks.reserve_open(origin)
+    let start = place.number() * SECTION_CELLS
+    for i in start..start + SECTION_CELLS { chunks.open[i] = BlockState.AIR }
+    chunks.sections.put(key, place)
+    place
 }
 
-/// Every position that is not air, section by section in the order they were made.
-pub fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
+/// Its cells still hold what was there before.
+fn Chunks.reserve_open(mut chunks: Chunks, origin: BlockPos) -> SectionPlace {
+    if !chunks.is_endless {
+        let section = ((origin.y - chunks.heights.min_y()) >> 4).to_u16()
+        let _ = chunks.columns.modify(ChunkPos.of(origin), { mut c =>
+            c.is_changed = true
+            if !c.changed.contains(section) { c.changed.push(section) }
+        })
+    }
+    if (try chunks.free_open.pop()) is .Ok(number) {
+        chunks.origins[number] = origin
+        chunks.open_hashes[number] = 0
+        return SectionPlace.open(number)
+    }
+    let number = chunks.origins.len()
+    chunks.origins.push(origin)
+    chunks.open_hashes.push(0)
+    chunks.open.reserve(SECTION_CELLS)
+    for _ in 0..SECTION_CELLS { chunks.open.push(BlockState.AIR) }
+    SectionPlace.open(number)
+}
+
+fn Chunks.unpack_section(mut chunks: Chunks, key: u64, origin: BlockPos, from: SectionPlace) -> SectionPlace {
+    let states: Vec<u16> = []
+    chunks.packed[from.number()].unpack(mut states)
+    chunks.packed[from.number()] = Cells.filled(BlockState.AIR.id)
+    chunks.free_packed.push(from.number())
+    let place = chunks.reserve_open(origin)
+    let start = place.number() * SECTION_CELLS
+    for i in 0..SECTION_CELLS { chunks.open[start + i] = BlockState { id: states[i] } }
+    chunks.sections.put(key, place)
+    place
+}
+
+fn Chunks.pack_in(mut chunks: Chunks, key: u64, move cells: Cells) {
+    if cells == Cells.filled(BlockState.AIR.id) { return }
+    let number = chunks.free_packed.pop() ?? chunks.packed.len()
+    if number == chunks.packed.len() { chunks.packed.push(cells) } else { chunks.packed[number] = cells }
+    chunks.sections.put(key, SectionPlace.packed(number))
+}
+
+/// Every position that is not air, section by section in the order they were opened. Only for a world without a source,
+/// because it leaves out packed sections.
+fn Chunks.placed(chunks: Chunks) -> Vec<BlockPos> {
     let found: Vec<BlockPos> = []
     for section in 0..chunks.origins.len() {
         let o = chunks.origins[section]
         for i in 0..SECTION_CELLS {
-            if chunks.cells[section * SECTION_CELLS + i] != BlockState.AIR {
+            if chunks.open[section * SECTION_CELLS + i] != BlockState.AIR {
                 let n = i.to_i32()
                 found.push(BlockPos { x: o.x + (n & 15), y: o.y + (n >> 8), z: o.z + (n >> 4 & 15) })
             }
+        }
+    }
+    found
+}
+
+/// Where two worlds have different blocks.
+pub fn Chunks.different_from(a: Chunks, b: Chunks) -> Vec<BlockPos> {
+    let found: Vec<BlockPos> = []
+    let keys = [slot.key for slot in a.sections.slots if slot.key != NO_SECTION]
+    for slot in b.sections.slots { if slot.key != NO_SECTION && a.sections.find(slot.key) == MISSING { keys.push(slot.key) } }
+    for key in keys {
+        let (here, there) = (a.sections.find(key), b.sections.find(key))
+        let are_packed = here != MISSING && there != MISSING && !here.is_open() && !there.is_open()
+        if are_packed && a.packed[here.number()] == b.packed[there.number()] { continue }
+        let corner = corner_of_section(key)
+        let (ours, theirs): (Vec<u16>, Vec<u16>) = ([], [])
+        a.copy_section(corner, mut ours)
+        b.copy_section(corner, mut theirs)
+        for i in 0..SECTION_CELLS {
+            if (ours.get_cloned(i) ?? BlockState.AIR.id) == (theirs.get_cloned(i) ?? BlockState.AIR.id) { continue }
+            let n = i.to_i32()
+            found.push(BlockPos { x: corner.x + (n & 15), y: corner.y + (n >> 8), z: corner.z + (n >> 4 & 15) })
         }
     }
     found

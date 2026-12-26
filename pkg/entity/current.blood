@@ -1,0 +1,115 @@
+namespace entity
+
+/// Shorter than this is nothing.
+const LEAST_CURRENT: f64 = 0.000009999999747378752
+const EDGE: f32 = 0.8888889
+const FALL_PULL: f64 = 6.0
+/// Below this depth a current has less grip.
+const FULL_GRIP: f64 = 0.4
+const WATER_PUSH: f64 = 0.014
+const LAVA_PUSH: f64 = 0.0023333333333333335
+const FAST_LAVA_PUSH: f64 = 0.007
+/// Something that stands almost still gets at least this push.
+const LEAST_DRIFT: f64 = 0.0045000000000000005
+const STANDS_STILL: f64 = 0.000009
+/// How much smaller than its box a body is for fluids, on each side.
+const DRY_SKIN: f64 = 0.001
+
+/// The four sides, in the order of the bits of `Facts.clings`.
+const CLING_SIDES: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)]
+
+@derive(Copy, Eq, Show)
+pub enum Liquid { Water, Lava }
+
+/// What one liquid does to a body.
+@derive(Copy)
+struct Bath { depth: f64 = 0.0, sum: Spot = Spot {} }
+
+fn Spot.times(a: Spot, n: f64) -> Spot { Spot { x: a.x * n, y: a.y * n, z: a.z * n } }
+
+fn Spot.normalized(a: Spot) -> Spot {
+    let length = a.square().sqrt()
+    if length < LEAST_CURRENT { Spot {} } else { Spot { x: a.x / length, y: a.y / length, z: a.z / length } }
+}
+
+fn Facts.own_height(f: Facts, liquid: Liquid) -> f32 { f.depth(liquid).to_f32() / 9.0 }
+
+/// Where the liquid in this cell flows, with the length 1 or 0.
+pub fn Scene.current<T: Terrain>(s: Scene<T>, c: Cell, liquid: Liquid) -> Spot {
+    let own = s.facts_at(c)
+    let height = own.own_height(liquid)
+    let (north, south) = (s.drop_towards(c.plus(0, 0, -1), liquid, height), s.drop_towards(c.plus(0, 0, 1), liquid, height))
+    let (west, east) = (s.drop_towards(c.plus(-1, 0, 0), liquid, height), s.drop_towards(c.plus(1, 0, 0), liquid, height))
+    let current = Spot { x: east.to_f64() - west.to_f64(), y: 0.0, z: south.to_f64() - north.to_f64() }
+    if own.falls && s.clings_at(c, liquid) {
+        current = current.normalized()
+        current.y -= FALL_PULL
+    }
+    current.normalized()
+}
+
+/// How much lower than `height` the same liquid stands in the cell beside. If nothing holds it back there, it stands a block
+/// lower.
+fn Scene.drop_towards<T: Terrain>(s: Scene<T>, beside: Cell, liquid: Liquid, height: f32) -> f32 {
+    let there = s.facts_at(beside)
+    if there.depth(liquid) > 0 { return height - there.own_height(liquid) }
+    if there.water > 0 || there.lava > 0 || there.stops_flow { return 0.0 }
+    let below = s.facts_at(beside.plus(0, -1, 0))
+    if below.depth(liquid) > 0 { height - (below.own_height(liquid) - EDGE) } else { 0.0 }
+}
+
+/// Whether what falls in this cell runs down a wall.
+fn Scene.clings_at<T: Terrain>(s: Scene<T>, c: Cell, liquid: Liquid) -> bool {
+    for i in 0..CLING_SIDES.len() {
+        let (x, z) = CLING_SIDES[i]
+        for y in 0..2i32 {
+            let there = s.facts_at(c.plus(x, y, z))
+            if there.depth(liquid) == 0 && there.clings & 1u8 << i.to_u8() != 0 { return true }
+        }
+    }
+    false
+}
+
+fn Surroundings.is_wet(around: Surroundings) -> bool { around.water > 0.0 || around.lava > 0.0 }
+
+fn Scene.drift<T: Terrain>(s: Scene<T>, mut body: Body, around: Surroundings) {
+    if around.is_wet() { body.velocity = body.velocity.plus(s.push(body.box(), body.velocity)) }
+}
+
+/// What the currents around a body add to its velocity in one tick, before it moves.
+pub fn Scene.push<T: Terrain>(s: Scene<T>, box: Box, velocity: Spot) -> Spot {
+    let (water, lava) = (Bath {}, Bath {})
+    let low = box.low.plus(Spot { x: DRY_SKIN, y: DRY_SKIN, z: DRY_SKIN })
+    let high = box.high.minus(Spot { x: DRY_SKIN, y: DRY_SKIN, z: DRY_SKIN })
+    let (first, end) = (low.cell(), Spot { x: high.x.ceil(), y: high.y.ceil(), z: high.z.ceil() }.cell())
+    for x in first.x..end.x {
+        for y in first.y..end.y {
+            for z in first.z..end.z {
+                let c = Cell { x, y, z }
+                let facts = s.facts_at(c)
+                if facts.water == 0 && facts.lava == 0 { continue }
+                let liquid: Liquid = if facts.water > 0 { .Water } else { .Lava }
+                let is_full = s.facts_at(c.plus(0, 1, 0)).depth(liquid) > 0
+                let top = y.to_f64() + (if is_full { 1.0f32 } else { facts.own_height(liquid) }).to_f64()
+                if top < low.y { continue }
+                let current = s.current(c, liquid)
+                if liquid == .Water { water.add(top - box.low.y, current) } else { lava.add(top - box.low.y, current) }
+            }
+        }
+    }
+    let push = water.push(WATER_PUSH).plus(lava.push(if s.fast_lava { FAST_LAVA_PUSH } else { LAVA_PUSH }))
+    let length = push.square().sqrt()
+    if velocity.plus(push).flat_square() < STANDS_STILL && length > LEAST_CURRENT && length < LEAST_DRIFT {
+        push = push.normalized().times(LEAST_DRIFT)
+    }
+    push
+}
+
+fn Bath.add(mut b: Bath, depth: f64, current: Spot) {
+    b.depth = std.num.max(b.depth, depth)
+    b.sum = b.sum.plus(if b.depth < FULL_GRIP { current.times(b.depth) } else { current })
+}
+
+fn Bath.push(b: Bath, strength: f64) -> Spot {
+    if b.sum.square() < LEAST_CURRENT { Spot {} } else { b.sum.normalized().times(strength) }
+}

@@ -1,0 +1,196 @@
+namespace world
+
+const REACH_MORTAL: f64 = 4.5
+const REACH_CREATIVE: f64 = 5.0
+const RADIAN: f64 = 0.017453292519943295
+
+/// What the bucket holds, or nothing when the item is none.
+fn Blocks.bucket(blocks: Blocks, stack: item.Stack) -> Option<Liquid> {
+    match blocks.items.get(stack.item).name {
+        "minecraft:bucket" => .Some(.None),
+        "minecraft:water_bucket" => .Some(.Water),
+        "minecraft:lava_bucket" => .Some(.Lava),
+        _ => .None,
+    }
+}
+
+/// Empties or fills the bucket in this slot where the player looks.
+fn World.use_bucket(mut w: World, blocks: Blocks, i: u64, slot: u64, liquid: Liquid, yaw: f32, pitch: f32) {
+    let p = w.players[i]
+    if p.mode == .Adventure || !yaw.is_finite() || !pitch.is_finite() { return }
+    let eye = Spot { x: p.x, y: p.y + p.eye_height(), z: p.z }
+    let reach = if p.mode == .Creative { REACH_CREATIVE } else { REACH_MORTAL }
+    let .Some((pos, face)) = w.aim(blocks, eye, yaw, pitch, reach, liquid == .None) else { return }
+    if liquid == .None {
+        let .Some(name) = w.scoop(blocks, pos, p.mode) else { return }
+        w.fill_bucket(blocks, i, slot, blocks.items.find(name) ?? { return })
+    } else {
+        let is_inside = !p.sneaking && liquid == .Water && blocks.kind(w.chunks.get(pos)).holds_water()
+        if !(is_inside && w.pour(blocks, pos, liquid, p.mode) || w.pour(blocks, pos.step(face), liquid, p.mode)) { return }
+        if p.mode.is_mortal() {
+            w.players[i].bag.slots[slot] = item.Stack { item: blocks.items.find("minecraft:bucket") ?? 0, count: 1 }
+            w.bag_changed(blocks, i)
+        }
+    }
+}
+
+/// One bucket of the stack gets full. A creative player keeps the empty one and gets a full one only once.
+fn World.fill_bucket(mut w: World, blocks: Blocks, i: u64, slot: u64, full: u16) {
+    let stack = item.Stack { item: full, count: 1 }
+    let is_mortal = w.players[i].mode.is_mortal()
+    if !is_mortal && w.players[i].bag.slots.any({ s => !s.is_empty() && s.item == full }) { return }
+    if is_mortal {
+        let _ = w.players[i].bag.take(slot, false)
+        if w.players[i].bag.slots[slot].is_empty() {
+            w.players[i].bag.slots[slot] = stack
+            w.bag_changed(blocks, i)
+            return
+        }
+    }
+    let rest = w.players[i].bag.add(blocks.items, stack)
+    if is_mortal { w.throw(blocks, i, rest) }
+    w.bag_changed(blocks, i)
+}
+
+/// Whether water can be inside of the block, in one of its states or always.
+fn Kind.holds_water(kind: Kind) -> bool { kind.water.count > 1 || kind.wetness == .Only }
+
+/// Whether a player may put water into this block, and take it out.
+fn Blocks.is_open_to(blocks: Blocks, state: BlockState, mode: Mode) -> bool {
+    let kind = blocks.kind(state)
+    blocks.facts(state).intake == .Springs || kind.keeps_dry && kind.water.count > 1 && mode == .Creative
+}
+
+fn World.pour(mut w: World, blocks: Blocks, pos: BlockPos, liquid: Liquid, mode: Mode) -> bool {
+    if !w.chunks.holds(pos) { return false }
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let facts = blocks.facts(state)
+    let gives_way = facts.is_replaceable() || !facts.is_legacy_solid() && !kind.keeps_dry
+    if !(gives_way || liquid == .Water && blocks.is_open_to(state, mode)) { return false }
+    if liquid == .Water && w.climate.dries_water {
+        w.outputs.push(.Happened { pos, event: LAVA_HISSES, detail: 0 })
+        return true
+    }
+    if liquid == .Water && kind.holds_water() {
+        // The bucket gets empty here even if nothing changes.
+        if facts.fluid != .None { return true }
+        w.change(blocks, pos, kind.with_flag(kind.with_flag(state, kind.lit, false), kind.water, true), .Ordinary)
+        w.ask_flow(blocks, pos, .Water, WATER_DELAY)
+        return true
+    }
+    if !facts.is_air() && kind.behavior != .Fluid { w.fall_off(blocks, pos) }
+    w.change(blocks, pos, blocks.fluid_state(Flow { liquid }), .Ordinary)
+    true
+}
+
+/// Takes a spring away, also out of a block that stands in one. The answer is the name of the full bucket.
+fn World.scoop(mut w: World, blocks: Blocks, pos: BlockPos, mode: Mode) -> Option<str> {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let flow = blocks.facts(state).flow()
+    if !flow.is_spring() { return .None }
+    let name = if flow.liquid == .Lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
+    if kind.behavior is .Fluid | .BubbleColumn {
+        w.change(blocks, pos, BlockState.AIR, .Ordinary)
+        return .Some(name)
+    }
+    // Seagrass and kelp cannot be without their water.
+    if kind.water.count == 1 || !blocks.is_open_to(state, mode) { return .None }
+    let dry = kind.with_flag(state, kind.water, false)
+    w.change(blocks, pos, dry, .Ordinary)
+    if w.chunks.get(pos) == dry && !w.is_held(blocks, pos, dry) { w.fall_off(blocks, pos) }
+    .Some(name)
+}
+
+/// The first block that a player looks at, and the side of it. Springs count only for an empty bucket. Eyes inside of a shape
+/// see only that one.
+fn World.aim(w: World, blocks: Blocks, eye: Spot, yaw: f32, pitch: f32, reach: f64, sees_springs: bool) -> Option<(BlockPos, Face)> {
+    let (turn, raise) = (yaw.to_f64() * RADIAN, pitch.to_f64() * RADIAN)
+    let way = Spot { x: -turn.sin() * raise.cos(), y: -raise.sin(), z: turn.cos() * raise.cos() }
+    let step = reach / 1000.0
+    let near = Spot { x: eye.x + way.x * step, y: eye.y + way.y * step, z: eye.z + way.z * step }
+    let pos = BlockPos { x: eye.x.floor().to_i32(), y: eye.y.floor().to_i32(), z: eye.z.floor().to_i32() }
+    let passed = 0.0
+    while passed <= reach {
+        let state = w.chunks.get(pos)
+        let nearest: Option<(f64, Face)> = .None
+        let corner = blocks.corner(state, pos)
+        let boxes = [b.at(corner) for b in blocks.shapes.boxes[blocks.facts(state).outline.to_u64()]]
+        if sees_springs && blocks.facts(state).flow().is_spring() {
+            let whole = Box { low: Spot { x: 0.0, y: 0.0, z: 0.0 }, high: Spot { x: 1.0, y: w.chunks.fluid_height(blocks, pos).to_f64(), z: 1.0 } }
+            boxes.push(whole.at(Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }))
+        }
+        if boxes.any({ b => b.holds(near) }) { return .Some((pos, main_way(way).opposite())) }
+        for b in boxes { nearest = nearer(nearest, b.hit(eye, way)) }
+        if nearest is .Some((distance, face)) { return if distance <= reach { .Some((pos, face)) } else { .None } }
+        let (side, distance) = way_out(pos, eye, way)
+        pos = pos.step(side)
+        passed = distance
+    }
+    .None
+}
+
+/// Where a look goes farthest, the first one if several are equal.
+fn main_way(way: Spot) -> Face {
+    let parts: [(Face, f64); 6] = [(.Down, -way.y), (.Up, way.y), (.North, -way.z), (.South, way.z), (.West, -way.x), (.East, way.x)]
+    let (best, most) = parts[0]
+    for (face, part) in parts {
+        if part > most {
+            best = face
+            most = part
+        }
+    }
+    best
+}
+
+const FAR_AWAY: f64 = 1000000.0
+
+fn nearer(a: Option<(f64, Face)>, b: Option<(f64, Face)>) -> Option<(f64, Face)> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    if y.0 < x.0 { b } else { a }
+}
+
+/// Through which side a look leaves this cell, and how far from the eye.
+fn way_out(pos: BlockPos, eye: Spot, way: Spot) -> (Face, f64) {
+    let x = axis_exit(pos.x, eye.x, way.x)
+    let y = axis_exit(pos.y, eye.y, way.y)
+    let z = axis_exit(pos.z, eye.z, way.z)
+    if x <= y && x <= z { (if way.x > 0.0 { .East } else { .West }, x) }
+        else if y <= z { (if way.y > 0.0 { .Up } else { .Down }, y) }
+        else { (if way.z > 0.0 { .South } else { .North }, z) }
+}
+
+fn axis_exit(cell: i32, eye: f64, way: f64) -> f64 {
+    if way == 0.0 { FAR_AWAY } else { (cell.to_f64() + (if way > 0.0 { 1.0 } else { 0.0 }) - eye) / way }
+}
+
+fn Box.holds(b: Box, p: Spot) -> bool {
+    p.x >= b.low.x && p.x < b.high.x && p.y >= b.low.y && p.y < b.high.y && p.z >= b.low.z && p.z < b.high.z
+}
+
+/// Where a look meets the box, if the eye is outside of it.
+fn Box.hit(b: Box, eye: Spot, way: Spot) -> Option<(f64, Face)> {
+    let enters = -FAR_AWAY
+    let leaves = FAR_AWAY
+    let face: Face = .Up
+    let axes: [(f64, f64, f64, f64, Face, Face); 3] = [
+        (b.low.x, b.high.x, eye.x, way.x, .West, .East),
+        (b.low.y, b.high.y, eye.y, way.y, .Down, .Up),
+        (b.low.z, b.high.z, eye.z, way.z, .North, .South),
+    ]
+    for (low, high, from, part, low_face, high_face) in axes {
+        if part == 0.0 {
+            if from < low || from > high { return .None }
+            continue
+        }
+        let (first, last) = if part > 0.0 { ((low - from) / part, (high - from) / part) } else { ((high - from) / part, (low - from) / part) }
+        if first > enters {
+            enters = first
+            face = if part > 0.0 { low_face } else { high_face }
+        }
+        leaves = std.num.min(leaves, last)
+    }
+    if enters > leaves || enters < 0.0 { .None } else { .Some((enters, face)) }
+}

@@ -71,6 +71,7 @@ import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundDisguisedChatPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
+import net.minecraft.network.protocol.game.ClientboundLightUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
@@ -295,6 +296,11 @@ final class TestPlayer {
     /** What the server sent and did not take back, and what was wrong with it. */
     CompletableFuture<Chunks.Received> received() {
         return onNetworkThread(answer -> answer.complete(chunks.describe()));
+    }
+
+    /** All blocks of a chunk, also the air. */
+    CompletableFuture<Chunks.Column> column(int x, int z) {
+        return onNetworkThread(answer -> answer.complete(chunks.column(x, z)));
     }
 
     /** Sends packets as they are, each with its id, so that they may be broken. */
@@ -593,6 +599,7 @@ final class TestPlayer {
     private static boolean needsWorld(Packet<?> packet) {
         return packet instanceof ClientboundRespawnPacket || packet instanceof ClientboundPlayerPositionPacket
             || packet instanceof ClientboundLevelChunkWithLightPacket || packet instanceof ClientboundForgetLevelChunkPacket
+            || packet instanceof ClientboundLightUpdatePacket
             || packet instanceof ClientboundBlockUpdatePacket || packet instanceof ClientboundSectionBlocksUpdatePacket;
     }
 
@@ -654,6 +661,7 @@ final class TestPlayer {
                     checkLoaded();
                 }
             }
+            case ClientboundLightUpdatePacket p -> chunks.relight(p);
             case ClientboundSetChunkCacheCenterPacket p -> chunks.center(p.getX(), p.getZ());
             case ClientboundBlockChangedAckPacket p -> clicks.acknowledged(p.sequence(), chunks);
             case ClientboundForgetLevelChunkPacket p -> chunks.forget(p.pos()).ifPresent(pos -> observations.losesSight(pos, true));

@@ -7,8 +7,8 @@ import type { Chunk, World } from "./worlds.ts"
 
 /** In the order in which a chunk is made. */
 export const LAYERS = [
-  "starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps", "features", "block-entities",
-  "updates",
+  "starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps", "features", "light",
+  "block-entities", "updates",
 ] as const
 export type Layer = (typeof LAYERS)[number]
 
@@ -16,9 +16,11 @@ export type Layer = (typeof LAYERS)[number]
 export const isLayout = (layer: Layer): layer is "starts" | "references" => layer === "starts" || layer === "references"
 /** These are lines of text, the others are boxes of values. */
 export type TextLayer = "starts" | "references" | "block-entities" | "updates"
-export const isText = (layer: Layer): layer is TextLayer => isLayout(layer) || (isDecorated(layer) && layer !== "features")
+export const isText = (layer: Layer): layer is TextLayer => isLayout(layer) || (isDecorated(layer) && !isAround(layer))
+/** One box for a chunk and the eight around it. */
+export const isAround = (layer: Layer): boolean => layer === "features" || layer === "light"
 /** These need the chunks around a chunk, too. */
-export const isDecorated = (layer: Layer): boolean => layer === "features" || layer === "block-entities" || layer === "updates"
+export const isDecorated = (layer: Layer): boolean => isAround(layer) || layer === "block-entities" || layer === "updates"
 
 /** A place in a stack trace. Blood shows only addresses, and the ones of Java hide the error above them. */
 const ADDRESS = /^\s*#\d+ 0x|\sat \S+\(.*\)$/
@@ -58,6 +60,7 @@ const STRUCTURES = "vanilla:structures"
 
 const TIES = "vanilla:ties"
 const TRAITS = "vanilla:traits"
+const LIGHT = "vanilla:light"
 
 /** A program that makes chunks without a server, see "World generation" in docs/protocol.md. */
 export class Generator {
@@ -162,6 +165,12 @@ export class Generator {
   /** What is special about each chunk. */
   traits(chunks: Chunk[], threads: number): Promise<string[][]> {
     return this.#rpc.request(TRAITS, { chunks, threads })
+  }
+
+  /** The light in 3 x 3 chunks around 0 0 with only these blocks, given as `fill x y z x y z block`. */
+  async light(fills: string[]): Promise<LayerValues> {
+    const [found] = await this.#rpc.request<[LayerValues]>(LIGHT, { lines: [...fills, "check"], whole: true })
+    return found
   }
 
   async close(): Promise<void> {

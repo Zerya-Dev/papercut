@@ -55,6 +55,9 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
   shows its own guess. The probe `acknowledged` holds what the player had been told about the block at that moment.
 - `player:received` lists what breaks these rules although it can be read: a chunk that comes twice or was never there, a
   wrong count of blocks, light for other sections than announced, an entity that appears twice. `reset` empties the list.
+- `player:column` returns every block of the chunk `chunk: [x, z]` that this player has, y fastest, then z, then x: `states`,
+  and in `runs` a number of a state and how often it follows, in turns. `light` has such runs of the
+  light that the server told, that of blocks plus 16 times that of the sky. All are empty for a chunk that is not there.
 - `player:send` sends bytes as packets, broken ones too. They count in `sent`.
 - Test players are operators, so the action `command` can do anything.
 - Requests for different players may be in flight together. Answers carry the `id` and come in any order.
@@ -278,6 +281,7 @@ they are made:
 | `fluid-updates` | how often the block is marked to be updated once the chunk is ready | 1 |
 | `heightmaps` | 4 values above each other for each column: `WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`. Each is the y of the highest matching block, or one below the world | 4 |
 | `features` | the block states of the 3 x 3 chunks around this one, 48 x 48 blocks wide, after all nine are decorated | 8 |
+| `light` | the light of these 3 x 3 chunks, as if there were no others: that of blocks, plus 16 times that of the sky | 1 |
 
 Features reach into the chunks beside their own, so their result depends on the order of the chunks. Here the order is
 fixed: on fresh terrain, first the chunk with the lowest x and z, then along z, then the next x. Structures start afresh for

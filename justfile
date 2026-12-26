@@ -90,6 +90,11 @@ mpt-bench *args: mpt-install dev
 mpt-calibrate *files: mpt-install dev
     @.blood/dev queue mpt-calibrate node mpt/src/outside/calibrate.ts {{ files }}
 
+# Record the light that vanilla has in the scenes of pkg/world/data
+[group("compare with vanilla")]
+light-record: mpt-install dev
+    @.blood/dev queue light-record .blood/dev record-light
+
 # Play `mpt codegen` with a test player that joins like a person: `just codegen-check lamp --draft`
 [group("compare with vanilla"), positional-arguments]
 codegen-check *args: mpt-install
@@ -142,6 +147,11 @@ driver-check *arguments: mpt-install
 net-check: extract mpt-install
     @node mpt/src/cli.ts test joining chunks clicks broken-clients
     @node mpt/engines/papercut.check.ts
+
+# Do players of a real server get the chunks that vanilla makes?
+[group("check one part")]
+world-check *options: extract mpt-install
+    @node mpt/engines/generated-world.check.ts {{ options }}
 
 # The questions that the packet proxy answers, on small made-up captures
 [group("check one part")]
@@ -256,4 +266,4 @@ refusals-check:
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]
-behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4")
+behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check

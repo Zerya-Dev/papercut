@@ -1,0 +1,143 @@
+namespace world
+
+/// Blocks and changes in 3 x 3 chunks, and after `check` the hash of the light that vanilla has there. `just light-record`
+/// writes the hashes.
+priv const SCENES: str = "pkg/world/data/light-scenes.txt"
+priv const WIDTH: u64 = 48
+
+/// The random numbers of a Java `Random`.
+@derive(Copy)
+priv struct Chance { state: u64 }
+
+priv fn Chance.new(seed: u64) -> Chance { Chance { state: (seed ^ 25214903917) & ((1u64 << 48) - 1) } }
+
+priv fn Chance.below(mut c: Chance, limit: u64) -> u64 {
+    loop {
+        c.state = (c.state.wrapping_mul(25214903917) + 11) & ((1u64 << 48) - 1)
+        let bits = c.state >> 17
+        if limit & (limit - 1) == 0 { return (limit * bits) >> 31 }
+        if bits - bits % limit + limit - 1 < 1u64 << 31 { return bits % limit }
+    }
+}
+
+/// The middle chunk of a scene is 0, 0.
+priv struct Scene {
+    lowest: i32,
+    height: u64,
+    has_sky: bool,
+    kinds: Vec<u16>,
+    cells: Vec<u16>,
+    /// What changed since the last check.
+    changes: Vec<(i32, u64, i32, u16)> = [],
+}
+
+priv fn Scene.of(dimension: str) -> Scene {
+    let is_overworld = dimension == "minecraft:overworld"
+    let height: u64 = if is_overworld { 384 } else { 256 }
+    Scene { lowest: if is_overworld { -64 } else { 0 }, height, has_sky: dimension != "minecraft:the_nether", kinds: [], cells: Vec.filled(WIDTH * WIDTH * height, 0) }
+}
+
+priv fn Scene.set(mut s: Scene, x: i32, y: i32, z: i32, state: u16) {
+    s.changes.push((x, (y - s.lowest).to_u64(), z, state))
+    s.cells[((y - s.lowest).to_u64() * WIDTH + (z + 16).to_u64()) * WIDTH + (x + 16).to_u64()] = state
+}
+
+/// Does one line. False if it is none of those that change blocks.
+priv fn Scene.run(mut s: Scene, blocks: Blocks, words: Vec<str>) -> bool fails { BadState } {
+    let numbers = [(std.num.parse_i64(word) ?? 0).to_i32() for word in words]
+    match words[0] {
+        "kinds" => { s.kinds = [blocks.parse(name)?.id for name in words[1..]] },
+        "set" => s.set(numbers[1], numbers[2], numbers[3], blocks.parse(words[4])?.id),
+        "fill" => {
+            let state = blocks.parse(words[7])?.id
+            for y in numbers[2]..=numbers[5] { for z in numbers[3]..=numbers[6] { for x in numbers[1]..=numbers[4] { s.set(x, y, z, state) } } }
+        },
+        "random" => {
+            let (chance, percent) = (Chance.new(numbers[1].to_u64()), numbers[2].to_u64())
+            for x in -16..32i32 {
+                for z in -16..32i32 { for y in 0..numbers[3] { if chance.below(100) < percent { s.set(x, y, z, s.kinds[chance.below(s.kinds.len())]) } } }
+            }
+        },
+        "change" => {
+            let chance = Chance.new(numbers[1].to_u64())
+            for _ in 0..numbers[2] {
+                let (x, z) = (chance.below(WIDTH).to_i32() - 16, chance.below(WIDTH).to_i32() - 16)
+                let y = chance.below(numbers[3].to_u64()).to_i32()
+                s.set(x, y, z, if chance.below(100) < 50 { 0 } else { s.kinds[chance.below(s.kinds.len())] })
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn Scene.chunk(s: Scene, table: light.Table, chunk_x: u64, chunk_z: u64) -> light.Blocks {
+    let made = light.Blocks.new()
+    for section in 0..s.height / 16 {
+        let states: Vec<u16> = [
+            s.cells[((section * 16 + (cell >> 8)) * WIDTH + chunk_z * 16 + (cell >> 4 & 15)) * WIDTH + chunk_x * 16 + (cell & 15)] for cell in 0..SECTION_CELLS
+        ]
+        made.add_states(table, states)
+    }
+    made
+}
+
+/// FNV-1a over x, then z, then y from the lowest one up. The high half of a byte is the light of the sky.
+priv fn hash_light(chunks: Vec<light.ChunkLight>, height: u64) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for x in 0..WIDTH {
+        for z in 0..WIDTH {
+            let chunk = chunks[z / 16 * 3 + x / 16]
+            for y in 0..height {
+                let level = chunk.lamps_at(x % 16, y, z % 16) | chunk.sky_at(x % 16, y, z % 16) << 4
+                hash = (hash ^ level.to_u64()).wrapping_mul(1099511628211)
+            }
+        }
+    }
+    hash
+}
+
+@tag("minecraft") @tag("slow")
+test "light is as in vanilla, from nothing and after changes" {
+    provide { std.sys.Host } {
+        let notes: Vec<str> = []
+        let blocks = Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?
+        let table = blocks.light_table()
+        let (name, scene, check): (str, Scene, u64) = ("", Scene.of(""), 0)
+        let lights = light.Lights.new(blocks.light_table(), true)
+        let wrong: Vec<str> = []
+        for line in std.sys.Fs.read_text(SCENES)?.lines() {
+            let words = [word.clone() for word in line.split(" ")]
+            match words[0] {
+                "" => (),
+                "scene" => {
+                    name = line.clone()
+                    scene = Scene.of("minecraft:overworld")
+                    check = 0
+                },
+                "dimension" => { scene = Scene.of(words[1]) },
+                "check" => {
+                    check += 1
+                    let nine = [Option.Some(scene.chunk(table, i % 3, i / 3)) for i in 0..9u64]
+                    let exact = light.Exact.of(table, 3, 3, nine, scene.has_sky)
+                    let expected = std.num.parse_u64_radix(words[1], 16)?
+                    if hash_light([exact.chunk(i % 3, i / 3) for i in 0..9u64], scene.height) != expected { wrong.push("$name, check $check") }
+                    if check == 1 {
+                        lights = light.Lights.new(blocks.light_table(), scene.has_sky)
+                        for i in 0..9u64 { lights.arrive(i.to_i32() % 3 - 1, i.to_i32() / 3 - 1, scene.chunk(table, i % 3, i / 3)) }
+                    } else {
+                        for (x, y, z, state) in scene.changes { lights.change(x, y, z, state) }
+                    }
+                    scene.changes.clear()
+                    let _ = lights.settle()
+                    for i in 0..9u64 {
+                        if lights.chunk(i.to_i32() % 3 - 1, i.to_i32() / 3 - 1) != Option.Some(exact.chunk(i % 3, i / 3)) { wrong.push("$name, check $check, chunk $i after changes") }
+                    }
+                },
+                _ => assert scene.run(blocks, words)?,
+            }
+        }
+        for place in wrong { std.sys.Stdio.eprintln("different light: $place") }
+        assert wrong.is_empty()
+    }
+}

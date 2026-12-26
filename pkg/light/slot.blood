@@ -1,0 +1,135 @@
+namespace light
+
+/// A section while light moves through it.
+///
+/// Every step away from a source costs one level, whatever block it leads into. So the levels are done one after the other,
+/// from the brightest, and all cells of a level at the same time.
+struct Slot {
+    chunk: u64,
+    section: u64,
+    /// The cells that let light in.
+    open: [u16; 256],
+    /// Per side the cells whose light can leave there, as far as the shapes of blocks decide it. Empty if none is closed.
+    ways: Vec<u16>,
+    levels: [u16; 1024],
+    /// While light goes: the cells that lose theirs. While it comes: those that have to pass it on.
+    marked: [u16; 256],
+    /// By level: the layers in which marked cells of this level may be.
+    layers: [u16; 16],
+    /// The cells that have lost their light.
+    lost: [u16; 256],
+    /// The cells under the open sky, in sections where that may have changed.
+    sunny: [u16; 256],
+}
+
+/// Gives those of the cells that have less this level, and marks them.
+@inline
+fn Slot.raise(mut s: Slot, y: u64, cells: simd<u16, 16>, level: u64) {
+    let (m0, m1, m2, m3) = (if_bit(level, 0), if_bit(level, 1), if_bit(level, 2), if_bit(level, 3))
+    let (a, b, c, d) = (sheet_at(s.levels, y), sheet_at(s.levels, 16 + y), sheet_at(s.levels, 32 + y), sheet_at(s.levels, 48 + y))
+    let less = ~a & m0
+    less = (~b & m1) | (~(b ^ m1) & less)
+    less = (~c & m2) | (~(c ^ m2) & less)
+    less = (~d & m3) | (~(d ^ m3) & less)
+    let raised = cells & less
+    if !any_of(raised) { return }
+    put_sheet(mut s.levels, y, a ^ ((a ^ m0) & raised))
+    put_sheet(mut s.levels, 16 + y, b ^ ((b ^ m1) & raised))
+    put_sheet(mut s.levels, 32 + y, c ^ ((c ^ m2) & raised))
+    put_sheet(mut s.levels, 48 + y, d ^ ((d ^ m3) & raised))
+    add_to(mut s.marked, y, raised)
+    s.layers[level] |= 1u16 << y.to_u16()
+}
+
+/// Marks those of the cells that have exactly this level.
+@inline
+fn Slot.lose(mut s: Slot, y: u64, cells: simd<u16, 16>, level: u64) {
+    let marked = sheet_at(s.marked, y)
+    let lost = cells & ~marked & cells_with(s.levels, y, level)
+    if !any_of(lost) { return }
+    put_sheet(mut s.marked, y, marked | lost)
+    s.layers[level] |= 1u16 << y.to_u16()
+}
+
+/// Marks cells whatever their level is.
+fn Slot.mark(mut s: Slot, y: u64, cells: simd<u16, 16>) {
+    add_to(mut s.marked, y, cells)
+    let rest = cells
+    while s.brightest(y, rest) is .Some(level) {
+        rest = rest & ~cells_with(s.levels, y, level)
+        s.layers[level] |= 1u16 << y.to_u16()
+    }
+}
+
+fn Slot.brightest(s: Slot, y: u64, cells: simd<u16, 16>) -> Option<u64> { layer_in(s.levels, y).brightest(cells) }
+
+/// Puts the marked cells of a level into `fronts`, which has an empty layer below and above them. Returns their layers.
+fn Slot.gather(s: Slot, mut fronts: [u16; 288], level: u64) -> u16 {
+    let (rest, found) = (s.layers[level], 0u16)
+    while rest != 0 {
+        let y = rest.trailing_zeros().to_u64()
+        rest &= rest - 1
+        let front = sheet_at(s.marked, y) & cells_with(s.levels, y, level)
+        if !any_of(front) { continue }
+        put_sheet(mut fronts, y + 1, front)
+        found |= 1u16 << y.to_u16()
+    }
+    found
+}
+
+/// Moves the light of this level one step on within the section.
+fn Slot.step(mut s: Slot, fronts: [u16; 288], layers: u16, level: u64, comes: bool) {
+    let rest = layers | (layers << 1) | (layers >> 1)
+    while rest != 0 {
+        let y = rest.trailing_zeros().to_u64()
+        rest &= rest - 1
+        if !comes {
+            s.lose(y, reached(fronts, y), level - 1)
+        } else if s.ways.is_empty() {
+            s.raise(y, reached(fronts, y) & sheet_at(s.open, y), level - 1)
+        } else {
+            s.raise(y, s.reached(fronts, y) & sheet_at(s.open, y), level - 1)
+        }
+    }
+}
+
+/// The cells of a layer that touch marked ones.
+@inline
+fn reached(fronts: [u16; 288], y: u64) -> simd<u16, 16> {
+    let (here, one) = (sheet_at(fronts, y + 1), std.simd.u16x16.splat(1))
+    let north = std.simd.u16x16.load_slice(fronts, (y + 1) * SIDE - 1) & std.simd.u16x16.from_array(NOT_FIRST)
+    let south = std.simd.u16x16.load_slice(fronts, (y + 1) * SIDE + 1) & std.simd.u16x16.from_array(NOT_LAST)
+    (here << one) | (here >> one) | north | south | sheet_at(fronts, y) | sheet_at(fronts, y + 2)
+}
+
+/// The same between blocks whose shape can close the way.
+fn Slot.reached(s: Slot, fronts: [u16; 288], y: u64) -> simd<u16, 16> {
+    let cells = no_cells()
+    for side in 0..SIDES {
+        // The layer from where light goes to this side.
+        let from = if side == 0 { y + 1 } else if side == 1 { y.wrapping_sub(1) } else { y }
+        if from < 16 { cells = cells | moved(s.leaving(sheet_at(fronts, from + 1), from, side), side) }
+    }
+    cells
+}
+
+/// Those of the cells in a layer whose light can leave to a side. The same ways lead in from there.
+@inline
+fn Slot.leaving(s: Slot, cells: simd<u16, 16>, y: u64, side: u64) -> simd<u16, 16> { if s.ways.is_empty() { cells } else { cells & sheet_at(s.ways, side * SIDE + y) } }
+
+/// Gives light to cells that it reaches over a side of the section.
+fn Slot.enter(mut s: Slot, y: u64, cells: simd<u16, 16>, side: u64, level: u64) { s.raise(y, s.leaving(cells, y, side) & sheet_at(s.open, y), level) }
+
+/// Puts out the marked cells, and marks the lit ones beside them instead.
+fn Slot.put_out(mut s: Slot) {
+    s.lost = s.marked
+    s.marked = [0; 256]
+    s.layers = [0; 16]
+    let around: [u16; 288] = [0; 288]
+    for y in 0..16u64 {
+        let lost = sheet_at(s.lost, y)
+        put_sheet(mut around, y + 1, lost)
+        for plane in 0..4u64 { take_from(mut s.levels, plane * 16 + y, lost) }
+    }
+    for y in 0..16u64 { s.mark(y, reached(around, y) & ~sheet_at(s.lost, y)) }
+}

@@ -1,0 +1,99 @@
+namespace world
+
+/// Nothing at all in the middle, and an island around the chunk 2, -1.
+layer ChunkSource.Island: ChunkSource {
+    fn chunk(_seed: i64, pos: ChunkPos) -> Chunk {
+        let layers: Vec<u16> = if pos.distance(ChunkPos { x: 4, z: -1 }) <= 2 { [1, 1, 1] } else { [] }
+        flat_chunk(OVERWORLD, layers, 0, pos)
+    }
+    fn heights() -> Heights { OVERWORLD }
+    fn climate() -> Climate { Climate {} }
+    fn kind() -> SourceKind { .Generated { dimension: "island", version: 1 } }
+    fn memory() -> Vec<Holder> { [] }
+    fn stay_near(_centers: Vec<ChunkPos>, _radius: i32) {}
+}
+
+test "players join on the nearest ground and come back there after a reset" {
+    provide { Journal.Memory, ChunkSource.Island, std.tasks.PoolTasks } {
+        let blocks = Blocks.sample()?
+        let spawn = find_spawn(blocks, 0)
+        assert spawn == at(40, -61, -24)
+        let e = Engine.streamed(move blocks, 0, NEAR, spawn)?
+        let _ = e.tick_loaded([joining(WALKER)])?
+        assert e.world.players[0].spot() == Spot { x: 40.5, y: -61.0, z: -23.5 }
+        assert e.world.chunks.column(ChunkPos { x: 2, z: -2 }) is .Some(_)
+        e.put_player(WALKER, 0.0, 0.0)
+        e.reset(1)?
+        assert e.world.players[0].spot().x == 40.5
+        let _ = e.tick_loaded([])?
+        e.flush()?
+        let recording = JournalMemory.recorded()
+        let r = Replay.new(Blocks.sample()?, recording)?
+        assert r.finish(recording)? == .None
+    }
+}
+
+const WATER: u16 = 1653
+const BEDROCK: u16 = 1669
+
+fn blocks_with_water() -> Blocks fails { pack.BadPack } {
+    Blocks.sample_with([
+        ("block/water", r#"{"first_state":1653,"properties":{"level":["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"]},"default_state":{"level":"0"},"shape":"air","fluid":"minecraft:water"}"#),
+        ("block/bedrock", r#"{"first_state":1669}"#),
+    ])?
+}
+
+/// How high above the bottom somebody can stand in a chunk of these layers.
+fn standing_in(blocks: Blocks, layers: Vec<u16>) -> Option<i32> {
+    let chunk = flat_chunk(OVERWORLD, layers, 0, ChunkPos { x: 0, z: 0 })
+    if standing_place(blocks, chunk, OVERWORLD, 8, 8) is .Some(pos) { .Some(pos.y - OVERWORLD.min_y()) } else { .None }
+}
+
+test "nobody starts in a cave, in water or on a tree" {
+    let blocks = blocks_with_water()?
+    let glass: u16 = 2
+    assert standing_in(blocks, [1, 1, 1]) == .Some(3)
+    assert standing_in(blocks, [1, 1, 0, 0, 0, glass]) == .None
+    assert standing_in(blocks, [1, WATER, WATER]) == .None
+    assert standing_in(blocks, [1, 0, 0, 0, 1, WATER]) == .None
+    assert standing_in(blocks, []) == .None
+    // Below a roof the first cave counts, but no gap in the rock.
+    assert standing_in(blocks, [1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 0, 1, BEDROCK]) == .Some(6)
+    assert standing_in(blocks, [1, 0, 0, 0, 1, 0, 1, BEDROCK]) == .Some(1)
+    assert standing_in(blocks, [1, 0, 0, 0, WATER, 0, 0, 1, BEDROCK]) == .None
+}
+
+test "nobody starts on what hurts, or in it" {
+    let names: Vec<str> = [name.clone() for name in DANGERS]
+    names.push("harmless")
+    let added = [("block/${names[i]}", "{\"first_state\":${WATER.to_u64() + i}}") for i in 0..names.len()]
+    let blocks = Blocks.sample_with(added)?
+    let safe = [names[i].clone() for i in 0..names.len() if standing_in(blocks, [1, WATER + i.to_u16()]).is_some()]
+    assert safe == ["harmless"]
+}
+
+@tag("minecraft")
+test "what hurts has its name in the game" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        for name in DANGERS { let _ = blocks.parse(name)? }
+    }
+}
+
+test "one dry column of a chunk is enough" {
+    let blocks = blocks_with_water()?
+    let chunk = flat_chunk(OVERWORLD, [1, WATER], 0, ChunkPos { x: 2, z: 0 })
+    assert dry_place(blocks, chunk, OVERWORLD) == .None
+    let states: Vec<u16> = []
+    chunk.sections[0].blocks.unpack(mut states)
+    states[1 << 8 | 3 << 4 | 13] = 1
+    chunk.sections[0].blocks = Cells.from_blocks(states)
+    assert dry_place(blocks, chunk, OVERWORLD) == .Some(at(45, OVERWORLD.min_y() + 2, 3))
+}
+
+test "whoever starts in a world of water swims, and nothing is above" {
+    provide { ChunkSource.Flat(OVERWORLD, [1, 0, 0, 0, 1, WATER, WATER], 0), std.tasks.PoolTasks } {
+        assert find_spawn(blocks_with_water()?, 0) == at(8, OVERWORLD.min_y() + 7, 8)
+    }
+    provide { ChunkSource.Nothing, std.tasks.PoolTasks } { assert find_spawn(blocks_with_water()?, 0) == SPAWN }
+}

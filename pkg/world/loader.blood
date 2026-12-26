@@ -1,0 +1,173 @@
+namespace world
+
+/// A chunk costs the tick about 30 us, and nobody gets more than 64 of them in a tick.
+const MAX_ARRIVALS: u64 = 128
+
+/// More threads than that never sleep at once.
+const MAX_CALLS: u64 = 64
+
+/// Where a player looks, and how many of the places around it were given out already.
+struct Viewer { id: PlayerId, center: ChunkPos, next: u64 = 0 }
+
+struct LoaderState {
+    seed: i64 = 0,
+    radius: i32 = -1,
+    /// The way from a center to every place in the radius, the nearest first.
+    steps: Vec<(i32, i32)> = [],
+    viewers: Vec<Viewer> = [],
+    /// The viewer who gets something next.
+    turn: u64 = 0,
+    /// The chunks that are not finished, and whether a thread works on them.
+    wanted: Map<ChunkPos, bool> = Map.new(),
+    done: Map<ChunkPos, Delivery> = Map.new(),
+    /// Where the viewers are now and the radius, until a thread told the source.
+    moved: Option<(Vec<ChunkPos>, i32)> = .None,
+    is_telling: bool = false,
+}
+
+/// Asks the source for chunks on the threads that call `run`, for one player after the other, the nearest
+/// first. What nobody wants any more is dropped.
+pub struct Loader {
+    priv state: Mutex<LoaderState>,
+    /// An item wakes a thread, which then works until nothing is left.
+    priv calls: std.sync.Channel<()>,
+    /// Holds an item when a chunk was finished since the last look.
+    priv news: std.sync.Channel<()>,
+}
+
+pub fn Loader.new() -> Loader {
+    Loader { state: Mutex.new(LoaderState {}), calls: std.sync.Channel.new(MAX_CALLS), news: std.sync.Channel.new(1) }
+}
+
+/// Returns after `stop`.
+pub fn Loader.run(l: Loader) needs { ChunkSource } {
+    while true {
+        l.tell_source()
+        while l.state.with({ mut s => s.next() }) is .Some((seed, pos)) {
+            let delivery = Delivery.new(seed, ChunkSource.chunk(seed, pos))
+            l.state.with { mut s => s.finish(move delivery) }
+            let _ = l.news.try_send(())
+            l.tell_source()
+        }
+        let _ = l.calls.recv() ?? { break }
+    }
+}
+
+/// The source may need a while to throw away what is far now, so this is nothing for the tick. Only one thread does it, so
+/// that the last news stay the last.
+fn Loader.tell_source(l: Loader) needs { ChunkSource } {
+    while l.state.with({ mut s => s.take_moved() }) is .Some((centers, radius)) {
+        ChunkSource.stay_near(centers, radius)
+        l.state.with { mut s => s.is_telling = false }
+    }
+}
+
+fn LoaderState.take_moved(mut s: LoaderState) -> Option<(Vec<ChunkPos>, i32)> {
+    if s.is_telling { return .None }
+    let moved = std.mem.take(mut s.moved)
+    s.is_telling = moved.is_some()
+    moved
+}
+
+fn LoaderState.next(mut s: LoaderState) -> Option<(i64, ChunkPos)> {
+    for _ in 0..s.viewers.len() {
+        let i = s.turn % s.viewers.len()
+        s.turn = i + 1
+        while s.viewers[i].next < s.steps.len() {
+            let pos = s.place(i, s.viewers[i].next)
+            s.viewers[i].next += 1
+            if s.wanted.lookup(pos) == .Some(false) {
+                s.wanted.insert(pos, true)
+                return .Some((s.seed, pos))
+            }
+        }
+    }
+    .None
+}
+
+fn LoaderState.place(s: LoaderState, viewer: u64, step: u64) -> ChunkPos {
+    let (x, z) = s.steps[step]
+    ChunkPos { x: s.viewers[viewer].center.x + x, z: s.viewers[viewer].center.z + z }
+}
+
+fn LoaderState.finish(mut s: LoaderState, move delivery: Delivery) {
+    if delivery.seed != s.seed || s.wanted.remove(delivery.chunk.pos).is_none() { return }
+    s.done.insert(delivery.chunk.pos, move delivery)
+}
+
+pub fn Loader.order(l: Loader, orders: Orders) {
+    l.state.with { mut s => s.order(orders) }
+    let calls = std.num.max(orders.wanted.len(), if orders.centers.is_empty() { 0 } else { 1 })
+    for _ in 0..std.num.min(calls, MAX_CALLS) { let _ = l.calls.try_send(()) }
+}
+
+fn LoaderState.order(mut s: LoaderState, orders: Orders) {
+    if orders.seed != s.seed {
+        s.wanted.clear()
+        s.done.clear()
+        s.seed = orders.seed
+    }
+    if orders.radius != s.radius {
+        s.radius = orders.radius
+        let middle = ChunkPos { x: 0, z: 0 }
+        let places = square(middle, orders.radius, .None)
+        places.sort_by_key { pos => (pos.distance(middle), pos.x * pos.x + pos.z * pos.z) }
+        s.steps = [(pos.x, pos.z) for pos in places]
+    }
+    for pos in orders.cancelled {
+        let _ = s.wanted.remove(pos)
+        let _ = s.done.remove(pos)
+    }
+    for pos in orders.wanted { if !s.done.contains(pos) { s.wanted.insert(pos, false) } }
+    for (id, center) in orders.centers {
+        s.viewers.retain { v => v.id != id }
+        if center is .Some(place) { s.viewers.push(Viewer { id, center: place }) }
+    }
+    if !orders.centers.is_empty() { s.moved = .Some(([v.center for v in s.viewers], s.radius)) }
+}
+
+/// Up to `limit` finished chunks. When there are more, every player gets as many as the others.
+pub fn Loader.take(l: Loader, limit: u64 = MAX_ARRIVALS) -> Vec<Delivery> { l.state.with { mut s => s.take(limit) } }
+
+fn LoaderState.take(mut s: LoaderState, limit: u64) -> Vec<Delivery> {
+    let taken: Vec<Delivery> = []
+    if s.done.len() <= limit {
+        for (_, delivery) in move std.mem.take(mut s.done).into_entries() { taken.push(move delivery) }
+        return taken
+    }
+    let next: Vec<u64> = Vec.filled(s.viewers.len(), 0u64)
+    let has_more = true
+    while has_more {
+        has_more = false
+        for i in 0..s.viewers.len() {
+            while next[i] < s.steps.len() && taken.len() < limit {
+                let pos = s.place(i, next[i])
+                next[i] += 1
+                if s.done.remove(pos) is .Some(delivery) {
+                    taken.push(move delivery)
+                    has_more = true
+                    break
+                }
+            }
+        }
+    }
+    taken
+}
+
+/// Waits until everything that is wanted is there. Then it does not matter how fast the threads are.
+pub fn Loader.wait(l: Loader) {
+    while l.state.with({ mut s => !s.wanted.is_empty() }) { let _ = l.news.recv() ?? { break } }
+}
+
+/// Lets every `run` return, after the chunk it is working on.
+pub fn Loader.stop(l: Loader) {
+    l.state.with { mut s => s.wanted.clear() }
+    l.calls.close()
+}
+
+pub fn Loader.release(move l: Loader) {
+    let Loader { state, calls, news } = move l
+    let _ = Mutex.into_inner(move state)
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move news)
+}

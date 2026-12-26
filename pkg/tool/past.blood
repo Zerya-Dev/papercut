@@ -6,8 +6,10 @@ struct Past {
     bytes: Vec<u8>,
     replay: world.Replay,
     contents: Contents,
-    /// What the server started with, all in memory.
+    /// What the server started with.
     packs: pack.Packs,
+    /// Makes the chunks of a server that streamed them.
+    source: std.sync.Shared<terrain.Source>,
     /// Set when the server goes on without recording.
     end: Option<RecordingEnd>,
     is_warned: bool = false,
@@ -54,7 +56,7 @@ fn read_contents(bytes: [u8]) -> Contents fails { Trouble } {
                 let last = found.runs.len()
                 if last > 0 { found.runs[last - 1].ticks = tick }
             }
-            .Start { .. } | .Placed { .. } | .Reloaded { .. } | .Spawned { .. } | .Given { .. } => {}
+            .Start { .. } | .Streamed { .. } | .Brought { .. } | .Placed { .. } | .Reloaded { .. } | .Spawned { .. } | .Given { .. } => {}
         }
     }
     found
@@ -68,7 +70,7 @@ fn broken(at: u64, message: str) -> Trouble { Trouble { message: "cannot read th
 
 /// The recording that was named, or the one that the running server is writing.
 fn Call.open_past(call: Call, setup: Setup) -> Past
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Trouble, std.sys.IoError }
 {
     if call.recording is .Some(path) { return open_recording(path, call.world, setup)? }
     let server = call.find_server()?
@@ -112,7 +114,7 @@ fn json_answer(end: Option<RecordingEnd>, json: str) -> str {
 }
 
 /// `folder` is the world of the recording, if somebody knows it.
-fn open_recording(path: str, folder: Option<str>, setup: Setup) -> Past needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+fn open_recording(path: str, folder: Option<str>, setup: Setup) -> Past needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
     read_past(path, std.sys.Fs.read(path)?, load_packs(folder, setup)?)?
 }
 
@@ -123,28 +125,40 @@ fn load_packs(folder: Option<str>, setup: Setup) -> pack.Packs needs { std.sys.F
             .Some(path) => pack.Packs.open_world(setup.home, path, mut notes)?,
             .None => pack.Packs.open_builtin(setup.home, mut notes)?,
         }
-        packs.keep(world.REGISTRIES)?
+        packs
     } catch {
         pack.BadPack { place, why } => fail Trouble { message: pack.BadPack { place, why }.text() },
         _ => ?,
     }
 }
 
-fn read_past(path: str, move bytes: Vec<u8>, move packs: pack.Packs) -> Past fails { Trouble } {
+fn read_past(path: str, move bytes: Vec<u8>, move packs: pack.Packs) -> Past needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
     let notes: Vec<str> = []
-    let blocks = provide { std.sys.MemFs } {
-        try { world.Blocks.load(packs, mut notes)? } catch { bad => fail Trouble { message: bad.text() } }
-    }
-    let replay = try { world.Replay.new(move blocks, bytes)? } catch {
-        world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" }
-    }
-    replay.packs = .Some(packs.clone())
     let contents = read_contents(bytes)?
-    Past { path: path.clone(), bytes, replay, contents, packs, end: .None }
+    try {
+        let kept = packs.keep(world.REGISTRIES)?
+        let blocks = world.Blocks.load(kept, mut notes)?
+        let (kind, seed) = world.recorded_source(bytes)?
+        let source = std.sync.Shared.new(terrain.Source.open_again(kind, seed, blocks, packs, mut notes)?)
+        errdefer terrain.release(move source)
+        let replay = world.Replay.new(move blocks, bytes)?
+        replay.packs = .Some(move kept)
+        Past { path: path.clone(), bytes, replay, contents, packs, source, end: .None }
+    } catch {
+        world.BadRecording { message, .. } => fail Trouble { message: "$path: $message" },
+        pack.BadPack { place, why } => fail Trouble { message: pack.BadPack { place, why }.text() },
+    }
+}
+
+fn Past.release(move past: Past) {
+    let Past { source, .. } = move past
+    terrain.release(move source)
 }
 
 fn Past.next(mut past: Past) -> Option<world.Replayed> fails { Trouble } {
-    try { past.replay.next(past.bytes)? } catch { world.BadRecording { at, message } => fail broken(at, message) }
+    provide { world.ChunkSource.Opened(past.source) } {
+        try { past.replay.next(past.bytes)? } catch { world.BadRecording { at, message } => fail broken(at, message) }
+    }
 }
 
 /// The run that was asked for, or the last one.
@@ -217,10 +231,11 @@ fn Call.range(call: Call, at: u64, run: Run) -> (u64, u64) fails { Trouble } {
 }
 
 fn Call.list_inputs(call: Call, setup: Setup) -> str
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Trouble, std.sys.IoError }
 {
     call.expect_words(1, 2, "inputs FROM [TO]")?
     let past = call.open_past(setup)?
+    defer Past.release(move past)
     let run = past.contents.choose(call.run)?
     let (from, to) = call.range(0, run)?
     let lines = past.inputs_between(run, from, to)?
@@ -264,7 +279,7 @@ fn Past.inputs_between(past: Past, run: Run, from: u64, to: u64) -> Vec<InputLin
                 lines.push(InputLine { tick, player: .None, does: "puts $what into the bag of $who" })
             },
             .Reloaded { .. } => if is_wanted { lines.push(InputLine { tick, player: .None, does: "reloads the data packs" }) },
-            .Start { .. } => {}
+            .Start { .. } | .Streamed { .. } | .Brought { .. } => {}
         }
     }
     lines
@@ -332,12 +347,13 @@ fn face_name(face: world.Face) -> str {
 fn place_text(pos: world.BlockPos) -> str { "${pos.x} ${pos.y} ${pos.z}" }
 
 fn Call.list_changes(call: Call, setup: Setup) -> str
-    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Trouble, std.sys.IoError }
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Trouble, std.sys.IoError }
 {
     call.expect_words(3, 5, "changes X Y Z [FROM [TO]]")?
     let at = call.position(0)?
     let pos = world.BlockPos { x: at[0], y: at[1], z: at[2] }
     let past = call.open_past(setup)?
+    defer Past.release(move past)
     let run = past.contents.choose(call.run)?
     let (from, to) = call.range(3, run)?
     let lines = past.changes_of(run, pos, from, to)?
@@ -378,12 +394,14 @@ fn part_name(part: world.Part) -> str {
 }
 
 fn Call.compare(call: Call, setup: Setup) -> (str, u8)
-    needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Trouble, std.sys.IoError }
 {
     call.expect_words(1, 2, "diff FILE [FILE]")?
     let first = open_recording(call.words[0], call.world, setup)?
+    defer Past.release(move first)
     let found = if call.words.len() == 2 {
         let second = open_recording(call.words[1], call.world, setup)?
+        defer Past.release(move second)
         compare_recordings(mut first, mut second)?
     } else {
         first.compare_with_code()?
@@ -436,7 +454,8 @@ fn Past.recorded_ticks(past: Past) -> Vec<RecordedTick> fails { Trouble } {
         match entry {
             .Reset { .. } => run += 1,
             .Ticked { tick, hashes } => found.push(RecordedTick { run, tick, hashes }),
-            .Start { .. } | .Placed { .. } | .Reloaded { .. } | .Spawned { .. } | .Given { .. } | .Received { .. } => {}
+            .Start { .. } | .Streamed { .. } | .Brought { .. } | .Placed { .. } | .Reloaded { .. } | .Spawned { .. } | .Given { .. }
+                | .Received { .. } => {}
         }
     }
     found
@@ -470,15 +489,8 @@ fn compare_recordings(mut a: Past, mut b: Past) -> Option<DifferenceReport> need
 }
 
 fn different_blocks(a: world.Engine, b: world.Engine) -> Vec<str> {
-    let positions = a.world.chunks.placed()
-    positions.append_move(b.world.chunks.placed())
+    let positions = a.world.chunks.different_from(b.world.chunks)
     positions.sort()
-    positions.dedup()
-    let lines: Vec<str> = []
-    for pos in positions {
-        if a.block(pos) != b.block(pos) && lines.len() < DETAIL_LIMIT {
-            lines.push("${place_text(pos)}: ${a.blocks.format(a.block(pos))} in the first, ${b.blocks.format(b.block(pos))} in the second")
-        }
-    }
-    lines
+    positions.truncate(DETAIL_LIMIT)
+    ["${place_text(pos)}: ${a.blocks.format(a.block(pos))} in the first, ${b.blocks.format(b.block(pos))} in the second" for pos in positions]
 }

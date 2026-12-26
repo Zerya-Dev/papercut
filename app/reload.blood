@@ -16,10 +16,14 @@ struct Reloads {
 }
 
 enum Reloaded {
-    /// `left_out` are packs that nobody used before and that cannot be read.
-    Fresh { game: Game, change: pack.Change, left_out: Vec<str> },
+    /// `left_out` are packs that nobody used before and that cannot be read. `has_old_terrain`: a new world with these packs
+    /// would have other chunks.
+    Fresh { game: Game, change: pack.Change, left_out: Vec<str>, has_old_terrain: bool },
     Broken { why: str },
 }
+
+const OTHER_BIOMES: str = "These packs have other biomes, and the chunks of the world contain the numbers of the old ones. Restart the server to use them"
+const OLD_TERRAIN: str = "New chunks still come from the data packs of the start. The new ones count after a restart, in a new world"
 
 /// Everything that comes from the packs.
 struct Game { blocks: world.Blocks, functions: world.Functions, data: net.GameData, notes: Vec<str> }
@@ -32,25 +36,32 @@ fn Exchange.release(move x: Exchange) {
     std.sync.Channel.release(move done)
 }
 
+/// What the chunks of a world were made with.
+struct Origin { source: world.SourceKind, biomes: Vec<str> }
+
 /// Returns after `asked` is closed. `first` are the marks of the packs that the server started with.
-fn read_when_asked(settings: Settings, x: Exchange, first: pack.Marks) needs { std.sys.Fs } {
+fn read_when_asked(settings: Settings, x: Exchange, first: pack.Marks, origin: Origin) needs { std.sys.Fs } {
     let marks = first.clone()
     while true {
         let numbering = x.asked.recv() ?? { return }
-        let _ = x.done.send(read_again(settings.world, settings.compression, numbering, mut marks))
+        let _ = x.done.send(read_again(settings.world, settings.compression, numbering, mut marks, origin))
     }
 }
 
 /// `marks` belong to the last packs that had no mistake.
-fn read_again(folder: str, compression: Option<u64>, numbering: world.Numbering, mut marks: pack.Marks) -> Reloaded needs { std.sys.Fs } {
+fn read_again(folder: str, compression: Option<u64>, numbering: world.Numbering, mut marks: pack.Marks, origin: Origin) -> Reloaded
+    needs { std.sys.Fs }
+{
     try {
         let notes: Vec<str> = []
         let left_out: Vec<str> = []
         let packs = pack.Packs.reopen_world(".", folder, marks.packs, mut left_out, mut notes)?
         let (game, kept) = Game.load(packs, compression, numbering, notes)?
+        if origin.source != .Nothing && game.data.biomes != origin.biomes { return .Broken { why: OTHER_BIOMES.clone() } }
         let change = kept.change_since(marks)
         marks = kept.marks()
-        .Fresh { game, change, left_out }
+        let has_old_terrain = if origin.source is .Generated { dimension, .. } { terrain.kind_of(packs, dimension)? != origin.source } else { false }
+        .Fresh { game, change, left_out, has_old_terrain }
     } catch {
         net.DataError { what } => .Broken { why: what },
         pack.BadPack { place, why } => .Broken { why: pack.BadPack { place, why }.text() },
@@ -76,9 +87,9 @@ layer driver.Reloader.AtOnce(network: view net.Network, folder: str, marks: view
     fn reload(mut engine: world.Engine, who: world.Answers) fails { std.sys.IoError } {
         engine.answer(who, "commands.reload.success", false)
         let numbering = engine.blocks.numbering()
-        let answer = marks.with { mut m => read_again(folder, .None, numbering, mut m) }
+        let answer = marks.with { mut m => read_again(folder, .None, numbering, mut m, Origin { source: .Nothing, biomes: [] }) }
         match move answer {
-            .Fresh { game, change, left_out } => {
+            .Fresh { game, change, left_out, .. } => {
                 for pack in left_out { std.sys.Stdio.eprintln("Left out: $pack") }
                 game.start(change, mut engine, network)?
             }
@@ -120,9 +131,10 @@ fn Reloads.take_over(mut r: Reloads, move answer: Reloaded, mut engine: world.En
 {
     let waiting = std.mem.take(mut r.waiting)
     match move answer {
-        .Fresh { game, change, left_out } => {
+        .Fresh { game, change, left_out, has_old_terrain } => {
             let texts: Vec<str> = ["Reloaded ${change.packs.len()} data packs"]
             for pack in left_out { texts.push("Left out: $pack") }
+            if has_old_terrain { texts.push(OLD_TERRAIN.clone()) }
             for text in texts {
                 std.sys.Stdio.eprintln(text)
                 for who in waiting { engine.say(who, text) }

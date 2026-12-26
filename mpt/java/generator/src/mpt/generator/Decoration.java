@@ -133,6 +133,15 @@ final class Decoration {
                 .getSection(y >> 4).getBlockState(x & 15, y & 15, z & 15), ChunkLayers::name);
     }
 
+    /** The light of these chunks. Nothing shines in from outside of them. */
+    Box light() {
+        var nine = new HashMap<ChunkPos, ProtoChunk>();
+        for (var pos : around(middle, 1)) {
+            nine.put(pos, chunk(pos));
+        }
+        return new Lights(world, middle, nine).levels();
+    }
+
     /** A line for each block with more than its state, with the loot table that fills it later. */
     List<String> blockEntities() {
         return around(middle, 1).stream().map(this::chunk)

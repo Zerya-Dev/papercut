@@ -1,0 +1,393 @@
+namespace world
+
+const WATER_DELAY: u32 = 5
+const LAVA_DELAY: u32 = 30
+const FAST_LAVA_DELAY: u32 = 10
+/// What a spring needs to become a bubble column, and how long a column that lost its ground stays.
+const COLUMN_DELAY: u32 = 20
+const COLUMN_END_DELAY: u32 = 5
+/// The number of the noise and the smoke for clients.
+const LAVA_HISSES: i32 = 1501
+/// Lava with less than this in a place keeps water out.
+const THICK_LAVA: u8 = 4
+/// The search for a place to fall down stays this near, in both directions.
+const FARTHEST_SIGHT: i32 = 5
+const SEARCH_WIDTH: i32 = 2 * FARTHEST_SIGHT + 1
+
+/// North, east, south, west: the order in which places are looked at.
+const LOOK_ORDER: [Face; 4] = [.North, .East, .South, .West]
+/// The order in which they get something.
+const FLOW_ORDER: [Face; 4] = [.North, .South, .West, .East]
+/// Where lava looks for what makes it hard.
+const MEETING_ORDER: [Face; 5] = [.Up, .North, .South, .West, .East]
+
+@derive(Copy, Eq, Show)
+pub enum Liquid { None, Water, Lava }
+
+/// `level` is the number in the block state: 0 for a spring, then less and less up to 7, and 8 for what falls.
+@derive(Copy, Eq, Show)
+pub struct Flow { pub liquid: Liquid = .None, pub level: u8 = 0 }
+
+const FALLING: u8 = 8
+
+/// What a place lets in. A block that can be waterlogged stays, and takes only springs.
+@derive(Copy, Eq, Show)
+enum Intake { Nothing, Springs, Everything }
+
+/// What fluids turn into. Air where no pack has the block.
+@derive(Copy)
+struct Products {
+    lava: BlockState = BlockState.AIR,
+    stone: BlockState = BlockState.AIR,
+    cobblestone: BlockState = BlockState.AIR,
+    obsidian: BlockState = BlockState.AIR,
+    basalt: BlockState = BlockState.AIR,
+    brittle_ice: BlockState = BlockState.AIR,
+    column: BlockState = BlockState.AIR,
+    soul_soil: BlockState = BlockState.AIR,
+    blue_ice: BlockState = BlockState.AIR,
+}
+
+/// What the ground below water does to it.
+@derive(Copy, Eq)
+enum Pull { None, Up, Down }
+
+pub fn Flow.is_spring(flow: Flow) -> bool { flow.liquid != .None && flow.level == 0 }
+
+/// From 1 to 8.
+pub fn Flow.amount(flow: Flow) -> u8 { if flow.level == 0 || flow.level == FALLING { 8 } else { 8 - flow.level } }
+
+pub fn Facts.flow(facts: Facts) -> Flow {
+    match facts.fluid {
+        .None => Flow {},
+        .Water => Flow { liquid: .Water },
+        .Lava => Flow { liquid: .Lava },
+        .FlowingWater => Flow { liquid: .Water, level: if facts.fluid_level == 8 { FALLING } else { 8 - facts.fluid_level } },
+        .FlowingLava => Flow { liquid: .Lava, level: if facts.fluid_level == 8 { FALLING } else { 8 - facts.fluid_level } },
+    }
+}
+
+fn Flow.height(flow: Flow) -> f32 { flow.amount().to_f32() / 9.0 }
+
+/// How high the fluid stands in its block.
+pub fn Chunks.fluid_height(chunks: Chunks, blocks: Blocks, pos: BlockPos) -> f32 {
+    let flow = blocks.facts(chunks.get(pos)).flow()
+    if flow.liquid == .None { return 0.0 }
+    if blocks.facts(chunks.get(pos.step(.Up))).flow().liquid == flow.liquid { 1.0 } else { flow.height() }
+}
+
+fn Facts.takes(facts: Facts, flow: Flow) -> bool {
+    match facts.intake { .Nothing => false, .Springs => flow == Flow { liquid: .Water }, .Everything => true }
+}
+
+fn Blocks.fluid_state(blocks: Blocks, flow: Flow) -> BlockState {
+    let spring = if flow.liquid == .Water { blocks.water } else { blocks.products.lava }
+    BlockState { id: spring.id + flow.level.to_u16() }
+}
+
+fn Blocks.fluid_block(blocks: Blocks, liquid: Liquid) -> u16 { blocks.block_of(if liquid == .Water { blocks.water } else { blocks.products.lava }) }
+
+fn Blocks.mark_fluids(mut blocks: Blocks) {
+    let washed = blocks.in_tag("minecraft:washed_away_by_fluids")
+    for i in 0..blocks.facts.len() {
+        let number = blocks.block_of[i].to_u64()
+        let kind = blocks.kinds[number]
+        let is_double = kind.behavior == .Slab && kind.get(kind.form, BlockState { id: i.to_u16() }) == SLAB_DOUBLE
+        blocks.facts[i].intake = if kind.wetness == .Only || kind.keeps_dry || is_double { .Nothing }
+            else if kind.water.count > 1 { .Springs } else if washed[number] { .Everything } else { .Nothing }
+        if blocks.facts[i].fluid == .Water && kind.behavior != .Fluid { blocks.kinds[number].may_be_wet = true }
+    }
+    let (up, down) = (blocks.in_tag("minecraft:enables_bubble_column_push_up"), blocks.in_tag("minecraft:enables_bubble_column_drag_down"))
+    blocks.pulls = [if up[i] { .Up } else if down[i] { .Down } else { .None } for i in 0..up.len()]
+    blocks.products = Products {
+        lava: blocks.usual("lava"), stone: blocks.usual("stone"), cobblestone: blocks.usual("cobblestone"),
+        obsidian: blocks.usual("obsidian"), basalt: blocks.usual("basalt"), brittle_ice: blocks.usual("brittle_ice"),
+        column: blocks.usual("bubble_column"), soul_soil: blocks.usual("soul_soil"), blue_ice: blocks.usual("blue_ice"),
+    }
+}
+
+/// The default state of a block, or air if there is none with this name.
+fn Blocks.usual(blocks: Blocks, name: str) -> BlockState {
+    if blocks.by_name.lookup_str(name) is .Some(number) { blocks.kinds[number.to_u64()].default } else { BlockState.AIR }
+}
+
+fn Blocks.pull_of(blocks: Blocks, state: BlockState) -> Pull { blocks.pulls[blocks.block_of(state).to_u64()] }
+
+/// Whether anything can pass the side between two blocks.
+fn Blocks.is_open_between(blocks: Blocks, from: BlockState, to: BlockState, way: Face) -> bool {
+    let (a, b) = (blocks.facts(from).collision, blocks.facts(to).collision)
+    if a == EMPTY_SHAPE && b == EMPTY_SHAPE { return true }
+    if a == CUBE_SHAPE || b == CUBE_SHAPE { return false }
+    !blocks.shapes.close_together(a, b, way)
+}
+
+fn World.flow(w: World, blocks: Blocks, pos: BlockPos) -> Flow { blocks.facts(w.chunks.get(pos)).flow() }
+
+/// How much a flow loses with every block.
+fn World.loss(w: World, liquid: Liquid) -> u8 { if liquid == .Lava && !w.climate.fast_lava { 2 } else { 1 } }
+
+/// How far a flow looks for a place to fall down.
+fn World.sight(w: World, liquid: Liquid) -> u32 { if liquid == .Lava && !w.climate.fast_lava { 2 } else { 4 } }
+
+fn World.flow_delay(w: World, liquid: Liquid) -> u32 {
+    if liquid == .Water { WATER_DELAY } else if w.climate.fast_lava { FAST_LAVA_DELAY } else { LAVA_DELAY }
+}
+
+fn World.ask_flow(mut w: World, blocks: Blocks, pos: BlockPos, liquid: Liquid, delay: u32) {
+    w.requests += 1
+    w.flows.add(pos, blocks.fluid_block(liquid), w.tick + delay.to_u64(), PRIORITY_NORMAL, w.requests)
+}
+
+fn World.run_flows(mut w: World, blocks: Blocks) {
+    w.flows.start(w.tick, w.chunks)
+    let lava = blocks.block_of(blocks.products.lava)
+    while w.flows.next() is .Some(due) {
+        w.meter.begin(.FlowTick, due.block, due.pos)
+        w.flow_tick(blocks, due.pos, if due.block == lava { .Lava } else { .Water })
+        w.meter.end()
+    }
+}
+
+fn World.flow_tick(mut w: World, blocks: Blocks, pos: BlockPos, liquid: Liquid) {
+    let state = w.chunks.get(pos)
+    let flow = blocks.facts(state).flow()
+    if flow.liquid != liquid { return }
+    if flow.level != 0 {
+        let next = w.new_flow(blocks, pos, state, liquid)
+        if next.liquid == .None {
+            w.change(blocks, pos, BlockState.AIR, .Ordinary)
+        } else if next != flow {
+            let delay = w.flow_delay(liquid)
+            if liquid == .Lava && w.rises_slowly(blocks, pos, flow, next) { delay *= 4 }
+            w.change(blocks, pos, blocks.fluid_state(next), .Ordinary)
+            w.ask_flow(blocks, pos, liquid, delay)
+        }
+        state = w.chunks.get(pos)
+        flow = blocks.facts(state).flow()
+    }
+    if flow.liquid != .None { w.spread(blocks, pos, state, flow) }
+}
+
+/// Lava that gets higher takes its time, three times out of four.
+fn World.rises_slowly(mut w: World, blocks: Blocks, pos: BlockPos, flow: Flow, next: Flow) -> bool {
+    flow.level != FALLING && next.level != FALLING && next.amount() > flow.amount()
+        && w.flow(blocks, pos.step(.Up)).liquid != .Lava && w.random.below(4) != 0
+}
+
+/// What would be at `pos`, where `state` is now, if it held this liquid and was no spring.
+fn World.new_flow(w: World, blocks: Blocks, pos: BlockPos, state: BlockState, liquid: Liquid) -> Flow {
+    let most: u8 = 0
+    let springs: u8 = 0
+    for side in LOOK_ORDER {
+        let beside = w.chunks.get(pos.step(side))
+        let flow = blocks.facts(beside).flow()
+        if flow.liquid != liquid || !blocks.is_open_between(state, beside, side) { continue }
+        most = std.num.max(most, flow.amount())
+        if flow.level == 0 { springs += 1 }
+    }
+    if springs >= 2 && (if liquid == .Water { w.water_springs } else { w.lava_springs }) {
+        let below = blocks.facts(w.chunks.get(pos.step(.Down)))
+        if below.is_legacy_solid() || below.flow() == (Flow { liquid }) { return Flow { liquid } }
+    }
+    let above = w.chunks.get(pos.step(.Up))
+    if blocks.facts(above).flow().liquid == liquid && blocks.is_open_between(state, above, .Up) { return Flow { liquid, level: FALLING } }
+    let loss = w.loss(liquid)
+    if most > loss { Flow { liquid, level: 8 - (most - loss) } } else { Flow {} }
+}
+
+/// Whether a liquid gets from one block into the one beside it, which may still refuse it.
+fn Blocks.may_enter(blocks: Blocks, from: BlockState, to: BlockState, way: Face, liquid: Liquid) -> bool {
+    let facts = blocks.facts(to)
+    facts.intake != .Nothing && facts.flow() != (Flow { liquid }) && blocks.is_open_between(from, to, way)
+}
+
+/// Whether what falls gets from here into the block below.
+fn Blocks.is_hole(blocks: Blocks, state: BlockState, below: BlockState, liquid: Liquid) -> bool {
+    let facts = blocks.facts(below)
+    (facts.flow().liquid == liquid || facts.intake == .Everything) && blocks.is_open_between(state, below, .Down)
+}
+
+fn World.yields(w: World, blocks: Blocks, pos: BlockPos, there: BlockState, next: Flow, way: Face) -> bool {
+    let flow = blocks.facts(there).flow()
+    match flow.liquid {
+        .None => true,
+        .Water => way == .Down && next.liquid != .Water,
+        .Lava => next.liquid == .Water && (flow.amount() >= THICK_LAVA || w.flow(blocks, pos.step(.Up)).liquid == .Lava),
+    }
+}
+
+fn World.spread(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, flow: Flow) {
+    let under = pos.step(.Down)
+    let below = w.chunks.get(under)
+    if blocks.may_enter(state, below, .Down, flow.liquid) {
+        let next = w.new_flow(blocks, under, below, flow.liquid)
+        if blocks.facts(below).takes(next) && w.yields(blocks, under, below, next, .Down) {
+            w.flow_into(blocks, under, next, .Down)
+            if w.springs_beside(blocks, pos, flow.liquid) >= 3 { w.spread_sideways(blocks, pos, state, flow) }
+            return
+        }
+    }
+    if flow.level == 0 || !blocks.is_hole(state, below, flow.liquid) { w.spread_sideways(blocks, pos, state, flow) }
+}
+
+fn World.springs_beside(w: World, blocks: Blocks, pos: BlockPos, liquid: Liquid) -> u8 {
+    let count: u8 = 0
+    for side in LOOK_ORDER { if w.flow(blocks, pos.step(side)) == (Flow { liquid }) { count += 1 } }
+    count
+}
+
+/// Only the sides with the shortest way to a place to fall down get something.
+fn World.spread_sideways(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, flow: Flow) {
+    let liquid = flow.liquid
+    if flow.level != FALLING && flow.amount() <= w.loss(liquid) { return }
+    let open: Vec<Front> = []
+    let given: [Flow; 6] = [Flow {}; 6]
+    for side in FLOW_ORDER {
+        let place = pos.step(side)
+        let there = w.chunks.get(place)
+        if !blocks.may_enter(state, there, side, liquid) { continue }
+        let next = w.new_flow(blocks, place, there, liquid)
+        if !blocks.facts(there).takes(next) { continue }
+        open.push(Front { pos: place, state: there, came: side, sides: side_bit(side) })
+        if w.yields(blocks, place, there, next, side) { given[side.index().to_u64()] = next }
+    }
+    // The search is what takes time in a wide fall, where nobody beside has room.
+    if std.slice.all(given, { next => next.liquid == .None }) { return }
+    let sides = if open.len() == 1 { open[0].sides } else { w.sides_to_fall(blocks, pos, move open, liquid) }
+    for side in FLOW_ORDER {
+        let next = given[side.index().to_u64()]
+        if sides & side_bit(side) != 0 && next.liquid != .None { w.flow_into(blocks, pos.step(side), next, side) }
+    }
+}
+
+/// A place at the edge of a search that began beside the flowing block. `sides` are the first steps of all ways that
+/// lead here and arrive with the step `came`.
+@derive(Copy)
+struct Front { pos: BlockPos, state: BlockState, came: Face, sides: u8 }
+
+/// Searches in rings around `from`, and stops at the first ring with a place to fall down. The answer is the first steps
+/// of all ways that reach one there, or every side of `open` if there is none in sight. No way turns back at once.
+fn World.sides_to_fall(w: World, blocks: Blocks, from: BlockPos, move open: Vec<Front>, liquid: Liquid) -> u8 {
+    let all = open.fold(0u8, { sides, front => sides | front.sides })
+    // For each place in `SEARCH_WIDTH` squared, and each of the four ways to arrive.
+    let seen: [u8; 484] = [0; 484]
+    let ring = move open
+    for step in 0..=w.sight(liquid) {
+        let falls = ring.fold(0u8, { sides, front =>
+            if sides & front.sides != front.sides && blocks.is_hole(front.state, w.chunks.get(front.pos.step(.Down)), liquid) { sides | front.sides } else { sides }
+        })
+        if falls != 0 { return falls }
+        if step == w.sight(liquid) { break }
+        let wider: Vec<Front> = []
+        for front in ring {
+            for side in FLOW_ORDER {
+                if side == front.came.opposite() { continue }
+                let place = front.pos.step(side)
+                let cell = (place.x - from.x + FARTHEST_SIGHT) * SEARCH_WIDTH + place.z - from.z + FARTHEST_SIGHT
+                let at = (cell * 4 + side.index().to_i32() - 2).to_u64()
+                let fresh = front.sides & ~seen[at]
+                if fresh == 0 { continue }
+                seen[at] = seen[at] | fresh
+                let there = w.chunks.get(place)
+                if blocks.facts(there).intake != .Everything || !blocks.may_enter(front.state, there, side, liquid) { continue }
+                wider.push(Front { pos: place, state: there, came: side, sides: fresh })
+            }
+        }
+        ring = move wider
+    }
+    all
+}
+
+fn World.flow_into(mut w: World, blocks: Blocks, pos: BlockPos, next: Flow, way: Face) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let facts = blocks.facts(state)
+    if next.liquid == .Lava && way == .Down && facts.flow().liquid == .Water {
+        if kind.behavior == .Fluid { w.change(blocks, pos, blocks.products.stone, .Ordinary) }
+        w.outputs.push(.Happened { pos, event: LAVA_HISSES, detail: 0 })
+        return
+    }
+    if facts.intake == .Springs {
+        if facts.fluid != .None || next != (Flow { liquid: .Water }) { return }
+        w.change(blocks, pos, kind.with_flag(kind.with_flag(state, kind.lit, false), kind.water, true), .Ordinary)
+        w.ask_flow(blocks, pos, .Water, WATER_DELAY)
+        return
+    }
+    if !facts.is_air() {
+        if next.liquid == .Lava { w.outputs.push(.Happened { pos, event: LAVA_HISSES, detail: 0 }) }
+        if kind.behavior != .Fluid {
+            w.fall_off(blocks, pos)
+        }
+    }
+    w.change(blocks, pos, blocks.fluid_state(next), .Ordinary)
+}
+
+/// The fluid at `pos` was written, or a block beside it was.
+fn World.feel_fluid(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let liquid = blocks.facts(state).flow().liquid
+    if w.meets(blocks, pos, state, liquid) { return }
+    w.ask_flow(blocks, pos, liquid, w.flow_delay(liquid))
+    if state == blocks.water { w.ask_column(blocks, pos) }
+}
+
+/// Shape news for the blocks of water and lava.
+fn World.watch_fluid(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState) {
+    let flow = blocks.facts(state).flow()
+    if flow.level == 0 || blocks.facts(told).flow().is_spring() { w.ask_flow(blocks, pos, flow.liquid, w.flow_delay(flow.liquid)) }
+    if side == .Down && state == blocks.water { w.ask_column(blocks, pos) }
+}
+
+/// Lava gets hard beside water, and water beside blue ice.
+fn World.meets(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, liquid: Liquid) -> bool {
+    let products = blocks.products
+    if liquid == .Water {
+        let is_cold = products.brittle_ice != BlockState.AIR && std.slice.any(LOOK_ORDER, { side => w.chunks.get(pos.step(side)) == products.blue_ice })
+        if is_cold { w.change(blocks, pos, products.brittle_ice, .Ordinary) }
+        return is_cold
+    }
+    let is_on_soul_soil = products.soul_soil != BlockState.AIR && w.chunks.get(pos.step(.Down)) == products.soul_soil
+    for side in MEETING_ORDER {
+        let beside = w.chunks.get(pos.step(side))
+        let result = if blocks.facts(beside).flow().liquid == .Water {
+            if state == products.lava { products.obsidian } else { products.cobblestone }
+        } else if is_on_soul_soil && beside == products.blue_ice { products.basalt } else { continue }
+        w.change(blocks, pos, result, .Ordinary)
+        w.outputs.push(.Happened { pos, event: LAVA_HISSES, detail: 0 })
+        return true
+    }
+    false
+}
+
+fn World.ask_column(mut w: World, blocks: Blocks, pos: BlockPos) {
+    if blocks.pull_of(w.chunks.get(pos.step(.Down))) != .None { w.schedule_tick(pos, blocks.block_of(blocks.water), COLUMN_DELAY, PRIORITY_NORMAL) }
+}
+
+/// Shape news for a bubble column.
+fn World.watch_column(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, side: Face, told: BlockState) {
+    let below = w.chunks.get(pos.step(.Down))
+    let is_held = blocks.kind(below).behavior == .BubbleColumn || blocks.pull_of(below) != .None
+    if !is_held || side == .Down || side == .Up && told == blocks.water {
+        w.schedule_tick(pos, blocks.block_of(state), COLUMN_END_DELAY, PRIORITY_NORMAL)
+    }
+}
+
+/// Everything above follows the ground of the column at once, up to the first block that does already.
+fn World.run_column(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let below = w.chunks.get(pos.step(.Down))
+    let column = blocks.kind(blocks.products.column)
+    let next = if blocks.kind(below).behavior == .BubbleColumn { below } else {
+        match blocks.pull_of(below) {
+            .Up => column.with_flag(column.default, column.mark, false),
+            .Down => column.with_flag(column.default, column.mark, true),
+            .None => blocks.water,
+        }
+    }
+    let place = pos
+    let there = state
+    while there == blocks.water || blocks.kind(there).behavior == .BubbleColumn {
+        w.change(blocks, place, next, .Quiet)
+        place = place.step(.Up)
+        there = w.chunks.get(place)
+        if there == next { break }
+    }
+}
