@@ -38,6 +38,7 @@ pub struct Orb {
     pub count: i32 = 1,
     pub age: i32 = 0,
     priv health: i32 = ORB_HEALTH,
+    pub plight: Plight = Plight {},
     pub ticks: i32 = 0,
     /// The place and the velocity with which it came into the world, which is what players see first.
     pub born: (Spot, Spot),
@@ -70,7 +71,7 @@ pub fn Orbs.find(o: Orbs, id: i32) -> Option<u64> { o.list.find_index({ orb => o
 
 /// One that somebody asks for. Without a `velocity` it jumps up.
 pub struct Glow {
-    pub uuid: (u64, u64), pub at: Spot, pub value: i32, pub count: i32 = 1, pub age: i32 = 0, pub velocity: Option<Spot> = .None, pub yaw: f32 = 0.0, pub seed: i64,
+    pub uuid: (u64, u64), pub at: Spot, pub value: i32, pub count: i32 = 1, pub age: i32 = 0, pub velocity: Option<Spot> = .None, pub yaw: f32 = 0.0, pub seed: i64, pub plight: Plight = Plight {},
     /// Starts its random numbers anew after it appeared.
     pub first_draw: Option<i64> = .None,
 }
@@ -90,7 +91,7 @@ pub fn Orbs.add(mut o: Orbs, id: i32, glow: Glow) {
     let body = Body { at: glow.at, velocity, yaw, half: ORB_HALF, height: ORB_HEIGHT, is_thing: true }
     o.sections.add(o.list.len().to_u32(), glow.at)
     o.sections.widen(ORB_HALF, ORB_HEIGHT)
-    o.list.push(Orb { id, uuid: glow.uuid, body, value: glow.value, count: std.num.max(glow.count, 1), age: glow.age, born: (glow.at, velocity), random })
+    o.list.push(Orb { id, uuid: glow.uuid, body, value: glow.value, count: std.num.max(glow.count, 1), age: glow.age, born: (glow.at, velocity), random, plight: glow.plight })
 }
 
 /// The nearest place for a new orb that no block takes.
@@ -135,7 +136,7 @@ pub fn Orbs.act_before<T: Terrain>(mut o: Orbs, s: Scene<T>, id: i32, mut events
         if o.list[i].ticks % JOIN_PAUSE == 1 { o.take_in_others(i) }
         s.move_orb(mut o.list[i], mut o.solids, mut events)
         // There is no pause between two wounds as with mobs.
-        if o.list[i].body.is_hurt { o.list[i].health -= 1 }
+        if o.list[i].body.is_pricked { o.list[i].health -= 1 }
         o.sections.moved(i.to_u32(), at, o.list[i].body.at)
         o.list[i].age += 1
         let (lowest, _) = s.heights()
@@ -167,12 +168,15 @@ fn Scene.move_orb<T: Terrain>(s: Scene<T>, mut orb: Orb, mut solids: Vec<Box>, m
     orb.body.is_marked = false
     orb.body.has_bounced = false
     orb.leader = s.leader_of(orb)
-    if orb.leader.is_none() && s.is_resting(orb.body) {
+    if orb.leader.is_none() && orb.plight.code() == 0 && s.is_resting(orb.body) {
         s.lie_still(mut orb.body)
         return
     }
     let before = orb.body.velocity
     let around = s.surroundings(orb.body, ORB_EYES)
+    if orb.plight.burn(around.lava > 0.0) { orb.health -= BURN_DAMAGE.to_i32() }
+    orb.plight.is_alight = orb.plight.fire > 0
+    if orb.health <= 0 { return }
     s.drift(mut orb.body, around)
     let is_stuck = !s.is_free(orb.body.box().shrunk(), mut solids)
     if around.eyes_in_water {
@@ -193,16 +197,18 @@ fn Scene.move_orb<T: Terrain>(s: Scene<T>, mut orb: Orb, mut solids: Vec<Box>, m
     let v = orb.body.velocity
     orb.body.velocity = Spot { x: v.x * drag, y: v.y * drag, z: v.z * drag }
     if orb.body.on_ground && falls < -ORB_GRAVITY { orb.body.velocity.y = -falls * ORB_REBOUND }
-    let lavas = if orb.body.touched.any({ part => part.lava }) { s.lavas_on(orb.body.box().moved(from.minus(orb.body.at)), orb.body.at.minus(from)) } else { 0 }
+    let ordeal = orb.plight.feel_as_thing(orb.body, mut orb.random, mut events)
+    orb.health -= ordeal.fire.to_i32()
+    let lavas = if ordeal.lava > 0.0 { s.lavas_on(orb.body.box().moved(from.minus(orb.body.at)), orb.body.at.minus(from)) } else { 0 }
     for _ in 0..lavas {
         if orb.health <= 0 { break }
-        orb.health -= LAVA_DAMAGE.to_i32()
+        orb.health -= ordeal.lava.to_i32()
         orb.body.is_marked = true
         events.push(.Sound { sound: BURN, by_player: false, at: orb.body.at, volume: BURN_LOUDNESS, pitch: 2.0f32 + orb.random.float() * 0.4 })
     }
     let is_dry = around.water == 0.0 && around.lava == 0.0
     let was_free = !is_stuck && orb.body.velocity == Spot { x: before.x * drag, y: before.y, z: before.z * drag }
-    if orb.leader.is_none() && is_dry && was_free && orb.body.on_ground && !orb.body.is_hurt && orb.body.at == from { orb.body.rest = Rest { version: s.version, at: from, velocity: orb.body.velocity } }
+    if orb.leader.is_none() && is_dry && was_free && orb.body.on_ground && !orb.body.is_hurt && orb.plight.code() == 0 && orb.body.at == from { orb.body.rest = Rest { version: s.version, at: from, velocity: orb.body.velocity } }
 }
 
 /// Always the same way in the same tick, whatever it drew before.
@@ -289,6 +295,7 @@ pub fn Orbs.hash(o: Orbs) -> u64 {
         orb.body.digest(mut sum)
         sum.add_two(orb.age, orb.leader ?? 0)
         sum.add_two(orb.health, 0)
+        if orb.plight.code() != 0 { sum.add(orb.plight.code()) }
         sum.add(orb.random.state())
     }
     sum.sum
@@ -307,6 +314,7 @@ pub struct KeptOrb {
     pub count: i32 = 1,
     pub age: i32 = 0,
     pub health: i32 = ORB_HEALTH,
+    pub fire: i32 = 0,
     pub extra: Vec<u8> = [],
 }
 
@@ -316,7 +324,7 @@ fn Orb.kept(orb: Orb) -> KeptOrb {
     let body = orb.body
     KeptOrb {
         uuid: orb.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, on_ground: body.on_ground, fall: body.fall, value: orb.value, count: orb.count,
-        age: orb.age, health: orb.health, extra: orb.extra.clone(),
+        age: orb.age, health: orb.health, fire: orb.plight.fire, extra: orb.extra.clone(),
     }
 }
 
@@ -326,7 +334,7 @@ pub fn Orbs.take_out(mut o: Orbs, leaves: (Spot) -> bool) {
 }
 
 pub fn Orbs.bring(mut o: Orbs, id: i32, k: KeptOrb, seed: i64) {
-    o.add(id, Glow { uuid: k.uuid, at: k.at, value: k.value, count: k.count, age: k.age, velocity: .Some(k.velocity), yaw: k.yaw, seed })
+    o.add(id, Glow { uuid: k.uuid, at: k.at, value: k.value, count: k.count, age: k.age, velocity: .Some(k.velocity), yaw: k.yaw, seed, plight: Plight.with(k.fire, FULL_AIR, 0) })
     let i = o.list.len() - 1
     o.list[i].health = k.health
     o.list[i].body.on_ground = k.on_ground
