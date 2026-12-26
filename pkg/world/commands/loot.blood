@@ -1,0 +1,288 @@
+namespace world
+
+/// Rolls a table and puts away what it gives.
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "loot", level: 2)
+enum LootCommand {
+    @Syntax(usage: "give <players> <from>") Give { players: Players, from: LootSource }
+    @Syntax(usage: "insert <targetPos> <from>") Insert { targetPos: BlockPlace, from: LootSource }
+    @Syntax(usage: "spawn <targetPos> <from>") Spawn { targetPos: Position, from: LootSource }
+    @Syntax(usage: "replace block <targetPos> <slot> <from>") Replace { targetPos: BlockPlace, slot: SinglePlace, from: LootSource }
+    @Syntax(usage: "replace block <targetPos> <slot> <count> <from>") ReplaceSome { targetPos: BlockPlace, slot: SinglePlace, count: HowMany, from: LootSource }
+    @Syntax(usage: "replace entity <entities> <slot> <from>") ReplaceOf { entities: Entities, slot: SinglePlace, from: LootSource }
+    @Syntax(usage: "replace entity <entities> <slot> <count> <from>") ReplaceSomeOf { entities: Entities, slot: SinglePlace, count: HowMany, from: LootSource }
+}
+
+@derive(Eq, Show, Syntax)
+enum LootSource {
+    @Syntax(usage: "loot <loot_table>") Table { loot_table: ChestTable }
+    @Syntax(usage: "fish <loot_table> <pos> [<tool>]") Fish { loot_table: FishingTable, pos: BlockPlace, tool: Option<GivenItem> }
+    @Syntax(usage: "fish <loot_table> <pos> mainhand") FishWithHand { loot_table: FishingTable, pos: BlockPlace }
+    @Syntax(usage: "fish <loot_table> <pos> offhand") FishWithOffHand { loot_table: FishingTable, pos: BlockPlace }
+    @Syntax(usage: "mine <pos> [<tool>]") Mine { pos: BlockPlace, tool: Option<GivenItem> }
+    @Syntax(usage: "mine <pos> mainhand") MineWithHand { pos: BlockPlace }
+    @Syntax(usage: "mine <pos> offhand") MineWithOffHand { pos: BlockPlace }
+    @Syntax(usage: "kill <target>") Kill { target: OneEntity }
+}
+
+@derive(Copy, Eq, Show)
+enum Tool { Hand, OffHand, Given { stack: item.Stack } }
+
+/// A table by its name, or written out.
+@derive(Eq, Show)
+enum GivenTable { Named { number: u32 }, Written { text: nbt.Value } }
+
+/// It knows neither a tool nor a block.
+@derive(Eq, Show)
+struct ChestTable { table: GivenTable }
+
+@derive(Eq, Show)
+struct FishingTable { table: GivenTable }
+
+impl Syntax for ChestTable {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .LootTable { context: "chest" }, mut ends) }
+    fn read(mut line: Line, blocks: Blocks) -> ChestTable fails { Confusion, Missing } { ChestTable { table: line.loot_table(blocks, false)? } }
+}
+
+impl Syntax for FishingTable {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .LootTable { context: "fishing" }, mut ends) }
+    fn read(mut line: Line, blocks: Blocks) -> FishingTable fails { Confusion, Missing } { FishingTable { table: line.loot_table(blocks, true)? } }
+}
+
+fn Line.loot_table(mut line: Line, blocks: Blocks, has_tool: bool) -> GivenTable fails { Confusion, Missing } {
+    if line.peek() == '{' {
+        let text = line.data()?
+        if text is .Compound(fields) && fields.get("pools") is .Some(pools) && pools.kind() != .List { fail unreadable("Not a list: ${pools.format()}", line.at) }
+        try {
+            let table = blocks.written_table(text)?
+            check_asks(table, has_tool)?
+            if blocks.loot.tables.has_unread(table) { line.lacking = .Some("way to read this loot table") }
+        } catch {
+            item.BadTable { .. } => { line.lacking = .Some("way to read this loot table") },
+            _ => ?,
+        }
+        return .Written { text }
+    }
+    let id = line.id()?
+    if blocks.loot.tables.is_unread(id) { line.lacking = .Some("way to read the loot table $id") }
+    let number = blocks.loot.tables.find(id) ?? if line.lacking.is_some() { 0 } else { fail no_such_element(id, "loot_table", line.at) }
+    check_asks(blocks.loot.tables.get(number), has_tool)?
+    .Named { number }
+}
+
+fn check_asks(table: item.Table, has_tool: bool) fails { Confusion } {
+    if table.asks_block || table.asks_tool && !has_tool { fail Confusion { key: "argument.resource.validation_failed", at: UNPLACED } }
+}
+
+fn Blocks.written_table(blocks: Blocks, text: nbt.Value) -> item.Table fails { item.BadTable } { item.Table.of_nbt(text, item.Names { items: blocks.items, registries: blocks.items.components.registries })? }
+
+@derive(Copy, Eq, Show)
+struct HowMany { number: u64 }
+
+/// One slot, not a group of them.
+@derive(Eq, Show)
+struct SinglePlace { name: str, number: u16 }
+
+impl Syntax for HowMany {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Integer { least: .Some(0), most: .None }, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> HowMany fails { Confusion, Missing } { HowMany { number: line.whole_number_from(0)?.to_u64() } }
+}
+
+impl Syntax for SinglePlace {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Slot, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> SinglePlace fails { Confusion, Missing } {
+        let name = line.slot_word()
+        let numbers = slot_numbers(name)
+        if numbers.is_empty() { fail Confusion { key: "slot.unknown", words: [text_word(name)], at: line.at } }
+        if name.ends_with("*") { fail Confusion { key: "slot.only_single_allowed", words: [text_word(name)], at: line.at } }
+        SinglePlace { name, number: numbers[0] }
+    }
+}
+
+/// What a source gave, and the table that the answer names.
+struct Haul { stacks: Vec<item.Stack>, table: Option<str> = .None }
+
+impl Command for LootCommand {
+    fn run(c: LootCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Give { players, from } => {
+                let who = players.found(mut w, source)?
+                let haul = w.haul(blocks, from, source)?
+                let counted: Vec<item.Stack> = []
+                for k in 0..who.len() {
+                    let i = w.player_of((who.at(k) ?? continue).entity) ?? continue
+                    for stack in haul.stacks { if w.players[i].bag.add(blocks.shelf(w.variants), stack).is_empty() { counted.push(stack) } }
+                    w.bag_changed(blocks, i)
+                }
+                w.tell_haul(blocks, source, counted, haul.table)
+            },
+            .Insert { targetPos, from } => {
+                let pos = targetPos.seen_from(w, source)?
+                let haul = w.haul(blocks, from, source)?
+                let _ = w.container_at(blocks, pos)?
+                w.unpack_for_command(blocks, pos)?
+                let slots = w.stacks_at(blocks, pos)
+                let counted: Vec<item.Stack> = []
+                for stack in haul.stacks { if put_in_order(mut slots, stack, blocks.shelf(w.variants)) { counted.push(stack) } }
+                w.put_by_command(blocks, pos, [i for i in 0..slots.len()], slots)
+                w.tell_haul(blocks, source, counted, haul.table)
+            },
+            .Spawn { targetPos, from } => {
+                let spot = targetPos.seen_from(source)
+                let haul = w.haul(blocks, from, source)?
+                for stack in haul.stacks { w.drop(blocks, entity.Spot { x: spot.x, y: spot.y, z: spot.z }, stack, DROP_WAIT, .None) }
+                w.tell_haul(blocks, source, haul.stacks, haul.table)
+            },
+            .Replace { targetPos, slot, from } => w.replace_in_block(blocks, targetPos, slot, .None, from, source)?,
+            .ReplaceSome { targetPos, slot, count, from } => w.replace_in_block(blocks, targetPos, slot, .Some(count.number), from, source)?,
+            .ReplaceOf { entities, slot, from } => w.replace_in_bags(blocks, entities, slot, .None, from, source)?,
+            .ReplaceSomeOf { entities, slot, count, from } => w.replace_in_bags(blocks, entities, slot, .Some(count.number), from, source)?,
+        }
+    }
+}
+
+/// Slot by slot: an empty one takes everything, a like stack takes what fits. False if nothing went in.
+fn put_in_order(mut slots: Vec<item.Stack>, stack: item.Stack, shelf: item.Shelf) -> bool {
+    let left = stack
+    for i in 0..slots.len() {
+        if left.is_empty() { break }
+        if slots[i].is_empty() {
+            slots[i] = left
+            return true
+        }
+        let most = shelf.most(left)
+        if !slots[i].is_like(left) || slots[i].count >= most { continue }
+        let part = std.num.min(left.count, most - slots[i].count)
+        slots[i] = slots[i].of(slots[i].count + part)
+        left = left.of(left.count - part)
+    }
+    left != stack
+}
+
+/// How many slots the container there has.
+fn World.container_at(w: World, blocks: Blocks, pos: BlockPos) -> u64 fails { Failure } {
+    if blocks.data_types.of(w.chunks.get(pos)) is .Some(type) && type.is_container && type.slots > 0 { return type.slots }
+    fail Failure { key: "commands.item.target.not_a_container", words: pos.words() }
+}
+
+/// Slots without a stack are emptied, and stacks without a slot are lost.
+fn World.replace_in_block(
+    mut w: World, blocks: Blocks, target: BlockPlace, slot: SinglePlace, count: Option<u64>, from: LootSource, source: Source,
+) -> i64 fails { Failure, Missing } {
+    let pos = target.seen_from(w, source)?
+    let haul = w.haul(blocks, from, source)?
+    let (size, first) = (w.container_at(blocks, pos)?, slot.number.to_u64())
+    if first >= size { fail Failure { key: "commands.item.target.no_such_slot", words: [number_word(first.to_i64())] } }
+    w.unpack_for_command(blocks, pos)?
+    let wanted = count ?? haul.stacks.len()
+    let stacks = w.stacks_at(blocks, pos)
+    let filled: Vec<u64> = []
+    let counted: Vec<item.Stack> = []
+    for k in 0..std.num.min(wanted, size - first) {
+        let stack = if k < haul.stacks.len() { haul.stacks[k] } else { item.Stack {} }
+        stacks[first + k] = stack
+        filled.push(first + k)
+        counted.push(stack)
+    }
+    w.put_by_command(blocks, pos, filled, stacks)
+    // A mistake of vanilla, which has written the slots before by then.
+    if wanted > size - first { fail Failure { key: "command.failed" } }
+    w.tell_haul(blocks, source, counted, haul.table)
+}
+
+fn World.replace_in_bags(
+    mut w: World, blocks: Blocks, target: Entities, slot: SinglePlace, count: Option<u64>, from: LootSource, source: Source,
+) -> i64 fails { Failure, Missing } {
+    let who = target.found(mut w, source)?
+    let haul = w.haul(blocks, from, source)?
+    let counted: Vec<item.Stack> = []
+    for n in 0..who.len() {
+        let i = w.player_of((who.at(n) ?? continue).entity) ?? fail Missing { what: "/loot for anything but players" }
+        for k in 0..std.num.min(count ?? haul.stacks.len(), CRAFTING_SLOT.to_u64()) {
+            let stack = if k < haul.stacks.len() { haul.stacks[k] } else { item.Stack {} }
+            let pocket = w.players[i].pocket(slot.number + k.to_u16()) ?? continue
+            if !pocket.takes(blocks.shelf(w.variants), stack) { continue }
+            w.put_in_pocket(i, pocket, stack)
+            counted.push(stack)
+        }
+    }
+    w.show_bags(blocks, who)
+    w.tell_haul(blocks, source, counted, haul.table)
+}
+
+/// Rolls the table in its sequence, which goes on even if nobody can take the stacks. Nothing breaks or dies.
+fn World.haul(mut w: World, blocks: Blocks, from: LootSource, source: Source) -> Haul fails { Failure } {
+    match from {
+        .Table { loot_table } => w.haul_from(blocks, loot_table.table, entity.Spot { x: source.x, y: source.y, z: source.z }, item.Stack {}, source),
+        .Fish { loot_table, pos, tool } => w.fish(blocks, loot_table.table, pos, .Given { stack: w.tool_of(blocks, tool) }, source)?,
+        .FishWithHand { loot_table, pos } => w.fish(blocks, loot_table.table, pos, .Hand, source)?,
+        .FishWithOffHand { loot_table, pos } => w.fish(blocks, loot_table.table, pos, .OffHand, source)?,
+        .Mine { pos, tool } => w.mine(blocks, pos, .Given { stack: w.tool_of(blocks, tool) }, source)?,
+        .MineWithHand { pos } => w.mine(blocks, pos, .Hand, source)?,
+        .MineWithOffHand { pos } => w.mine(blocks, pos, .OffHand, source)?,
+        .Kill { target } => {
+            let who = target.found(mut w, source)?
+            let kind = match who.entity {
+                .Player { .. } => return Haul { stacks: [], table: .Some("minecraft:entities/player") },
+                .Mob { id } => w.herd.lives[w.herd.find(id) ?? { return Haul { stacks: [] } }].kind,
+                .Item { .. } | .FallingBlock { .. } | .Orb { .. } => fail Failure { key: "commands.drop.no_loot_table.entity", words: [w.name_of(blocks, who.entity)] },
+            }
+            let spot = entity.Spot { x: source.x, y: source.y, z: source.z }
+            Haul { stacks: w.haul_from(blocks, .Named { number: blocks.loot.of_mob[kind.to_u64()] }, spot, item.Stack {}, source).stacks, table: .Some("minecraft:entities/${blocks.entities.kinds[kind.to_u64()].name}") }
+        },
+    }
+}
+
+fn World.haul_from(mut w: World, blocks: Blocks, given: GivenTable, spot: entity.Spot, tool: item.Stack, source: Source) -> Haul {
+    match given {
+        .Named { number } => w.haul_table(blocks, blocks.loot.tables.get(number), spot, tool, source),
+        .Written { text } => try { w.haul_table(blocks, blocks.written_table(text)?, spot, tool, source) } catch { item.BadTable { .. } => Haul { stacks: [] } },
+    }
+}
+
+fn World.haul_table(mut w: World, blocks: Blocks, table: item.Table, spot: entity.Spot, tool: item.Stack, source: Source) -> Haul {
+    let r = table.source(0, w.seed, w.loot)
+    let stacks = w.rolled(blocks, table, spot, tool, source.entity.is_some(), mut r)
+    table.give_back(0, r, mut w.loot)
+    Haul { stacks }
+}
+
+fn World.fish(mut w: World, blocks: Blocks, table: GivenTable, place: BlockPlace, tool: Tool, source: Source) -> Haul fails { Failure } {
+    let pos = place.seen_from(w, source)?
+    w.haul_from(blocks, table, middle_of(pos), w.tool_in(blocks, tool, source)?, source)
+}
+
+fn World.mine(mut w: World, blocks: Blocks, place: BlockPlace, tool: Tool, source: Source) -> Haul fails { Failure } {
+    let pos = place.seen_from(w, source)?
+    let state = w.chunks.get(pos)
+    let stack = w.tool_in(blocks, tool, source)?
+    let name = blocks.name_of(blocks.block_of(state))
+    if state == BlockState.AIR { fail Failure { key: "commands.drop.no_loot_table.block", words: [.Key { key: "block.minecraft.$name" }] } }
+    Haul { stacks: w.roll_loot(blocks, pos, state, stack, source.entity.is_some()), table: .Some("minecraft:blocks/$name") }
+}
+
+fn World.tool_of(mut w: World, blocks: Blocks, given: Option<GivenItem>) -> item.Stack {
+    if given is .Some(own) && own.number != 0 { w.variants.stack(blocks.items, own.number, 1, own.parts.clone()) } else { item.Stack {} }
+}
+
+fn World.tool_in(w: World, blocks: Blocks, tool: Tool, source: Source) -> item.Stack fails { Failure } {
+    let slot = match tool { .Given { stack } => return stack, .Hand => MAIN_HAND_SLOT, .OffHand => OFF_HAND_SLOT }
+    let holder = source.entity ?? fail Failure { key: "commands.drop.no_held_items", words: [text_word("Server")] }
+    let i = w.player_of(holder) ?? fail Failure { key: "commands.drop.no_held_items", words: [w.name_of(blocks, holder)] }
+    if w.players[i].pocket(slot) is .Some(pocket) { w.players[i].stack_in(pocket) } else { item.Stack {} }
+}
+
+/// Counts stacks, also those that are nothing, and tells only who asked.
+fn World.tell_haul(mut w: World, blocks: Blocks, source: Source, stacks: [item.Stack], table: Option<str>) -> i64 {
+    let count = stacks.len().to_i64()
+    let key = "commands.drop.success.${if count == 1 { "single" } else { "multiple" }}"
+    let words: Vec<Word> = [number_word(if count == 1 { stacks[0].count.to_i64() } else { count })]
+    if count == 1 { words.push(blocks.item_word(stacks[0].item, blocks.shelf(w.variants).parts(stacks[0]))) }
+    if table is .Some(name) {
+        key = "${key}_with_table"
+        words.push(text_word(name))
+    }
+    w.answer(source, key, words)
+    count
+}
