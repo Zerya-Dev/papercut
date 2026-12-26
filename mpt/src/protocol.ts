@@ -250,8 +250,11 @@ export type EntityChange =
    */
   | { change: "move"; pos?: Place; yaw?: number; pitch?: number; head?: number; ground?: boolean; steps?: MoveStep[] }
   | { change: "velocity"; velocity: Place }
-  /** Only what changed. Without a word about it, an entity is grown up, and its variant and health are not known. `points` are those of an orb. */
-  | { change: "state"; health?: number; baby?: boolean; variant?: string; points?: number }
+  /**
+   * Only what changed. Without a word about it, an entity is grown up, has full air and no frost, and its variant and health
+   * are not known. `points` are those of an orb.
+   */
+  | { change: "state"; health?: number; baby?: boolean; variant?: string; air?: number; frost?: number; points?: number }
   /** The slot `item` is what a dropped item or a frame holds. */
   | { change: "equip"; slot: string; item?: string; count?: number }
   | { change: "hurt"; by?: string; damage: string }
