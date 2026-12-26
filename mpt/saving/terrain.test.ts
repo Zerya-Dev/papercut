@@ -36,7 +36,7 @@ test("chunk: unfinished ones at the edge grow into the same hills", { timeout: 1
       biome_source: compound({ type: text("minecraft:multi_noise"), preset: text("minecraft:overworld") }),
     }))
   })
-  rmSync(join(world.folder, "dimensions"), { recursive: true })
+  rmSync(join(world.folder, "dimensions"), { recursive: true, force: true })
   await server.start()
   await server.visit(["Near"])
   await step(20)

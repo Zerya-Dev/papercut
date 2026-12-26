@@ -158,11 +158,11 @@ world-check *options: extract mpt-install
 saving-check *files: extract mpt-install
     @node mpt/src/cli.ts test {{ files }} --dir mpt/saving -e vanilla -e vanilla+papercut -e papercut+vanilla -e vanilla+papercut+vanilla
 
-# The same with Papercut alone, and broken worlds. Starts no Minecraft server
+# The same with Papercut alone, and broken worlds. Starts no Minecraft server. `just saving-check-alone 100` kills it more often
 [group("check one part")]
-saving-check-alone *files: extract mpt-install
-    @node mpt/src/cli.ts test {{ files }} --dir mpt/saving -e papercut
-    @node mpt/engines/saving.check.ts papercut
+saving-check-alone kills="3": extract mpt-install
+    @node mpt/src/cli.ts test --dir mpt/saving -e papercut
+    @node mpt/engines/saving.check.ts papercut {{ kills }}
 
 # The questions that the packet proxy answers, on small made-up captures
 [group("check one part")]
