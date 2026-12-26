@@ -38,7 +38,7 @@ const textsOf = {
     `piece minecraft:hut ${x * 16} 0 ${z * 16} ${x * 16 + 8} 5 ${z * 16 + 8} minecraft:hut/room ${x * 16} 0 ${z * 16} none none`,
     `piece minecraft:hut ${x * 16 + 9} 0 ${z * 16} ${x * 16 + 20} 5 ${z * 16 + 8} minecraft:hut/${wrong === "starts" ? "roof" : "shed"} ${x * 16 + 9} 0 ${z * 16} none none`,
   ] : [],
-  "block-entities": ([x, z]: Chunk) => [`${x * 16} 1 ${z * 16} minecraft:chest minecraft:chests/${wrong === "block-entities" ? "ruin" : "hut"} ${x + z} -`],
+  "block-entities": ([x, z]: Chunk) => [`${x * 16} 1 ${z * 16} minecraft:chest {LootTable:"minecraft:chests/${wrong === "block-entities" ? "ruin" : "hut"}",LootTableSeed:${x + z}L}`],
   updates: ([x, z]: Chunk) => [`${x * 16} 1 ${z * 16} ${wrong === "updates" ? "mark" : "fluid minecraft:water 0"}`],
   references: ([x, z]: Chunk) => [x - 1, x].filter((start) => isStart([start, z])).map((start) => `minecraft:hut ${start} ${z}`),
 }

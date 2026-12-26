@@ -7,7 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Registry;
@@ -181,14 +180,14 @@ final class Decoration {
     }
 
     private String describe(ProtoChunk chunk, BlockPos pos) {
-        var saved = chunk.getBlockEntityNbtForSaving(pos, world.game.registries());
         // Until somebody needs it, a chunk only notes that there is one.
-        var type = ((EntityBlock) chunk.getBlockState(pos).getBlock()).newBlockEntity(pos, chunk.getBlockState(pos)).getType();
-        var table = saved.getStringOr("LootTable", "-");
-        var seed = table.equals("-") ? "-" : String.valueOf(saved.getLongOr("LootTableSeed", 0));
-        var items = saved.getListOrEmpty("Items").compoundStream().map(item ->
-            item.getByteOr("Slot", (byte) 0) + ":" + item.getStringOr("id", "") + "*" + item.getIntOr("count", 1)).collect(Collectors.joining("+"));
-        return String.join(" ", at(pos), String.valueOf(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(type)), table, seed, items.isEmpty() ? "-" : items);
+        var made = chunk.getBlockEntity(pos);
+        var block = made != null ? made : ((EntityBlock) chunk.getBlockState(pos).getBlock()).newBlockEntity(pos, chunk.getBlockState(pos));
+        var data = block.saveWithoutMetadata(world.game.registries());
+        if (data.getCompoundOrEmpty("components").isEmpty()) {
+            data.remove("components");
+        }
+        return at(pos) + " " + BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(block.getType()) + " " + data;
     }
 
     /** Along z first, then the next x. */

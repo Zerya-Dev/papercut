@@ -251,10 +251,10 @@ The first 20 chunks of a run that differ are saved in `.mpt/terrain`, each with 
 The page shows both sides in 3D, layer by layer, with every place that differs and the first wrong feature. "Hollow" leaves
 out the rock at the edges, so that caves can be seen from outside. The files hold what vanilla generates: do not commit them.
 
-Two layers come last. `block-entities` has the loot tables, seeds and contents of chests, barrels, pots and suspicious sand,
-and `updates` has the scheduled ticks and the blocks that look at their neighbours once the chunk is ready, such as water that
+Two layers come last. `block-entities` has the data of chests, spawners, vaults, bee nests, signs and other such blocks, and
+`updates` has the scheduled ticks and the blocks that look at their neighbours once the chunk is ready, such as water that
 starts to flow. As long as a server does not have them, the comparison says so and exits with 1: choose the layers with
-`--layer`. `updates` is also recorded, the contents of chests are not.
+`--layer`.
 
 The layer `features` has the trees, ores and everything else that is placed on the terrain. It takes much longer than
 the others, so it has worlds of its own, `features-...`, and is best compared alone:

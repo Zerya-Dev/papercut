@@ -201,7 +201,7 @@ test("records chunks where structures are", async () => {
 test("the contents of chests come last, and a server may leave them out", async () => {
   const layers = ["--layers", "terrain,features,block-entities"]
   expect(await run([...layers, "--wrong", "block-entities"], "live")).toBe(1)
-  expect(output).toMatch(/block-entities: line 1 of 1 differs\n +vanilla .*chests\/hut .*\n +papercut .*chests\/ruin /)
+  expect(output).toMatch(/block-entities: line 1 of 1 differs\n +vanilla .*chests\/hut".*\n +papercut .*chests\/ruin"/)
 })
 
 test("what happens once the chunks are ready is a layer of its own", async () => {

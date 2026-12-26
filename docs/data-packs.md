@@ -228,7 +228,7 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | `new` | `{}` | the data of a new block, written as in commands |
 | `missing` | `new` | fields that are something else when data comes without them |
 | `with_stack` | `[]` | fields that are only there while the only stack is, like the page of a book |
-| `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, `counts` (numbers by ids), `uuid`, `place` (three numbers), `slots` (numbers of slots), `beacon_effect` or `any`. Bytes are 0 or 1 |
+| `kinds` | | the kind of a field, if `new` has none or does not show it: a type of NBT, `message`, `item`, `sign_text`, `counts` (numbers by ids), `uuid`, `place` (three numbers), `slots` (numbers of slots), `beacon_effect`, `vault` or `any`. Bytes are 0 or 1 |
 | `unread` | `[]` | fields that show something and cannot be brought |
 | `is_container` | true | whether `/item` finds its slots |
 | `sent` | `[]` | the fields that clients see, or `all` |

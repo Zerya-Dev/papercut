@@ -282,9 +282,11 @@ In a world with structures there are two more layers, before the others. They ar
 - `references` has the starts that touch this chunk, sorted by name, x and z: `<structure> <chunk x> <chunk z>`.
 
 The last two layers are text, too, and also there without structures. `block-entities` is for the same 3 x 3 chunks as `features`. It
-has a line for each block entity, sorted by x, z and y: `<x> <y> <z> <type> <loot table> <seed> <items>`. The items are
-`<slot>:<item>*<count>`, joined with `+`, in the order in which they are saved. Their components are not compared, and neither
-are mobs.
+has a line for each block entity, sorted by x, z and y: `<x> <y> <z> <type> <data>`. The data is what a server would save, also
+for a block that nobody has touched yet, without `id`, `x`, `y`, `z` and an empty `components`. It is written like vanilla's text of
+NBT: fields sorted by name, no spaces, numbers with the letter of their type, such as
+`{LootTable:"minecraft:chests/simple_dungeon",LootTableSeed:-5L}`. Nothing is rolled: a chest has its table and its seed. Mobs are
+not compared.
 
 `updates` is what waits in the same chunks until they are ready, sorted by x, z and y, and then by the text after them:
 `<x> <y> <z> mark` for a block that then looks at its neighbours, once for each time it was marked, and

@@ -13,9 +13,9 @@ struct Template {
 }
 
 @derive(Copy)
-struct TemplateBlock { at: Pos, state: u32, has_data: bool }
+struct TemplateBlock { at: Pos, state: u32, has_data: bool, content: u16 = NO_CONTENT, number: i64 = 0 }
 
-/// What a structure needs of the data of a block.
+/// What a structure needs of the data of a marker or a joint.
 @derive(std.Default)
 struct BlockData { mode: str = "", metadata: str = "", final_state: str = "" }
 
@@ -83,16 +83,16 @@ fn FeatureLoader.state_of_text(l: FeatureLoader, text: str) -> u16 {
     state
 }
 
-fn read_template_block(mut r: nbt.Reader, mut data: Vec<(Pos, BlockData)>) -> TemplateBlock fails { nbt.BadNbt } {
+/// `data` gets the number of the block, `number`, and where its data begins.
+fn read_template_block(mut r: nbt.Reader, number: u64, mut data: Vec<(u64, u64)>) -> TemplateBlock fails { nbt.BadNbt } {
     let block = TemplateBlock { at: Pos { x: 0, y: 0, z: 0 }, state: 0, has_data: false }
-    let own: Option<BlockData> = .None
     while r.next()? is .Some(kind) {
         if r.name_is("pos") && kind == .List { block.at = read_block_pos(mut r)? } else if r.name_is("state") && kind == .Int { block.state = r.int()?.to_u32() } else if r.name_is("nbt") && kind == .Compound {
             block.has_data = true
-            own = .Some(read_block_data(mut r)?)
+            data.push((number, r.position()))
+            let _ = r.skip(kind)?
         } else { let _ = r.skip(kind)? }
     }
-    if own is .Some(found) { data.push((block.at, found)) }
     block
 }
 
@@ -103,7 +103,10 @@ fn FeatureLoader.load_templates(mut l: FeatureLoader) needs { std.sys.Fs, std.ta
     let read = std.tasks.par_map_dynamic(files, 8, { file => l.template(file) })
     for found in move read {
         match move found {
-            .Ok(template) => {
+            .Ok(found) => {
+                let ReadTemplate { template, contents } = move found
+                let numbers = l.contents.add_all(contents)
+                for i in 0..template.blocks.len() { template.blocks[i].content = numbers[template.blocks[i].content.to_u64()] }
                 for palette in template.palettes { for state in palette { l.remember(state) } }
                 for joint in template.joints { l.remember(joint.1) }
                 l.templates.push(template)
@@ -116,17 +119,20 @@ fn FeatureLoader.load_templates(mut l: FeatureLoader) needs { std.sys.Fs, std.ta
     }
 }
 
-fn FeatureLoader.template(l: FeatureLoader, file: Result<pack.File, str>) -> Result<Template, str> {
+/// Its blocks have the numbers of `contents`, because templates are read beside each other.
+struct ReadTemplate { template: Template, contents: ContentKinds }
+
+fn FeatureLoader.template(l: FeatureLoader, file: Result<pack.File, str>) -> Result<ReadTemplate, str> {
     match file {
         .Ok(found) => try { .Ok(l.read_template(found)?) } catch { bad => .Err(bad.text()) },
         .Err(why) => .Err(why.clone()),
     }
 }
 
-fn FeatureLoader.read_template(l: FeatureLoader, file: pack.File) -> Template fails { pack.BadPack } {
+fn FeatureLoader.read_template(l: FeatureLoader, file: pack.File) -> ReadTemplate fails { pack.BadPack } {
     let bytes = unpack(file)?
     let (size, palettes, blocks): (Pos, Vec<Vec<u16>>, Vec<TemplateBlock>) = (Pos { x: 0, y: 0, z: 0 }, [], [])
-    let data: Vec<(Pos, BlockData)> = []
+    let places: Vec<(u64, u64)> = []
     try {
         let r = nbt.Reader.of_file(bytes)?
         while r.next()? is .Some(kind) {
@@ -135,13 +141,27 @@ fn FeatureLoader.read_template(l: FeatureLoader, file: pack.File) -> Template fa
             } else if r.name_is("palettes") && kind == .List {
                 for _ in 0..r.list(.List)? { palettes.push(l.states_named(read_palette(mut r)?)) }
             } else if r.name_is("blocks") && kind == .List {
-                for _ in 0..r.list(.Compound)? { blocks.push(read_template_block(mut r, mut data)?) }
+                for i in 0..r.list(.Compound)? { blocks.push(read_template_block(mut r, i, mut places)?) }
             } else { let _ = r.skip(kind)? }
         }
     } catch { bad => fail file.bad(bad.text(bytes)) }
-    if palettes.is_empty() { return Template { size, palettes, blocks: [] } }
+    let contents = ContentKinds.new()
+    if palettes.is_empty() { return ReadTemplate { template: Template { size, palettes, blocks: [] }, contents } }
     for block in blocks {
         for palette in palettes { if block.state.to_u64() >= palette.len() { fail file.bad("a block has a state that no palette has") } }
+    }
+    let data: Vec<(Pos, BlockData)> = []
+    for (number, at) in places {
+        let r = nbt.Reader.at(bytes, at)
+        let state = palettes[0][blocks[number].state.to_u64()]
+        try {
+            if l.has_marks(state) { data.push((blocks[number].at, read_block_data(mut r)?)) } else {
+                let .Compound(fields) = r.value(.Compound, LARGEST_TEMPLATE, nbt.DEEPEST)? else { continue }
+                if fields.whole(SEED_FIELD) is .Some(seed) { blocks[number].number = seed }
+                for name in ["id", SEED_FIELD] { fields.remove(name) }
+                blocks[number].content = contents.add(state, fields)
+            }
+        } catch { bad => fail file.bad(bad.text(bytes)) }
     }
     let keys = [l.template_key(palettes[0][block.state.to_u64()], block) for block in blocks]
     let order = [i for i in 0..keys.len()]
@@ -154,8 +174,11 @@ fn FeatureLoader.read_template(l: FeatureLoader, file: pack.File) -> Template fa
             joints.push((at, l.state_of_text(own.final_state)))
         }
     }
-    Template { size, palettes, blocks: [blocks[i] for i in order], markers, joints }
+    ReadTemplate { template: Template { size, palettes, blocks: [blocks[i] for i in order], markers, joints }, contents }
 }
+
+/// Joints and markers, whose data is not for the world.
+fn FeatureLoader.has_marks(l: FeatureLoader, state: u16) -> bool { std.slice.any(["minecraft:jigsaw", "minecraft:structure_block"], { id => id_of(l.blocks.states[state.to_u64()]) == id }) }
 
 /// Full cubes come first, then the other blocks, then those with data. Each group goes by y, x and z.
 fn FeatureLoader.template_key(l: FeatureLoader, state: u16, block: TemplateBlock) -> i64 {
