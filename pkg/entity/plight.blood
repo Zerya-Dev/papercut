@@ -1,0 +1,204 @@
+namespace entity
+
+const FULL_FROST: i32 = 140
+const THAW: i32 = 2
+const FREEZE_PAUSE: i32 = 40
+const FREEZE_DAMAGE: f32 = 1.0
+/// For those whom cold hurts more than others.
+const HARD_FREEZE_DAMAGE: f32 = 5.0
+const BURN_PAUSE: i32 = 20
+pub const BURN_DAMAGE: f32 = 1.0
+const FIRE_TICKS: i32 = 160
+const LAVA_TICKS: i32 = 300
+const LAVA_DAMAGE: f32 = 4.0
+/// So long a player can stand in fire before he burns.
+pub const FIREPROOF_TICKS: i32 = 20
+const AIR_BACK: i32 = 4
+const HISS_PAUSE: u8 = 20
+/// The full frost takes so much of the speed.
+const FROST_BRAKE: f32 = -0.05
+const FROST_MODIFIER: str = "minecraft:powder_snow"
+
+/// How somebody burns, runs out of air and freezes.
+@derive(Copy, Eq, Show)
+pub struct Plight {
+    /// Ticks to burn. Below 0 it is how long he can still stand in fire.
+    pub fire: i32 = 0,
+    pub air: i32 = FULL_AIR,
+    pub frost: i32 = 0,
+    /// What others see, from the middle of the tick on.
+    pub is_alight: bool = false,
+    /// Ticks until it hisses again.
+    priv hiss_pause: u8 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Breath {
+    Air,
+    /// It breathes water, or nothing can hurt it.
+    Water,
+    /// It neither loses nor gets air under water.
+    Held,
+}
+
+/// What his kind, his clothes and his effects say about him.
+@derive(Copy)
+pub struct Nature {
+    pub breath: Breath = .Air,
+    pub can_freeze: bool = true,
+    pub freezes_hard: bool = false,
+    /// The part that he burns of the usual time.
+    pub burning: f64 = 1.0,
+    /// The chance to lose no air is 1 - 1 / (1 + this).
+    pub oxygen: f64 = 0.0,
+    pub is_player: bool = false,
+    /// Creative players never burn for longer than a moment.
+    pub is_creative: bool = false,
+}
+
+/// What somebody was in on his way through one tick.
+@derive(Copy, Eq, Show)
+pub struct Touched {
+    pub is_in_fire: bool = false,
+    /// The damage of the strongest one.
+    pub fire: f32 = 0.0,
+    pub campfire: f32 = 0.0,
+    pub lava: bool = false,
+    pub snow: bool = false,
+    pub water: bool = false,
+    /// Between these places are the blocks that put him out and are used up by that.
+    pub coolants: Option<(Cell, Cell)> = .None,
+}
+
+/// What came of it, in the order in which it hurts.
+@derive(Eq, Show)
+pub struct Ordeal {
+    pub campfire: f32 = 0.0, pub fire: f32 = 0.0, pub lava: f32 = 0.0,
+    /// Flames or frost went with a sound.
+    pub hisses: bool = false,
+    /// Coolants, each as in `Touched`.
+    pub used_up: Vec<(Cell, Cell)> = [],
+}
+
+fn Touched.cools_at(mut t: Touched, c: Cell) {
+    let (low, high) = t.coolants ?? (c, c)
+    t.coolants = .Some((
+        Cell { x: std.num.min(low.x, c.x), y: std.num.min(low.y, c.y), z: std.num.min(low.z, c.z) },
+        Cell { x: std.num.max(high.x, c.x), y: std.num.max(high.y, c.y), z: std.num.max(high.z, c.z) },
+    ))
+}
+
+pub fn Plight.new() -> Plight { Plight {} }
+
+/// Whether nothing is left that goes on without a cause.
+pub fn Plight.is_usual(p: Plight) -> bool { p.fire <= 0 && p.air == FULL_AIR && p.frost == 0 && !p.is_alight && p.hiss_pause == 0 }
+
+/// Lets him burn on. Whether it hurts now.
+pub fn Plight.burn(mut p: Plight, is_in_lava: bool) -> bool {
+    if p.hiss_pause > 0 { p.hiss_pause -= 1 }
+    if p.fire <= 0 { return false }
+    let hurts = p.fire % BURN_PAUSE == 0 && !is_in_lava
+    p.fire -= 1
+    hurts
+}
+
+/// One breath. Whether he drowns now.
+pub fn Plight.breathe(mut p: Plight, n: Nature, is_under_water: bool, mut random: Random) -> bool {
+    if !is_under_water || n.breath == .Water {
+        p.air = std.num.min(p.air + AIR_BACK, FULL_AIR)
+        return false
+    }
+    if n.breath == .Held || n.oxygen > 0.0 && random.double() >= 1.0 / (n.oxygen + 1.0) { return false }
+    p.air -= 1
+    if p.air > DROWNING_AIR { return false }
+    p.air = 0
+    true
+}
+
+/// Sets him on fire for at least so many ticks.
+pub fn Plight.ignite(mut p: Plight, n: Nature, ticks: i32) {
+    p.fire = std.num.max(p.fire, (ticks.to_f64() * n.burning).ceil().to_i32())
+    if n.is_creative { p.fire = std.num.min(p.fire, 1) }
+    p.frost = 0
+}
+
+/// What he touched happens in a fixed order: frost, the end of frost, fire, lava, and what puts him out.
+pub fn Plight.feel(mut p: Plight, n: Nature, parts: [Touched], mut random: Random) -> Ordeal {
+    let o = Ordeal {}
+    let is_heated = false
+    for part in parts {
+        p.feel_part(n, part, mut random, mut o)
+        is_heated = (is_heated || part.is_in_fire) && !part.water && !part.snow
+    }
+    if n.is_creative { p.fire = std.num.min(p.fire, 1) }
+    if p.fire <= 0 && !is_heated { p.fire = if n.is_player { -FIREPROOF_TICKS } else { 0 } }
+    o
+}
+
+fn Plight.feel_part(mut p: Plight, n: Nature, t: Touched, mut random: Random, mut o: Ordeal) {
+    o.campfire = std.num.max(o.campfire, t.campfire)
+    o.fire = std.num.max(o.fire, t.fire)
+    if t.snow && p.freezes(n) { p.frost = std.num.min(p.frost + 1, FULL_FROST) }
+    if p.frost > 0 && (t.is_in_fire || t.lava) && p.hiss() { o.hisses = true }
+    if t.is_in_fire {
+        p.fire += if p.fire < 0 { 1 } else if n.is_player { random.below(2) + 1 } else { 0 }
+        if p.fire >= 0 { p.ignite(n, FIRE_TICKS) }
+        p.frost = 0
+    }
+    if t.lava {
+        p.ignite(n, LAVA_TICKS)
+        o.lava = LAVA_DAMAGE
+    }
+    if t.water || t.snow {
+        if p.fire > 0 {
+            if t.coolants is .Some(places) { o.used_up.push(places) }
+            // Nobody hears the short flames of a creative player.
+            if !n.is_creative && p.hiss() { o.hisses = true }
+        }
+        p.fire = std.num.min(p.fire, 0)
+    }
+}
+
+/// Whether it can be heard now that flames or frost end.
+fn Plight.hiss(mut p: Plight) -> bool {
+    if p.hiss_pause > 0 { return false }
+    p.hiss_pause = HISS_PAUSE
+    true
+}
+
+fn Plight.freezes(p: Plight, n: Nature) -> bool { n.can_freeze && p.fire <= 0 }
+
+/// Lets him thaw where there is no powder snow. Returns what the cold does to him.
+pub fn Plight.thaw(mut p: Plight, n: Nature, is_in_snow: bool, age: i32) -> f32 {
+    if !is_in_snow || !p.freezes(n) { p.frost = std.num.max(p.frost - THAW, 0) }
+    if p.frost < FULL_FROST || !p.freezes(n) || age % FREEZE_PAUSE != 0 { return 0.0 }
+    if n.freezes_hard { HARD_FREEZE_DAMAGE } else { FREEZE_DAMAGE }
+}
+
+/// Frost makes slow. As in vanilla that is a change in every tick, also when it stays the same. Whether something changed.
+pub fn Plight.slow(p: Plight, mut tuning: Tuning, usual: f64) -> bool {
+    let place = Attribute.MovementSpeed.place()
+    let was_slow = tuning.remove_modifier(place, FROST_MODIFIER) == .Done
+    if p.frost == 0 { return was_slow }
+    let amount = (FROST_BRAKE * (p.frost.to_f32() / FULL_FROST.to_f32())).to_f64()
+    let _ = tuning.add_modifier(place, usual, Modifier { id: FROST_MODIFIER.clone(), amount, is_passing: true })
+    true
+}
+
+/// Takes the frost out of the attributes.
+pub fn warm_up(mut tuning: Tuning) { let _ = tuning.remove_modifier(Attribute.MovementSpeed.place(), FROST_MODIFIER) }
+
+pub fn hiss_pitch(mut random: Random) -> f32 { 1.6f32 + (random.float() - random.float()) * 0.4 }
+
+fn Plight.digest(p: Plight, mut d: Digest) {
+    d.add_two(p.fire, p.frost)
+    d.add_two(p.air, p.hiss_pause.to_i32())
+}
+
+/// A number for everything that goes on, or 0 if nothing does.
+pub fn Plight.code(p: Plight) -> u64 {
+    if p.is_usual() && (p.fire == 0 || p.fire == -FIREPROOF_TICKS) { return 0 }
+    let d = Digest { sum: 1 }
+    p.digest(mut d)
+    d.sum
+}

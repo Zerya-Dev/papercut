@@ -20,6 +20,9 @@ const THING_BOUNCE: f64 = 0.800000011920929
 /// And the one on which feet land and step.
 const LANDING_DEPTH: f64 = 0.2
 const SLIME_LETS_GO: f64 = 0.1
+/// Whoever fell further than this lands on powder snow, which is so high for him.
+const SNOW_FALL: f64 = 2.5
+const SNOW_HEIGHT: f64 = 0.8999999761581421
 /// From this square of a way on, bubbles count along all of it.
 const FAST: f64 = 1.0
 
@@ -49,7 +52,8 @@ pub struct Body {
     priv is_in_bubbles: bool = false,
     /// The last move led through something that hurts, so players learn the new velocity.
     pub is_hurt: bool = false,
-    priv met_lava: bool = false,
+    /// Where its last way began, then the rest of it.
+    pub touched: Vec<Touched> = [],
     /// The block that carries it.
     priv support: Option<Cell> = .None,
     /// The way that counts for the sounds of steps, and at which length the next one is due.
@@ -93,6 +97,9 @@ pub struct Scene<T> {
     /// Lava in this dimension runs like in the Nether.
     pub fast_lava: bool = false,
 }
+
+/// The same for somebody who may have fallen onto powder snow.
+fn Scene.over_snow<T>(s: Scene<T>, body: Body) -> Scene<T> { if body.fall > SNOW_FALL { Scene { powder_height: SNOW_HEIGHT, ..s } } else { s } }
 
 fn Scene.state<T: Terrain>(s: Scene<T>, x: i32, y: i32, z: i32) -> u16 { T.state(s.terrain, x, y, z) }
 
@@ -282,11 +289,11 @@ fn Scene.walk<T: Terrain>(s: Scene<T>, start: Box, near: Box, way: Spot, mut sol
     }
 }
 
-/// The boxes of the blocks in `area` that `near` does not touch.
+/// The boxes of the blocks in `area` that `near` does not touch, and the floor below it.
 fn Scene.gather_beyond<T: Terrain>(s: Scene<T>, near: Box, area: Box, mut into: Vec<Box>) {
     into.clear()
     s.gather(area, mut into)
-    into.retain { solid => !solid.touches(near) }
+    into.retain { solid => !solid.touches(near) || solid.high.y <= near.low.y + HAIR * 1.01 }
 }
 
 /// The block that carries the body: of all in a thin layer below it the one whose middle is nearest.
@@ -341,8 +348,12 @@ fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut sc
     body.web = passed.web
     body.is_in_bubbles = passed.bubbles != .None
     body.is_hurt = passed.hurts
-    body.met_lava = passed.is_lava
+    passed.tell(mut body.touched)
     if passed.catches { body.fall = 0.0 }
+    if passed.snow_web.holds() && (body.is_thing || s.facts_at(body.at.cell()).matter.is_powder) {
+        body.web = passed.snow_web
+        body.fall = 0.0
+    }
     let stops_x = (way.x - found.x).abs() >= SAME_WAY
     let stops_z = (way.z - found.z).abs() >= SAME_WAY
     let stops_y = way.y != found.y
@@ -431,11 +442,11 @@ fn Scene.lavas_on<T: Terrain>(s: Scene<T>, start: Box, way: Spot) -> i32 {
     for y in low.y..=high.y {
         for z in low.z..=high.z {
             for x in low.x..=high.x {
-                let lava = s.facts_at(Cell { x, y, z }).lava
-                if lava == 0 { continue }
-                let depth = if s.facts_at(Cell { x, y: y + 1, z }).lava > 0 { 1.0f32 } else { lava.to_f32() * NINTH }
+                let c = Cell { x, y, z }
+                let facts = s.facts_at(c)
+                let depth = if facts.lava > 0 { s.fluid_height(c, .Lava) } else if facts.matter.touch == .Lava { facts.matter.touch_height.to_f64() } else { continue }
                 let corner = Spot { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
-                let filled = Box { low: corner, high: corner.plus(Spot { x: 1.0, y: depth.to_f64(), z: 1.0 }) }
+                let filled = Box { low: corner, high: corner.plus(Spot { x: 1.0, y: depth, z: 1.0 }) }
                 if std.slice.any(parts, { part => part.touches(filled) }) { count += 1 }
             }
         }
@@ -444,21 +455,23 @@ fn Scene.lavas_on<T: Terrain>(s: Scene<T>, start: Box, way: Spot) -> i32 {
 }
 
 /// What the blocks along a way do to who goes it.
-fn Scene.hold_up<T: Terrain>(s: Scene<T>, start: Box, way: Spot) -> Matter {
-    let held = Matter {}
+fn Scene.hold_up<T: Terrain>(s: Scene<T>, start: Box, way: Spot) -> Passage {
+    let held = Passage {}
     let b = Box {
         low: start.low.plus(Spot { x: SKIN, y: SKIN, z: SKIN }), high: start.high.minus(Spot { x: SKIN, y: SKIN, z: SKIN }),
     }
+    let first = b
     for leg in legs(way) {
         if leg.square() == 0.0 { continue }
-        s.touch(b.stretched(leg), mut held)
+        s.touch(b.stretched(leg), first, mut held)
         b = b.moved(leg)
     }
-    if way.square() == 0.0 { s.touch(b, mut held) }
+    if way.square() == 0.0 { s.touch(b, first, mut held) }
     held
 }
 
-fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, mut held: Matter) {
+/// `first` is where the way began.
+fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, first: Box, mut held: Passage) {
     let (low, high) = (area.low.cell(), area.high.cell())
     for y in low.y..=high.y {
         for z in low.z..=high.z {
@@ -467,14 +480,71 @@ fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, mut held: Matter) {
                 if state == 0 { continue }
                 let facts = s.rules.ground.facts(state)
                 let matter = facts.matter
-                held.is_lava = held.is_lava || facts.lava > 0
-                if matter.web.holds() { held.web = matter.web }
+                if matter.is_powder { held.snow_web = matter.web } else if matter.web.holds() { held.web = matter.web }
                 held.catches = held.catches || matter.catches
                 held.hurts = held.hurts || matter.hurts
                 if matter.bubbles != .None { held.bubbles = matter.bubbles }
+                let c = Cell { x, y, z }
+                let depth = area.low.y - y.to_f64()
+                if facts.water > 0 && depth < s.fluid_height(c, .Water) { held.touched[held.part(c, first)].water = true }
+                if facts.lava > 0 && depth < s.fluid_height(c, .Lava) { held.touched[held.part(c, first)].lava = true }
+                if matter.touch == .None || depth >= matter.touch_height.to_f64() { continue }
+                held.touched[held.part(c, first)].meet(matter, c)
             }
         }
     }
+}
+
+/// How high the fluid stands in this cell, where there is some.
+fn Scene.fluid_height<T: Terrain>(s: Scene<T>, c: Cell, liquid: Liquid) -> f64 {
+    let depth = s.facts_at(c).depth(liquid)
+    (if s.facts_at(c.plus(0, 1, 0)).depth(liquid) > 0 { 1.0f32 } else { depth.to_f32() * NINTH }).to_f64()
+}
+
+/// What the blocks along a way did to who went it.
+@derive(Copy)
+struct Passage {
+    web: Web = Web {},
+    /// That of powder snow, which only holds whoever has the feet in it.
+    snow_web: Web = Web {},
+    catches: bool = false,
+    hurts: bool = false,
+    bubbles: Bubbles = .None,
+    /// Where it began, and the rest.
+    touched: [Touched; 2] = [Touched {}; 2],
+}
+
+fn Passage.part(_p: Passage, c: Cell, first: Box) -> u64 {
+    let (low, high) = (first.low.cell(), first.high.cell())
+    let is_first = c.x >= low.x && c.x <= high.x && c.y >= low.y && c.y <= high.y && c.z >= low.z && c.z <= high.z
+    if is_first { 0 } else { 1 }
+}
+
+fn Passage.tell(p: Passage, mut into: Vec<Touched>) {
+    into.clear()
+    for part in p.touched { if part != (Touched {}) { into.push(part) } }
+}
+
+fn Touched.meet(mut t: Touched, matter: Matter, c: Cell) {
+    match matter.touch {
+        .Fire => {
+            t.fire = std.num.max(t.fire, matter.touch_damage)
+            t.is_in_fire = true
+        },
+        .Campfire => t.campfire = std.num.max(t.campfire, matter.touch_damage),
+        .Lava => t.lava = true,
+        .Snow => t.snow = true,
+        .Water => t.water = true,
+        .None => (),
+    }
+    if matter.is_coolant { t.cools_at(c) }
+}
+
+/// What somebody touches who goes this way on his own. On a way that goes on, nothing at the start counts again.
+pub fn Scene.touched_on<T: Terrain>(s: Scene<T>, start: Box, way: Spot, goes_on: bool, mut into: Vec<Touched>) {
+    let parts = s.hold_up(start, way).touched
+    if !goes_on && parts[0] != (Touched {}) { into.push(parts[0]) }
+    if parts[1] != (Touched {}) { into.push(parts[1]) }
 }
 
 /// The height of the velocity after hitting something above or below.

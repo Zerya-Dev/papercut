@@ -1,0 +1,194 @@
+namespace world
+
+const SMOTHERING: f32 = 1.0
+const DROWNING: f32 = 2.0
+const SIZZLE_PITCH: f32 = 2.0
+/// So many blocks of the way of one tick count, and each move costs one more. The newest go first. Even a fast player whose
+/// connection stood still for two seconds stays below it, and it takes less than a millisecond.
+const LONGEST_LOOK: f64 = 500.0
+const SIXTEENTHS: f32 = 16.0
+
+/// What others and the player himself see of his flames, his breath and the frost on him.
+@derive(Copy, Eq, Show)
+pub struct Sight { pub is_alight: bool = false, pub air: i32 = entity.FULL_AIR, pub frost: i32 = 0 }
+
+pub fn Sight.of(p: entity.Plight) -> Sight { Sight { is_alight: p.is_alight, air: p.air, frost: p.frost } }
+
+/// What a block does to whoever touches it, apart from what it is made of.
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    pub touch: entity.Touch = .None,
+    pub damage: f32 = 0.0,
+    pub floor_damage: f32 = 0.0,
+    /// How high it counts in sixteenths, for the levels 1 to 3.
+    pub heights: [f32; 3] = [16.0; 3],
+    /// It is used up when it puts somebody out.
+    pub is_coolant: bool = false,
+}
+
+fn read_contact(sheet: Sheet) -> Contact fails { pack.BadPack } {
+    let touch: entity.Touch = match sheet.text("touch", "")? {
+        "" => .None, "fire" => .Fire, "campfire" => .Campfire, "lava" => .Lava, "snow" => .Snow, "water" => .Water,
+        _ => fail sheet.bad("touch", "it is not one of fire, campfire, lava, snow and water"),
+    }
+    let contact = Contact {
+        touch, damage: sheet.number("touch_damage", 0.0)?.to_f32(), floor_damage: sheet.number("floor_damage", 0.0)?.to_f32(),
+        is_coolant: sheet.bool("cools", false)?,
+    }
+    let heights = sheet.numbers("touch_heights", 3)?
+    for i in 0..heights.len() { contact.heights[i] = heights[i] }
+    contact
+}
+
+/// The contact with one state. What can be lit does something only then.
+fn Blocks.contact(blocks: Blocks, state: BlockState) -> (Contact, f32) {
+    let contact = blocks.matter(blocks.block_of(state)).contact
+    if blocks.property(state, "lit") == .Some("false") { return (Contact {}, 1.0) }
+    let level: u64 = match blocks.property(state, "level") { .Some("2") => 1, .Some("3") => 2, _ => 0 }
+    (contact, contact.heights[level] / SIXTEENTHS)
+}
+
+/// The block has put somebody out who burned. Powder snow is gone, and a cauldron has less water in it.
+fn World.use_coolant(mut w: World, blocks: Blocks, pos: BlockPos, by_player: bool) {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    if !blocks.contact(state).0.is_coolant || !by_player && !w.mobs_grief { return }
+    if kind.partner == 0 {
+        w.outputs.push(.BlockBroken { player: .None, pos, state })
+        w.change(blocks, pos, BlockState.AIR, .Ordinary)
+        return
+    }
+    let left = (std.num.parse_i64(blocks.property(state, "level") ?? "1") ?? 1) - 1
+    let partner = blocks.kind_at(kind.partner)
+    let goal = if blocks.contact(partner.default).0.is_coolant { kind.partner } else { kind.block }
+    let next = if left > 0 { blocks.parse("${blocks.name_of(goal)}[level=$left]") ?? state } else { blocks.kind_at(blocks.kind_at(goal).partner).default }
+    w.change(blocks, pos, next, .Ordinary)
+}
+
+fn World.cool_down(mut w: World, blocks: Blocks) {
+    if w.used_coolants.is_empty() { return }
+    for (low, high, by_player) in std.mem.take(mut w.used_coolants) {
+        for y in low.y..=high.y { for z in low.z..=high.z { for x in low.x..=high.x { w.use_coolant(blocks, BlockPos { x, y, z }, by_player) } } }
+    }
+}
+
+/// Whether something keeps this kind of damage from the player: a rule or what he wears.
+fn World.spares(mut w: World, blocks: Blocks, i: u64, harm: entity.HarmFacts) -> bool {
+    if harm.is_fire && !w.fire_hurts || harm.is_drowning && !w.drowning_hurts || harm.is_freezing && !w.freezing_hurts { return true }
+    let outfit = w.players[i].bag.outfit()
+    for place in 0..OUTFIT {
+        if outfit[place].is_empty() { continue }
+        let blow = Blow { blocks, variants: w.variants, tool: outfit[place], harm: .Some(harm.number) }
+        if blocks.shelf(w.variants).makes_immune(outfit[place], place.to_u8(), blow, mut w.random.source) { return true }
+    }
+    false
+}
+
+/// Leather keeps warm. Nobody asks before the cold comes.
+fn World.is_warm(_w: World, blocks: Blocks, p: Player) -> bool {
+    let outfit = p.bag.outfit()
+    if std.slice.all(outfit[FIRST_ARMOR.to_u64()..], { stack => stack.is_empty() }) { return false }
+    let registries = blocks.items.components.registries
+    let warm = registries.members("item", "minecraft:freeze_immune_wearables") ?? { return false }
+    std.slice.any(outfit[FIRST_ARMOR.to_u64()..], { stack =>
+        let number = registries.number("item", blocks.items.get(stack.item).name)
+        !stack.is_empty() && std.slice.any(warm, { member => number == .Some(member) })
+    })
+}
+
+fn World.nature(w: World, blocks: Blocks, i: u64) -> entity.Nature {
+    let p = w.players[i]
+    let traits = blocks.entities.player
+    entity.Nature {
+        breath: if traits.breathes_water || !p.mode.is_mortal() { .Water } else { .Air },
+        can_freeze: !traits.never_freezes && !w.is_warm(blocks, p), freezes_hard: traits.freezes_hard,
+        burning: p.tuning.value_at(entity.BURNING_TIME, entity.usual_of_player(entity.BURNING_TIME)),
+        oxygen: p.tuning.value_at(entity.OXYGEN_BONUS, entity.usual_of_player(entity.OXYGEN_BONUS)), is_player: true, is_creative: !p.mode.is_mortal(),
+    }
+}
+
+/// As in vanilla, clients hear in the next tick what a tick did.
+fn World.tell_plight(mut w: World, i: u64) {
+    let sight = Sight.of(w.players[i].plight)
+    if sight == w.players[i].told_sight { return }
+    w.players[i].told_sight = sight
+    w.players[i].changed = true
+    w.outputs.push(.PlightSeen { player: w.players[i].id, sight })
+}
+
+/// Burning and breathing, where the player is now.
+fn World.suffer(mut w: World, blocks: Blocks, i: u64) {
+    w.tell_plight(i)
+    if w.players[i].health <= 0.0 || w.players[i].mode == .Spectator { return }
+    let around = blocks.scene(w.chunks, w.people, [], w.moment()).around(w.players[i].person())
+    if w.players[i].plight.burn(around.lava > 0.0) { let _ = w.hurt_player(blocks, i, .OnFire, entity.BURN_DAMAGE) }
+    w.players[i].plight.is_alight = w.players[i].plight.fire > 0
+    if around.is_smothered { let _ = w.hurt_player(blocks, i, .InWall, SMOTHERING) }
+    if !around.eyes_in_water && !around.is_smothered && w.players[i].plight.is_usual() { return }
+    let n = w.nature(blocks, i)
+    if w.players[i].health > 0.0 && w.players[i].plight.breathe(n, around.eyes_in_water, mut w.random) {
+        w.outputs.push(.BubblesRose { player: w.players[i].id })
+        let _ = w.hurt_player(blocks, i, .Drown, DROWNING)
+    }
+    // Respiration can hold the air for a while.
+    if !w.players[i].plight.is_usual() || around.is_smothered || n.breath == .Air { w.players[i].changed = true }
+}
+
+/// The part of the way from which on it counts.
+fn first_part(trail: [entity.Spot], end: entity.Spot) -> u64 {
+    let left = LONGEST_LOOK
+    let goal = end
+    let first = trail.len()
+    while first > 0 {
+        let way = goal.minus(trail[first - 1])
+        left -= 1.0 + way.x.abs() + way.y.abs() + way.z.abs()
+        if left < 0.0 { return first }
+        first -= 1
+        goal = trail[first]
+    }
+    0
+}
+
+/// What the floor and the blocks on the way of this tick do to the player.
+fn World.meet_blocks(mut w: World, blocks: Blocks, i: u64) {
+    let trail = std.mem.take(mut w.players[i].trail)
+    if w.players[i].health <= 0.0 || w.players[i].mode == .Spectator { return }
+    let person = w.players[i].person()
+    let touched: Vec<entity.Touched> = []
+    let floor: f32 = 0.0
+    {
+        let scene = blocks.scene(w.chunks, w.people, [], w.moment())
+        let first = first_part(trail, person.at)
+        for step in first..trail.len() {
+            let goal = if step + 1 < trail.len() { trail[step + 1] } else { person.at }
+            scene.touched_on(entity.Person { at: trail[step], ..person }.box(), goal.minus(trail[step]), step > first, mut touched)
+        }
+        if first == trail.len() { scene.touched_on(person.box(), entity.Spot {}, false, mut touched) }
+        if w.players[i].on_ground && !w.players[i].sneaking { floor = scene.floor_damage(person.at) }
+    }
+    let was_frozen = w.players[i].plight.frost > 0
+    if floor == 0.0 && touched.is_empty() && w.players[i].plight.is_usual() && !was_frozen {
+        w.players[i].plight.fire = -entity.FIREPROOF_TICKS
+        return
+    }
+    let n = w.nature(blocks, i)
+    if floor > 0.0 { let _ = w.hurt_player(blocks, i, .HotFloor, floor) }
+    if w.players[i].health <= 0.0 { return }
+    let ordeal = w.players[i].plight.feel(n, touched, mut w.random)
+    let hits: [(entity.Harm, f32); 3] = [(.Campfire, ordeal.campfire), (.InFire, ordeal.fire), (.Lava, ordeal.lava)]
+    for (harm, amount) in hits {
+        if amount == 0.0 || !w.hurt_player(blocks, i, harm, amount) || harm != .Lava { continue }
+        w.herd.note(.Sound { sound: entity.BURN, by_player: true, at: person.at, volume: entity.BURN_LOUDNESS, pitch: SIZZLE_PITCH + w.random.float() * 0.4 })
+    }
+    if ordeal.hisses { w.herd.note(.Sound { sound: entity.HISS, by_player: true, at: person.at, volume: entity.HISS_LOUDNESS, pitch: entity.hiss_pitch(mut w.random) }) }
+    for (low, high) in ordeal.used_up { w.used_coolants.push((low, high, true)) }
+    let cold = w.players[i].plight.thaw(n, touched.any({ part => part.snow }), (w.tick - w.players[i].born).to_i32())
+    if was_frozen || w.players[i].plight.frost > 0 {
+        let plight = w.players[i].plight
+        let _ = plight.slow(mut w.players[i].tuning, entity.usual_of_player(entity.Attribute.MovementSpeed.place()))
+    }
+    if cold > 0.0 { let _ = w.hurt_player(blocks, i, .Freeze, cold) }
+    if touched.any({ part => part != (entity.Touched { water: true }) }) || floor > 0.0 || !w.players[i].plight.is_usual() { w.players[i].changed = true }
+    w.collect_events()
+    w.cool_down(blocks)
+}

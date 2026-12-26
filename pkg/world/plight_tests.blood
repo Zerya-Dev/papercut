@@ -1,0 +1,371 @@
+namespace world
+
+/// A survivor in the middle of a floor of stone, with these blocks around. Nothing heals.
+fn survivor(blocks: [(i32, i32, i32, str)]) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = drinker()?
+    e.put_all([(0, 65, 1, "air")])?
+    e.put_all(blocks)?
+    e.world.fire_radius = 0
+    e.world.heals = false
+    e.world.players[0].mode = .Survival
+    e.world.players[0].changed = true
+    e
+}
+
+fn Engine.run(mut e: Engine, ticks: u32) needs { Journal } fails { std.sys.IoError } { for _ in 0..ticks { e.tick([])? } }
+
+fn Engine.hearts(e: Engine) -> f32 { e.world.players[0].health }
+
+const POOL: [(i32, i32, i32, str); 2] = [(0, 65, 0, "water"), (0, 66, 0, "water")]
+
+@tag("minecraft")
+test "a player under water drowns after 320 ticks, and every 20 from then on" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor(POOL)?
+        e.run(319)?
+        assert e.hearts() == 20.0
+        let _ = e.take_outputs()
+        e.run(1)?
+        assert e.hearts() == 18.0
+        assert std.slice.any(e.take_outputs(), { o => o is .BubblesRose { .. } })
+        e.run(19)?
+        assert e.hearts() == 18.0
+        e.run(1)?
+        assert e.hearts() == 16.0
+        e.put_all([(0, 66, 0, "air")])?
+        e.world.players[0].plight.air = 0
+        e.run(74)?
+        assert e.world.players[0].plight.air == 296
+        e.run(1)?
+        assert e.world.players[0].plight.air == 300
+    }
+}
+
+@tag("minecraft")
+test "nobody drowns in bubbles, in creative mode or against the rule" {
+    provide { std.sys.Host, Journal.Off } {
+        for way in ["bubbles", "creative", "rule"] {
+            let e = survivor(POOL)?
+            if way == "bubbles" { e.put_all([(0, 65, 0, "bubble_column"), (0, 66, 0, "bubble_column")])? }
+            if way == "creative" { e.world.players[0].mode = .Creative }
+            if way == "rule" { let _ = after(mut e, "gamerule drowning_damage false")? }
+            let _ = e.take_outputs()
+            e.run(330)?
+            assert e.hearts() == 20.0
+            // Without the rule the air still runs out.
+            assert std.slice.any(e.take_outputs(), { o => o is .BubblesRose { .. } }) == (way == "rule")
+        }
+    }
+}
+
+@tag("minecraft")
+test "a bonus of oxygen makes the air last longer" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor(POOL)?
+        e.world.players[0].tuning.set_base(entity.OXYGEN_BONUS, 0.0, 3.0)
+        e.run(300)?
+        let left = e.world.players[0].plight.air
+        assert left > 195 && left < 255
+    }
+}
+
+@tag("minecraft")
+test "air that lasts long never stops running out" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor(POOL)?
+        // Of 100 ticks about one costs air, so the first ones do not.
+        e.world.players[0].tuning.set_base(entity.OXYGEN_BONUS, 0.0, 99.0)
+        e.run(1000)?
+        assert e.world.players[0].plight.air < 299
+    }
+}
+
+@tag("minecraft")
+test "magma hurts who stands on it, but not who sneaks or wears frost walkers" {
+    provide { std.sys.Host, Journal.Off } {
+        for (sneaks, boots, health) in [(false, "", 19.0f32), (true, "", 20.0), (false, "diamond_boots[enchantments={frost_walker:1}]", 20.0)] {
+            let e = survivor([(0, 64, 0, "magma_block")])?
+            if !boots.is_empty() { let _ = after(mut e, "item replace entity @s armor.feet with $boots")? }
+            e.world.players[0].health = 20.0
+            e.tick([.Stand { player: DRINKER, sneaking: sneaks, sprinting: false }])?
+            e.run(5)?
+            assert e.hearts() == health
+            assert e.world.players[0].plight.fire == -20
+        }
+    }
+}
+
+@tag("minecraft")
+test "a campfire hurts in its whole cube, sets nobody on fire, and a soul campfire hurts more" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: Vec<(str, f64, f32)> = [("campfire", 65.9, 19.0), ("campfire", 66.0, 20.0), ("soul_campfire", 65.5, 18.0), ("campfire[lit=false]", 65.5, 20.0)]
+        for (block, height, health) in cases {
+            let e = survivor([(0, 65, 0, block.clone())])?
+            e.world.players[0].y = height
+            e.run(3)?
+            assert e.hearts() == health
+            assert !e.world.players[0].plight.is_alight
+        }
+    }
+}
+
+@tag("minecraft")
+test "soul fire hurts twice as much, and rules keep fire and frost from players" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: Vec<(str, str, f32)> = [("fire", "", 19.0), ("soul_fire", "", 18.0), ("soul_fire", "fire_damage", 20.0), ("lava", "", 16.0), ("lava", "fire_damage", 20.0)]
+        for (block, rule, health) in cases {
+            let e = survivor([])?
+            if !rule.is_empty() { let _ = after(mut e, "gamerule $rule false")? }
+            e.put_all([(0, 65, 0, block.clone())])?
+            e.run(1)?
+            assert e.hearts() == health
+        }
+        let e = survivor([(0, 65, 0, "powder_snow"), (0, 66, 0, "powder_snow")])?
+        let _ = after(mut e, "gamerule freeze_damage false")?
+        e.run(200)?
+        assert (e.hearts(), e.world.players[0].plight.frost) == (20.0, 140)
+    }
+}
+
+@tag("minecraft")
+test "who wears leather does not freeze, and frost makes slow" {
+    provide { std.sys.Host, Journal.Off } {
+        for (slot, piece, freezes) in [("armor.feet", "leather_boots", false), ("armor.head", "iron_helmet", true)] {
+            let e = survivor([(0, 65, 0, "powder_snow"), (0, 66, 0, "powder_snow")])?
+            let _ = after(mut e, "item replace entity @s $slot with $piece")?
+            e.run(150)?
+            assert (e.world.players[0].plight.frost == 140) == freezes
+            let speed = e.world.players[0].value(.MovementSpeed)
+            assert (speed < 0.0500001) == freezes
+            let _ = e.take_outputs()
+            e.run(3)?
+            let told = e.take_outputs().fold(0u64, { n, o => if o is .PlayerTuned { .. } { n + 1 } else { n } })
+            assert told == (if freezes { 3 } else { 0 })
+            e.put_all([(0, 65, 0, "air"), (0, 66, 0, "air")])?
+            e.run(75)?
+            assert e.world.players[0].value(.MovementSpeed) == 0.10000000149011612
+        }
+    }
+}
+
+@tag("minecraft")
+test "a burning player uses up powder snow and the water of cauldrons" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: [(str, str, bool); 5] = [
+            ("powder_snow", "air", true), ("water_cauldron[level=3]", "water_cauldron[level=2]", false), ("water_cauldron[level=1]", "cauldron", false),
+            ("powder_snow_cauldron[level=3]", "water_cauldron[level=2]", false), ("powder_snow_cauldron[level=1]", "cauldron", false),
+        ]
+        for (block, left, breaks) in cases {
+            for burns in [true, false] {
+                let e = survivor([(0, 65, 0, block.clone())])?
+                e.world.players[0].y = 65.3
+                if burns { e.world.players[0].plight.fire = 100 }
+                let _ = e.take_outputs()
+                e.run(1)?
+                assert text_at(e, at(0, 65, 0)) == (if burns { left } else { block })
+                assert e.world.players[0].plight.fire == -20
+                assert std.slice.any(e.take_outputs(), { o => o is .BlockBroken { .. } }) == (burns && breaks)
+            }
+        }
+    }
+}
+
+@tag("minecraft")
+test "a cauldron counts only below its surface" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: Vec<(str, f64, bool)> = [
+            ("water_cauldron[level=1]", 65.5, true), ("water_cauldron[level=1]", 65.57, false),
+            ("water_cauldron[level=3]", 65.9, true), ("water_cauldron[level=3]", 65.94, false),
+        ]
+        for (block, height, wets) in cases {
+            let e = survivor([(0, 65, 0, block.clone())])?
+            e.world.players[0].y = height
+            e.world.players[0].plight.fire = 100
+            e.run(1)?
+            assert (e.world.players[0].plight.fire == -20) == wets
+        }
+        let e = survivor([(0, 65, 0, "lava_cauldron")])?
+        e.world.players[0].y = 65.9
+        e.run(1)?
+        assert (e.hearts(), e.world.players[0].plight.fire) == (16.0, 300)
+    }
+}
+
+@tag("minecraft")
+test "mobs use up powder snow only if they may change the world" {
+    provide { std.sys.Host, Journal.Off } {
+        for grief in [true, false] {
+            let e = survivor([(4, 65, 0, "powder_snow")])?
+            let _ = after(mut e, "gamerule mob_griefing $grief")?
+            let _ = e.spawn(Spawn { kind: "cow", x: 4.5, y: 65.0, z: 0.5, has_ai: false })?
+            e.world.herd.lives[0].plight.fire = 100
+            e.run(1)?
+            assert text_at(e, at(4, 65, 0)) == (if grief { "air" } else { "powder_snow" })
+            assert e.world.herd.lives[0].plight.fire == 0
+        }
+    }
+}
+
+@tag("minecraft")
+test "a client sees flames, breath and frost one tick later than they are" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor([(0, 65, 0, "lava")])?
+        let _ = e.take_outputs()
+        let seen: Vec<u64> = []
+        for tick in 1..=4u64 {
+            e.tick([])?
+            for o in e.take_outputs() { if o is .PlightSeen { sight, .. } && sight.is_alight { seen.push(tick) } }
+        }
+        // Lava lights him at the end of the first tick, and the flames show in the middle of the second.
+        assert seen == [3]
+    }
+}
+
+@tag("minecraft")
+test "all the powder snow that a burning player touches is gone" {
+    provide { std.sys.Host, Journal.Off } {
+        for is_creative in [false, true] {
+            let e = survivor([(0, 65, 0, "powder_snow"), (0, 66, 0, "powder_snow")])?
+            if is_creative { e.world.players[0].mode = .Creative }
+            e.world.players[0].plight.fire = 100
+            let _ = e.take_outputs()
+            e.run(1)?
+            assert text_at(e, at(0, 65, 0)) == "air" && text_at(e, at(0, 66, 0)) == "air"
+            let hisses = std.slice.any(e.take_outputs(), { o => o is .Entity { event: .Sound { sound, .. } } && sound == entity.HISS })
+            assert hisses != is_creative
+        }
+    }
+}
+
+@tag("minecraft")
+test "fire takes the frost at once, which can be heard" {
+    provide { std.sys.Host, Journal.Off } {
+        for frost in [0i32, 50] {
+            let e = survivor([(0, 65, 0, "fire")])?
+            e.world.players[0].plight.frost = frost
+            let _ = e.take_outputs()
+            e.run(1)?
+            assert e.world.players[0].plight.frost == 0
+            let hisses = std.slice.any(e.take_outputs(), { o => o is .Entity { event: .Sound { sound, .. } } && sound == entity.HISS })
+            assert hisses == (frost > 0)
+        }
+    }
+}
+
+@tag("minecraft")
+test "nobody touches what lies between him and where a command puts him" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor([(4, 65, 0, "fire")])?
+        // As a function of a data pack does it, which runs after the moves.
+        e.world.move_player(e.blocks, 0, Arrival { spot: Spot { x: 1.5, y: 65.0, z: 0.5 }, yaw: 0.0, pitch: 0.0, on_ground: true, flying: false })
+        e.world.put_player(0, Spot { x: 7.5, y: 65.0, z: 0.5 })
+        e.tick([])?
+        assert e.world.players[0].x == 7.5 && e.hearts() == 20.0
+        assert e.world.players[0].plight.fire == -entity.FIREPROOF_TICKS
+    }
+}
+
+fn step_to(x: f64) -> Input { .Move { player: DRINKER, x, y: 65.0, z: 0.5, yaw: 0.0, pitch: 0.0, on_ground: true, flying: false } }
+
+@tag("minecraft")
+test "a client that moves without an end cannot hold up a tick, but still burns" {
+    provide { std.sys.Host, Journal.Off } {
+        // The fire lies on the way, at its start or near its end.
+        for (length, burns) in [(100i32, true), (2000, false)] {
+            let e = survivor([(4, 65, 0, "fire")])?
+            let moves = [step_to(0.5 + i.to_f64() * 0.4) for i in 0..14i32]
+            for i in 0..14i32 { moves.push(step_to(5.7 - i.to_f64() * 0.4)) }
+            for i in 0..length { moves.push(step_to(0.5 + (i % 2).to_f64() * 0.01)) }
+            e.tick(moves)?
+            assert e.world.players[0].x < 1.0 && (e.hearts() < 20.0) == burns
+        }
+        let end = entity.Spot { x: 0.0, y: 65.0, z: 0.0 }
+        assert (first_part([], end), first_part([end], end)) == (0, 0)
+        // 79 ticks of a glider that dives fit into one.
+        let glide = [entity.Spot { x: i.to_f64() * 3.0, y: 65.0 + i.to_f64() * 2.0, z: 0.0 } for i in 0..80i32]
+        glide.reverse()
+        assert first_part(glide, end) == 0
+        assert first_part([end; 2000], end) == 1500
+    }
+}
+
+@tag("minecraft")
+test "items burn, but not those that resist fire" {
+    provide { std.sys.Host, Journal.Off } {
+        // The flames that the fire lights hurt in each tick too, as it keeps their counter at a full second.
+        let cases: Vec<(str, str, u32)> = [
+            ("lava", "iron_ingot", 2), ("lava", "netherite_ingot", 0), ("fire", "iron_ingot", 3), ("soul_fire", "iron_ingot", 2), ("soul_fire", "netherite_ingot", 0),
+        ]
+        for (block, name, ticks) in cases {
+            let e = survivor([(4, 64, 0, "soul_sand"), (4, 65, 0, block.clone())])?
+            let stack = item.Stack { item: e.blocks.items.find("minecraft:$name") ?? 0, count: 1 }
+            e.world.drop(e.blocks, entity.Spot { x: 4.5, y: 65.1, z: 0.5 }, stack, 10, .Some(entity.Spot {}))
+            let gone: u32 = 0
+            for tick in 1..=30u32 {
+                e.tick([])?
+                if gone == 0 && e.world.drops.is_empty() { gone = tick }
+            }
+            assert gone == ticks
+        }
+    }
+}
+
+@tag("minecraft")
+test "items that burn up one after the other leave nothing behind" {
+    provide { std.sys.Host, Journal.Off } {
+        for block in ["fire", "soul_fire", "lava"] {
+            let e = survivor([(4, 64, 0, "soul_sand"), (4, 65, 0, block.clone())])?
+            // Two of a kind follow each other, and two kinds take turns.
+            for turn in 0..40u64 {
+                let name = ["iron_ingot", "iron_ingot", "gold_ingot", "iron_ingot", "gold_ingot"][turn % 5]
+                let stack = item.Stack { item: e.blocks.items.find("minecraft:$name") ?? 0, count: 1 }
+                for _ in 0..=turn % 2 { e.world.drop(e.blocks, entity.Spot { x: 4.5, y: 65.1, z: 0.5 }, stack, 10, .Some(entity.Spot {})) }
+                e.run(1 + (turn % 5).to_u32())?
+            }
+            e.run(20)?
+            assert e.world.drops.is_empty()
+        }
+    }
+}
+
+@tag("minecraft")
+test "death and a new life put everything out" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor([(0, 65, 0, "lava")])?
+        e.world.players[0].health = 3.0
+        e.run(3)?
+        assert e.hearts() <= 0.0
+        assert (e.world.players[0].plight.fire, e.world.players[0].plight.is_alight) == (0, false)
+    }
+}
+
+@tag("minecraft")
+test "whom the flames have killed does not breathe in that tick any more" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor(POOL)?
+        e.run(20)?
+        e.world.players[0].health = 1.0
+        e.world.players[0].plight.fire = 20
+        let _ = e.world.suffer(e.blocks, 0)
+        assert e.hearts() <= 0.0 && e.world.players[0].plight.air == entity.FULL_AIR
+    }
+}
+
+@tag("minecraft")
+test "after death and after a reset nobody is slow from the cold any more" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor([(0, 65, 0, "powder_snow"), (0, 66, 0, "powder_snow")])?
+        e.run(150)?
+        assert e.world.players[0].value(.MovementSpeed) < 0.0500001
+        let _ = after(mut e, "kill @s")?
+        e.put_all([(0, 65, 0, "air"), (0, 66, 0, "air")])?
+        e.tick([.Respawn { player: DRINKER }])?
+        assert e.hearts() == 20.0
+        assert (e.world.players[0].plight.frost, e.world.players[0].value(.MovementSpeed)) == (0, 0.10000000149011612)
+
+        let e = survivor([(0, 65, 0, "powder_snow"), (0, 66, 0, "powder_snow")])?
+        e.run(150)?
+        e.reset(5)?
+        assert (e.world.players[0].plight.frost, e.world.players[0].value(.MovementSpeed)) == (0, 0.10000000149011612)
+    }
+}

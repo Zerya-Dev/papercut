@@ -19,7 +19,6 @@ const DROP_SLOW: f64 = 0.000009999999747378752
 const MERGE_WAY: f64 = 0.5
 
 const DROP_HEALTH: u8 = 5
-const LAVA_DAMAGE: u8 = 4
 
 /// Items that lie around.
 pub struct Drop {
@@ -32,7 +31,9 @@ pub struct Drop {
     /// How many of them make a full stack.
     pub most: u8,
     pub health: u8 = DROP_HEALTH,
-    pub withstands_lava: bool = false,
+    /// Nothing that burns hurts it.
+    pub is_fireproof: bool = false,
+    pub plight: Plight = Plight {},
     pub age: i32 = 0,
     /// Ticks until somebody can pick it up.
     pub wait: i32,
@@ -75,7 +76,7 @@ pub fn Drops.find(d: Drops, id: i32) -> Option<u64> { d.list.find_index({ drop =
 
 /// Something falls from here. Without a `velocity` it pops up a little.
 pub struct Fall {
-    pub uuid: (u64, u64), pub at: Spot, pub stack: item.Stack, pub most: u8, pub withstands_lava: bool = false,
+    pub uuid: (u64, u64), pub at: Spot, pub stack: item.Stack, pub most: u8, pub is_fireproof: bool = false,
     pub wait: i32 = 10, pub age: i32 = 0, pub velocity: Option<Spot> = .None, pub seed: i64,
     /// Turned like this and not by chance.
     pub yaw: Option<f32> = .None,
@@ -99,7 +100,7 @@ pub fn Drops.add(mut d: Drops, id: i32, fall: Fall) {
     d.kin.add(d.list.len().to_u32(), fall.stack, fall.at)
     d.sections.widen(DROP_HALF, DROP_HEIGHT)
     d.list.push(Drop {
-        id, uuid: fall.uuid, body, stack: fall.stack, shown: fall.stack, most: fall.most, withstands_lava: fall.withstands_lava,
+        id, uuid: fall.uuid, body, stack: fall.stack, shown: fall.stack, most: fall.most, is_fireproof: fall.is_fireproof,
         wait: fall.wait, owner: (0, 0), age: fall.age, born: (fall.at, velocity), random,
     })
 }
@@ -179,8 +180,13 @@ fn Scene.splash_honey<T: Terrain>(s: Scene<T>, d: Drop, mut events: Vec<Event>) 
 
 fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, mut events: Vec<Event>) {
     if d.wait > 0 && d.wait != WAITS_FOREVER { d.wait -= 1 }
-    let (at, before) = (d.body.at, d.body.velocity)
+    let (at, own, before) = (d.body.at, d.body.box(), d.body.velocity)
     let around = s.surroundings(d.body, DROP_HEIGHT * 0.85)
+    if d.plight.fire > 0 {
+        if d.is_fireproof { d.plight.fire = 0 }
+        if d.plight.burn(around.lava > 0.0) { d.suffer(BURN_DAMAGE) }
+    }
+    d.plight.is_alight = d.plight.fire > 0
     s.drift(mut d.body, around)
     let is_wet = around.water > DROP_FLOATS || around.lava > DROP_FLOATS
     if is_wet {
@@ -209,28 +215,42 @@ fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, m
     } else {
         s.stand_on(mut d.body)
         s.carry(mut d.body, d.body.at)
+        d.body.touched.clear()
+        s.touched_on(own, Spot {}, false, mut d.body.touched)
         // In vanilla the blocks see the last move again while it rests.
         if d.way_down > 0.0 { s.splash_honey(d, mut events) }
     }
     let now = if d.body.at == at { around } else { s.surroundings(d.body, DROP_HEIGHT * 0.85) }
     // No block has a hold on what comes out of another one.
-    if !d.is_stuck && (around.lava > 0.0 || now.lava > 0.0 || d.body.met_lava) && !d.withstands_lava {
-        for _ in 0..s.lavas_on(d.body.box().moved(at.minus(d.body.at)), d.body.at.minus(at)) {
-            if d.is_out { break }
-            d.suffer(LAVA_DAMAGE)
-            if d.is_out || d.ticks % 10 == 0 {
-                events.push(.Sound { sound: BURN, by_player: false, at: d.body.at, volume: BURN_LOUDNESS, pitch: 2.0f32 + d.random.float() * 0.4 })
-            }
-        }
-    }
+    if d.is_stuck { d.body.touched.clear() }
+    s.scorch(mut d, own, at, mut events)
     // In vanilla the currents pull at an item twice in each tick.
     s.drift(mut d.body, now)
     if now.is_wet() || d.body.velocity.minus(before).square() > DROP_JERK { d.body.is_marked = true }
 }
 
-fn Drop.suffer(mut d: Drop, damage: u8) {
-    d.is_out = d.health <= damage
-    if !d.is_out { d.health -= damage }
+/// What the blocks that it touched do to an item.
+fn Scene.scorch<T: Terrain>(s: Scene<T>, mut d: Drop, start: Box, from: Spot, mut events: Vec<Event>) {
+    if d.body.touched.is_empty() && d.plight.code() == 0 || d.is_out { return }
+    let ordeal = d.plight.feel(Nature { can_freeze: false }, d.body.touched, mut d.random)
+    if ordeal.hisses { events.push(.Sound { sound: HISS, by_player: false, at: d.body.at, volume: HISS_LOUDNESS, pitch: hiss_pitch(mut d.random) }) }
+    for (low, high) in ordeal.used_up { events.push(.Cooled { low, high, by_player: false }) }
+    if d.is_fireproof { return }
+    if ordeal.fire > 0.0 { d.suffer(ordeal.fire) }
+    if ordeal.lava == 0.0 || d.is_out { return }
+    for _ in 0..s.lavas_on(start, d.body.at.minus(from)) {
+        if d.is_out { break }
+        d.suffer(ordeal.lava)
+        if d.is_out || d.ticks % 10 == 0 {
+            events.push(.Sound { sound: BURN, by_player: false, at: d.body.at, volume: BURN_LOUDNESS, pitch: 2.0f32 + d.random.float() * 0.4 })
+        }
+    }
+}
+
+fn Drop.suffer(mut d: Drop, damage: f32) {
+    let points = damage.to_i32().to_u8()
+    d.is_out = d.health <= points
+    if !d.is_out { d.health -= points }
 }
 
 /// Out of the block, through the nearest side that is free.
@@ -306,6 +326,7 @@ pub fn Drops.hash(d: Drops, variants: item.Variants) -> u64 {
         drop.body.digest(mut sum)
         sum.add_two(drop.age, drop.wait)
         sum.add(drop.random.state())
+        if drop.plight.code() != 0 { sum.add(drop.plight.code()) }
         if drop.health != DROP_HEALTH { sum.add(drop.health.to_u64()) }
         if drop.owner != (0, 0) { sum.add(drop.owner.0 ^ drop.owner.1) }
     }

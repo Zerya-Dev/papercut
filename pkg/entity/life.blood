@@ -5,7 +5,7 @@ const COOLDOWN: i32 = 20
 const PROTECTED: i32 = 10
 const HURT_TIME: i32 = 10
 const DEATH_TIME: i32 = 20
-const FULL_AIR: i32 = 300
+pub const FULL_AIR: i32 = 300
 const DROWNING_AIR: i32 = -20
 const DROWNING_DAMAGE: f32 = 2.0
 /// How long a mob panics about a hit, and remembers the player who hit it. Both go down before it thinks.
@@ -46,9 +46,11 @@ pub enum Event {
     Status { id: i32, code: u8 }
     /// One green spark of a meal.
     Spark { at: Spot }
-    /// `sound` is a place in `Rules.sounds`. Clients have a volume of its own for what players do.
     /// The sound of a block after a fall that hurts.
     HardLanding { state: u16, at: Spot }
+    /// Somebody who burned was put out by the blocks between these places, which are used up.
+    Cooled { low: Cell, high: Cell, by_player: bool }
+    /// `sound` is a place in `Rules.sounds`. Clients have a volume of its own for what players do.
     Sound { sound: u16, by_player: bool, at: Spot, volume: f32, pitch: f32 }
 }
 
@@ -73,7 +75,7 @@ pub struct Life {
     pub hurt_time: i32 = 0,
     pub cooldown: i32 = 0,
     pub death_time: i32 = 0,
-    pub air: i32 = 300,
+    pub plight: Plight = Plight {},
     /// Ticks without a player near it and without being hurt.
     pub idle: i32 = 0,
     /// Below 0 it is young for so many ticks more. Above 0 it cannot be fed for so long.
@@ -186,21 +188,19 @@ fn Life.cry(mut l: Life, sound: u16, body: Body, kind: Kind, mut events: Vec<Eve
 
 /// Air, counters and dying, before anything moves.
 fn Scene.live<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, around: Surroundings, mut events: Vec<Event>) {
+    let n = l.nature(kind)
+    if l.plight.burn(around.lava > 0.0) { let _ = l.hurt(mut body, Hit { harm: .OnFire, amount: BURN_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events) }
     let (lowest, _) = s.heights()
     if body.at.y < lowest.to_f64() - VOID_DEPTH {
         let _ = l.hurt(mut body, Hit { harm: .OutOfWorld, amount: VOID_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events)
     }
+    l.plight.is_alight = l.plight.fire > 0
     if l.is_alive() {
         if around.is_smothered { let _ = l.hurt(mut body, Hit { harm: .InWall, amount: 1.0, has_loot: s.has_loot }, kind, s.rules, mut events) }
-        if around.eyes_in_water {
-            l.air -= 1
-            if l.air <= DROWNING_AIR {
-                l.air = 0
-                events.push(.Status { id: l.id, code: DROWNS })
-                let _ = l.hurt(mut body, Hit { harm: .Drown, amount: DROWNING_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events)
-            }
-        } else if l.air < FULL_AIR {
-            l.air = std.num.min(l.air + 4, FULL_AIR)
+        let drowns = l.plight.breathe(n, around.eyes_in_water, mut l.random)
+        if drowns {
+            events.push(.Status { id: l.id, code: DROWNS })
+            let _ = l.hurt(mut body, Hit { harm: .Drown, amount: DROWNING_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events)
         }
     }
     if l.hurt_time > 0 { l.hurt_time -= 1 }
@@ -214,6 +214,36 @@ fn Scene.live<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, 
     }
     if l.grudge > 0 { l.grudge -= 1 }
     if l.fear > 0 { l.fear -= 1 }
+}
+
+fn Life.nature(l: Life, kind: Kind) -> Nature {
+    let burning = l.tuning.value_at(BURNING_TIME, 1.0)
+    let traits = kind.traits
+    Nature { breath: if traits.breathes_water { .Water } else { .Air }, can_freeze: !traits.never_freezes, freezes_hard: traits.freezes_hard, burning }
+}
+
+/// The floor and everything that it touched on its way, after it moved.
+fn Scene.meet_blocks<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, mut events: Vec<Event>) {
+    let floor = if body.on_ground { s.facts_at(s.cell_below(body, LANDING_DEPTH)).matter.floor_damage } else { 0.0 }
+    if floor == 0.0 && body.touched.is_empty() && l.plight.code() == 0 { return }
+    let n = l.nature(kind)
+    if floor > 0.0 { let _ = l.hurt(mut body, Hit { harm: .HotFloor, amount: floor, has_loot: s.has_loot }, kind, s.rules, mut events) }
+    if !l.is_alive() { return }
+    let ordeal = l.plight.feel(n, body.touched, mut l.random)
+    let hits: [(Harm, f32); 3] = [(.Campfire, ordeal.campfire), (.InFire, ordeal.fire), (.Lava, ordeal.lava)]
+    for (harm, amount) in hits {
+        if amount == 0.0 || !l.hurt(mut body, Hit { harm, amount, has_loot: s.has_loot }, kind, s.rules, mut events) || harm != .Lava { continue }
+        l.sizzle(BURN, BURN_LOUDNESS, 2.0f32 + l.random.float() * 0.4, body, mut events)
+    }
+    if ordeal.hisses { l.sizzle(HISS, HISS_LOUDNESS, hiss_pitch(mut l.random), body, mut events) }
+    for (low, high) in ordeal.used_up { events.push(.Cooled { low, high, by_player: false }) }
+    let cold = l.plight.thaw(n, body.touched.any({ part => part.snow }), l.age)
+    if l.plight.slow(mut l.tuning, kind.usual(Attribute.MovementSpeed.place())) { l.values[Attribute.MovementSpeed.index()] = l.tuning.value(.MovementSpeed, kind.usual(Attribute.MovementSpeed.place())) }
+    if cold > 0.0 && l.is_alive() { let _ = l.hurt(mut body, Hit { harm: .Freeze, amount: cold, has_loot: s.has_loot }, kind, s.rules, mut events) }
+}
+
+fn Life.sizzle(l: Life, sound: u16, volume: f32, pitch: f32, body: Body, mut events: Vec<Event>) {
+    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume, pitch }) }
 }
 
 /// What landing after a fall of `height` blocks does.
@@ -242,12 +272,13 @@ fn Life.sound_landing(l: Life, body: Body, state: u16, mut events: Vec<Event>) {
 
 /// What the blocks around a body do to it.
 @derive(Copy, Eq)
-struct Surroundings {
+pub struct Surroundings {
     /// How high the surface is above the feet.
-    water: f64 = 0.0,
-    lava: f64 = 0.0,
-    eyes_in_water: bool = false,
-    is_smothered: bool = false,
+    pub water: f64 = 0.0,
+    pub lava: f64 = 0.0,
+    /// Bubbles give air, so they do not count.
+    pub eyes_in_water: bool = false,
+    pub is_smothered: bool = false,
 }
 
 /// The bubbles and drops of a splash are drawn here too, with this many for each block of width and one more.
@@ -291,6 +322,14 @@ fn Life.splash(mut l: Life, body: Body, mut events: Vec<Event>) {
     }
 }
 
+/// What the blocks around a player do to him.
+pub fn Scene.around<T: Terrain>(s: Scene<T>, p: Person) -> Surroundings {
+    s.surroundings(Body { at: p.at, half: PERSON_HALF, height: p.height }, p.eye_height)
+}
+
+/// How much it hurts to stand here.
+pub fn Scene.floor_damage<T: Terrain>(s: Scene<T>, at: Spot) -> f32 { s.facts_at(Spot { y: at.y - LANDING_DEPTH, ..at }.cell()).matter.floor_damage }
+
 const NINTH: f32 = 0.11111111
 
 fn Scene.surroundings<T: Terrain>(s: Scene<T>, body: Body, eye_height: f64) -> Surroundings {
@@ -321,7 +360,7 @@ fn Scene.surroundings<T: Terrain>(s: Scene<T>, body: Body, eye_height: f64) -> S
                 if facts.water > 0 {
                     let top = y.to_f64() + (if over.water > 0 { 1.0f32 } else { facts.water.to_f32() * NINTH }).to_f64()
                     if top > found.water + body.at.y { found.water = top - body.at.y }
-                    if c == eyes.cell() && top > eyes.y { found.eyes_in_water = true }
+                    if c == eyes.cell() && top > eyes.y && facts.matter.bubbles == .None { found.eyes_in_water = true }
                 }
                 if facts.lava > 0 {
                     let top = y.to_f64() + (if over.lava > 0 { 1.0f32 } else { facts.lava.to_f32() * NINTH }).to_f64()

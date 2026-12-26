@@ -142,6 +142,11 @@ Our own families are in `packs/papercut/`.
 | `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides, on `powder` only falling blocks stand, `bubbles` carry up, or down with `drag=true` |
 | `fall_damage` | 1 | the part of the damage that a fall on it does |
 | `slows` | `[1, 1]` | what is left of the next move of someone in it, to the sides and up or down |
+| `touch` | `""` | what it does to whoever touches it: `fire`, `campfire`, `lava`, `snow` (freezes and puts out), `water` (puts out). Only when `lit` is not `false` |
+| `touch_damage` | 0 | how much touching it hurts |
+| `touch_heights` | `[16, 16, 16]` | how high `touch` counts, in sixteenths, for `level` 1 to 3 |
+| `floor_damage` | 0 | how much standing on it hurts |
+| `cools` | false | it is used up when it puts somebody out: a level goes, and at the last one it becomes the default of `partner`; without a `partner` it is gone |
 | `turns` | `""` | how it faces when a player places it, see below |
 | `support` | | what holds it, see below |
 | `breaks_after` | 0 | ticks between losing its support and breaking |
