@@ -1,0 +1,240 @@
+namespace world
+
+/// Somebody in survival mode who can be hurt, with this in the places of `/item`.
+fn wearing(things: [(str, str)]) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = beside("air")?
+    for (place, thing) in things { let _ = after(mut e, "item replace entity @s $place with $thing")? }
+    for _ in 0..LOADING_TICKS { e.tick([])? }
+    let _ = e.take_outputs()
+    e
+}
+
+/// What a hit takes from somebody healthy.
+fn Engine.hit(mut e: Engine, damage: str) -> f32 needs { Journal } fails { std.sys.IoError } {
+    e.world.players[0].health = FULL_HEALTH
+    e.world.players[0].pause = 0
+    let _ = after(mut e, "damage @s $damage")?
+    FULL_HEALTH - e.world.players[0].health
+}
+
+fn Engine.wear_at(e: Engine, slot: u8) -> u32 { e.world.players[0].bag.slots[slot.to_u64()].worn }
+
+@tag("minecraft")
+test "what is worn adds to attributes, and takes it back" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet"), ("armor.feet", "iron_boots"), ("weapon.mainhand", "iron_chestplate")])?
+        assert value_of(e, .Armor) == 4.0
+        let _ = after(mut e, "item replace entity @s armor.feet with air")?
+        e.tick([])?
+        assert value_of(e, .Armor) == 2.0
+        let _ = after(mut e, "item replace entity @s armor.head with stick[enchantments={respiration:3},attribute_modifiers=[]]")?
+        e.tick([])?
+        assert value_of(e, .Armor) == 0.0 && e.world.players[0].added.len() == 1
+        // The same enchantment in the hand does nothing.
+        let _ = after(mut e, "item replace entity @s armor.head with air")?
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with stick[enchantments={respiration:3}]")?
+        e.tick([])?
+        assert e.world.players[0].added.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "only what is newly put on is heard, and the client learns what it adds" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet"), ("armor.chest", "iron_chestplate")])?
+        let others = load_builtin()?
+        let functions = Functions.of(others)
+        e.use_blocks(others, functions)
+        for (text, heard, news) in [
+            ("damage @s 4 player_attack", 0u64, ""),
+            ("item replace entity @s weapon.mainhand with stick[equippable={slot:mainhand}]", 0, ""),
+            ("item replace entity @s armor.feet with iron_boots", 1, "armor "),
+        ] {
+            e.tick([.Command { player: CLICKER, text: "$text" }])?
+            e.tick([])?
+            let outputs = e.take_outputs()
+            let sounds: u64 = 0
+            for output in outputs { if output is .PutOn { .. } { sounds += 1 } }
+            assert "$text $sounds" == "$text $heard"
+            let told = written_news(outputs)
+            assert told.contains(news)
+        }
+        assert e.wear_at(item.HEAD) == 1
+    }
+}
+
+@tag("minecraft")
+test "after a reload worn things add what the new packs say" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet")])?
+        assert value_of(e, .Armor) == 2.0
+        let others = load_builtin()?
+        let number = e.world.players[0].bag.slots[item.HEAD.to_u64()].item
+        let boost = item.Boost { amount: 5.0, ..others.items.get(number).boosts[0].clone() }
+        others.items.put(number, item.Item { boosts: [boost], ..others.items.get(number).to_owned() })
+        let functions = Functions.of(others)
+        e.use_blocks(others, functions)
+        e.tick([])?
+        assert value_of(e, .Armor) == 5.0
+    }
+}
+
+@tag("minecraft")
+test "unbreaking saves armor and tools by its chance, and creative players all" {
+    provide { std.sys.Host, Journal.Off } {
+        for (thing, least, most) in [("netherite_pickaxe", 1000u32, 1000u32), ("netherite_pickaxe[enchantments={unbreaking:3}]", 190, 310), ("netherite_helmet[enchantments={unbreaking:3},max_damage=2000]", 630, 770)] {
+            let e = wearing([("weapon.mainhand", thing.clone())])?
+            for _ in 0..1000 { e.world.wear(e.blocks, 0, MAIN_HAND, 1) }
+            let worn = e.wear_at(0)
+            assert "$thing $worn ${worn >= least && worn <= most}" == "$thing $worn true"
+        }
+        let e = wearing([("weapon.mainhand", "iron_pickaxe")])?
+        let _ = after(mut e, "gamemode creative")?
+        e.world.wear(e.blocks, 0, MAIN_HAND, 1)
+        assert e.wear_at(0) == 0
+    }
+}
+
+@tag("minecraft")
+test "everything worn protects together, up to a limit" {
+    provide { std.sys.Host, Journal.Off } {
+        let suit = ["feet", "legs", "chest", "head"]
+        let e = wearing([("armor.$place", "stick[equippable={slot:$place},enchantments={protection:4}]") for place in suit])?
+        assert (e.hit("10 player_attack")? - 3.6).abs() < 0.001
+        assert e.hit("10 starve")? == 10.0
+        let strong = wearing([("armor.$place", "stick[equippable={slot:$place},enchantments={protection:100}]") for place in suit])?
+        assert (strong.hit("10 player_attack")? - 2.0).abs() < 0.001
+        // In the hand it protects nobody.
+        let _ = after(mut e, "clear @s")?
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with stick[enchantments={protection:4}]")?
+        assert e.hit("10 player_attack")? == 10.0
+    }
+}
+
+@tag("minecraft")
+test "a helmet that breaks does not protect any more" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet[damage=164]"), ("armor.feet", "iron_boots")])?
+        let both = wearing([("armor.head", "iron_helmet"), ("armor.feet", "iron_boots")])?
+        e.tick([.Command { player: CLICKER, text: "damage @s 8 player_attack" }])?
+        assert std.slice.any(e.take_outputs(), { output => if output is .GearBroke { place, .. } { place == HEAD_PLACE } else { false } })
+        assert FULL_HEALTH - e.world.players[0].health > both.hit("8 player_attack")?
+        assert e.world.players[0].bag.slots[item.HEAD.to_u64()].is_empty() && e.wear_at(item.FEET) == 2 && both.wear_at(item.HEAD) == 2
+    }
+}
+
+@tag("minecraft")
+test "nobody takes off what is bound to him, and what vanishes does not lie around" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet[enchantments={binding_curse:1,vanishing_curse:1}]"), ("weapon.mainhand", "golden_helmet")])?
+        let click: Input = .UseItem { player: CLICKER, is_off_hand: false, sequence: 1, yaw: 0.0, pitch: -90.0 }
+        e.tick([click.clone()])?
+        assert e.blocks.items.get(e.world.players[0].bag.slots[item.HEAD.to_u64()].item).name == "minecraft:iron_helmet"
+        let _ = after(mut e, "gamemode creative")?
+        e.tick([click])?
+        assert e.blocks.items.get(e.world.players[0].bag.slots[item.HEAD.to_u64()].item).name == "minecraft:golden_helmet"
+        assert e.blocks.items.get(e.world.players[0].bag.held().item).name == "minecraft:iron_helmet"
+        let _ = after(mut e, "gamemode survival")?
+        let _ = after(mut e, "item replace entity @s hotbar.5 with golden_helmet")?
+        let _ = after(mut e, "item replace entity @s armor.head with iron_helmet[enchantments={vanishing_curse:1}]")?
+        let _ = after(mut e, "kill @s")?
+        assert things(e) == ["1 golden_helmet"]
+    }
+}
+
+@tag("minecraft")
+test "an enchantment against some kinds only hurts those more" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("weapon.mainhand", "stick[enchantments={smite:2,bane_of_arthropods:1}]")])?
+        let held = e.world.players[0].bag.held()
+        for (kind, more) in [("zombie", 5.0f32), ("spider", 2.5), ("cow", 0.0)] {
+            let blow = Blow { blocks: e.blocks, variants: e.world.variants, tool: held, victim: e.blocks.number_of_kind(kind) }
+            let random = rng.Random.of_sequence(0, "any")
+            assert "$kind ${e.shelf().enchant(held, .Damage, .None, 1.0, blow, mut random)}" == "$kind ${1.0f32 + more}"
+        }
+    }
+}
+
+@tag("minecraft")
+test "the difficulty changes what explosions do to players" {
+    provide { std.sys.Host, Journal.Off } {
+        for (difficulty, small, large) in [("peaceful", 0.0f32, 0.0f32), ("easy", 1.0, 6.0), ("normal", 1.0, 10.0), ("hard", 1.5, 15.0)] {
+            let e = wearing([])?
+            let _ = after(mut e, "difficulty $difficulty")?
+            assert "$difficulty ${e.hit("1 explosion")?} ${e.hit("10 explosion")?} ${e.hit("10 player_attack")?}" == "$difficulty $small $large 10.0"
+        }
+    }
+}
+
+@tag("minecraft")
+test "some damage does not wait for the pause after a blow" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([])?
+        for (damage, left) in [("6 player_attack", 14.0f32), ("7 player_attack", 13.0), ("5 generic_kill", 8.0)] {
+            let _ = after(mut e, "damage @s $damage")?
+            assert "$damage ${e.world.players[0].health}" == "$damage $left"
+        }
+    }
+}
+
+@tag("minecraft")
+test "what is worn to its end adds nothing" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.feet", "iron_boots[damage=194]"), ("armor.chest", "iron_chestplate")])?
+        assert value_of(e, .Armor) == 8.0
+        let feet = item.FEET.to_u64()
+        // Only a broken client or a file has two in a stack.
+        e.world.players[0].bag.slots[feet] = e.world.players[0].bag.slots[feet].of(2)
+        let _ = e.hit("8 player_attack")?
+        e.tick([])?
+        assert e.world.players[0].bag.slots[feet].count == 1 && value_of(e, .Armor) == 6.0
+    }
+}
+
+@tag("minecraft")
+test "an item with thousands of modifiers takes all of them away again" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([("armor.head", "iron_helmet")])?
+        let before = e.world.players[0].tuning.get(entity.Attribute.Armor.place(), 0.0)
+        let many = std.text.join(["{type:armor,id:\"many:$i\",amount:1,operation:add_value}" for i in 0..200], ",")
+        // The last one with a name counts.
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with stick[attribute_modifiers=[$many,{type:armor,id:\"many:7\",amount:3,operation:add_value}]]")?
+        e.tick([])?
+        assert value_of(e, .Armor) == 30.0 && e.world.players[0].tuning.get(entity.Attribute.Armor.place(), 0.0).modifiers.len() == 201
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with air")?
+        e.tick([])?
+        let now = e.world.players[0].tuning.get(entity.Attribute.Armor.place(), 0.0)
+        assert now.modifiers == before.modifiers && now.modifiers.len() == 1
+    }
+}
+
+@tag("minecraft")
+test "a modifier of an item takes the place of one with the same id, and is gone after death" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = wearing([])?
+        let _ = after(mut e, "attribute @s armor modifier add a:b 2 add_value")?
+        let _ = after(mut e, "item replace entity @s weapon.offhand with stick[attribute_modifiers=[{type:armor,id:\"a:b\",amount:5,operation:add_value},{type:follow_range,id:\"a:b\",amount:5,operation:add_value}]]")?
+        e.tick([])?
+        // Players have no range in which they follow others.
+        assert value_of(e, .Armor) == 5.0 && e.world.players[0].added.len() == 1
+        e.world.players[0].bag.clear()
+        let _ = after(mut e, "kill @s")?
+        e.tick([.Respawn { player: CLICKER }])?
+        assert value_of(e, .Armor) == 0.0
+    }
+}
+
+@tag("minecraft")
+test "enchantments of other packs protect from the hand too, but never make a hit harder" {
+    provide { std.sys.Host, Journal.Off } {
+        let cases: [(i32, f32)] = [(5, 8.0), (-5, 10.0)]
+        for (points, taken) in cases {
+            let e = wearing([])?
+            let written = "{\"slots\":[\"any\"],\"effects\":{\"minecraft:damage_protection\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":$points}}]}}"
+            let number = e.blocks.items.components.registries.number("enchantment", "minecraft:protection") ?? 0
+            e.blocks.items.enchantments[number.to_u64()] = item.Enchantment.read("minecraft:protection", std.json.Doc.parse(written)?.root().to_value(), item.Names { items: e.blocks.items, registries: e.blocks.items.components.registries })?
+            let _ = after(mut e, "item replace entity @s weapon.mainhand with stick[enchantments={protection:1}]")?
+            assert "$points ${e.hit("10 player_attack")?}" == "$points $taken"
+        }
+    }
+}
