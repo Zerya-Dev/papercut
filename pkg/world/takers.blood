@@ -1,0 +1,130 @@
+/// Blocks that take items by a click, without a window.
+namespace world
+
+const DISC_PUT_IN: i32 = 1010
+const DISC_OUT: i32 = 1011
+const SHELF_CELLS: u64 = 3
+const BOOK_ROWS: u64 = 2
+const BOOK_COLUMNS: u64 = 3
+
+fn World.click_disc(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) -> bool {
+    if w.stacks_at(blocks, pos).any({ stack => !stack.is_empty() }) {
+        w.spill(blocks, pos)
+        w.put_stacks(blocks, pos, [item.Stack {}], blocks.with_text(state, "has_record=false"))
+        w.outputs.push(.Happened { pos, event: DISC_OUT, detail: 0 })
+        return true
+    }
+    let held = w.players[i].bag.held()
+    if held.is_empty() || w.song_of(blocks, held).is_none() { return false }
+    let song = w.song_number(blocks, held)
+    w.use_up_held(blocks, i)
+    w.put_stacks(blocks, pos, [held.of(1)], blocks.with_text(state, "has_record=true"))
+    w.outputs.push(.Happened { pos, event: DISC_PUT_IN, detail: song })
+    true
+}
+
+/// New stacks, a new state, and then what stands around hears of both.
+fn World.put_stacks(mut w: World, blocks: Blocks, pos: BlockPos, move stacks: Vec<item.Stack>, state: BlockState) {
+    let is_new = w.set_stacks(blocks, pos, stacks)
+    if state != w.chunks.get(pos) { w.change(blocks, pos, state, .Ordinary) }
+    if is_new { w.tell_data_readers(blocks, pos) }
+}
+
+fn World.click_pot(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) {
+    let own = w.stacks_at(blocks, pos)[0]
+    let held = w.players[i].bag.held()
+    let most = blocks.shelf(w.variants).most(held)
+    let fits = !held.is_empty() && (own.is_empty() || own.is_like(held) && own.count < most)
+    w.outputs.push(.BlockActed { pos, state, action: 1, value: if fits { 0 } else { 1 } })
+    if !fits {
+        w.outputs.push(.BlockHeard { pos, sound: "block.decorated_pot.insert_fail", volume: 1.0, pitch: 1.0 })
+        return
+    }
+    let count = own.count + 1
+    w.use_up_held(blocks, i)
+    w.put_stacks(blocks, pos, [held.of(count)], state)
+    w.outputs.push(.BlockHeard { pos, sound: "block.decorated_pot.insert", volume: 1.0, pitch: 0.7 + 0.5 * count.to_f32() / most.to_f32() })
+}
+
+/// How far from the left a point of the front is for somebody who looks at it.
+fn from_left(front: Face, point: Point) -> f32 {
+    match front { .West => point.z, .East => 1.0 - point.z, .South => point.x, _ => 1.0 - point.x }
+}
+
+/// The cell of a front with cells of equal size. The first one is above on the left.
+fn cell_at(front: Face, point: Point, rows: u64, columns: u64) -> u64 {
+    let column = std.num.min((std.num.max(from_left(front, point), 0.0) * columns.to_f32()).to_u64(), columns - 1)
+    let row = std.num.min((std.num.max(1.0 - point.y, 0.0) * rows.to_f32()).to_u64(), rows - 1)
+    row * columns + column
+}
+
+fn World.click_books(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState, point: Point) -> bool {
+    let cell = cell_at(blocks.kind(state).face(state), point, BOOK_ROWS, BOOK_COLUMNS)
+    let stacks = w.stacks_at(blocks, pos)
+    let held = w.players[i].bag.held()
+    let old = stacks[cell]
+    if old.is_empty() && !blocks.is_tagged(held, "minecraft:bookshelf_books") { return false }
+    let moved = if old.is_empty() { held.of(1) } else { old }
+    let word = if old.is_empty() { "insert" } else { "pickup" }
+    let sound = "block.chiseled_bookshelf.$word"
+    if blocks.is_named(moved, "enchanted_book") { sound = "$sound.enchanted" }
+    stacks[cell] = if old.is_empty() { moved } else { item.Stack {} }
+    let _ = w.keep_field(pos, "last_interacted_slot", .Int(cell.to_i32()))
+    w.put_stacks(blocks, pos, stacks, blocks.with_text(state, "slot_${cell}_occupied=${old.is_empty()}"))
+    w.outputs.push(.BlockHeard { pos, sound, volume: 1.0, pitch: 1.0 })
+    if old.is_empty() { w.use_up_held(blocks, i) } else { w.hand_over(blocks, i, old) }
+    true
+}
+
+/// A field that no stack is in. Comparators are told by the caller.
+fn World.keep_field(mut w: World, pos: BlockPos, name: str, move value: nbt.Value) -> bool {
+    let data = w.chunks.data_of_block(pos)
+    data.fields.set(name, value)
+    w.keep_data(pos, data)
+}
+
+/// Into the bag, and what does not fit falls in front of the player.
+fn World.hand_over(mut w: World, blocks: Blocks, i: u64, stack: item.Stack) {
+    let rest = w.players[i].bag.add(blocks.shelf(w.variants), stack)
+    w.bag_changed(blocks, i)
+    w.throw(blocks, i, rest)
+}
+
+fn World.click_shelf(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState, point: Point) -> bool {
+    let cell = cell_at(blocks.kind(state).face(state), point, 1, SHELF_CELLS)
+    let is_powered = blocks.property(state, "powered") == .Some("true")
+    let (first, count) = if is_powered { (item.HOTBAR.to_u64() - SHELF_CELLS, SHELF_CELLS) } else { (w.players[i].bag.chosen.to_u64(), 1u64) }
+    let stacks = w.stacks_at(blocks, pos)
+    let start: u64 = if is_powered { 0 } else { cell }
+    let (had, gets) = (false, false)
+    for k in 0..count {
+        let own = stacks[start + k]
+        let carried = w.players[i].bag.slots[first + k]
+        had = had || !own.is_empty()
+        gets = gets || !carried.is_empty()
+        stacks[start + k] = carried
+        w.players[i].bag.slots[first + k] = own
+    }
+    if !had && !gets { return false }
+    w.bag_changed(blocks, i)
+    w.put_stacks(blocks, pos, stacks, state)
+    let word = if is_powered { "multi_swap" } else if !had { "place_item" } else if !gets { "take_item" } else { "single_swap" }
+    w.outputs.push(.BlockHeard { pos, sound: "block.shelf.$word", volume: 1.0, pitch: 1.0 })
+    true
+}
+
+/// Whether the click is over. The window of a lectern with a book is not there yet.
+fn World.click_lectern(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, state: BlockState) -> bool {
+    if blocks.property(state, "has_book") == .Some("true") { return true }
+    let held = w.players[i].bag.held()
+    if !blocks.is_tagged(held, "minecraft:lectern_books") { return false }
+    w.use_up_held(blocks, i)
+    let _ = w.keep_field(pos, PAGE_FIELD, .Int(0))
+    w.put_stacks(blocks, pos, [held.of(1)], blocks.with_text(state, "has_book=true"))
+    w.outputs.push(.BlockHeard { pos, sound: "item.book.put", volume: 1.0, pitch: 1.0 })
+    true
+}
+
+fn Blocks.is_named(blocks: Blocks, stack: item.Stack, name: str) -> bool {
+    !stack.is_empty() && blocks.items.has(stack.item) && short_name(blocks.items.get(stack.item).name) == name
+}
