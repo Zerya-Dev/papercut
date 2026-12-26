@@ -29,6 +29,24 @@ test("redstone: a clock with pistons goes on after a stop in each of its ticks",
   await step(2 * PERIOD)
 })
 
+test("fluids: water and lava flow on after stops in the middle of it", { timeout: 60_000 }, async ({ scene, player, server, step }) => {
+  await scene.floor("stone", { size: 11, y: -1 })
+  for (let side = -5; side <= 5; side++) await scene.place({ [`${side} 0 -5`]: "stone", [`${side} 0 5`]: "stone", [`-5 0 ${side}`]: "stone", [`5 0 ${side}`]: "stone" })
+  await scene.place({ "0 0 0": "stone", "0 1 0": "stone", "1 0 0": "stone", "-2 0 1": "stone", "2 0 -2": "torch", "-3 0 -3": "stone" })
+  for (const [bucket, x, z] of [["lava_bucket", -3, -3], ["water_bucket", 0, 0]] as const) {
+    await player.hold(bucket)
+    await player.moveTo(`${x + 0.5} 3.5 ${z + 0.5}`, { yaw: 0, pitch: 90 })
+    await player.useAhead(5)
+    await step(1)
+  }
+  for (let stop = 0; stop < 4; stop++) {
+    await step(11)
+    await server.restart()
+    await player.join()
+  }
+  await step(100)
+})
+
 test("comparator: reads a chest after a restart", async ({ scene, player, server, step, check }) => {
   await scene.place({
     "0 0 0": "stone", "1 0 0": "stone", "2 0 0": "stone", "0 1 0": "chest", "1 1 0": "comparator[facing=west]", "2 1 0": "redstone_wire",
