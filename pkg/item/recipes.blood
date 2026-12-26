@@ -1,0 +1,195 @@
+namespace item
+
+/// The largest field.
+const FIELD: u64 = 9
+/// No ingredient.
+const NONE: u32 = 0
+
+/// Everything that can be made out of items.
+pub struct Recipes {
+    /// In the order of their ids. Of several that fit, the first one counts.
+    pub list: Vec<Recipe> = [],
+    priv sorts: Sorts = Sorts {},
+    priv by_id: Map<str, u32> = Map.new(),
+    /// Those that repair, which need no certain item.
+    priv repairs: Vec<u32> = [],
+    /// Recipes of the crafting field by one item that they need, see `shelf_of`.
+    priv crafting: Map<u32, Vec<u32>> = Map.new(),
+    /// The others by what has to lie in the first slot.
+    priv stations: Map<u32, Vec<u32>> = Map.new(),
+    priv facts: CraftingFacts = CraftingFacts {},
+    /// Of all files that it was read from.
+    pub fingerprint: u64 = 0,
+}
+
+pub struct Recipe {
+    pub id: str,
+    pub group: str = "",
+    pub category: str = "",
+    /// Whether a player who learns it sees a message.
+    pub is_announced: bool = true,
+    pub way: Way,
+}
+
+/// Which items fit each ingredient. Recipes know their ingredients by number, and equal ones have the same number.
+struct Sorts {
+    /// Sorted. Number 0 is no ingredient.
+    members: Vec<Vec<u16>> = [[]],
+    known: Map<Vec<u16>, u32> = Map.new(),
+}
+
+fn Sorts.number(mut s: Sorts, move items: Vec<u16>) -> u32 {
+    items.sort()
+    items.dedup()
+    if s.known.get_cloned(items) is .Some(number) { return number }
+    s.members.push(items.clone())
+    let number = (s.members.len() - 1).to_u32()
+    s.known.insert(items, number)
+    number
+}
+
+fn Sorts.fits(s: Sorts, ingredient: u32, item: u16) -> bool { s.members[ingredient.to_u64()].contains(item) }
+
+/// Ingredients are numbers of `Sorts`.
+pub enum Way {
+    /// `cells` line by line, without empty lines and columns at the edges.
+    Shaped { width: u8, height: u8, cells: Vec<u32>, result: Product }
+    Shapeless { parts: Vec<u32>, result: Product }
+    /// The input changes into another item, or without one stays what it is, and keeps its components.
+    Transmute { input: u32, material: u32, least: u8, most: u8, adds: bool, result: Product }
+    Dye { target: u32, dye: u32, result: Product }
+    /// What is around the source gets its potion.
+    Imbue { source: u32, material: u32, result: Product }
+    Pot { back: u32, left: u32, right: u32, front: u32, result: Product }
+    Repair
+    CopyBook { source: u32, material: u32, result: Product }
+    CopyBanner { banner: u32, result: Product }
+    PaintShield { banner: u32, target: u32, result: Product }
+    Rocket { shell: u32, fuel: u32, star: u32, result: Product }
+    Star { fuel: u32, dye: u32, trail: u32, twinkle: u32, shapes: Vec<(str, u32)>, result: Product }
+    FadeStar { target: u32, dye: u32, result: Product }
+    Cook { station: Station, input: u32, ticks: u32, experience: f32, result: Product }
+    Cut { input: u32, result: Product }
+    /// Without an item in `result` it is a trim.
+    Smith { template: u32, base: u32, addition: u32, result: Product, pattern: str }
+    /// Something that Papercut cannot do yet.
+    Unknown { kind: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Station { Furnace, BlastFurnace, Smoker, Campfire, Stonecutter, Smithing }
+
+fn Station.index(s: Station) -> u32 { match s { .Furnace => 0, .BlastFurnace => 1, .Smoker => 2, .Campfire => 3, .Stonecutter => 4, .Smithing => 5 } }
+
+/// What comes out: without an item it is the one that went in.
+@derive(Eq, Show)
+pub struct Product { pub item: u16 = 0, pub count: u8 = 1, pub parts: Vec<Part> = [] }
+
+pub fn Product.stack(p: Product, items: Items, mut variants: Variants) -> Stack { variants.stack(items, p.item, p.count, p.parts.clone()) }
+
+/// What no file of vanilla says.
+struct CraftingFacts {
+    /// What stays in the field instead of an item.
+    leaves: Map<u16, u16> = Map.new(),
+    /// By the name of a dye: its color on leather and in a firework.
+    dyes: Map<str, (u32, u32)> = Map.new(),
+}
+
+const RECIPES: str = "recipe"
+const FACTS: str = "papercut/crafting"
+
+pub fn Recipes.new() -> Recipes { Recipes {} }
+
+/// Recipes with a fault are left out, and a note says so.
+pub fn Recipes.load(packs: pack.Packs, items: Items, mut notes: Vec<str>) -> Recipes needs { std.sys.Fs } fails { pack.BadPack } {
+    let r = Recipes {}
+    for id in packs.list(FACTS) {
+        let file = packs.read(FACTS, id)?
+        r.fingerprint = nbt.mix_codes(r.fingerprint, std.hash.xxh64(file.text, 0))
+        r.facts.read(items, file)?
+    }
+    for id in packs.list(RECIPES) {
+        let file = packs.read(RECIPES, id)?
+        r.fingerprint = nbt.mix_codes(nbt.mix_codes(r.fingerprint, std.hash.xxh64(id, 0)), std.hash.xxh64(file.text, 0))
+        try {
+            let doc = file.json()?
+            r.put(RecipeReader { items, file }.recipe(id, doc.root(), mut r.sorts)?)
+        } catch { bad => notes.push(bad.text()) }
+    }
+    r
+}
+
+fn CraftingFacts.read(mut f: CraftingFacts, items: Items, file: pack.File) fails { pack.BadPack } {
+    let doc = file.json()?
+    let reader = RecipeReader { items, file }
+    if doc.root().get("leaves") is .Some(leaves) {
+        let fields = leaves.fields()
+        while fields.next(leaves) is .Some(field) {
+            f.leaves.insert(reader.item("leaves", field.key_str())?, reader.item("leaves", field.value.as_str() ?? "")?)
+        }
+    }
+    if doc.root().get("dyes") is .Some(dyes) {
+        let fields = dyes.fields()
+        while fields.next(dyes) is .Some(field) {
+            f.dyes.insert(field.key_str(), (reader.color(field.value, "cloth")?, reader.color(field.value, "spark")?))
+        }
+    }
+}
+
+/// How many different things the field holds is part of the key, unless the recipe takes any number of them.
+fn shelf_of(item: u16, count: u64) -> u32 { item.to_u32() << 8 | count.to_u32() }
+
+fn station_key(station: Station, item: u16) -> u32 { item.to_u32() << 8 | station.index() }
+
+fn add_to(mut lists: Map<u32, Vec<u32>>, key: u32, number: u32) {
+    if !lists.modify(key, { mut list => list.push(number) }) { lists.insert(key, [number]) }
+}
+
+fn Recipes.put(mut r: Recipes, move recipe: Recipe) {
+    let number = r.list.len().to_u32()
+    let (needed, count) = r.needed_by(recipe.way)
+    for item in r.sorts.members[needed.to_u64()] { add_to(mut r.crafting, shelf_of(item, count), number) }
+    let at_station: Option<(Station, u32)> = match recipe.way {
+        .Cook { station, input, .. } => .Some((station, input)),
+        .Cut { input, .. } => .Some((.Stonecutter, input)),
+        .Smith { base, .. } => .Some((.Smithing, base)),
+        _ => .None,
+    }
+    if at_station is .Some((station, first)) {
+        for item in r.sorts.members[first.to_u64()] { add_to(mut r.stations, station_key(station, item), number) }
+    }
+    if recipe.way is .Repair { r.repairs.push(number) }
+    r.by_id.insert(recipe.id.clone(), number)
+    r.list.push(move recipe)
+}
+
+/// An ingredient without which the recipe cannot be made, as rare as possible, and how many places are in use, or 0 if that
+/// may differ. Nothing for what is not made in the crafting field.
+fn Recipes.needed_by(r: Recipes, way: Way) -> (u32, u64) {
+    match way {
+        .Shaped { cells, .. } => (r.rarest(cells), [cell for cell in cells if cell != NONE].len()),
+        .Shapeless { parts, .. } => (r.rarest(parts), parts.len()),
+        .Transmute { material, least, most, .. } => (material, if least == most { 1 + least.to_u64() } else { 0 }),
+        .Dye { target, .. } | .FadeStar { target, .. } => (target, 0),
+        .Imbue { source, .. } => (source, FIELD),
+        .Pot { back, left, right, front, .. } => (r.rarest([back, left, right, front]), 4),
+        .CopyBook { source, .. } => (source, 0),
+        .CopyBanner { banner, .. } => (banner, 2),
+        .PaintShield { target, .. } => (target, 2),
+        .Rocket { shell, .. } => (shell, 0),
+        .Star { fuel, .. } => (fuel, 0),
+        .Repair | .Cook { .. } | .Cut { .. } | .Smith { .. } | .Unknown { .. } => (NONE, 0),
+    }
+}
+
+/// The one that the fewest items fit. Of several it takes the one with the highest number, because what many recipes need
+/// comes early: sticks before iron.
+fn Recipes.rarest(r: Recipes, ingredients: [u32]) -> u32 {
+    let best = NONE
+    for i in ingredients {
+        if i == NONE { continue }
+        let (size, least) = (r.sorts.members[i.to_u64()].len(), r.sorts.members[best.to_u64()].len())
+        if best == NONE || size < least || size == least && i > best { best = i }
+    }
+    best
+}
