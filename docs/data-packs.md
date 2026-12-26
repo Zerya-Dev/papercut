@@ -156,6 +156,7 @@ Our own families are in `packs/papercut/`.
 | `touch_heights` | `[16, 16, 16]` | how high `touch` counts, in sixteenths, for `level` 1 to 3 |
 | `floor_damage` | 0 | how much standing on it hurts |
 | `cools` | false | it is used up when it puts somebody out: a level goes, and at the last one it becomes the default of `partner`; without a `partner` it is gone |
+| `filled_by` | `""` | for a cauldron: the full bucket that fills it to `level` 3, and that an empty one becomes then |
 | `turns` | `""` | how it faces when a player places it, see below |
 | `support` | | what holds it, see below |
 | `breaks_after` | 0 | ticks between losing its support and breaking |
