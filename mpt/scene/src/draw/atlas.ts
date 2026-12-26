@@ -40,7 +40,7 @@ export async function packTextures(files: Record<string, Uint8Array>, animated: 
   const images = await Promise.all(Object.entries(files).map(async ([name, bytes]) => {
     const bitmap = await createImageBitmap(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: "image/png" }), { premultiplyAlpha: "none" })
     // An animated texture is a column of square frames, and starts with the first one.
-    const height = name.startsWith("block/") && bitmap.height > bitmap.width ? bitmap.width : bitmap.height
+    const height = /^(block|item)\//.test(name) && bitmap.height > bitmap.width ? bitmap.width : bitmap.height
     return { name, bitmap, width: bitmap.width, height }
   }))
   images.sort((a, b) => b.height - a.height || b.width - a.width || a.name.localeCompare(b.name))

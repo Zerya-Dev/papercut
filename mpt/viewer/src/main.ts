@@ -606,10 +606,10 @@ store.listen((state, changed) => {
     verdict.hidden = content !== undefined
   }
   if (changed("textures")) dress()
-  if (changed("beside", "opened", "name", "tick", "selected", "hovered")) {
-    const { opened, beside, name, tick, selected, hovered } = state
+  if (changed("beside", "opened", "name", "tick", "part", "selected", "hovered")) {
+    const { opened, beside, name, tick, part, selected, hovered } = state
     const other = opened && beside?.opened
-    secondStore.set({ opened: other, name: beside?.name, beside: other && facing(name!, opened!), tick: Math.min(tick, other?.lastTick ?? 0), selected, hovered })
+    secondStore.set({ opened: other, name: beside?.name, beside: other && facing(name!, opened!), tick: Math.min(tick, other?.lastTick ?? 0), part, selected, hovered })
   }
   if (changed("runId", "test", "view", "tick", "isRecording", "main", "others", "compared", "selected", "opened", "filter", "isBench", "benchId")) keepAddress(state)
   if (changed("test", "isBench")) document.title = state.isBench ? "Benchmarks, MPT" : state.test ? `${state.test.name}, MPT` : "Minecraft Platform Tests"

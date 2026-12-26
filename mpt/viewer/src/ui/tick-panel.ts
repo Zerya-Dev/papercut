@@ -32,6 +32,7 @@ function content({ tick, selected }: AppState, opened: Opened, actions: SceneAct
   const checks = judgeChecks(run).filter(({ got }) => got?.tick === tick)
   const probes = (run.probes?.[player] ?? []).filter((probe) => probe.tick === tick)
   const [events, elsewhere] = judged(opened, tick)
+  const entities = opened.tracks.at(tick)
   return [
     selected !== undefined && selection(selected, opened, tick, actions),
     operations.length > 0 && group("Actions before this tick", operations.map((operation) => h("li", {}, describeOperation(operation, opened)))),
@@ -41,6 +42,11 @@ function content({ tick, selected }: AppState, opened: Opened, actions: SceneAct
     probes.length > 0 && group(`Other things ${player} saw`, [
       ...probes.slice(0, MOST_ROWS).map((probe) => h("li", {}, describeProbe(probe))),
       ...(probes.length > MOST_ROWS ? [h("li", { class: "note" }, `and ${count(probes.length - MOST_ROWS, "more")}`)] : []),
+    ]),
+    entities.length > 0 && group("Entities", [
+      ...entities.slice(0, MOST_ROWS).map(({ name, pos, isRecorded }) => h("li", {}, `${name} `,
+        h("span", { class: "position" }, pos.map((value) => Number(value.toFixed(2))).join(" ")), !isRecorded && h("span", { class: "note" }, " computed"))),
+      ...(entities.length > MOST_ROWS ? [h("li", { class: "note" }, `and ${count(entities.length - MOST_ROWS, "more")}`)] : []),
     ]),
     checks.length > 0 && group("Checked by the test", checks.map(({ name, got, wanted, state }) =>
       h("li", {}, `${name}: `, h("code", {}, show(got!.value)), " ", state === "fail" && h("span", { class: "tag" }, wanted ? `${RECORDING}: ${show(wanted.value)}` : "not in the recording")))),

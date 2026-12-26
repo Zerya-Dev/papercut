@@ -5,6 +5,8 @@ import {
   BlockState as DeepslateState,
   Cull,
   Identifier,
+  ItemModel,
+  ItemStack,
   Mesh,
   type Quad,
   SpecialRenderers,
@@ -31,6 +33,9 @@ const MODEL_ONLY = /_(sign|bed)$/
 /** Blocks that deepslate gives no shape. Coloured shapes stand in for them. */
 const UNKNOWN_TO_DEEPSLATE = /(_wall_head|_wall_skull|^shulker_box|^moving_piston|^end_portal|^end_gateway)$/
 
+/** Entity textures that deepslate draws blocks and items with. All of them together would need an atlas four times as large. */
+const IN_ATLAS = /^(block|item|entity\/(banner|bed|bell|chest|conduit|copper_golem|creeper|decorated_pot|enderdragon|piglin|player\/wide|shield|shulker|signs|skeleton|zombie))\//
+
 const LEAF_LITTER: [number, number, number] = [0.64, 0.45, 0.28]
 
 type Variant = { model: string; x?: number; y?: number; z?: number; uvlock?: boolean }
@@ -46,13 +51,15 @@ export class Resources {
   readonly atlas: Atlas
   private readonly definitions = new Map<string, BlockDefinition>()
   private readonly models = new Map<string, Model>()
+  private readonly items = new Map<string, ItemModel>()
   private readonly solid = new Map<BlockState, boolean>()
 
   static async load(zip: Uint8Array): Promise<Resources> {
     const files = unzipSync(zip)
     const images: Record<string, Uint8Array> = {}
     for (const [path, bytes] of Object.entries(files)) {
-      if (path.endsWith(".png")) images[path.slice(`${ROOT}textures/`.length, -".png".length)] = bytes
+      const name = path.slice(`${ROOT}textures/`.length, -".png".length)
+      if (path.endsWith(".png") && IN_ATLAS.test(name)) images[name] = bytes
     }
     const animated: Record<string, AnimationFile> = {}
     for (const [path, bytes] of Object.entries(files)) {
@@ -67,8 +74,9 @@ export class Resources {
     for (const [path, bytes] of Object.entries(files)) {
       if (!path.endsWith(".json")) continue
       const data = JSON.parse(strFromU8(bytes))
-      const [, kind, name = ""] = new RegExp(`^${ROOT}(blockstates|models)/(.+)\\.json$`).exec(path) ?? []
+      const [, kind, name = ""] = new RegExp(`^${ROOT}(blockstates|models|items)/(.+)\\.json$`).exec(path) ?? []
       if (kind === "blockstates") this.definitions.set(name, BlockDefinition.fromJson(data))
+      if (kind === "items") this.items.set(name, ItemModel.fromJson(data.model))
       if (kind === "models") this.models.set(`minecraft:${name}`, new Model(data))
     }
     const provider = { getBlockModel: (id: Identifier) => this.models.get(id.toString()) ?? null }
@@ -100,6 +108,22 @@ export class Resources {
     return {
       solid: facesOf(mesh.quads.filter((quad) => !isSeeThrough(quad))),
       seeThrough: insideOut(facesOf(mesh.quads.filter(isSeeThrough))),
+    }
+  }
+
+  /** As it lies on the ground, around the middle of its place. Nothing for items without a picture. */
+  item(name: string): Faces | undefined {
+    const model = this.items.get(name)
+    if (!model) return undefined
+    try {
+      const resources = { ...this.provider(() => {}), getBlockModel: (id: Identifier) => this.models.get(id.toString()) ?? null, getItemModel: () => model, getItemComponents: () => new Map() }
+      const mesh = model.getMesh(new ItemStack(Identifier.create(name), 1), resources, { display_context: "ground" })
+      const toBlocks = mat4.fromScaling(mat4.create(), [1 / 16, 1 / 16, 1 / 16])
+      const faces = facesOf(mesh.transform(mat4.translate(toBlocks, toBlocks, [-8, -8, -8])).quads)
+      return faces.length > 0 ? faces : undefined
+    } catch (error) {
+      console.error(`deepslate cannot draw the item ${name}`, error)
+      return undefined
     }
   }
 
@@ -145,11 +169,24 @@ type Element = NonNullable<ConstructorParameters<typeof BlockModel>[2]>[number]
 
 /** Adds what 26.4.1 uses and deepslate 0.27.3 does not know: elements turned around more than one axis, and `uvlock`. */
 class Model extends BlockModel {
-  constructor(data: { parent?: string; textures?: Record<string, string>; elements?: Element[] }) {
-    super(data.parent === undefined ? undefined : Identifier.parse(data.parent), data.textures, data.elements?.map((element) => withUv(element as ModelElement) as Element))
+  constructor(data: { parent?: string; textures?: Record<string, string>; elements?: Element[]; display?: ConstructorParameters<typeof BlockModel>[3] }) {
+    super(data.parent === undefined ? undefined : Identifier.parse(data.parent), data.textures, data.elements?.map((element) => withUv(element as ModelElement) as Element), data.display)
   }
 
   private readonly turned = new Map<string, Model>()
+
+  /** deepslate gives a flat item only a front, and not in the middle of its place. */
+  override flatten(...accessor: Parameters<BlockModel["flatten"]>) {
+    super.flatten(...accessor)
+    const flat = this as unknown as { generationMarker: boolean; elements?: ModelElement[] }
+    if (!flat.generationMarker) return
+    flat.elements = flat.elements?.map((element) => ({
+      ...element,
+      from: [0, 0, 7.5],
+      to: [16, 16, 8.5],
+      faces: { south: element.faces!.south!, north: { ...element.faces!.south!, uv: [16, 0, 0, 16] } },
+    }))
+  }
 
   /** Call only after `flatten`. */
   locked(x: number, y: number): Model {

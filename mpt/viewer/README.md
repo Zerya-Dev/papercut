@@ -43,6 +43,9 @@ To work on the viewer itself, without a server: `cd mpt/viewer && pnpm demo` sho
 - In a long scene, such as the flight of a machine, the camera goes with what changes, also after you turned or zoomed.
   F shows the whole scene, and F again follows.
 - When the graphics card is too slow for a large scene, it is less sharp while the camera moves.
+- Falling blocks and items look as they are, every other entity is a box of its size with its name. A server sends few places of an entity.
+  The way between them is computed as the game does it, and **Changes** says which places those are. While a run plays, entities
+  also move between the ticks.
 - The tape above has a picture for each change, what was done, and the checks as green and red points. Move over it to look,
   click to stay. The wheel zooms, and dragging the numbers or the bar below moves to another part of a long run. **Signals**
   shows the same part.
@@ -124,7 +127,8 @@ Do not commit or publish screenshots with textures.
 
 ## Not drawn as in the game
 
-Entities, sloping water, open lids, skulls on walls, and blocks on their way while a piston moves them. Animated textures move with the ticks, not with the clock.
+Mobs and all other entities that are a box, the test player, sloping water, open lids, skulls on walls, and blocks on their way while a piston
+moves them. An entity that is pushed between two recorded places, by a piston or bubbles, is up to a block beside its real place there. Animated textures move with the ticks, not with the clock.
 
 ## Parts
 
@@ -134,7 +138,7 @@ Entities, sloping water, open lids, skulls on walls, and blocks on their way whi
 - `shared/network.ts`: all that it knows about packets. `mpt/src/captures.ts` implements it with the recordings in `.mpt/captures`.
   They hold data of Mojang: they stay on this machine and never go into the results page.
 - `src/model/`: from a run file to what the page shows, without a browser. `src/ui/` is the page.
-- `mpt/scene`: a package of its own that draws. `src/time/` knows which block is where at a tick, without a browser, and
+- `mpt/scene`: a package of its own that draws. `src/time/` knows what is where at any time of a recording, without a browser, and
   `src/draw/` draws it. It knows no test, page or server, and reads no clock.
 - [deepslate](https://github.com/misode/deepslate) reads the block models. `resources.ts`, `uv.ts` and `chest.ts` in
   `mpt/scene/src/draw/` add what it lacks for the current version.

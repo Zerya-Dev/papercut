@@ -14,10 +14,10 @@ export interface Playback {
 export function playback(store: Store, setPlayer: (player: string) => void = () => {}): Playback {
   const seekWhilePlaying = (tick: number) => {
     const { opened } = store.state
-    if (opened) store.set({ tick: Math.min(Math.max(tick, 0), opened.lastTick), step: undefined })
+    if (opened) store.set({ tick: Math.min(Math.max(tick, 0), opened.lastTick), part: 0, step: undefined })
   }
   const pause = () => {
-    if (store.state.playing) store.set({ playing: false })
+    if (store.state.playing) store.set({ playing: false, part: 0 })
   }
 
   let clock = 0
@@ -35,6 +35,7 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
         seekWhilePlaying(tick + passed)
         if (tick + passed >= opened.lastTick) return store.set({ playing: false })
       }
+      store.set({ part: Math.max(0, ((now - last) / 1000) * speed) })
       clock = requestAnimationFrame(beat)
     }
     clock = requestAnimationFrame(beat)
@@ -71,7 +72,7 @@ export function playback(store: Store, setPlayer: (player: string) => void = () 
       const { opened, tick } = store.state
       if (!opened) return
       if (playing && tick >= opened.lastTick) seekWhilePlaying(0)
-      store.set({ playing })
+      store.set({ playing, part: 0 })
     },
     setSpeed(speed) {
       store.set({ speed })

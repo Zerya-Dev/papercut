@@ -21,8 +21,8 @@ const STRAIGHT = 0.9999
 export const TEXTURE_STEPS = 2 ** 16
 const COLOUR_STEPS = 2 ** 10
 const steps = (value: number, most: number, factor = most): number => Math.min(most - 1, Math.round(value * factor))
-const point = (value: number): number => steps(value, TEXTURE_STEPS)
-const colour = (value: number): number => steps(value, COLOUR_STEPS, COLOUR_STEPS - 1)
+export const point = (value: number): number => steps(value, TEXTURE_STEPS)
+export const colour = (value: number): number => steps(value, COLOUR_STEPS, COLOUR_STEPS - 1)
 
 /** Without `isGrouped` the quads stay in their order. */
 export function pack(faces: Faces, isGrouped: boolean): Packed {

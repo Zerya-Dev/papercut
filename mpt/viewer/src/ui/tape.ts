@@ -117,7 +117,7 @@ export function tapeView(store: Store, actions: SceneActions, drawing?: HTMLElem
       return { canvas, element: h("div", { class: wrongAt(tick).length > 0 ? "frame wrong" : "frame" }, canvas) }
     }, ({ canvas }, tick, height) => {
       const size = { width: Math.round(height * WIDTH * devicePixelRatio), height: Math.round(height * devicePixelRatio) }
-      return film.paint(canvas, size, of.actual, tick, follow?.(tick) ?? bounds, wrongAt(tick), colors())
+      return film.paint(canvas, size, of.actual, of.tracks, tick, follow?.(tick) ?? bounds, wrongAt(tick), colors())
     })
     return { of, ticks: pictureTicks(of), pictures, element: h("div", { class: "strip" }) }
   }

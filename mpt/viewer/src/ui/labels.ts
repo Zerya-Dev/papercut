@@ -12,7 +12,7 @@ const STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000]
 /** Nobody can read more of them, and each one costs time while the scene turns. */
 const MOST = 80
 
-function touch(a: Spot, b: Spot): boolean {
+export function touch(a: Spot, b: Spot): boolean {
   return Math.abs(a.x - b.x) < ((a.text.length + b.text.length) * LETTER) / 2 + GAP && Math.abs(a.y - b.y) < LINE
 }
 
