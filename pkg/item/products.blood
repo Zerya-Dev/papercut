@@ -1,0 +1,170 @@
+namespace item
+
+const BOOK: str = "minecraft:written_book_content"
+const LAYERS: str = "minecraft:banner_patterns"
+const EXPLOSION: str = "minecraft:firework_explosion"
+/// What is left of two things, and this much of a new one.
+const REPAIR_PERCENT: u32 = 5
+
+/// What the recipe with this number gives for the field that it was found for.
+pub fn Recipes.make(r: Recipes, number: u32, items: Items, mut variants: Variants, field: Field) -> Stack {
+    match r.list[number.to_u64()].way {
+        .Shaped { result, .. } | .Shapeless { result, .. } | .Cook { result, .. } | .Cut { result, .. } => result.stack(items, mut variants),
+        .Transmute { input, material, adds, result, .. } => {
+            let (first, others) = r.split(field, input, material) ?? { return Stack {} }
+            let made = result.out_of(field.stacks[first], items, mut variants, nbt.Compound.new())
+            made.of(std.num.min(made.count.to_u64() + if adds { others.len() } else { 0 }, 99).to_u8())
+        },
+        .Dye { target, dye, result } => {
+            let (first, others) = r.split(field, target, dye) ?? { return Stack {} }
+            let shelf = Shelf { items, variants }
+            let colors = [r.dye_of(shelf, field.stacks[at]).0 for at in others]
+            if shelf.component(field.stacks[first], "minecraft:dyed_color") is .Some(old) { colors.push((old.whole() ?? 0).to_u32() & 16777215) }
+            let changes = nbt.Compound.new()
+            changes.set("minecraft:dyed_color", .Int { number: mean_color(colors).to_i32() })
+            result.out_of(field.stacks[first], items, mut variants, changes)
+        },
+        .Imbue { result, .. } => {
+            let changes = nbt.Compound.new()
+            let potion = "minecraft:potion_contents"
+            if component_of(items, variants, field.stacks[FIELD / 2], potion) is .Some(contents) { changes.set(potion, contents) }
+            result.new(items, mut variants, changes)
+        },
+        .Pot { result, .. } => {
+            let sides = nbt.Compound.new()
+            for (name, at) in [("back", 1u64), ("left", 3), ("right", 5), ("front", 7)] {
+                let side = nbt.Compound.new()
+                side.set("id", text_value(items.get(field.stacks[at].item).name))
+                sides.set(name, .Compound(side))
+            }
+            result.new(items, mut variants, only("minecraft:pot_decorations", .Compound(sides)))
+        },
+        .Repair => repaired([stack for stack in field.stacks if !stack.is_empty()], items, mut variants),
+        .CopyBook { source, material, result } => {
+            let (first, others) = r.split(field, source, material) ?? { return Stack {} }
+            let .Some(.Compound(content)) = component_of(items, variants, field.stacks[first], BOOK) else { return Stack {} }
+            content.set("generation", .Int { number: ((content.whole("generation") ?? 0) + 1).to_i32() })
+            result.out_of(field.stacks[first], items, mut variants, only(BOOK, .Compound(content))).of(others.len().to_u8())
+        },
+        .CopyBanner { banner, result } => {
+            let pair = r.pair(field, banner, banner) ?? { return Stack {} }
+            let first = Shelf { items, variants }.painted_banner(pair, field) ?? { return Stack {} }
+            result.out_of(field.stacks[first], items, mut variants, nbt.Compound.new())
+        },
+        .PaintShield { banner, target, result } => {
+            let (shield, cloth) = r.pair(field, target, banner) ?? { return Stack {} }
+            let changes = nbt.Compound.new()
+            if component_of(items, variants, field.stacks[cloth], LAYERS) is .Some(layers) { changes.set(LAYERS, layers) }
+            let name = pack.short_id(items.get(field.stacks[cloth].item).name).replace("_banner", "")
+            if r.facts.dyes.contains_str(name) { changes.set("minecraft:base_color", text_value(name)) }
+            result.out_of(field.stacks[shield], items, mut variants, changes)
+        },
+        .Rocket { fuel, star, result, .. } => {
+            let (fuels, explosions): (i32, Vec<nbt.Value>) = (0, [])
+            let shelf = Shelf { items, variants }
+            for stack in field.stacks {
+                if stack.is_empty() { continue }
+                if r.sorts.fits(fuel, stack.item) { fuels += 1 }
+                if r.sorts.fits(star, stack.item) && shelf.component(stack, EXPLOSION) is .Some(explosion) { explosions.push(explosion) }
+            }
+            let fireworks = nbt.Compound.new()
+            fireworks.set("flight_duration", .Int { number: fuels })
+            fireworks.set("explosions", .List(nbt.List.of(explosions)))
+            result.new(items, mut variants, only("minecraft:fireworks", .Compound(fireworks)))
+        },
+        .Star { dye, trail, twinkle, shapes, result, .. } => {
+            let explosion = nbt.Compound.new()
+            explosion.set("shape", text_value("small_ball"))
+            let colors: Vec<i32> = []
+            for stack in field.stacks {
+                if stack.is_empty() { continue }
+                for (name, form) in shapes { if r.sorts.fits(form, stack.item) { explosion.set("shape", text_value(name)) } }
+                if r.sorts.fits(trail, stack.item) { explosion.set("has_trail", .Byte { number: 1 }) }
+                if r.sorts.fits(twinkle, stack.item) { explosion.set("has_twinkle", .Byte { number: 1 }) }
+                if r.sorts.fits(dye, stack.item) { colors.push(r.dye_of(Shelf { items, variants }, stack).1.to_i32()) }
+            }
+            explosion.set("colors", .Ints { numbers: colors })
+            result.new(items, mut variants, only(EXPLOSION, .Compound(explosion)))
+        },
+        .FadeStar { target, dye, result } => {
+            let (first, others) = r.split(field, target, dye) ?? { return Stack {} }
+            let shelf = Shelf { items, variants }
+            let explosion: nbt.Compound = if shelf.component(field.stacks[first], EXPLOSION) is .Some(.Compound(old)) { old } else { nbt.Compound.new() }
+            explosion.set("fade_colors", .Ints { numbers: [r.dye_of(shelf, field.stacks[at]).1.to_i32() for at in others] })
+            result.out_of(field.stacks[first], items, mut variants, only(EXPLOSION, .Compound(explosion)))
+        },
+        .Smith { .. } | .Unknown { .. } => Stack {},
+    }
+}
+
+fn component_of(items: Items, variants: Variants, stack: Stack, id: str) -> Option<nbt.Value> { Shelf { items, variants }.component(stack, id) }
+
+fn only(name: str, move value: nbt.Value) -> nbt.Compound {
+    let written = nbt.Compound.new()
+    written.set(name, value)
+    written
+}
+
+/// A new thing with these components.
+fn Product.new(p: Product, items: Items, mut variants: Variants, changes: nbt.Compound) -> Stack {
+    variants.changed(items, p.stack(items, mut variants), items.components.read_changes(changes) ?? [])
+}
+
+/// What `from` becomes. It keeps what it has differently from its item.
+fn Product.out_of(p: Product, from: Stack, items: Items, mut variants: Variants, changes: nbt.Compound) -> Stack {
+    let parts = Shelf { items, variants }.parts(from)
+    for part in p.parts { put_part(mut parts, part) }
+    for part in items.components.read_changes(changes) ?? [] { put_part(mut parts, part) }
+    let item = if p.item == 0 { from.item } else { p.item }
+    variants.stack(items, item, p.count, items.components.real_parts(item, parts))
+}
+
+fn repaired(pair: [Stack], items: Items, mut variants: Variants) -> Stack {
+    let shelf = Shelf { items, variants }
+    let limit: u64 = 0
+    let left: u64 = 0
+    let curses = nbt.Compound.new()
+    let known = items.components.registries.members("enchantment", "minecraft:curse") ?? []
+    for stack in pair {
+        let durability = shelf.get(stack).durability
+        limit = std.num.max(limit, durability.to_u64())
+        left += (durability - std.num.min(stack.worn, durability)).to_u64()
+        let .Some(.Compound(charms)) = shelf.component(stack, "minecraft:enchantments") else { continue }
+        for charm in charms.fields {
+            let name = charm.name.to_str()
+            let number = items.components.registries.number("enchantment", name) ?? continue
+            if std.slice.any(known, { curse => curse == number }) && (charm.value.whole() ?? 0) > (curses.whole(name) ?? 0) { curses.set(name, charm.value.clone()) }
+        }
+    }
+    left += limit * REPAIR_PERCENT.to_u64() / 100
+    let changes = nbt.Compound.new()
+    changes.set("minecraft:max_damage", .Int { number: limit.to_i32() })
+    changes.set("minecraft:damage", .Int { number: (limit - std.num.min(left, limit)).to_i32() })
+    if !curses.fields.is_empty() { changes.set("minecraft:enchantments", .Compound(curses)) }
+    Product { item: pair[0].item }.new(items, mut variants, changes)
+}
+
+/// The colors of a dye on leather and in a firework.
+fn Recipes.dye_of(r: Recipes, shelf: Shelf, stack: Stack) -> (u32, u32) {
+    let .Some(.Text(name)) = shelf.component(stack, "minecraft:dye") else { return (0, 0) }
+    r.facts.dyes.get_cloned(name.to_str()) ?? (0, 0)
+}
+
+/// As bright as the colors are on average, where the highest channel says how bright one is.
+fn mean_color(colors: [u32]) -> u32 {
+    let sums: [u32; 3] = [0, 0, 0]
+    let bright: u32 = 0
+    for color in colors {
+        let channels = [color >> 16 & 255, color >> 8 & 255, color & 255]
+        for i in 0..3u64 { sums[i] += channels[i] }
+        bright += std.num.max(channels[0], std.num.max(channels[1], channels[2]))
+    }
+    let count = colors.len().to_u32()
+    let means = [sum / count for sum in sums]
+    let highest = std.num.max(means[0], std.num.max(means[1], means[2]))
+    if highest == 0 { return 0 }
+    let factor = bright.to_f32() / count.to_f32() / highest.to_f32()
+    let mixed: u32 = 0
+    for mean in means { mixed = mixed << 8 | std.num.min((mean.to_f32() * factor).to_u32(), 255) }
+    mixed
+}

@@ -253,6 +253,13 @@ A parameter is a number or a range. When two biomes fit equally well, the order 
 `worldgen/multi_noise_biome_source_parameter_list/<name>.json` names the file: `minecraft:overworld` and
 `minecraft:nether` are vanilla's, and `mine:islands` is `data/mine/papercut/biome_list/islands.json`.
 
+## `crafting/<name>.json`
+
+What no file of Minecraft says about its recipes. `leaves` names the item that stays in the crafting field when another one
+is used up, like the bucket of water. `dyes` has two colors for each value of the component `dye`: `cloth` for leather and
+`spark` for fireworks. Recipes themselves are Minecraft's files in `recipe/`. One with a mistake is left out and the log
+names the file and the field.
+
 ## Features and structures
 
 Files below `worldgen/` have Minecraft's own format. A type that the generator does not have yet is left out and named once.
