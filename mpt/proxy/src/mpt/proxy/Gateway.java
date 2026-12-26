@@ -62,6 +62,10 @@ final class Gateway {
                 link(params).say(params.get("text").getAsString());
                 yield new JsonObject();
             }
+            case "release" -> {
+                release(params.get("player").getAsString());
+                yield new JsonObject();
+            }
             case "kick" -> {
                 link(params).kick(params.get("text").getAsString());
                 yield new JsonObject();
@@ -115,6 +119,14 @@ final class Gateway {
         String player = params.get("player").getAsString();
         return links.stream().filter(link -> link.isPlaying() && link.player().equals(player)).findFirst()
                 .orElseThrow(() -> new IllegalStateException(player + " is not in the game"));
+    }
+
+    private synchronized void release(String player) throws IOException {
+        for (Link link : links) {
+            if (link.hasLeft() && link.player().equals(player)) {
+                link.release();
+            }
+        }
     }
 
     synchronized void opened(Link link) {

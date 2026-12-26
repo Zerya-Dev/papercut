@@ -6,7 +6,6 @@ import io.netty.buffer.Unpooled;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -38,6 +37,7 @@ final class Link {
     private volatile String player;
     private volatile long sent;
     private volatile long tick = -1;
+    private volatile boolean hasLeft;
 
     Link(Gateway gateway, Socket client) {
         this.gateway = gateway;
@@ -57,6 +57,15 @@ final class Link {
         return tick >= 0;
     }
 
+    /** The client is gone, but the server has not heard of it yet. */
+    boolean hasLeft() {
+        return hasLeft;
+    }
+
+    void release() throws IOException {
+        upstream.close();
+    }
+
     boolean isBehind(long wanted) {
         return isPlaying() && tick < wanted;
     }
@@ -69,6 +78,11 @@ final class Link {
             upstream.setTcpNoDelay(true);
             Thread back = Thread.ofPlatform().daemon().name("to-client").start(() -> pump(upstream, client, Direction.TO_CLIENT));
             pump(client, upstream, Direction.TO_SERVER);
+            if (isPlaying()) {
+                leave();
+            } else {
+                upstream.close();
+            }
             back.join();
         } catch (IOException e) {
             Gateway.LOG.println("gateway: " + e);
@@ -76,7 +90,7 @@ final class Link {
             Thread.currentThread().interrupt();
         } finally {
             if (isPlaying()) {
-                gateway.add(event("left"));
+                leave();
             } else if (player != null) {
                 Gateway.LOG.println("gateway: " + player + " was gone before the world was there, in the phase "
                         + session.phase(Direction.TO_CLIENT));
@@ -85,24 +99,41 @@ final class Link {
         }
     }
 
+    private void leave() {
+        if (!hasLeft) {
+            hasLeft = true;
+            gateway.add(event("left"));
+        }
+    }
+
     private void pump(Socket from, Socket to, Direction direction) {
         Frames frames = new Frames();
         ByteBuf raw = Unpooled.buffer();
         Object turn = direction == Direction.TO_CLIENT ? toClient : new Object();
-        try (from; to) {
+        // What a client sent before it left stays with the server until `release`.
+        try (from; Socket ends = direction == Direction.TO_CLIENT ? to : null) {
             InputStream in = from.getInputStream();
-            OutputStream out = to.getOutputStream();
             byte[] buffer = new byte[BUFFER];
             for (int count; (count = in.read(buffer)) > 0; ) {
                 raw.discardReadBytes().writeBytes(buffer, 0, count);
                 frames.feed(Arrays.copyOf(buffer, count));
                 synchronized (turn) {
-                    out.write(pass(direction, frames, raw));
+                    write(to, direction, pass(direction, frames, raw));
                 }
             }
         } catch (IOException | Frames.FramingLost e) {
             if (!client.isClosed() && !upstream.isClosed()) {
                 Gateway.LOG.println("gateway: " + e);
+            }
+        }
+    }
+
+    private void write(Socket to, Direction direction, byte[] bytes) throws IOException {
+        try {
+            to.getOutputStream().write(bytes);
+        } catch (IOException e) {
+            if (direction == Direction.TO_SERVER || !isPlaying()) {
+                throw e;
             }
         }
     }
@@ -152,14 +183,13 @@ final class Link {
         boolean ours = deed != null && deed.get("kind").getAsString().equals("chat") && deed.get("text").getAsString().startsWith("!");
         // Both in one step: whoever learns about the deed also learns the count that includes it.
         synchronized (gateway) {
-            if (ours) {
-                deed.addProperty("sent", sent);
-            } else {
-                sent++;
-            }
             if (deed != null) {
                 deed.addProperty("player", player);
+                deed.addProperty("sent", sent);
                 gateway.add(deed);
+            }
+            if (!ours) {
+                sent++;
             }
         }
         return !ours;
@@ -198,8 +228,12 @@ final class Link {
         return event;
     }
 
-    void say(String text) throws IOException {
-        send(new ClientboundSystemChatPacket(Component.literal(text), false));
+    void say(String text) {
+        try {
+            send(new ClientboundSystemChatPacket(Component.literal(text), false));
+        } catch (IOException e) {
+            // Nobody is there to read it any more, and the runner hears that as an event.
+        }
     }
 
     void kick(String text) throws IOException {

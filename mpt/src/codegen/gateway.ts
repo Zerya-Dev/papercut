@@ -17,8 +17,8 @@ export type Heard =
   | { kind: "slot"; slot: number }
   /** `plain` is false when the item has more than its name, such as an enchantment. */
   | { kind: "item"; slot: number; item: string; count: number; plain: boolean }
-  /** The server does not get a text that starts with `!`. Then `sent` counts the packets before it. */
-  | { kind: "chat"; text: string; sent?: number }
+  /** The server does not get a text that starts with `!`. */
+  | { kind: "chat"; text: string }
   | { kind: "command"; text: string }
   /** The name of a packet that no action of a test can do. */
   | { kind: "other"; text: string }
@@ -28,7 +28,8 @@ export type Heard =
 export interface Taken {
   /** How many packets of each player the server gets before its next tick. */
   sent: Record<string, number>
-  events: (Heard & { player: string })[]
+  /** `sent` counts the packets of the player before the one that this is about. */
+  events: (Heard & { player: string; sent?: number })[]
 }
 
 /** The process between people and the server. It speaks their protocol, so this side does not have to. */
@@ -62,6 +63,11 @@ export class Gateway {
 
   async say(player: string, text: string): Promise<void> {
     await this.#rpc.request("say", { player, text })
+  }
+
+  /** Who has left stays on the server until this, because it may not have handled everything yet. */
+  async release(player: string): Promise<void> {
+    await this.#rpc.request("release", { player })
   }
 
   async kick(player: string, text: string): Promise<void> {

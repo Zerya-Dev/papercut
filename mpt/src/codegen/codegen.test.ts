@@ -1,7 +1,6 @@
 import type { ChildProcess } from "node:child_process"
 import { connect, type Socket } from "node:net"
 import { createInterface } from "node:readline"
-import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll, expect, test } from "vitest"
 import type { FromPerson } from "../fake/gateway.ts"
 import { Project, removeProjects, until } from "../fake/project.ts"
@@ -12,10 +11,12 @@ afterAll(removeProjects)
 /** A person at the fake game, who reads the address from the terminal. */
 class Person {
   readonly read: string[] = []
+  readonly seen: string[] = []
   text = ""
   readonly #process: ChildProcess
   readonly #ended: Promise<number | null>
   readonly #name: string
+  readonly #answered: (() => void)[] = []
   #socket: Socket | undefined
 
   constructor(project: Project, args: string[], name = "Visitor") {
@@ -29,18 +30,19 @@ class Person {
     if (!(await until(() => /join with .*:\d+\n/.test(this.text)))) throw new Error(`there is no game to join: ${this.text}`)
     this.#socket = connect(Number(/join with .*:(\d+)\n/.exec(this.text)![1]), "127.0.0.1").on("error", () => {})
     createInterface({ input: this.#socket }).on("error", () => {}).on("line", (line) => {
-      const packet = JSON.parse(line) as { type: string; text?: string; reason?: string }
+      const packet = JSON.parse(line) as { type: string; text?: string; reason?: string; state?: string }
+      if (packet.type === "block") this.seen.push(packet.state!)
+      if (packet.type === "pong") this.#answered.shift()!()
       if (packet.type === "message" || packet.type === "kick") this.read.push(packet.text ?? packet.reason!)
     })
     const joined = () => this.text.split(`${this.#name} joined`).length
     const before = joined()
-    this.#send({ type: "login", name: this.#name })
+    await this.#send({ type: "login", name: this.#name })
     await until(() => joined() > before)
   }
 
   async act(action: Action): Promise<void> {
-    this.#send({ type: "act", action })
-    await sleep(120)
+    await this.#send({ type: "act", action })
   }
 
   async place(item: string, on: Pos): Promise<void> {
@@ -52,13 +54,16 @@ class Person {
 
   /** The gateway hears this click, and the server never gets it. */
   async clickUnheard(pos: Pos): Promise<void> {
-    this.#send({ type: "heard", event: { kind: "use", hand: "main_hand", pos, face: "up", at: [0.5, 1, 0.5] } })
-    await sleep(120)
+    await this.#send({ type: "heard", event: { kind: "use", hand: "main_hand", pos, face: "up", at: [0.5, 1, 0.5] } })
   }
 
   async say(text: string): Promise<void> {
-    this.#send({ type: "chat", text })
-    await sleep(120)
+    await this.#send({ type: "chat", text })
+  }
+
+  /** The gateway loses the server. */
+  cut(): void {
+    void this.#send({ type: "cut" })
   }
 
   leave(): void {
@@ -69,8 +74,12 @@ class Person {
 
   ended = () => this.#ended
 
-  #send(packet: FromPerson): void {
-    this.#socket!.write(`${JSON.stringify(packet)}\n`)
+  /** Until the gateway has it. The server may be much slower. */
+  #send(packet: FromPerson): Promise<void> {
+    return new Promise((resolve) => {
+      this.#answered.push(resolve)
+      this.#socket!.write(`${JSON.stringify(packet)}\n${JSON.stringify({ type: "ping" } satisfies FromPerson)}\n`)
+    })
   }
 }
 
@@ -112,11 +121,20 @@ test.concurrent("what a person plays becomes a test that was recorded and passes
   expect(await until(() => project.processes().length === 0)).toBe(true)
 })
 
-test.concurrent("leaving is the end, and without a !start the first switch is the first action", async () => {
+/** Everything that a person here does arrives within a few of its ticks. */
+function slowProject(): Project {
   const project = new Project("empty")
-  const person = new Person(project, ["my-lamp", "-e", "reference", "--draft"])
+  project.engine("slow", "correct", { tickTime: 300 })
+  return project
+}
+
+test.concurrent("leaving is the end, and without a !start the first switch is the first action", async () => {
+  const project = slowProject()
+  const person = new Person(project, ["my-lamp", "-e", "slow", "--draft"])
   await person.join()
   await buildLamp(person)
+  await person.place("stone", [6, 64, 3])
+  await person.say("!undo")
   await person.click([4, 65, 3])
   person.leave()
   expect([await person.ended(), person.text]).toEqual([0, expect.stringContaining("without a !start, before a click on 4 65 3")])
@@ -137,8 +155,8 @@ test.concurrent("a test that does not do the same is not written, and the first 
 })
 
 test.concurrent("Ctrl+C keeps what was played, and ends at once when nothing was", async () => {
-  const project = new Project("empty")
-  const person = new Person(project, ["my-lamp", "-e", "correct", "--draft"])
+  const project = slowProject()
+  const person = new Person(project, ["my-lamp", "-e", "slow", "--draft"])
   await person.join()
   await buildLamp(person)
   await person.click([4, 65, 3])
@@ -151,6 +169,43 @@ test.concurrent("Ctrl+C keeps what was played, and ends at once when nothing was
   nobody.interrupt()
   expect(await nobody.ended()).toBe(130)
   expect(await until(() => project.processes().length === 0)).toBe(true)
+})
+
+test.concurrent("Ctrl+C after leaving does not lose the test", async () => {
+  const project = slowProject()
+  const person = new Person(project, ["my-lamp", "-e", "slow", "--draft"])
+  await person.join()
+  await buildLamp(person)
+  await person.click([4, 65, 3])
+  person.leave()
+  await until(() => person.text.includes("Visitor left"))
+  person.interrupt()
+  expect([await person.ended(), person.text]).toEqual([0, expect.stringContaining("another Ctrl+C")])
+  expect(project.read("my-lamp.test.ts")).toContain(LAMP)
+})
+
+test.concurrent("the second Ctrl+C ends at once, also when the server never answers", async () => {
+  const project = new Project("empty")
+  const person = new Person(project, ["-e", "hang"])
+  await person.join()
+  await buildLamp(person)
+  person.interrupt()
+  await until(() => person.text.includes("another Ctrl+C"))
+  person.interrupt()
+  expect(await person.ended()).toBe(null)
+  expect(await until(() => project.processes().length === 0)).toBe(true)
+})
+
+test.concurrent("when the connection to the server breaks, there is a test of what it still did", async () => {
+  const project = slowProject()
+  const person = new Person(project, ["my-lamp", "-e", "slow", "--draft"])
+  await person.join()
+  await buildLamp(person)
+  await until(() => person.seen.some((state) => state.startsWith("lever")))
+  for (let count = 0; count < 3; count++) await person.click([4, 65, 3])
+  person.cut()
+  expect([await person.ended(), person.text]).toEqual([0, expect.stringContaining("Visitor left, which counts as !done")])
+  expect(project.read("my-lamp.test.ts")).toContain('"redstone_lamp"')
 })
 
 test.concurrent("words that make no sense are answered in the game", async () => {

@@ -17,7 +17,7 @@ import { place, TextReporter } from "../reporter.ts"
 import { emptyRunFile, ORIGIN } from "../run.ts"
 import type { Session } from "../session.ts"
 import { Sessions } from "../sessions.ts"
-import { type Block, Capture, type Play } from "./capture.ts"
+import { type Block, Capture, isDeed, type Play } from "./capture.ts"
 import { compose } from "./compose.ts"
 import { Gateway, type Taken } from "./gateway.ts"
 
@@ -120,10 +120,12 @@ async function playAndWrite(options: Options): Promise<RunFile | undefined> {
   const project = projectOf(process.cwd())
   const sessions = new Sessions()
   const gateway = new Gateway(engine)
+  let recording: Recording | undefined
   try {
     console.log(`starting ${engine.name}`)
     const session = await sessions.get(engine, [])
-    const play = await new Recording(session, gateway, options).run()
+    recording = new Recording(session, gateway, options)
+    const play = await recording.run()
 
     console.log("playing the test again on the same server")
     const test = { file: path, name: title }
@@ -157,6 +159,7 @@ async function playAndWrite(options: Options): Promise<RunFile | undefined> {
     for (const { text } of play.missing) console.error(`  a test cannot do this yet: ${text}`)
     return undefined
   } finally {
+    if (recording) process.off("SIGINT", recording.interrupt)
     await Promise.all([sessions.close(), gateway.close()])
   }
 }
@@ -182,7 +185,10 @@ class Recording {
   readonly #floor = new Map<string, Block>()
   #capture: Capture
   #person: string | undefined
-  #waiting: Taken["events"] = []
+  #waiting: (Taken["events"][number] | { kind: "interrupted"; player: string; sent?: number })[] = []
+  #isInterrupted = false
+  /** The person is not on the server any more, and the gateway will say so. */
+  #isLost = false
   #done = false
 
   constructor(session: Session, gateway: Gateway, options: Options) {
@@ -198,27 +204,29 @@ class Recording {
   async run(): Promise<Play> {
     await this.#begin()
     const port = await this.#listen()
+    process.once("SIGINT", this.interrupt)
     console.log(`join with Minecraft ${this.#session.hello.minecraft}: ${this.#options.host}:${port}`)
     if (!/^(127\.|localhost$|::1$)/.test(this.#options.host)) console.log("anyone who can reach this address can join, and every player is an operator")
-    const interrupt = () => {
-      if (this.#capture.isEmpty) process.exit(130)
-      this.#done = true
-    }
-    process.once("SIGINT", interrupt)
     const [begun, firstTick] = [Date.now(), this.#session.tick]
     let next = begun
     while (!this.#done) {
       await sleep(Math.max(0, next - Date.now()))
       // After a pause of the machine the game goes on from here, it does not race to catch up.
       next = Math.max(next + TICK, Date.now() - TICK)
-      await this.#session.step(1)
+      await this.#session.within(this.#session.step(1), "a tick")
       await this.#listenTo(this.#session.tick)
     }
-    process.off("SIGINT", interrupt)
     const rate = ((this.#session.tick - firstTick) * 1000) / (Date.now() - begun)
     if (rate < SLOW) console.log(`the server ran at ${rate.toFixed(1)} ticks per second instead of 20. The test counts ticks, not time, so it is still exact`)
     await this.#sayGoodbye()
     return this.#capture.play
+  }
+
+  /** Until the test is written. The second Ctrl+C is the usual one, which ends everything at once. */
+  readonly interrupt = (): void => {
+    if (this.#person === undefined) process.exit(130)
+    this.#isInterrupted = true
+    console.log("finishing what was played, another Ctrl+C ends at once and without a test")
   }
 
   async #begin(): Promise<void> {
@@ -235,32 +243,55 @@ class Recording {
   }
 
   async #listenTo(tick: number): Promise<void> {
+    // Asked before, so that everything that was done before a Ctrl+C is in the answer.
+    const isInterrupted = this.#isInterrupted
     const { sent, events } = await this.#gateway.take(tick)
-    this.#capture.ticked(tick)
+    if (!this.#isLost) this.#capture.ticked(tick)
     for (const line of this.#gateway.news()) console.log(line)
     // Blocks belong to the tick that has ended, everything else to the next one.
     for (const { player, ...event } of events) if (event.kind === "block" && this.#isPlaying(player)) this.#capture.hear(player, event)
     this.#waiting.push(...events.filter(({ kind }) => kind !== "block"))
+    if (isInterrupted) {
+      this.#isInterrupted = false
+      this.#waiting.push({ kind: "interrupted", player: this.#person ?? "" })
+    }
+    if (this.#person !== undefined && !(this.#person in sent) && !this.#isLost) {
+      this.#isLost = true
+      this.#waiting = this.#waiting.filter((event) => event.kind === "interrupted" || !isDeed(event))
+      this.#capture.lost()
+    }
     this.#session.guests = sent
 
-    for (let handled = 0; this.#waiting.length && !this.#done; handled++) {
-      const { player, ...event } = this.#waiting[0]!
-      if (event.kind === "chat" && event.sent !== undefined && this.#isPlaying(player)) {
-        // The word is about the world after the deeds before it, so the server has to handle those first.
-        if (handled) {
-          this.#session.guests = { ...sent, [player]: event.sent }
-          return
-        }
-        handled--
-        this.#waiting.shift()
+    let [hasEvents, hasDeed] = [false, false]
+    while (this.#waiting.length && !this.#done) {
+      const { player, sent: before, ...event } = this.#waiting[0]!
+      const isPlaying = this.#isPlaying(player)
+      const isWord = event.kind === "chat" && event.text.startsWith("!") && isPlaying
+      const isEnd = event.kind === "interrupted" || (event.kind === "left" && isPlaying)
+      const needsTick = event.kind !== "interrupted" && isDeed(event) && isPlaying
+      // Words and the end are about the world after the deeds before them. And a slow server gets many deeds at once,
+      // but only one that has a tick to itself can be undone, or be the first action.
+      if ((hasEvents && (isWord || isEnd)) || (hasDeed && needsTick)) {
+        if (before !== undefined) this.#session.guests = { ...sent, [player]: before }
+        return
+      }
+      this.#waiting.shift()
+      if (event.kind === "interrupted") {
+        if (this.#capture.isEmpty) process.exit(130)
+        this.#done = true
+        return
+      }
+      if (event.kind === "chat" && isWord) {
         await this.#obey(player, event.text)
         continue
       }
-      this.#waiting.shift()
+      hasEvents = true
+      hasDeed ||= needsTick
       if (event.kind === "joined") await this.#joined(player)
-      if (!this.#isPlaying(player)) continue
+      if (event.kind === "left") await this.#gateway.release(player)
+      if (!isPlaying) continue
       this.#capture.hear(player, event)
-      if (event.kind === "left") await this.#left()
+      if (event.kind === "left") this.#left()
     }
   }
 
@@ -279,7 +310,7 @@ class Recording {
     for (const line of WELCOME) await this.#gateway.say(player, line)
   }
 
-  async #left(): Promise<void> {
+  #left(): void {
     if (!this.#capture.isEmpty) {
       console.log(`${this.#person} left, which counts as !done`)
       this.#done = true
@@ -287,6 +318,7 @@ class Recording {
     }
     console.log(`${this.#person} left without doing anything, waiting for the next one`)
     this.#person = undefined
+    this.#isLost = false
     this.#session.guests = {}
   }
 

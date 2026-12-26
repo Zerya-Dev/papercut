@@ -13,6 +13,8 @@ export interface FakeOptions {
   starts?: string
   /** A file with the tests that it is known not to support. */
   unsupported?: string
+  /** How many milliseconds each tick takes. */
+  tickTime?: number
   /** Shows up in the command line of both processes, so that a test can find them. */
   marker?: string
   /** Where the runner shall write the names of the tests. */
@@ -26,10 +28,11 @@ export interface FakeOptions {
 export function fakeEngine(behaviour: Behaviour, options: FakeOptions = {}): Engine {
   const extra = [...(options.stubborn ? ["--stubborn"] : []), ...(options.marker ? [`--marker=${options.marker}`] : [])]
   const starts = options.starts ? [`--starts=${options.starts}`] : []
+  const tickTime = options.tickTime ? [`--tick-time=${options.tickTime}`] : []
   const tests = options.tests ? [`--tests=${options.tests}`] : []
   return {
     name: behaviour,
-    server: [process.execPath, script("server.ts"), behaviour, options.minecraft ?? "26.4.1", ...extra, ...starts, ...tests],
+    server: [process.execPath, script("server.ts"), behaviour, options.minecraft ?? "26.4.1", ...extra, ...starts, ...tickTime, ...tests],
     player: [process.execPath, script("player.ts"), ...extra],
     gateway: [process.execPath, script("gateway.ts"), ...extra],
     cwd: process.cwd(),
