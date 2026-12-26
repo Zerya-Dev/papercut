@@ -50,4 +50,5 @@ What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `fa
 `blood run --release measure.main -- mobs 1000` measures a tick with that many cows: without a mind, on their own, and
 behind players with wheat. Finding ways and pushing each other cost the most. `falling 32` measures a cube of 32 × 32 ×
 32 blocks of sand that falls. A block that falls straight down through air takes a short way, `Scene.fall_freely`, which
-has to give the same numbers as `move_body`.
+has to give the same numbers as `move_body`. `drops packed resting 10000 80` lays 10,000 stacks down, 100 on
+each block, and ticks 80 times; `measure.main` names the other cases.
