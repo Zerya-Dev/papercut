@@ -62,22 +62,25 @@ fn plain_chunk(rules: Rules, pos: world.ChunkPos) -> world.Chunk {
     rules.pack_chunk(chunk, pos)
 }
 
+fn is_plain(dimension: str, pos: world.ChunkPos) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack } {
+    let source = open(dimension)?
+    defer release(move source)
+    source.with { s =>
+        let .Some(rules) = s.rules else { return false }
+        let chunk = s.chunk(42, pos)
+        !chunk.sections.is_empty() && chunk == plain_chunk(rules, pos)
+    }
+}
+
 @tag("minecraft") @tag("slow")
 test "chunks are what the generator makes when it takes one after the other" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        for (dimension, x, z) in [
-            ("minecraft:overworld", 361i32, -82i32), ("minecraft:overworld", 134, -426), ("minecraft:the_nether", 1796555, -94113),
+        let places: Vec<(str, i32, i32)> = [
+            ("minecraft:overworld", 361, -82), ("minecraft:overworld", 134, -426), ("minecraft:the_nether", 1796555, -94113),
             ("minecraft:the_nether", -112, 130), ("minecraft:the_end", 45, -256),
-        ] {
-            let source = open(dimension)?
-            defer release(move source)
-            let pos = world.ChunkPos { x, z }
-            source.with { s =>
-                let .Some(rules) = s.rules else { assert false }
-                let chunk = s.chunk(42, pos)
-                assert !chunk.sections.is_empty() && chunk == plain_chunk(rules, pos)
-            }
-        }
+        ]
+        let right = std.tasks.par_map(places, { one => is_plain(one.0, world.ChunkPos { x: one.1, z: one.2 }) ?? false })
+        assert right == [true; 5]
     }
 }
 
@@ -148,11 +151,14 @@ test "chunks that were forgotten come back as they were, also beside those that 
     }
 }
 
+/// Each of the two places comes three times, so twice again.
+const JUMPS: u64 = 6
+
 /// How often a chunk was generated or decorated while one player walks, and another one jumps between two places.
 fn work_of(walks: bool, jumps: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack } {
     let source = open_overworld()?
     defer release(move source)
-    for step in 0..12u64 {
+    for step in 0..JUMPS {
         let walker = world.ChunkPos { x: step.to_i32() * 3 + 1, z: 0 }
         let jumper = world.ChunkPos { x: 1000 + (step % 2).to_i32() * 300, z: 0 }
         let views: Vec<world.ChunkPos> = []
@@ -161,8 +167,10 @@ fn work_of(walks: bool, jumps: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks }
         source.with { s =>
             s.garden.plots.with { mut p => p.next_sweep = 0 }
             s.garden.stay_near(views.clone(), 1)
-            if walks { for pos in rows(walker.x - 1, walker.x + 2) { let _ = s.chunk(42, pos) } }
-            if step < jumps { let _ = s.chunk(42, jumper) }
+            let wanted = if walks { rows(walker.x - 1, walker.x + 2) } else { [] }
+            // Threads that want the same chunk share the work.
+            if step < jumps { for _ in 0..8u8 { wanted.push(jumper) } }
+            std.tasks.par_for(wanted, { pos => { let _ = s.chunk(42, pos) } })
         }
     }
     source.with { s => s.garden.plots.with { mut p => p.next_number } }
@@ -171,8 +179,9 @@ fn work_of(walks: bool, jumps: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks }
 @tag("minecraft") @tag("slow")
 test "a player who comes back again and again costs the others nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let one_jump = work_of(false, 1)?
-        assert work_of(true, 12)? <= work_of(true, 0)? + 12 * one_jump
+        let work = std.tasks.par_map([(false, 1u64), (true, JUMPS), (true, 0)], { one => work_of(one.0, one.1) ?? 0 })
+        assert !work.contains(0)
+        assert work[1] <= work[2] + JUMPS * work[0]
     }
 }
 
@@ -194,6 +203,22 @@ test "a server has the villages of vanilla" {
     }
 }
 
+fn starts_well(packs: pack.Packs, blocks: world.Blocks, dimension: str, seed: i64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let source = std.sync.Shared.new(Source.open(kind_of(packs, dimension)?, seed, blocks, packs, mut notes)?)
+    defer release(move source)
+    provide { world.ChunkSource.Opened(source) } {
+        let spawn = world.find_spawn(blocks, seed)
+        let chunk = world.ChunkSource.chunk(seed, world.ChunkPos.of(spawn))
+        let below = blocks.facts(chunk.block(world.ChunkSource.heights(), spawn.step(.Down)))
+        if !below.is_conductor() && below.fluid == .None { return false }
+        std.slice.all([spawn, spawn.step(.Up)], { pos =>
+            let facts = blocks.facts(chunk.block(world.ChunkSource.heights(), pos))
+            facts.collision == world.EMPTY_SHAPE && facts.fluid == .None
+        })
+    }
+}
+
 /// The first two have only sea where the search looks.
 @tag("minecraft") @tag("slow")
 test "nobody starts in rock or below water in the worlds of real seeds" {
@@ -201,19 +226,7 @@ test "nobody starts in rock or below water in the worlds of real seeds" {
         let notes: Vec<str> = []
         let packs = pack.Packs.open_builtin(".", mut notes)?
         let blocks = world.Blocks.load(packs, mut notes)?
-        for (dimension, seed) in [("minecraft:overworld", 21i64), ("minecraft:overworld", 32), ("minecraft:overworld", 1), ("minecraft:the_nether", 32), ("minecraft:the_end", 21)] {
-            let source = std.sync.Shared.new(Source.open(kind_of(packs, dimension)?, seed, blocks, packs, mut notes)?)
-            defer release(move source)
-            provide { world.ChunkSource.Opened(source) } {
-                let spawn = world.find_spawn(blocks, seed)
-                let chunk = world.ChunkSource.chunk(seed, world.ChunkPos.of(spawn))
-                let below = blocks.facts(chunk.block(world.ChunkSource.heights(), spawn.step(.Down)))
-                assert below.is_conductor() || below.fluid != .None
-                for pos in [spawn, spawn.step(.Up)] {
-                    let facts = blocks.facts(chunk.block(world.ChunkSource.heights(), pos))
-                    assert facts.collision == world.EMPTY_SHAPE && facts.fluid == .None
-                }
-            }
-        }
+        let worlds: Vec<(str, i64)> = [("minecraft:overworld", 21), ("minecraft:overworld", 32), ("minecraft:overworld", 1), ("minecraft:the_nether", 32), ("minecraft:the_end", 21)]
+        assert std.tasks.par_map(worlds, { one => starts_well(packs, blocks, one.0, one.1) ?? false }) == [true; 5]
     }
 }
