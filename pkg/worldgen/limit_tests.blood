@@ -20,42 +20,54 @@ priv fn merged(old: std.json.DocNode, changes: std.json.DocNode) -> str {
 
 priv fn raw_text(node: std.json.DocNode) -> str { std.text.from_utf8(node.raw_bytes().to_vec()) ?? "" }
 
+/// Which of `LIMIT_CHUNKS` differ with the changes of this line. `folder` is for a pack of its own.
+priv fn differing_limits(line: str, settings: std.json.Doc, type: std.json.Doc, blocks: Blocks, folder: str) -> Vec<str>
+    needs { std.sys.Fs } fails { pack.BadPack, std.sys.IoError, std.json.Bad }
+{
+    let words = line.split("|")
+    let changes = std.json.Doc.parse(words[3])?
+    let .Some(changed) = changes.root().get("settings") else { return ["${words[0]}: it has no settings"] }
+    let room = match changes.root().get("type") { .Some(given) => merged(type.root(), given), .None => raw_text(type.root()) }
+    for (name, text) in [
+        ("pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}"),
+        ("data/minecraft/worldgen/noise_settings/overworld.json", merged(settings.root(), changed)), ("data/minecraft/dimension_type/overworld.json", room),
+    ] {
+        std.sys.Fs.make_dir_all(std.path.parent("$folder/$name") ?? folder)?
+        // `write` waits for the disk each time.
+        std.sys.Fs.write_atomic("$folder/$name", std.bytes.of_str(text))?
+    }
+    let notes: Vec<str> = []
+    let packs = pack.Packs.new([
+        pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?, pack.Pack.open("own", folder, false, mut notes)?,
+    ], mut notes)
+    let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
+    let w = Worker.new(g)
+    let wrong: Vec<str> = []
+    for i in 0..LIMIT_CHUNKS.len() {
+        let (x, z) = LIMIT_CHUNKS[i]
+        w.generate(g, x, z)
+        let found = hash_names(blocks.states, w.blocks)
+        if found != words[1 + i] { wrong.push("${words[0]} at $x $z: $found") }
+    }
+    wrong
+}
+
 @tag("slow")
 @tag("minecraft")
 test "extreme values in packs as in vanilla" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move folder)?
-        let data = "${folder.path()}/data/minecraft"
-        std.sys.write_text("${folder.path()}/pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}")?
-        std.sys.Fs.make_dir_all("$data/worldgen/noise_settings")?
-        std.sys.Fs.make_dir_all("$data/dimension_type")?
         let settings = vanilla()?.read("worldgen/noise_settings", "minecraft:overworld")?.json()?
         let type = vanilla()?.read("dimension_type", "minecraft:overworld")?.json()?
         let blocks = Blocks.read(BLOCK_REPORT)?
-        let wrong: Vec<str> = []
-        for line in std.sys.Fs.read_text(RECORDED_LIMITS)?.lines() {
-            let words = line.split("|")
-            let changes = std.json.Doc.parse(words[3])?
-            let .Some(changed) = changes.root().get("settings") else { continue }
-            std.sys.write_text("$data/worldgen/noise_settings/overworld.json", merged(settings.root(), changed))?
-            let room = match changes.root().get("type") { .Some(given) => merged(type.root(), given), .None => raw_text(type.root()) }
-            std.sys.write_text("$data/dimension_type/overworld.json", room)?
-            let notes: Vec<str> = []
-            let packs = pack.Packs.new([
-                pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?, pack.Pack.open("own", folder.path(), false, mut notes)?,
-            ], mut notes)
-            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
-            let w = Worker.new(g)
-            for i in 0..LIMIT_CHUNKS.len() {
-                let (x, z) = LIMIT_CHUNKS[i]
-                w.generate(g, x, z)
-                let found = hash_names(blocks.states, w.blocks)
-                if found != words[1 + i] { wrong.push("${words[0]} at $x $z: $found") }
-            }
-        }
-        for line in wrong { std.sys.Stdio.eprintln(line) }
-        assert wrong.is_empty()
+        let lines = std.sys.Fs.read_text(RECORDED_LIMITS)?.lines()
+        let path = folder.path().clone()
+        let wrong = std.tasks.par_map_dynamic([i for i in 0..lines.len()], 1, { i =>
+            differing_limits(lines[i], settings, type, blocks, "$path/$i") ?? ["${lines[i]}: it cannot be read"]
+        })
+        for line in wrong { for one in line { std.sys.Stdio.eprintln(one) } }
+        assert wrong.all({ line => line.is_empty() })
     }
 }
 

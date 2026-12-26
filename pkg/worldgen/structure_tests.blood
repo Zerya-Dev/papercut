@@ -16,39 +16,39 @@ priv fn hash_places(places: Vec<(i32, i32)>) -> str {
 priv const EVERYWHERE: i32 = 100000
 
 /// The lines that differ from vanilla: only the rings, or all the others.
-priv fn differing_places(only_rings: bool) -> Vec<str>
-    needs { std.sys.Fs } fails { pack.BadPack, std.sys.IoError, std.Malformed, std.Overflow }
-{
+priv fn differing_places(only_rings: bool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
     let packs = vanilla()?
     let blocks = Blocks.read(BLOCK_REPORT)?
-    let (world, generators, workers): (str, Vec<Generator>, Vec<Worker>) = ("", [], [])
+    let lines = [line.clone() for line in std.sys.Fs.read_text(RECORDED_STARTS)?.lines() if (line.split(" ")[3] == "rings") == only_rings]
     let wrong: Vec<str> = []
-    for line in std.sys.Fs.read_text(RECORDED_STARTS)?.lines() {
+    for found in std.tasks.par_map(groups_of(lines, 2), { group => differing_in_world(packs, blocks, group) ?? ["no world for ${group[0]}"] }) { for line in found { wrong.push(line.clone()) } }
+    wrong
+}
+
+/// `lines` are all of one world.
+priv fn differing_in_world(packs: pack.Packs, blocks: Blocks, lines: [str]) -> Vec<str> needs { std.sys.Fs } fails { pack.BadPack, std.Malformed, std.Overflow } {
+    let first = lines[0].split(" ")
+    let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${first[0]}")?, std.num.parse_i64(first[1])?)
+    let w = Worker.new(g)
+    let wrong: Vec<str> = []
+    for line in lines {
         let words = [word.clone() for word in line.split(" ")]
-        if (words[3] == "rings") != only_rings { continue }
-        if world != "${words[0]} ${words[1]}" {
-            world = "${words[0]} ${words[1]}"
-            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${words[0]}")?, std.num.parse_i64(words[1])?)
-            workers = [Worker.new(g)]
-            generators = [g]
-        }
-        let sets = generators[0].dimension.structures.sets
-        let number = sets.find_index { set => set.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such set" }
-        if only_rings {
-            let found = std.text.join(["$x,$z" for (x, z) in workers[0].ring_places(generators[0], number.to_u32(), 0, 0, EVERYWHERE)], " ")
-            if found != std.text.join([words[i].clone() for i in 5..words.len()], " ") { wrong.push("$world ${words[2]}: $found") }
+        let number = (g.dimension.structures.sets.find_index { set => set.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such set" }).to_u32()
+        if words[3] == "rings" {
+            let found = std.text.join(["$x,$z" for (x, z) in w.ring_places(g, number, 0, 0, EVERYWHERE)], " ")
+            if found != std.text.join([words[i].clone() for i in 5..words.len()], " ") { wrong.push("$line: $found") }
             continue
         }
         let places: Vec<(i32, i32)> = []
-        for x in -128..128i32 { for z in -128..128i32 { if workers[0].is_place(generators[0], number.to_u32(), x, z) { places.push((x, z)) } } }
-        if "${hash_places(places)} ${places.len()}" != "${words[3]} ${words[4]}" { wrong.push("$world ${words[2]}: ${places.len()}") }
+        for x in -128..128i32 { for z in -128..128i32 { if w.is_place(g, number, x, z) { places.push((x, z)) } } }
+        if "${hash_places(places)} ${places.len()}" != "${words[3]} ${words[4]}" { wrong.push("$line: ${places.len()}") }
     }
     wrong
 }
 
 @tag("minecraft")
 test "the places of structures in a grid as in vanilla" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let wrong = differing_places(false)?
         for line in wrong { dbg(line.clone()) }
         assert wrong.is_empty()
@@ -58,7 +58,7 @@ test "the places of structures in a grid as in vanilla" {
 @tag("minecraft")
 @tag("slow")
 test "the places of strongholds as in vanilla" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let wrong = differing_places(true)?
         for line in wrong { dbg(line.clone()) }
         assert wrong.is_empty()
@@ -70,37 +70,40 @@ test "the places of strongholds as in vanilla" {
 /// and updates.
 priv const RECORDED_BEARDS: str = "pkg/worldgen/data/beards.txt"
 
+/// What differs around the structure of this line.
+priv fn differing_ground(g: Generator, blocks: Blocks, line: str) -> Vec<str> fails { pack.BadPack, std.Malformed, std.Overflow } {
+    let words = [word.clone() for word in line.split(" ")]
+    if words[0] != "overworld" || words[1] != "42" { fail pack.BadPack { place: line.clone(), why: "another world" } }
+    let places = [std.num.parse_i64(words[i])?.to_i32() for i in 3..7u64]
+    let structures = g.dimension.structures.list
+    let number = structures.find_index { structure => structure.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such structure" }
+    let w = Worker.new(g)
+    let (x, z) = (places[2], places[3])
+    let start = w.try_start(g, number.to_u32(), places[0], places[1]) ?? fail pack.BadPack { place: line.clone(), why: "nothing begins there" }
+    for piece in start.pieces { w.evaluator.beards.add_piece((x, z), piece, structures[number].adaptation) }
+    let added: Vec<f32> = Vec.filled(256 * g.dimension.heights.count(), 0.0)
+    w.evaluator.beards.fill(beard_weights(), Grid { x: chunk_line(x), y: g.dimension.heights.line(), z: chunk_line(z) }, mut added)
+    let count: u64 = 0
+    for value in added { if value != 0.0 { count += 1 } }
+    let layers = hash_layers(blocks, g, mut w, x, z)
+    let found: Vec<str> = [hex_of(hash_floats(added)), "$count"]
+    for i in 2..7u64 { found.push(layers[i].clone()) }
+    ["${words[2]} $x $z, $i: ${found[i]} ${words[7 + i]}" for i in 0..found.len() if found[i] != words[7 + i]]
+}
+
 @tag("minecraft")
 @tag("slow")
 test "the ground around structures as in vanilla" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let packs = vanilla()?
         let blocks = Blocks.read(BLOCK_REPORT)?
         let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?, 42)
         // The recording did not ask for the biome.
         for number in 0..g.dimension.structures.list.len() { g.dimension.structures.list[number].biomes = Vec.filled(g.dimension.biomes.ids.len(), true) }
-        let wrong: Vec<str> = []
-        for line in std.sys.Fs.read_text(RECORDED_BEARDS)?.lines() {
-            let words = [word.clone() for word in line.split(" ")]
-            assert words[0] == "overworld" && words[1] == "42"
-            let places = [std.num.parse_i64(words[i])?.to_i32() for i in 3..7u64]
-            let structures = g.dimension.structures.list
-            let number = structures.find_index { structure => structure.id == "minecraft:${words[2]}" } ?? fail pack.BadPack { place: line.clone(), why: "no such structure" }
-            let w = Worker.new(g)
-            let (x, z) = (places[2], places[3])
-            let start = w.try_start(g, number.to_u32(), places[0], places[1]) ?? fail pack.BadPack { place: line.clone(), why: "nothing begins there" }
-            for piece in start.pieces { w.evaluator.beards.add_piece((x, z), piece, structures[number].adaptation) }
-            let added: Vec<f32> = Vec.filled(256 * g.dimension.heights.count(), 0.0)
-            w.evaluator.beards.fill(beard_weights(), Grid { x: chunk_line(x), y: g.dimension.heights.line(), z: chunk_line(z) }, mut added)
-            let count: u64 = 0
-            for value in added { if value != 0.0 { count += 1 } }
-            let layers = hash_layers(blocks, g, mut w, x, z)
-            let found: Vec<str> = [hex_of(hash_floats(added)), "$count"]
-            for i in 2..7u64 { found.push(layers[i].clone()) }
-            for i in 0..found.len() { if found[i] != words[7 + i] { wrong.push("${words[2]} $x $z, $i: ${found[i]} ${words[7 + i]}") } }
-        }
-        for line in wrong { dbg(line.clone()) }
-        assert wrong.is_empty()
+        let lines = std.sys.Fs.read_text(RECORDED_BEARDS)?.lines()
+        let wrong = std.tasks.par_map_dynamic(lines, 1, { line => differing_ground(g, blocks, line) ?? ["it cannot be made: $line"] })
+        for mistakes in wrong { for mistake in mistakes { std.sys.Stdio.eprintln(mistake) } }
+        assert wrong.all({ mistakes => mistakes.is_empty() })
     }
 }
 
@@ -187,40 +190,44 @@ priv fn Piece.text(piece: Piece, structures: Structures) -> str {
     line
 }
 
+/// How many pieces it has there, and a hash of their descriptions.
+priv fn layout_of(g: Generator, structure: u32, x: i32, z: i32) -> Option<str> {
+    let w = Worker.new(g)
+    let start = w.try_start(g, structure, x, z)?
+    let text = std.text.join(["${piece.text(g.dimension.structures)}\n" for piece in start.pieces], "")
+    .Some("${start.pieces.len()} ${hex_of(std.hash.fnv1a(std.bytes.of_str(text)))}")
+}
+
+/// Whether the structure of this line is as recorded. `anywhere` is the same world, but every biome lets everything stand.
+priv fn has_layout(g: Generator, anywhere: Generator, words: [str]) -> bool {
+    let (x, z) = ((std.num.parse_i64(words[3]) ?? 0).to_i32(), (std.num.parse_i64(words[4]) ?? 0).to_i32())
+    let number = (g.dimension.structures.list.find_index { structure => structure.id == "minecraft:${words[2]}" } ?? { return false }).to_u32()
+    // The recording holds what would stand there without the test of the biome.
+    let found = if words[5] == "0" {
+        if layout_of(g, number, x, z).is_some() { return false }
+        layout_of(anywhere, number, x, z)
+    } else { layout_of(g, number, x, z) }
+    let nothing = "0 ${hex_of(std.hash.fnv1a(std.bytes.of_str("")))}"
+    (found ?? nothing) == "${words[6]} ${words[7]}"
+}
+
 @tag("minecraft")
 @tag("slow")
 test "the layout of structures as in vanilla" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let packs = vanilla()?
         let blocks = Blocks.read(BLOCK_REPORT)?
-        let (world, generators, count): (str, Vec<Generator>, u64) = ("", [], 0)
-        let wrong: Vec<str> = []
-        for line in std.sys.Fs.read_text(RECORDED_LAYOUTS)?.lines() {
-            let words = [word.clone() for word in line.split(" ")]
-            if world != "${words[0]} ${words[1]}" {
-                world = "${words[0]} ${words[1]}"
-                generators = [Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${words[0]}")?, std.num.parse_i64(words[1])?)]
-            }
-            let id = "minecraft:${words[2]}"
-            let (x, z) = (std.num.parse_i64(words[3])?.to_i32(), std.num.parse_i64(words[4])?.to_i32())
-            let number = generators[0].dimension.structures.list.find_index { structure => structure.id == id } ?? fail pack.BadPack { place: id, why: "no such structure" }
-            let w = Worker.new(generators[0])
-            let biomes = generators[0].dimension.structures.list[number].biomes.clone()
-            if words[5] == "0" {
-                assert w.try_start(generators[0], number.to_u32(), x, z).is_none()
-                // The recording holds what would stand there without the test of the biome.
-                generators[0].dimension.structures.list[number].biomes = Vec.filled(generators[0].dimension.biomes.ids.len(), true)
-            }
-            let text = ""
-            let pieces: Vec<Piece> = []
-            if w.try_start(generators[0], number.to_u32(), x, z) is .Some(start) { pieces = start.pieces.clone() }
-            for piece in pieces { text = "$text${piece.text(generators[0].dimension.structures)}\n" }
-            if "${pieces.len()} ${hex_of(std.hash.fnv1a(std.bytes.of_str(text)))}" != "${words[6]} ${words[7]}" {
-                wrong.push("$line, here ${pieces.len()}")
-            }
-            generators[0].dimension.structures.list[number].biomes = move biomes
-            count += 1
+        let (count, wrong) = (0u64, Vec<str>.new())
+        for group in groups_of(std.sys.Fs.read_text(RECORDED_LAYOUTS)?.lines(), 2) {
+            let first = group[0].split(" ")
+            let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:${first[0]}")?, std.num.parse_i64(first[1])?)
+            let anywhere = g.clone()
+            for number in 0..g.dimension.structures.list.len() { anywhere.dimension.structures.list[number].biomes = Vec.filled(g.dimension.biomes.ids.len(), true) }
+            let right = std.tasks.par_map_dynamic(group, 4, { line => has_layout(g, anywhere, line.split(" ")) })
+            for i in 0..group.len() { if !right[i] { wrong.push(group[i].clone()) } }
+            count += group.len()
         }
+        for line in wrong { std.sys.Stdio.eprintln("WRONG $line") }
         assert wrong.is_empty()
         assert count == 499
     }
