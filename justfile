@@ -159,9 +159,15 @@ saving-check *files: extract mpt-install
     @node mpt/src/cli.ts test {{ files }} --dir mpt/saving -e vanilla -e vanilla+papercut -e papercut+vanilla -e vanilla+papercut+vanilla
 
 # The same with Papercut alone, and broken worlds. Starts no Minecraft server. `just saving-check-alone 100` kills it more often
-[group("check one part")]
-saving-check-alone kills="3": extract mpt-install
+[group("check one part"), parallel]
+saving-check-alone kills="3": restarts-check (broken-worlds-check kills)
+
+[private]
+restarts-check: extract mpt-install
     @node mpt/src/cli.ts test --dir mpt/saving -e papercut
+
+[private]
+broken-worlds-check kills: extract mpt-install
     @node mpt/engines/saving.check.ts papercut {{ kills }}
 
 # The questions that the packet proxy answers, on small made-up captures
@@ -277,4 +283,4 @@ refusals-check:
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]
-behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check
+behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check saving-check-alone
