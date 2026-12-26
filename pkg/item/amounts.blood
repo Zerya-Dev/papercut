@@ -1,0 +1,117 @@
+namespace item
+
+const WHOLE_AMOUNTS: str = "context_int_provider"
+const REAL_AMOUNTS: str = "context_float_provider"
+/// Of one entry, so that no sum of them is too large.
+const MOST_WEIGHT: u64 = 2147483647
+const QUESTIONS: str = "predicate"
+
+/// Numbers that data packs work out for a block, for example how long coal burns in a smoker.
+pub struct Amounts {
+    priv whole: Map<str, std.json.Value> = Map.new(),
+    priv real: Map<str, std.json.Value> = Map.new(),
+    priv questions: Map<str, std.json.Value> = Map.new(),
+    pub fingerprint: u64 = 0,
+}
+
+/// The block that a number is for. `roll` decides everything that is chance.
+@derive(Copy)
+pub struct Occasion { pub block: view str, pub level: u8 = 0, pub roll: u64 = 0 }
+
+pub fn Amounts.new() -> Amounts { Amounts {} }
+
+pub fn Amounts.load(packs: pack.Packs) -> Amounts needs { std.sys.Fs } fails { pack.BadPack } {
+    let a = Amounts {}
+    a.whole = a.read(packs, WHOLE_AMOUNTS)?
+    a.real = a.read(packs, REAL_AMOUNTS)?
+    a.questions = a.read(packs, QUESTIONS)?
+    a
+}
+
+fn Amounts.read(mut a: Amounts, packs: pack.Packs, registry: str) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { pack.BadPack } {
+    let found: Map<str, std.json.Value> = Map.new()
+    for id in packs.list(registry) {
+        let file = packs.read(registry, id)?
+        a.fingerprint = nbt.mix_codes(a.fingerprint, std.hash.xxh64(file.text, 0))
+        found.insert(pack.full_id(id), file.json()?.root().to_value())
+    }
+    found
+}
+
+/// What a component says: a number, or the name of something that makes one. Nothing for what Papercut does not understand.
+pub fn Amounts.whole(a: Amounts, said: nbt.Value, on: Occasion, registries: Registries) -> Option<i64> {
+    if said is .Text(name) { .Some(Reckoner { a, on, registries, is_whole: true }.named(name.to_str(), 0)?.to_i64()) } else { said.whole() }
+}
+
+pub fn Amounts.real(a: Amounts, said: nbt.Value, on: Occasion, registries: Registries) -> Option<f64> {
+    if said is .Text(name) { Reckoner { a, on, registries, is_whole: false }.named(name.to_str(), 0) } else { said.number() }
+}
+
+@derive(Copy)
+priv struct Reckoner { a: view Amounts, on: Occasion, registries: view Registries, is_whole: bool }
+
+fn Reckoner.named(r: Reckoner, name: str, depth: u32) -> Option<f64> {
+    let known = if r.is_whole { r.a.whole } else { r.a.real }
+    r.reckon(known.get_view_str(pack.full_id(name))?, depth + 1)
+}
+
+fn Reckoner.reckon(r: Reckoner, value: std.json.Value, depth: u32) -> Option<f64> {
+    if depth > DEEPEST_AMOUNT { return .None }
+    if value.as_f64() is .Some(number) { return .Some(number) }
+    if value.as_str() is .Some(name) { return r.named(name, depth) }
+    match pack.short_id(value.get_view("type")?.as_str()?) {
+        "div" => {
+            let (left, right) = (r.reckon(value.get_view("left")?, depth + 1)?, r.reckon(value.get_view("right")?, depth + 1)?)
+            if right == 0.0 { .None } else if r.is_whole { .Some((left / right).trunc()) } else { .Some(left / right) }
+        },
+        "conditional" => r.reckon(value.get_view(if r.agrees(value.get_view("condition")?, depth + 1)? { "on_true" } else { "on_false" })?, depth + 1),
+        "number_dispatcher" => {
+            let .List { items } = value.get_view("cases")? else { return .None }
+            for i in 0..items.len() { if r.agrees(items[i].get_view("condition")?, depth + 1)? { return r.reckon(items[i].get_view("value")?, depth + 1) } }
+            r.reckon(value.get_view("default")?, depth + 1)
+        },
+        "weighted_list" => {
+            let .List { items } = value.get_view("distribution")? else { return .None }
+            let sum: u64 = 0
+            for i in 0..items.len() {
+                let weight = items[i].get_view("weight")?.as_u64()?
+                if weight > MOST_WEIGHT { return .None }
+                sum += weight
+            }
+            if sum == 0 { return .None }
+            let left = r.on.roll % sum
+            for i in 0..items.len() {
+                let weight = items[i].get_view("weight")?.as_u64()?
+                if left < weight { return r.reckon(items[i].get_view("data")?, depth + 1) }
+                left -= weight
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Whether the block is what a predicate asks for. Papercut knows only the question that vanilla's numbers ask.
+fn Reckoner.agrees(r: Reckoner, question: std.json.Value, depth: u32) -> Option<bool> {
+    if depth > DEEPEST_AMOUNT { return .None }
+    if question.as_str() is .Some(name) { return r.agrees(r.a.questions.get_view_str(pack.full_id(name))?, depth + 1) }
+    if pack.short_id(question.get_view("type")?.as_str()?) != "match_block" { return .None }
+    if question.get_view("state") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if keys[i] != "level" || values[i].as_str() != .Some("${r.on.level}") { return .Some(false) } }
+    }
+    match question.get_view("blocks")? {
+        .List { items } => {
+            for i in 0..items.len() { if r.is_named(items[i].as_str() ?? "") { return .Some(true) } }
+            .Some(false)
+        },
+        one => .Some(r.is_named(one.as_str()?)),
+    }
+}
+
+fn Reckoner.is_named(r: Reckoner, name: str) -> bool {
+    if !name.starts_with("#") { return pack.full_id(name) == r.on.block }
+    let number = r.registries.number("block", r.on.block) ?? { return false }
+    let bare = name[1..].clone()
+    let tag = pack.full_id(bare)
+    std.slice.any(r.registries.members("block", tag) ?? [], { one => one == number })
+}

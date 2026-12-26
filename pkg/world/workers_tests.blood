@@ -1,0 +1,106 @@
+namespace world
+
+const HEARTH: BlockPos = BlockPos { x: 2, y: 64, z: 0 }
+
+/// The numbers of a furnace as its window shows them, what lies in it, and whether it is lit.
+fn Engine.fire_at(e: Engine, pos: BlockPos) -> str {
+    let numbers = ["${e.world.kept_number(pos, field) ?? 0}" for field in [BURNS_FIELD, BURNS_FOR_FIELD, PROGRESS_FIELD, NEEDS_FIELD]]
+    let stacks = [if stack.is_empty() { "-" } else { "${short_name(e.blocks.items.get(stack.item).name)} ${stack.count}" } for stack in e.world.stacks_at(e.blocks, pos)]
+    let is_lit = e.blocks.property(e.world.chunks.get(pos), "lit") == .Some("true")
+    "${std.text.join(numbers, " ")} ${std.text.join(stacks, ", ")}${if is_lit { " lit" } else { "" }}"
+}
+
+fn Engine.wait(mut e: Engine, ticks: u64) needs { Journal } fails { std.sys.IoError } { for _ in 0..ticks { e.tick([])? } }
+
+@tag("minecraft")
+test "a furnace cooks tick by tick like in vanilla" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        e.told("setblock 2 64 0 furnace")?
+        e.told("item replace block 2 64 0 container.0 with raw_iron 3")?
+        e.told("item replace block 2 64 0 container.1 with oak_sapling")?
+        assert e.fire_at(HEARTH) == "100 100 1 200 raw_iron 3, -, - lit"
+        e.wait(99)?
+        assert e.fire_at(HEARTH) == "1 100 100 200 raw_iron 3, -, - lit"
+        e.wait(1)?
+        assert e.fire_at(HEARTH) == "0 100 98 200 raw_iron 3, -, -"
+        e.wait(48)?
+        assert e.fire_at(HEARTH) == "0 100 2 200 raw_iron 3, -, -"
+        e.wait(1)?
+        assert e.fire_at(HEARTH) == "0 100 0 200 raw_iron 3, -, -"
+        e.told("item replace block 2 64 0 container.1 with coal")?
+        assert e.fire_at(HEARTH) == "1600 1600 1 200 raw_iron 3, -, - lit"
+        e.wait(199)?
+        assert e.fire_at(HEARTH) == "1401 1600 0 200 raw_iron 2, -, iron_ingot 1 lit"
+    }
+}
+
+@tag("minecraft")
+test "fuel with another speed keeps the share of the work" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_everything()?
+        e.told("setblock 2 64 0 furnace{Items:[{Slot:0b,id:raw_iron,count:9},{Slot:1b,id:stick,count:1,components:{cooking_fuel:{burn_time:50,speed_multiplier:1}}}]}")?
+        e.wait(49)?
+        assert e.fire_at(HEARTH) == "1 50 50 200 raw_iron 9, -, - lit"
+        e.wait(1)?
+        e.told("item replace block 2 64 0 container.1 with stick[cooking_fuel={burn_time:100,speed_multiplier:4}]")?
+        assert e.fire_at(HEARTH) == "100 100 13 50 raw_iron 9, -, - lit"
+    }
+}
+
+
+const YARD_SIDE: i32 = 6
+const YARD_HEIGHT: i32 = 4
+const SOME_BLOCKS: [str; 22] = [
+    "hopper[facing=down]", "hopper[facing=down]", "hopper[facing=north]", "hopper[facing=south]", "hopper[facing=west]", "hopper[facing=east]", "hopper[facing=down]",
+    "chest[type=left]", "chest[type=right]", "chest", "barrel", "furnace", "blast_furnace", "smoker", "shulker_box", "comparator[facing=west]", "redstone_block", "air", "air", "stone",
+    "jukebox", "crafter",
+]
+const SOME_THINGS: [str; 12] = [
+    "raw_iron", "beef", "coal", "stick", "bucket", "lava_bucket", "wet_sponge", "stone", "red_shulker_box", "music_disc_cat", "oak_sapling", "diamond_sword",
+]
+
+fn some_place(mut random: rng.Random) -> str { "${random.below(YARD_SIDE)} ${64 + random.below(YARD_HEIGHT)} ${random.below(YARD_SIDE)}" }
+
+/// Something that a player could do to machines of hoppers and furnaces.
+fn some_change(mut random: rng.Random) -> str {
+    let place = some_place(mut random)
+    let thing = SOME_THINGS[random.below(SOME_THINGS.len().to_i32()).to_u64()]
+    match random.below(8) {
+        0 | 1 => "setblock $place ${SOME_BLOCKS[random.below(SOME_BLOCKS.len().to_i32()).to_u64()]}",
+        2 | 3 | 4 => "item replace block $place container.${random.below(5)} with $thing ${if thing.ends_with("bucket") || thing.ends_with("box") || thing.ends_with("cat") || thing.ends_with("sword") { 1 } else { random.below(64) + 1 }}",
+        5 => "summon item $place {Item:{id:$thing,count:${random.below(20) + 1}}}",
+        6 => "data merge block $place {TransferCooldown:${random.below(20)}}",
+        _ => "setblock $place air",
+    }
+}
+
+@tag("minecraft")
+test "hoppers and furnaces that sleep do the same as those that are asked in every tick" {
+    provide { std.sys.Host, Journal.Off } {
+        let blocks = load_builtin()?
+        for seed in 0..6i64 {
+            let random = rng.Random.of_sequence(seed, "workers")
+            let (quick, plain) = (Engine.new(blocks.clone(), 7)?, Engine.new(blocks.clone(), 7)?)
+            plain.world.workers.asks_all = true
+            quick.tick([joining(CLICKER)])?
+            plain.tick([joining(CLICKER)])?
+            for _ in 0..120 {
+                let start = "setblock ${some_place(mut random)} ${SOME_BLOCKS[random.below(SOME_BLOCKS.len().to_i32()).to_u64()]}"
+                quick.told(start.clone())?
+                plain.told(start)?
+            }
+            for tick in 0..1500 {
+                if random.below(4) == 0 {
+                    let change = some_change(mut random)
+                    quick.told(change.clone())?
+                    plain.told(change)?
+                } else {
+                    quick.tick([])?
+                    plain.tick([])?
+                }
+                assert (seed, tick, quick.hashes()) == (seed, tick, plain.hashes())
+            }
+        }
+    }
+}

@@ -1,0 +1,157 @@
+/// Blocks that hoppers and droppers put things into, or take them from.
+namespace world
+
+/// Which slots they reach.
+@derive(Copy, Eq, Show)
+enum Access {
+    Nothing, All, NoBoxes,
+    /// From above what cooks, from the sides fuel, from below the result.
+    Furnace, Brewing, Crafter,
+    /// One disc, and one book in each slot.
+    Discs, Books,
+}
+
+const FROM_BELOW_OF_FURNACE: [u64; 2] = [MADE, FUEL]
+const BESIDE_BREWING: [u64; 4] = [0, 1, 2, 4]
+const INGREDIENT: u64 = 3
+const BREWING_FUEL: u64 = 4
+const CLOSED_FIELD: str = "disabled_slots"
+/// A hopper that was empty has moved nothing yet, but waits almost as long as the one that gave it something.
+const GIVEN_WAIT: i64 = 7
+
+fn read_access(sheet: Sheet) -> Access fails { pack.BadPack } {
+    match sheet.text("hoppers", "")? {
+        "" => .Nothing,
+        "all" => .All,
+        "no_boxes" => .NoBoxes,
+        "furnace" => .Furnace,
+        "brewing" => .Brewing,
+        "crafter" => .Crafter,
+        "discs" => .Discs,
+        "books" => .Books,
+        _ => fail sheet.bad("hoppers", "they do not know these slots"),
+    }
+}
+
+fn Blocks.access_of(blocks: Blocks, state: BlockState) -> Access { match blocks.data_types.of(state) { .Some(type) => type.access, .None => .Nothing } }
+
+/// The slots of a block in the order in which something is tried that comes or goes through this side.
+fn Access.slot(r: Access, side: Face, i: u64, count: u64) -> Option<u64> {
+    let slots: [u64] = match r {
+        .Nothing => [],
+        .Furnace => match side { .Up => [INPUT], .Down => FROM_BELOW_OF_FURNACE, _ => [FUEL] },
+        .Brewing => match side { .Up => [INGREDIENT], .Down => [0, 1, 2, INGREDIENT], _ => BESIDE_BREWING },
+        _ => { return if i < count { .Some(i) } else { .None } },
+    }
+    if i < slots.len() { .Some(slots[i]) } else { .None }
+}
+
+/// Whether one more of this may go into the slot.
+fn World.fits_in(w: World, blocks: Blocks, pos: BlockPos, access: Access, slot: u64, one: item.Stack, stacks: [item.Stack]) -> bool {
+    let shelf = blocks.shelf(w.variants)
+    let there = stacks[slot]
+    if !there.is_empty() && (!there.is_like(one) || there.count >= shelf.most(one)) { return false }
+    match access {
+        .Nothing => false,
+        .All => true,
+        .NoBoxes => !shelf.is_box(one),
+        .Furnace => match slot {
+            INPUT => true,
+            FUEL => shelf.fuel(one, blocks.station_of(w.chunks.get(pos))).is_fuel || shelf.is_bucket(one) && there.is_empty(),
+            _ => false,
+        },
+        .Brewing => false,
+        .Crafter => w.is_least_filled(pos, slot, one, stacks),
+        .Discs => there.is_empty() && w.song_of(blocks, one).is_some(),
+        .Books => there.is_empty() && blocks.is_tagged(one, "minecraft:bookshelf_books"),
+    }
+}
+
+fn Blocks.station_of(blocks: Blocks, state: BlockState) -> item.Station { match blocks.trade_of(state) { .Furnace { station } => station, _ => .Furnace } }
+
+/// A crafter is filled evenly: a slot waits while a later one is free or has fewer of the same.
+fn World.is_least_filled(w: World, pos: BlockPos, slot: u64, one: item.Stack, stacks: [item.Stack]) -> bool {
+    let closed: Vec<i32> = []
+    if w.chunks.kept_data(pos) is .Some(own) && own.fields.get(CLOSED_FIELD) is .Some(.Ints(slots)) { closed = slots.clone() }
+    if closed.contains(slot.to_i32()) { return false }
+    let own = stacks[slot]
+    if own.is_empty() { return true }
+    for i in slot + 1..stacks.len() {
+        if closed.contains(i.to_i32()) { continue }
+        if stacks[i].is_empty() || stacks[i].is_like(one) && stacks[i].count < own.count { return false }
+    }
+    true
+}
+
+/// Puts one thing into the block through this side. False if it has no room for it, or takes nothing at all.
+fn World.give_one(mut w: World, blocks: Blocks, pos: BlockPos, side: Face, one: item.Stack) -> bool {
+    if w.other_half(blocks, pos).is_none() { return w.give_block(blocks, pos, side, one) }
+    for half in w.halves_of(blocks, pos) { if w.give_block(blocks, half, side, one) { return true } }
+    false
+}
+
+fn World.give_block(mut w: World, blocks: Blocks, pos: BlockPos, side: Face, one: item.Stack) -> bool {
+    let access = blocks.access_of(w.chunks.get(pos))
+    if access == .Nothing || w.has_loot(pos) { return false }
+    let stacks = w.stacks_at(blocks, pos)
+    for i in 0..stacks.len() {
+        let slot = access.slot(side, i, stacks.len()) ?? { return false }
+        if !w.fits_in(blocks, pos, access, slot, one, stacks) { continue }
+        if blocks.trade_of(w.chunks.get(pos)) == .Hopper && stacks.all({ stack => stack.is_empty() }) { w.let_hopper_wait(blocks, pos, w.tick_at(pos) + GIVEN_WAIT) }
+        stacks[slot] = one.of(stacks[slot].count + 1)
+        w.refill(blocks, pos, access, slot, move stacks)
+        return true
+    }
+    false
+}
+
+/// Takes the first thing out of the block from below for which `into` has room.
+fn World.take_one(mut w: World, blocks: Blocks, pos: BlockPos, mut into: Vec<item.Stack>) -> bool {
+    if w.other_half(blocks, pos).is_none() { return w.take_from_block(blocks, pos, mut into) }
+    for half in w.halves_of(blocks, pos) { if w.take_from_block(blocks, half, mut into) { return true } }
+    false
+}
+
+fn World.take_from_block(mut w: World, blocks: Blocks, pos: BlockPos, mut into: Vec<item.Stack>) -> bool {
+    let access = blocks.access_of(w.chunks.get(pos))
+    if w.has_loot(pos) || w.chunks.kept_data(pos).is_none() { return false }
+    let stacks = w.stacks_at(blocks, pos)
+    for i in 0..stacks.len() {
+        let slot = access.slot(.Down, i, stacks.len()) ?? { return false }
+        let there = stacks[slot]
+        if there.is_empty() || !blocks.goes_out(access, slot, there) || !blocks.shelf(w.variants).put_in(mut into, there.of(1)).is_empty() { continue }
+        stacks[slot] = there.of(there.count - 1)
+        w.refill(blocks, pos, access, slot, move stacks)
+        return true
+    }
+    false
+}
+
+/// Whether something in this slot may leave the block downwards.
+fn Blocks.goes_out(blocks: Blocks, access: Access, slot: u64, stack: item.Stack) -> bool {
+    match access {
+        .Furnace => slot == MADE || blocks.is_tagged(stack, "minecraft:furnace_fuel_bottom_takeable"),
+        .Brewing => slot != INGREDIENT || blocks.is_named(stack, "glass_bottle"),
+        _ => true,
+    }
+}
+
+fn World.has_loot(w: World, pos: BlockPos) -> bool { match w.chunks.kept_data(pos) { .Some(own) => own.fields.has(LOOT_FIELD), .None => false } }
+
+/// New stacks after `slot` changed, and what the block shows of it.
+fn World.refill(mut w: World, blocks: Blocks, pos: BlockPos, access: Access, slot: u64, move stacks: Vec<item.Stack>) {
+    let state = w.chunks.get(pos)
+    let is_full = !stacks[slot].is_empty()
+    match access {
+        .Discs => {
+            let song = if is_full { w.song_number(blocks, stacks[slot]) } else { 0 }
+            w.put_stacks(blocks, pos, stacks, blocks.with_text(state, "has_record=$is_full"))
+            w.outputs.push(.Happened { pos, event: if is_full { DISC_PUT_IN } else { DISC_OUT }, detail: song })
+        },
+        .Books => {
+            let _ = w.keep_field(blocks, pos, LAST_SLOT_FIELD, .Int(slot.to_i32()))
+            w.put_stacks(blocks, pos, stacks, blocks.with_text(state, "slot_${slot}_occupied=$is_full"))
+        },
+        _ => if w.set_stacks(blocks, pos, stacks) { w.tell_data_readers(blocks, pos) },
+    }
+}
