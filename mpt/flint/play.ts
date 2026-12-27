@@ -11,17 +11,27 @@ export interface Abilities {
   freeze: boolean
   fill: boolean
   gamerule: boolean
+  /** The rule that lets a player go far in one tick. */
+  jumps: boolean
 }
 
 const ALLOW_JUMPS = "gamerule minecraft:player_movement_check false"
+const DROP_BLOCKS = "gamerule minecraft:block_drops true"
 
 /** Tries the commands on an empty world. */
-export async function probe({ player, step }: Context): Promise<Abilities> {
-  for (const command of ["fill 0 200 0 0 200 0 minecraft:stone", ALLOW_JUMPS, "tick freeze"]) await player.command(command, { mayBeUnknown: true })
+export async function probe({ player, step }: Context): Promise<Omit<Abilities, "jumps">> {
+  for (const command of ["fill 0 200 0 0 200 0 minecraft:stone", DROP_BLOCKS, "tick freeze"]) await player.command(command, { mayBeUnknown: true })
   await step(1)
   const answers = player.messages()
   const answered = (pattern: RegExp) => answers.some((answer) => pattern.test(answer))
-  return { fill: answered(/^Successfully filled/), gamerule: answered(/^Game rule/), freeze: answered(/^The game is frozen/) }
+  return { fill: answered(/^Successfully filled/), gamerule: answered(/^Game rule .*block_drops/), freeze: answered(/^The game is frozen/) }
+}
+
+/** Needs a run of its own, because an engine that lacks only this rule may refuse the whole step. */
+export async function probeJumps({ player, step }: Context): Promise<boolean> {
+  await player.command(ALLOW_JUMPS, { mayBeUnknown: true })
+  await step(1)
+  return player.messages().some((answer) => /^Game rule .*player_movement_check/.test(answer))
 }
 
 export interface Verdict {
@@ -81,11 +91,11 @@ class Game {
   async setUp(): Promise<void> {
     const { world, player } = this.#spec
     // Out of the way, but without the rule that allows jumps no further than one move leads.
-    const height = this.#abilities.freeze || this.#abilities.gamerule ? 64 : 8
+    const height = this.#abilities.freeze || this.#abilities.jumps ? 64 : 8
     await this.#ask(`tp ${this.#name} ${place([-0.5, height, -0.5])} 0 0`, /^Teleported /)
-    if (!this.#abilities.freeze && this.#abilities.gamerule) await this.#ask(ALLOW_JUMPS, /^Game rule /)
+    if (!this.#abilities.freeze && this.#abilities.jumps) await this.#ask(ALLOW_JUMPS, /^Game rule /)
     // MPT turns drops off for its own scenes, and Flint counts them.
-    if (this.#abilities.gamerule) await this.#ask("gamerule minecraft:block_drops true", /^Game rule /)
+    if (this.#abilities.gamerule) await this.#ask(DROP_BLOCKS, /^Game rule /)
     await this.#setMode(player.mode)
     for (const [slot, item] of player.items) await this.#give(slot, item)
     await this.#step(1)

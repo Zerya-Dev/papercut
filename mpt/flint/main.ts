@@ -9,7 +9,7 @@ import { projectOf, writeWhole } from "../src/files.ts"
 import { emptyRunFile, run, type Trial } from "../src/run.ts"
 import { Session } from "../src/session.ts"
 import { PACKAGE } from "../src/paths.ts"
-import { type Abilities, play, probe, type Verdict } from "./play.ts"
+import { type Abilities, play, probe, probeJumps, type Verdict } from "./play.ts"
 import { COMMIT, flintTests, testPaths } from "./source.ts"
 import { parseSpec } from "./spec.ts"
 import { type Result, summary } from "./summary.ts"
@@ -200,10 +200,12 @@ class Server {
 
   async abilities(): Promise<Abilities> {
     if (!this.#abilities) {
-      let found: Abilities | undefined
+      let found: Omit<Abilities, "jumps"> | undefined
+      let jumps = false
       const { stopped } = await this.run({ file: "", name: "probe" }, { players: PLAYERS }, async (context) => (found = await probe(context)))
       if (!found) throw stopped ?? new Failure("error", "the server did not answer the first commands")
-      this.#abilities = { ...found, ...this.#without }
+      if (found.gamerule) await this.run({ file: "", name: "probe" }, { players: PLAYERS }, async (context) => (jumps = await probeJumps(context)))
+      this.#abilities = { ...found, jumps, ...this.#without }
     }
     return this.#abilities
   }

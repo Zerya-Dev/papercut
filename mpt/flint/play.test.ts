@@ -1,11 +1,11 @@
 import { expect, test } from "vitest"
 import { Failure, Stopped } from "../src/failure.ts"
 import type { Context, Player } from "../src/run.ts"
-import { type Abilities, play, probe, type Verdict } from "./play.ts"
+import { type Abilities, play, probe, probeJumps, type Verdict } from "./play.ts"
 import { parseSpec } from "./spec.ts"
 
-const FROZEN: Abilities = { freeze: true, fill: true, gamerule: true }
-const PLAIN: Abilities = { freeze: false, fill: false, gamerule: false }
+const FROZEN: Abilities = { freeze: true, fill: true, gamerule: true, jumps: true }
+const PLAIN: Abilities = { freeze: false, fill: false, gamerule: false, jumps: false }
 
 /** A world with one rule: a redstone block turns into stone after three ticks. */
 class Game {
@@ -67,7 +67,7 @@ class Game {
       this.#messages.push(words[1] === "step" ? `Stepping ${words[2]} tick(s)` : "The game is frozen")
     } else {
       const answers: Record<string, string> = { tp: "Teleported Tester", time: "Set a to b", fill: "Successfully filled 1", gamemode: "Set own game mode to x" }
-      this.#messages.push(answers[words[0]!] ?? "Game rule a is now set to b")
+      this.#messages.push(answers[words[0]!] ?? `Game rule ${words[1]} is now set to ${words[2]}`)
     }
   }
 }
@@ -121,6 +121,7 @@ test("an inventory is compared by item and number", async () => {
 })
 
 test("the first commands tell what an engine can do", async () => {
-  expect(await probe(new Game().context)).toEqual(FROZEN)
-  expect(await probe(new Game(/^(?:tick|fill|gamerule)/).context)).toEqual(PLAIN)
+  for (const [game, abilities] of [[new Game(), FROZEN], [new Game(/^(?:tick|fill|gamerule)/), PLAIN], [new Game(/player_movement_check/), { ...FROZEN, jumps: false }]] as const) {
+    expect({ ...await probe(game.context), jumps: await probeJumps(game.context) }).toEqual(abilities)
+  }
 })
