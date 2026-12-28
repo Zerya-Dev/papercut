@@ -1,0 +1,69 @@
+namespace net
+
+/// So many files are read at once. A disk that does not give one of them keeps only that reader busy.
+const READERS: u64 = 8
+
+/// Players who wait for what the world has of them. Threads of their own ask for it, because a disk may take any time.
+struct Logins {
+    wanted: std.sync.Channel<Uuid>,
+    /// The sessions that wait for each player. Whoever hangs up and comes back waits for the same answer again.
+    waiting: Mutex<Map<(u64, u64), Vec<u32>>>,
+    found: Mutex<Vec<Found>>,
+    /// How many readers wait for the disk.
+    busy: std.sync.Atomic<u64>,
+    is_over: std.sync.Atomic<bool>,
+}
+
+struct Found { sessions: Vec<u32>, memory: Memory }
+
+fn Logins.new() -> Logins {
+    Logins {
+        wanted: std.sync.Channel.new(0), waiting: Mutex.new(Map.new()), found: Mutex.new([]),
+        busy: std.sync.Atomic.new(0u64), is_over: std.sync.Atomic.new(false),
+    }
+}
+
+fn Logins.release(move l: Logins) {
+    let Logins { wanted, waiting, found, .. } = move l
+    std.sync.Channel.release(move wanted)
+    let _ = Mutex.into_inner(move waiting)
+    let _ = Mutex.into_inner(move found)
+}
+
+/// The answer comes to `take_found`.
+fn Logins.ask(l: Logins, session: u32, uuid: Uuid) {
+    let is_first = l.waiting.with { mut waiting =>
+        let sessions = waiting.remove((uuid.high, uuid.low)) ?? []
+        sessions.push(session)
+        let is_first = sessions.len() == 1
+        waiting.insert((uuid.high, uuid.low), move sessions)
+        is_first
+    }
+    if is_first { let _ = l.wanted.send(uuid) }
+}
+
+fn Logins.take_found(l: Logins) -> Vec<Found> { l.found.with { mut found => std.mem.take(mut found) } }
+
+/// Finds out what the world has of the next player who waits. False when nobody has to wait any more.
+fn Logins.find_next(l: Logins) -> bool needs { Memories } {
+    let uuid = l.wanted.recv() ?? { return false }
+    let _ = l.busy.fetch_add(1, .SeqCst)
+    defer { let _ = l.busy.fetch_sub(1, .SeqCst) }
+    if l.is_over.load(.SeqCst) { return false }
+    let memory = Memories.of_player(uuid)
+    let sessions = l.waiting.with { mut waiting => waiting.remove((uuid.high, uuid.low)) ?? [] }
+    l.found.with { mut found => found.push(Found { sessions, memory }) }
+    true
+}
+
+fn Logins.close(l: Logins) {
+    l.is_over.store(true, .SeqCst)
+    l.wanted.close()
+}
+
+/// Whether the disk still owes the file of somebody. As long as it does, `run` does not return, also after `stop`.
+pub fn Network.is_reading(n: Network) -> bool { n.logins.busy.load(.SeqCst) > 0 }
+
+fn Network.read_players(n: Network) needs { Memories, std.tasks.Tasks } {
+    std.tasks.par_for(Vec.from_fn(READERS, { i => i }), { _ => while n.logins.find_next() { n.wake() } })
+}

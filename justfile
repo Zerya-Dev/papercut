@@ -156,6 +156,7 @@ driver-check *arguments: mpt-install
 net-check: extract mpt-install
     @node mpt/src/cli.ts test joining chunks clicks broken-clients
     @node mpt/engines/papercut.check.ts
+    @node mpt/engines/logins.check.ts
 
 # Do players of a real server get the chunks that vanilla makes?
 [group("check one part")]

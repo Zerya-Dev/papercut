@@ -38,7 +38,7 @@ pub fn main() -> u8 needs {
             if std.sys.Env.var("MPT_READY") is .Some(ready) {
                 drive(ready)?
             } else if args.is_empty() || args[0].starts_with("--") {
-                play(settings_from(args)?)?
+                return play(settings_from(args)?)?
             } else {
                 return tool.run(args, tool.Setup { home: ".", version: VERSION, minecraft: MINECRAFT })
             }
@@ -115,9 +115,23 @@ fn serve_players(network: net.Network)
     try { network.run()? } catch { std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("network: $path $kind") }
 }
 
+/// Returns when the players are gone. A reader may still wait for the disk then.
+fn say_goodbye(network: net.Network) {
+    network.stop()
+    network.wait_for_farewell()
+}
+
+/// A disk that never gives the file of somebody who logs in must not keep the server from its end. Everything else has
+/// ended by now.
+fn leave_without_disk(network: net.Network, code: u8) needs { driver.ProcessCalls, std.sys.Stdio } {
+    if !network.is_reading() { return }
+    std.sys.Stdio.eprintln("The server ends, although the disk still does not give the file of a player who wanted to join")
+    driver.ProcessCalls.leave(code.to_i32())
+}
+
 /// Runs only the ticks that the MPT driver asks for, until its connection closes.
 fn drive(ready: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, save.FileLock }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, driver.ProcessCalls, save.FileLock }
     fails { Refused, save.Refused, std.sys.IoError, pack.BadPack, net.DataError }
 {
     // Off unless MPT asks for it, because packets are then easier to look at.
@@ -163,17 +177,24 @@ fn drive(ready: str)
             engine.bring(chunks)?
         }
         let d = driver.Driver { engine, engine_version: VERSION, minecraft: MINECRAFT, saves: kept.is_some(), lacks_ground }
+        let code: u8 = 1
         scope {
             network.load(data, false)
             let io = fork { provide { net.Memories.OnDisk(store) } { serve_players(network) } }
             defer std.tasks.Task.join_ok(move io)
-            defer network.stop()
+            defer leave_without_disk(network, code)
+            defer say_goodbye(network)
             let datapacks = std.sys.Fs.resolve("$folder/datapacks")?
-            if kept.is_none() { provide { driver.Keeper.Off } { return d.serve(ready, datapacks)? } }
+            if kept.is_none() {
+                provide { driver.Keeper.Off } { d.serve(ready, datapacks)? }
+                code = 0
+                return
+            }
             let writer = fork { save.write_moments(store, level) }
             defer std.tasks.Task.join_ok(move writer)
             defer store.with { s => s.finish() }
             provide { driver.Keeper.Disk(keeping) } { d.serve(ready, datapacks)? }
+            code = 0
         }
     }
 }
@@ -198,10 +219,10 @@ fn load_world(folder: str, compression: Option<u64>) -> (Game, pack.Marks, pack.
 }
 
 /// Runs 20 ticks per second until Ctrl-C.
-fn play(settings: Settings)
+fn play(settings: Settings) -> u8
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
-        driver.ProcessMemory, save.FileLock,
+        driver.ProcessCalls, driver.ProcessMemory, save.FileLock,
     }
     fails { Refused, save.Refused, std.sys.IoError, pack.BadPack, net.DataError }
 {
@@ -258,10 +279,16 @@ fn play(settings: Settings)
     defer world.Recorder.release(move recorder)
     let loader = world.Loader.new()
     defer world.Loader.release(move loader)
+    let code: u8 = 1
     provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.Opened(source) } {
         provide { world.ChunkSource.Kept(store) } { scope {
             // Opened before other threads start, so that they inherit it and leave the signals to this one.
             let interrupts = std.sys.Signals.open([.Int, .Term])?
+            // It waits until `load` below. The last to be joined, because the disk may keep it for ever.
+            let io = fork { provide { net.Memories.OnDisk(store) } { serve_players(network) } }
+            defer std.tasks.Task.join_ok(move io)
+            defer leave_without_disk(network, code)
+            defer network.stop()
             let writer = fork { recorder.run(recording) }
             defer std.tasks.Task.join_ok(move writer)
             defer recorder.finish()
@@ -291,9 +318,7 @@ fn play(settings: Settings)
             std.sys.Stdio.eprintln("Dimension: ${settings.dimension}, seed $seed")
             std.sys.Stdio.eprintln("Papercut for Minecraft $MINECRAFT is on 127.0.0.1:${network.port}, recording to $recording_path")
             network.load(data, false)
-            let io = fork { provide { net.Memories.OnDisk(store) } { serve_players(network) } }
-            defer std.tasks.Task.join_ok(move io)
-            defer network.stop()
+            defer say_goodbye(network)
             let reader = fork { read_when_asked(settings, exchange, marks, origin) }
             defer std.tasks.Task.join_ok(move reader)
             defer exchange.asked.close()
@@ -310,10 +335,12 @@ fn play(settings: Settings)
             std.sys.Stdio.eprintln("Saving the world")
             let is_saved = keeping.save_now(mut engine)?
             engine.flush()?
-            if !is_saved { fail Refused { message: "The disk did not take all of the last changes of the world, see above" } }
+            if !is_saved { return complain("The disk did not take all of the last changes of the world, see above") }
+            code = 0
         } }
     }
     std.sys.Stdio.eprintln("Stopped")
+    code
 }
 
 /// Nothing if there is no such file. Then the server says who has which rights.

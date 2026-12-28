@@ -1,0 +1,326 @@
+namespace net
+
+/// Gives the files of players whose name begins with `Slow` only when the test says so, and has none of the others.
+layer Memories.Gated(gate: std.sync.Shared<Gate>): Memories needs { std.sys.Clock } {
+    fn of_player(uuid: Uuid) -> Memory {
+        if ![Profile.offline(name).uuid for name in SLOW].contains(uuid) { return .Belongings(.None) }
+        gate.with { g => g.next() }
+    }
+}
+
+/// The first who asks gets the first answer.
+struct Gate { asked: std.sync.Atomic<u64>, answers: Mutex<Vec<Memory>>, is_over: std.sync.Atomic<bool> }
+
+fn Gate.new() -> Gate { Gate { asked: std.sync.Atomic.new(0u64), answers: Mutex.new([]), is_over: std.sync.Atomic.new(false) } }
+
+fn Gate.release(move g: Gate) {
+    let Gate { answers, .. } = move g
+    let _ = Mutex.into_inner(move answers)
+}
+
+fn Gate.next(g: Gate) -> Memory needs { std.sys.Clock } {
+    let _ = g.asked.fetch_add(1, .SeqCst)
+    while !g.is_over.load(.SeqCst) {
+        let next: Option<Memory> = g.answers.with { mut answers => answers.try_remove(0) }
+        if next is .Some(answer) { return answer }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Refused("The test is over")
+}
+
+fn Gate.answer(g: Gate, move memory: Memory) { g.answers.with { mut answers => answers.push(move memory) } }
+
+fn Gate.wait_for_reader(g: Gate) needs { std.sys.Clock } { while g.asked.load(.SeqCst) == 0 { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+const SLOW: [str; 2] = ["Slow", "Slower"]
+const ELSEWHERE: str = "You logged in from another location"
+
+/// Returns when the server has let go of the connection too.
+fn Client.hang_up(mut c: Client) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.shutdown_write(c.fd)?
+    while std.sys.Net.recv(c.fd, mut c.inbox)? > 0 {}
+}
+
+fn joins(inputs: [world.Input]) -> Vec<str> {
+    let names: Vec<str> = []
+    for input in inputs { if input is .Join { name, .. } { names.push(name.clone()) } }
+    names
+}
+
+fn Client.is_told(mut c: Client, data: GameData, why: str) -> bool needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    c.answer(data)? == .Some(.Disconnect { reason: Text.plain(why) })
+}
+
+/// What a client shows of the server before anybody joins.
+fn is_listed_with(network: Network, data: GameData, players: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    let c = Client.open(network.port)?
+    defer std.sys.Net.close_quiet(move c.fd)
+    let out = std.bytes.Bytes.new()
+    data.packets.handshake_in.put(mut out, .Intention { protocol: VarInt(data.protocol), host: "localhost", port: 25565, next: NextState(VarInt(1)) })
+    data.packets.status_in.put(mut out, .StatusRequest)
+    std.sys.Net.send(c.fd, out)?
+    data.packets.status_out.read(c.next()?)? == .Some(StatusOut.describe(data, network.options.motd, players, network.options.max_players))
+}
+
+/// Also counts those who have hung up meanwhile.
+fn wait_until_asked(network: Network, count: u64) needs { std.sys.Clock } {
+    while network.logins.waiting.with({ mut waiting =>
+        let all: u64 = 0
+        waiting.for_each({ _, sessions => all = all + sessions.len() })
+        all < count
+    }) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+test "whoever plays does not notice that the disk is slow for somebody else, and he is nowhere until then" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            let slow = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move slow.fd)
+            slow.knock(data, "Slow")?
+            gate.with { g => g.wait_for_reader() }
+            assert network.is_reading()
+            assert is_listed_with(network, data, 0)?
+
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let inputs = network.take_inputs(.None)
+            assert joins(inputs) == ["Alice"]
+            engine.tick(inputs)?
+            network.publish(engine, engine.take_outputs())
+            for packet in alice.tick(data)?.0 { if packet is .PlayerInfoUpdate { players: .New { players } } { assert players.len() == 1 } }
+
+            let home = world.Belongings { x: 7.5, y: 80.0, z: -3.5, chosen: 4 }
+            gate.with { g => g.answer(.Belongings(.Some(home.clone()))) }
+            slow.finish(data)?
+            wait_for_players(network, 2)
+            let inputs = network.take_inputs(.None)
+            assert joins(inputs) == ["Slow"]
+            if inputs[0] is .Join { saved, .. } { assert saved == [home] }
+            engine.tick(inputs)?
+            network.publish(engine, engine.take_outputs())
+            assert slow.tick(data)?.0[0] is .Login { .. }
+            assert is_listed_with(network, data, 2)?
+        }
+    }
+}
+
+test "of two logins that wait for the same file only the later one plays" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            let first = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move first.fd)
+            first.knock(data, "Slow")?
+            wait_until_asked(network, 1)
+            let second = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move second.fd)
+            second.knock(data, "Slow")?
+            assert first.is_told(data, ELSEWHERE)?
+            wait_until_asked(network, 2)
+            assert joins(network.take_inputs(.None)).is_empty()
+
+            gate.with { g => g.wait_for_reader() }
+            gate.with { g => g.answer(.Belongings(.None)) }
+            second.finish(data)?
+            wait_for_players(network, 1)
+            assert joins(network.take_inputs(.None)) == ["Slow"]
+            assert joins(network.take_inputs(.None)).is_empty()
+            assert gate.with({ g => g.asked.load(.SeqCst) }) == 1
+        }
+    }
+}
+
+test "whoever hangs up while the disk is slow never appears, and comes back at once" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            scope {
+                let gone = Client.open(network.port)?
+                defer std.sys.Net.close_quiet(move gone.fd)
+                gone.knock(data, "Slow")?
+                wait_until_asked(network, 1)
+                gone.hang_up()?
+            }
+            assert network.take_inputs(.None).is_empty()
+
+            let back = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move back.fd)
+            back.knock(data, "Slow")?
+            wait_until_asked(network, 2)
+            let home = world.Belongings { x: 7.5, y: 80.0, z: -3.5 }
+            gate.with { g => g.answer(.Belongings(.Some(home.clone()))) }
+            back.finish(data)?
+            wait_for_players(network, 1)
+            let inputs = network.take_inputs(.None)
+            assert inputs.len() == 1
+            if inputs[0] is .Join { saved, .. } { assert saved == [home] } else { assert false }
+        }
+    }
+}
+
+test "whoever waits for the disk has a place, until he is gone" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, max_players: 1 })?
+        defer Network.close(move network)
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            scope {
+                let slow = Client.open(network.port)?
+                defer std.sys.Net.close_quiet(move slow.fd)
+                slow.knock(data, "Slow")?
+                wait_until_asked(network, 1)
+                for name in ["Slower", "Alice"] {
+                    let late = Client.open(network.port)?
+                    defer std.sys.Net.close_quiet(move late.fd)
+                    late.knock(data, name)?
+                    assert late.is_told(data, "The server is full")?
+                }
+                slow.hang_up()?
+            }
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            assert joins(network.take_inputs(.None)) == ["Alice"]
+        }
+    }
+}
+
+test "whoever is turned away for a broken disk can come back at once" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            gate.with { g => g.answer(.Refused("Try again later")) }
+            gate.with { g => g.answer(.Belongings(.None)) }
+            let first = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move first.fd)
+            first.knock(data, "Slow")?
+            assert first.is_told(data, "Try again later")?
+            assert network.take_inputs(.None).is_empty()
+            let second = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move second.fd)
+            second.enter(data, "Slow")?
+            wait_for_players(network, 1)
+            assert joins(network.take_inputs(.None)) == ["Slow"]
+        }
+    }
+}
+
+test "a server that stops does not wait for the disk to say goodbye" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let gate = std.sync.Shared.new(Gate.new())
+        defer std.sync.Shared.release_with(move gate) { move g => Gate.release(move g) }
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false })?
+        defer Network.close(move network)
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.Gated(gate) } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer gate.with { g => g.is_over.store(true, .SeqCst) }
+            defer network.stop()
+            let slow = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move slow.fd)
+            slow.knock(data, "Slow")?
+            gate.with { g => g.wait_for_reader() }
+            network.stop()
+            assert slow.is_told(data, "Server closed")?
+            std.sys.Net.shutdown_write(slow.fd)?
+            network.wait_for_farewell()
+            assert network.is_reading() && network.take_inputs(.None).is_empty()
+        }
+        assert !network.is_reading()
+    }
+}
+
+test "whoever waits for the disk is kept alive in the configuration, and is not kept when he is silent" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1 })?
+        defer Network.close(move network)
+        let io = Io { poll: std.sys.Poll.open()?, sessions: Map.new(), next_id: 1, listed: Map.new(), received: std.bytes.Bytes.new(), load: NetworkLoad {} }
+        let slow = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move slow.fd)
+        while io.sessions.len() < 1 { io.accept_all(network.listener, 0) }
+        io.wait_for_file(network, data, 1, "Slow")?
+        io.check_clocks(data, true, KEEP_ALIVE_EVERY)
+        assert slow.answer(data)? is .Some(.KeepAlive { .. })
+        io.receive_configuration(network, data, 1, .KeepAlive { id: KEEP_ALIVE_EVERY })?
+        io.check_clocks(data, true, 2 * KEEP_ALIVE_EVERY)
+        assert slow.answer(data)? is .Some(.KeepAlive { .. })
+        io.check_clocks(data, true, 3 * KEEP_ALIVE_EVERY)
+        assert slow.is_told(data, "Timed out")?
+        io.shut_down(network)
+    }
+}
+
+test "a client that waits longer than 10 s gets a keep-alive of the configuration and nothing of the game before the login" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1 })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        let io = Io { poll: std.sys.Poll.open()?, sessions: Map.new(), next_id: 1, listed: Map.new(), received: std.bytes.Bytes.new(), load: NetworkLoad {} }
+        let slow = Client.open(network.port)?
+        defer std.sys.Net.close_quiet(move slow.fd)
+        while io.sessions.len() < 1 { io.accept_all(network.listener, 0) }
+        io.wait_for_file(network, data, 1, "Slow")?
+        io.check_clocks(data, true, KEEP_ALIVE_EVERY + SECOND)
+        assert slow.answer(data)? == .Some(.KeepAlive { id: KEEP_ALIVE_EVERY + SECOND })
+        io.receive_configuration(network, data, 1, .KeepAlive { id: KEEP_ALIVE_EVERY + SECOND })?
+        provide { Memories.None } { assert network.logins.find_next() }
+        io.let_in(network, data, KEEP_ALIVE_EVERY + SECOND)
+        assert slow.answer(data)? == .Some(.FinishConfiguration)
+        io.receive_configuration(network, data, 1, .FinishConfiguration)?
+        io.tick(network, data, mut engine)?
+        assert slow.tick(data)?.0[0] is .Login { .. }
+        io.shut_down(network)
+    }
+}
