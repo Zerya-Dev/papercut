@@ -75,14 +75,21 @@ test("comparator: reads a chest after a restart", async ({ scene, player, server
 
 const uuid = (number: number) => `UUID:[I;7,7,7,${number}]`
 
-async function entitiesInFile({ server }: Context): Promise<Record<string, string>> {
+function savedEntities({ server }: Context) {
   const world = new SavedWorld(server.world)
-  const entities = [-2, -1, 0, 1].flatMap((x) => [-2, -1, 0, 1].flatMap((z) => {
+  return [-2, -1, 0, 1].flatMap((x) => [-2, -1, 0, 1].flatMap((z) => {
     const saved = world.chunk(x, z, "entities")?.value.get("Entities")
     return saved?.type === "list" ? saved.value : []
   }))
-  return Object.fromEntries(linesOf(list(entities)).filter(([path]) => FIELDS.test(path)))
 }
+
+async function entitiesInFile(context: Context): Promise<Record<string, string>> {
+  return Object.fromEntries(linesOf(list(savedEntities(context))).filter(([path]) => FIELDS.test(path)))
+}
+
+/** For animals whose UUID is random. Sorted, because the order in the file says nothing. */
+const flightsInFile = (context: Context): string[] =>
+  savedEntities(context).map((saved) => linesOf(saved).filter(([path]) => /^(NoGravity|Pos\b.*|Motion\b.*)$/.test(path)).map((line) => line.join(" ")).sort().join(", ")).sort()
 
 /** What makes one of them different from another. */
 const FIELDS = /^[\d ]+\.(id|Age|Air|CustomName|CustomNameVisible|ForcedAge|Health|HurtTime|InLove|Item\..*|NoAI|NoGravity|OnGround|Owner|PickupDelay|Pos\..|Rotation\..|Silent|Thrower|variant)$/
@@ -141,6 +148,35 @@ test("entity: what floats over the void goes through restarts as it is", { timeo
   await scene.spawn("item", "2.5 0 2.5", `{${uuid(30)},Item:{id:diamond,count:11},PickupDelay:32767,Age:-32768,NoGravity:1b,Motion:[0d,0d,0d]}`)
   await scene.spawn("experience_orb", "-2.5 0 -14.5", `{${uuid(31)},Value:7s,NoGravity:1b}`)
   await goThrough(context)
+})
+
+test("entity: cows without gravity hang through restarts where they were", { timeout: 60_000 }, async (context) => {
+  const { scene, player, server, step, check } = context
+  await scene.floor("stone", { size: 9, y: -1 })
+  const cows = ["NoGravity:1b", "NoGravity:1b,Age:-23000", "NoGravity:0b", "Silent:0b"]
+  for (const [index, data] of cows.entries()) await scene.spawn("cow", `${2 * index - 3.3} ${index < 2 ? 2.7 : 0} 1.1`, `{NoAI:1b,${data}}`)
+  for (const time of ["first", "second"]) {
+    await step(20)
+    await server.restart()
+    await player.join()
+    await step(1)
+    check(`after the ${time} restart`, (await server.entities("cow")).map(({ pos }) => pos).sort())
+  }
+  await server.stop()
+  check("in the files", flightsInFile(context))
+})
+
+test("entity: a cow without gravity glides on after a restart", { timeout: 60_000 }, async (context) => {
+  const { scene, player, server, step, check } = context
+  await scene.floor("stone", { size: 9, y: -1 })
+  await scene.spawn("cow", "0.5 2 0.5", "{NoGravity:1b,Motion:[0.2d,0.3d,-0.1d]}")
+  await step(3)
+  await server.restart()
+  await player.join()
+  await step(200)
+  check("where it hangs", (await server.entities("cow")).map(({ pos }) => pos))
+  await server.stop()
+  check("in the file", flightsInFile(context))
 })
 
 test("item: loot goes on where it stopped", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {

@@ -11,6 +11,9 @@ const LAVA_DRAG: f32 = 0.5
 /// Slower than this along an axis is standing still.
 const STILL: f64 = 0.003
 const SWIM_UP: f64 = 0.03999999910593033
+/// The fastest that anybody goes aside or down on a ladder.
+const CLIMB_SPEED: f64 = 0.15000000596046448
+const CLIMB_UP: f64 = 0.2
 const CLIMB_OUT: f64 = 0.30000001192092896
 const JUMP_PAUSE: i32 = 10
 const STEP_SOUND_WAY: f32 = 0.6
@@ -25,6 +28,25 @@ fn Body.settle(mut b: Body) {
         y: if v.y.abs() < STILL { 0.0 } else { v.y },
         z: if v.z.abs() < STILL { 0.0 } else { v.z },
     }
+}
+
+/// Mobs with gravity do not climb yet.
+fn Scene.climbs<T: Terrain>(s: Scene<T>, l: Life, body: Body) -> bool { !l.has_gravity && s.is_ladder(body.at.cell()) }
+
+fn Scene.is_ladder<T: Terrain>(s: Scene<T>, c: Cell) -> bool {
+    match s.facts_at(c).climb {
+        .None => false,
+        .Plant | .Ladder { .. } => true,
+        .Trapdoor { facing } => s.facts_at(c.plus(0, -1, 0)).climb == .Ladder(facing),
+    }
+}
+
+fn Body.hold_on(mut b: Body) {
+    let v = b.velocity
+    b.velocity = Spot {
+        x: std.num.clamp(v.x, -CLIMB_SPEED, CLIMB_SPEED), y: std.num.max(v.y, -CLIMB_SPEED), z: std.num.clamp(v.z, -CLIMB_SPEED, CLIMB_SPEED),
+    }
+    b.fall = 0.0
 }
 
 /// Pushes the body forwards, along its yaw.
@@ -59,23 +81,29 @@ fn Scene.travel<T: Terrain>(
     s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, speed: f32, forward: f32, jumps: bool, around: Surroundings, mut scratch: Vec<Box>,
     mut events: Vec<Event>,
 ) {
-    let gravity = l.value(.Gravity)
+    let gravity = l.gravity()
     if s.is_resting(body) && forward == 0.0 {
         body.velocity.y = -gravity * scaled(AIR_DRAG_DOWN, l.value(.AirDragModifier)).to_f64()
         return
     }
+    // Vanilla asks the block after the drag, see `move_body`. With gravity the usual block does so too early.
+    let holds_at_once = gravity != 0.0
     if around.water > 0.0 || around.lava > 0.0 {
         s.swim(mut l, mut body, kind, forward, jumps, around, gravity, mut scratch, mut events)
+        if !holds_at_once && body.on_ground { s.stand_on(mut body) }
         return
     }
     let friction = if body.on_ground { scaled(s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.friction, l.value(.FrictionModifier)) } else { 1.0 }
     let amount = if !body.on_ground { AIR_PUSH } else if friction.to_f64() > 0.6 { speed * (USUAL_FRICTION_CUBE / (friction * friction * friction)) } else { speed }
     body.push_ahead(s.rules.circle, forward, amount)
-    s.go(mut l, mut body, kind, gravity, !around.is_smothered, mut scratch, mut events)
+    if s.climbs(l, body) { body.hold_on() }
+    s.go(mut l, mut body, kind, gravity, !around.is_smothered, mut scratch, mut events, holds_at_once)
+    if (body.hit_side || jumps) && s.climbs(l, body) { body.velocity.y = CLIMB_UP }
     let drag = l.value(.AirDragModifier)
     let side = (friction * scaled(AIR_DRAG, drag)).to_f64()
     let v = body.velocity
     body.velocity = Spot { x: v.x * side, y: (v.y - gravity) * scaled(AIR_DRAG_DOWN, drag).to_f64(), z: v.z * side }
+    if !holds_at_once && body.on_ground { s.stand_on(mut body) }
 }
 
 fn Scene.swim<T: Terrain>(
@@ -85,13 +113,14 @@ fn Scene.swim<T: Terrain>(
     let was_at = body.at.y
     let is_falling = body.velocity.y <= 0.0
     body.push_ahead(s.rules.circle, forward, AIR_PUSH)
-    s.go(mut l, mut body, kind, gravity, false, mut scratch, mut events)
+    s.go(mut l, mut body, kind, gravity, false, mut scratch, mut events, gravity != 0.0)
+    if around.water > 0.0 && body.hit_side && s.climbs(l, body) { body.velocity.y = CLIMB_UP }
     let v = body.velocity
     if around.water > 0.0 {
         let drag = WATER_DRAG.to_f64()
         let y = v.y * drag
         let sunk = y - gravity / 16.0
-        if is_falling && (y - 0.005).abs() >= STILL && sunk.abs() < STILL { sunk = -STILL }
+        if gravity != 0.0 && is_falling && (y - 0.005).abs() >= STILL && sunk.abs() < STILL { sunk = -STILL }
         body.velocity = Spot { x: v.x * drag, y: sunk, z: v.z * drag }
         body.fall = 0.0
     } else {
@@ -120,9 +149,11 @@ fn Scene.has_fluid<T: Terrain>(s: Scene<T>, area: Box) -> bool {
 }
 
 /// One move with everything that follows from it: landing, and the sound of steps.
-fn Scene.go<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, gravity: f64, is_dry: bool, mut scratch: Vec<Box>, mut events: Vec<Event>) {
+fn Scene.go<T: Terrain>(
+    s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, gravity: f64, is_dry: bool, mut scratch: Vec<Box>, mut events: Vec<Event>, holds_at_once: bool = true,
+) {
     let (at, velocity, was_still) = (body.at, body.velocity, body.on_ground && body.fall == 0.0)
-    let landing = s.move_body(mut body, gravity, mut scratch)
+    let landing = s.move_body(mut body, gravity, mut scratch, holds_at_once)
     if landing.landed_from is .Some(height) { s.land(mut l, mut body, kind, height, mut events) }
     body.walked += (landing.found.flat_square().sqrt() * STEP_SOUND_WAY.to_f64()).to_f32()
     if body.walked > body.next_step {
