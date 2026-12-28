@@ -14,9 +14,11 @@ enum Condition {
     Chance { chance: Amount }
     /// By the level of an enchantment, which is given by its number.
     ChanceByLevel { charm: u32, chances: Vec<f32> }
-    Tool { items: Vec<u16> }
-    /// See `Shelf.passes`.
-    ToolPasses { id: str, trial: nbt.Value }
+    Tool { trials: Vec<Trial> }
+    /// Somebody struck the blow himself, and what he holds in the main hand passes these.
+    Weapon { trials: Vec<Trial> }
+    /// Whether the entity that it is about burns.
+    Burning { is_on_fire: bool }
     Somebody
     /// The damage is in all of these groups, or not in them.
     Harm { groups: Vec<Group> }
@@ -25,6 +27,13 @@ enum Condition {
     Biome { biomes: Vec<u32> }
     /// From and up to, for x, y and z.
     Place { limits: [(f64, f64); 3] }
+}
+
+/// What an item has to be.
+enum Trial {
+    OneOf { items: Vec<u16> }
+    /// See `Shelf.passes`.
+    Component { id: str, trial: nbt.Value }
 }
 
 /// A property that is as said, or for numbers in a range.
@@ -37,8 +46,12 @@ struct Group { harms: Vec<u32>, is_in: bool }
 pub trait Around {
     /// Whether the block so far above the broken one is one of these with these values. Names can be tags.
     fn has_block(s: Self, up: i32, blocks: [str], state: [Wanted]) -> bool
-    fn tool(s: Self) -> u16
-    fn tool_passes(s: Self, id: str, trial: nbt.Value) -> bool
+    fn tool(s: Self) -> Stack
+    /// What whoever struck the blow himself holds in the main hand, which can be nothing.
+    fn weapon(s: Self) -> Option<Stack>
+    fn passes(s: Self, stack: Stack, id: str, trial: nbt.Value) -> bool
+    /// What a furnace makes of one of these.
+    fn smelted(s: Self, item: u16) -> Option<Product>
     fn is_somebody(s: Self) -> bool
     /// How high this enchantment is on the tool.
     fn level_of(s: Self, enchantment: u32) -> i32
@@ -46,6 +59,7 @@ pub trait Around {
     fn harm(s: Self) -> Option<u32>
     /// The number of the kind of entity.
     fn kind_of_entity(s: Self) -> Option<u32>
+    fn is_burning(s: Self) -> Option<bool>
     /// The number of the biome where it happens.
     fn biome(s: Self) -> Option<u32>
     fn place(s: Self) -> Option<[f64; 3]>
@@ -62,6 +76,9 @@ fn list(value: std.json.Value, field: str) -> Vec<std.json.Value> {
 fn text(value: std.json.Value, field: str) -> Option<str> { match value.get_view(field) { .Some(found) => found.as_str(), .None => .None } }
 
 fn number(value: std.json.Value, field: str) -> Option<f64> { match value.get_view(field) { .Some(found) => found.as_f64(), .None => .None } }
+
+/// What comes out of a command has 1 and 0 for yes and no.
+fn truth(value: std.json.Value) -> Option<bool> { match value.as_f64() { .Some(number) => .Some(number != 0.0), .None => value.as_bool() } }
 
 /// Its type without `minecraft:`.
 fn type_of(value: std.json.Value) -> str {
@@ -80,8 +97,8 @@ fn read_terms(value: std.json.Value, field: str, names: Names) -> Vec<Condition>
 fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadTable } {
     if value.as_str() is .Some(name) {
         return match name {
-            "minecraft:tool/can_shear" => .Tool { items: names.items_of(["minecraft:shears"]) },
-            "minecraft:tool/can_silk_touch" => .ToolPasses { id: "minecraft:enchantments", trial: nbt.Value.parse("[{enchantments: silk_touch, levels: {min: 1}}]") ?? .Byte { number: 0 } },
+            "minecraft:tool/can_shear" => .Tool { trials: [.OneOf { items: names.items_of(["minecraft:shears"]) }] },
+            "minecraft:tool/can_silk_touch" => .Tool { trials: [.Component { id: "minecraft:enchantments", trial: nbt.Value.parse("[{enchantments: silk_touch, levels: {min: 1}}]") ?? .Byte { number: 0 } }] },
             _ => fail BadTable { message: "there is no predicate '$name'" },
         }
     }
@@ -115,17 +132,57 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
             _ => .Never,
         },
         "match_tool" => match value.get_view("predicate") {
-            .Some(predicate) => read_tool(predicate, names)?,
+            .Some(predicate) => if read_trials(predicate, names)? is .Some(trials) { .Tool { trials } } else { .Never },
             .None => .Never,
         },
         "entity_properties" => {
-            let .Object { keys, values } = value.get("predicate") ?? .Null else { return .Somebody }
-            if keys.len() == 0 { return .Somebody }
-            if text(value, "entity") != .Some("this") || keys.len() != 1 || pack.short_id(keys[0]) != "entity_type" { return .Never }
-            .Kind { kinds: names.numbers_in("entity_type", texts(value.get("predicate") ?? .Null, keys[0])) }
+            let predicate = value.get("predicate") ?? .Null
+            match text(value, "entity") {
+                .Some("this") => read_entity(predicate, names),
+                .Some("direct_attacker") => read_striker(predicate, names)?,
+                _ => if is_empty(predicate) { .Somebody } else { .Never },
+            }
         },
         other => fail BadTable { message: "there is no condition of the type '$other'" },
     }
+}
+
+fn is_empty(predicate: std.json.Value) -> bool { if predicate is .Object { keys, .. } { keys.len() == 0 } else { true } }
+
+fn read_entity(predicate: std.json.Value, names: Names) -> Condition {
+    let .Object { keys, values } = predicate else { return .Somebody }
+    if keys.len() == 0 { return .Somebody }
+    let terms: Vec<Condition> = []
+    for i in 0..keys.len() {
+        terms.push(match pack.short_id(keys[i]) {
+            "entity_type" => .Kind { kinds: names.numbers_in("entity_type", texts(predicate, keys[i])) },
+            "flags" => read_flags(values[i]),
+            _ => .Never,
+        })
+    }
+    .AllOf { terms }
+}
+
+fn read_flags(flags: std.json.Value) -> Condition {
+    if is_empty(flags) { return .Somebody }
+    let .Object { keys, values } = flags else { return .Never }
+    if keys.len() != 1 || keys[0] != "is_on_fire" { return .Never }
+    if truth(values[0]) is .Some(is_on_fire) { .Burning { is_on_fire } } else { .Never }
+}
+
+/// Of whoever struck the blow only the main hand can be asked about.
+fn read_striker(predicate: std.json.Value, names: Names) -> Condition fails { BadTable } {
+    let trials: Vec<Trial> = []
+    if predicate is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Object { keys: places, .. } = values[i] else { return .Never }
+            if pack.short_id(keys[i]) != "equipment" || places.len() > 1 { return .Never }
+            if places.len() == 0 { continue }
+            let hand = values[i].get("mainhand") ?? { return .Never }
+            trials.append_move(read_trials(hand, names)? ?? { return .Never })
+        }
+    }
+    .Weapon { trials }
 }
 
 fn read_limits(value: std.json.Value, field: str) -> (f64, f64) {
@@ -133,23 +190,24 @@ fn read_limits(value: std.json.Value, field: str) -> (f64, f64) {
     if limit.as_f64() is .Some(only) { (only, only) } else { (number(limit, "min") ?? -std.f64.INFINITY, number(limit, "max") ?? std.f64.INFINITY) }
 }
 
-fn read_tool(predicate: std.json.Value, names: Names) -> Condition fails { BadTable } {
-    let .Object { keys, values } = predicate else { return .Never }
-    let terms: Vec<Condition> = []
+/// None if it asks something that Papercut cannot tell.
+fn read_trials(predicate: std.json.Value, names: Names) -> Option<Vec<Trial>> fails { BadTable } {
+    let .Object { keys, values } = predicate else { return .None }
+    let trials: Vec<Trial> = []
     for i in 0..keys.len() {
         match keys[i] {
-            "items" => terms.push(.Tool { items: names.items_of(texts(predicate, "items")) }),
-            "predicates" => if values[i] is .Object { keys: ids, values: trials } {
+            "items" => trials.push(.OneOf { items: names.items_of(texts(predicate, "items")) }),
+            "predicates" => if values[i] is .Object { keys: ids, values: tests } {
                 for k in 0..ids.len() {
-                    let (id, trial) = (pack.full_id(ids[k]), value_of(trials[k]) ?? fail BadTable { message: "a test of the tool is nothing" })
+                    let (id, trial) = (pack.full_id(ids[k]), value_of(tests[k]) ?? fail BadTable { message: "a test of the tool is nothing" })
                     try { check_test(id, trial)? } catch { Wrong { why } => fail BadTable { message: "${ids[k]}: $why" } }
-                    terms.push(.ToolPasses { id, trial })
+                    trials.push(.Component { id, trial })
                 }
             },
-            _ => return .Never,
+            _ => return .None,
         }
     }
-    .AllOf { terms }
+    .Some(trials)
 }
 
 fn texts(value: std.json.Value, field: str) -> Vec<str> { [t.as_str() ?? "" for t in list(value, field)] }
@@ -209,6 +267,13 @@ fn count_all(when: [Condition]) -> i64 {
     count
 }
 
+fn Trial.passes<A: Around>(t: Trial, stack: Stack, around: A) -> bool {
+    match t {
+        .OneOf { items } => items.contains(stack.item),
+        .Component { id, trial } => around.passes(stack, id, trial),
+    }
+}
+
 fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Random) -> bool {
     match c {
         .Always => true,
@@ -225,8 +290,15 @@ fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Ra
             if chances.is_empty() { return false }
             r.float() < chances[std.num.min(around.level_of(charm).to_u64(), chances.len() - 1)]
         },
-        .Tool { items } => items.contains(around.tool()),
-        .ToolPasses { id, trial } => around.tool_passes(id, trial),
+        .Tool { trials } => {
+            let tool = around.tool()
+            trials.all({ trial => trial.passes(tool, around) })
+        },
+        .Weapon { trials } => {
+            let .Some(weapon) = around.weapon() else { return false }
+            trials.all({ trial => trial.passes(weapon, around) })
+        },
+        .Burning { is_on_fire } => around.is_burning() == .Some(is_on_fire),
         .Somebody => around.is_somebody(),
         .Harm { groups } => {
             let .Some(harm) = around.harm() else { return false }
@@ -243,10 +315,10 @@ fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Ra
 }
 
 
-/// Whether Papercut can tell if it is so.
+/// Whether Papercut can tell if it is so for an enchantment.
 fn Condition.is_clear(c: Condition) -> bool {
     match c {
-        .Never => false,
+        .Never | .Weapon { .. } | .Burning { .. } => false,
         .AnyOf { terms } | .AllOf { terms } | .NoneOf { terms } => {
             for term in terms { if !term.is_clear() { return false } }
             true
