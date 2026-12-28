@@ -1,0 +1,331 @@
+namespace world
+
+// A net where nobody can notice the steps between is worked out at once and changed at once, see docs/redstone-wire.md.
+
+const NOT_THERE: u32 = 0xffffffff
+/// A net with more blocks around it that hear power is left to the steps.
+const MOST_WATCHED: u64 = 64
+/// Seven rounds, and at most fifteen of them while the power of a wire only grows or only falls.
+const TOLD_BY_CHANGE: u32 = 7
+const MOST_TOLD_BY_WIRE: u64 = 105
+
+/// A wire that hears about the net, whether it changes or not.
+@derive(Copy)
+struct Member {
+    key: u64,
+    pos: BlockPos,
+    state: BlockState,
+    before: u8,
+    now: u8,
+    source: u8,
+    /// While power goes away: how many still give it the power that it had.
+    givers: u8 = 0,
+    changes: bool = false,
+    /// Its loss has reached the wires around it.
+    is_told: bool = false,
+    joined: u16,
+    wires: u32,
+}
+
+@derive(Copy, Eq)
+enum Doubt {
+    None,
+    /// Something there notices steps, and will do so until a block changes.
+    Watched,
+    /// Not in this state of the net.
+    Unclear,
+}
+
+/// Working memory, empty between two nets.
+struct Quiet {
+    members: Vec<Member> = [],
+    /// For each cell of the net the member that it may be.
+    marks: Vec<u32> = [],
+    /// Those that may give power on, by its strength.
+    levels: [Vec<u32>; 16] = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []],
+    /// Where the strongest of them may be.
+    top: u8 = 0,
+    lost: Vec<u32> = [],
+    watched: Vec<BlockPos> = [],
+    rises: bool = false,
+    doubt: Doubt = .None,
+}
+
+fn Quiet.clear(mut q: Quiet) {
+    q.members.clear()
+    q.lost.clear()
+    q.watched.clear()
+    for level in mut q.levels { level.clear() }
+    q.top = 0
+    q.doubt = .None
+}
+
+/// Changes the whole net that follows from this wire, unless somebody could tell that from the steps. Then it does nothing.
+fn World.switch_quietly(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, cell: NetCell, power: u8) -> bool {
+    if w.net.steps_only || w.meter.every_step || cell.is_watched || cell.unclear_in == w.tick.to_u32() { return false }
+    w.net.quiet.clear()
+    w.net.quiet.rises = power > blocks.wire_power(state)
+    if w.net.quiet.rises { w.spread_gain(blocks, pos) } else { w.spread_loss(blocks, pos) }
+    if w.net.quiet.doubt == .None { w.check_watched(blocks) }
+    if w.net.quiet.doubt == .None {
+        w.change_members(blocks)
+        return true
+    }
+    w.net.note_doubt(w.tick.to_u32())
+    false
+}
+
+/// So that no other wire of this net tries the same again soon. Those that only hear of it may belong to a quiet one.
+fn Net.note_doubt(mut net: Net, tick: u32) {
+    for member in net.quiet.members {
+        if member.now == member.before { continue }
+        let at = net.slot(member.key)
+        if net.cells[at].key != member.key { continue }
+        if net.quiet.doubt == .Watched { net.cells[at].is_watched = true } else { net.cells[at].unclear_in = tick }
+    }
+}
+
+@inline
+fn Net.member_at(net: Net, pos: BlockPos) -> u32 {
+    let key = pos.pack()
+    let at = net.slot(key)
+    let i = net.quiet.marks[at]
+    if i.to_u64() < net.quiet.members.len() && net.quiet.members[i.to_u64()].key == key { i } else { NOT_THERE }
+}
+
+/// After the cells moved.
+fn Net.mark_all(mut net: Net) {
+    net.quiet.marks = Vec.filled(net.cells.len(), NOT_THERE)
+    for i in 0..net.quiet.members.len() {
+        let at = net.slot(net.quiet.members[i].key)
+        net.quiet.marks[at] = i.to_u32()
+    }
+}
+
+/// `NOT_THERE` when there is doubt.
+fn World.add_member(mut w: World, blocks: Blocks, pos: BlockPos) -> u32 {
+    let cell = w.net_cell(blocks, pos)
+    if !cell.is_held {
+        w.net.quiet.doubt = .Watched
+        return NOT_THERE
+    }
+    if !w.chunks.is_ready(ChunkPos.of(pos)) {
+        w.net.quiet.doubt = .Unclear
+        return NOT_THERE
+    }
+    let state = w.chunks.get(pos)
+    let before = blocks.wire_power(state)
+    let should = cell.source
+    let givers: u8 = if cell.source == before { 1 } else { 0 }
+    let left = cell.joined
+    while left != 0 {
+        let giver = heard_place(pos, left.trailing_zeros().to_u8())
+        left &= left - 1
+        let gives = blocks.wire_power(w.chunks.get(giver))
+        if gives == 0 { continue }
+        should = std.num.max(should, gives - 1)
+        if gives == before + 1 && !w.net.has_told(giver) { givers += 1 }
+    }
+    if should != before && (should > before) != w.net.quiet.rises {
+        w.net.quiet.doubt = .Unclear
+        return NOT_THERE
+    }
+    let i = w.net.quiet.members.len().to_u32()
+    let at = w.net.slot(cell.key)
+    w.net.quiet.marks[at] = i
+    w.net.quiet.members.push(Member {
+        key: cell.key, pos, state, before, now: before, source: cell.source, givers, joined: cell.joined, wires: cell.wires,
+    })
+    if w.net.quiet.rises { w.net.quiet.raise(i, should) } else { w.net.quiet.lose(i) }
+    i
+}
+
+fn Net.has_told(net: Net, pos: BlockPos) -> bool {
+    let i = net.member_at(pos)
+    i != NOT_THERE && net.quiet.members[i.to_u64()].is_told
+}
+
+/// The blocks that hear of this wire must not care, neither for its power nor for its shape.
+fn World.note_change(mut w: World, i: u64) {
+    w.net.quiet.members[i].changes = true
+    let pos = w.net.quiet.members[i].pos
+    let cell = w.net.cells[w.net.slot(pos.pack())]
+    if cell.is_watched || !cell.is_calm { w.net.quiet.doubt = .Watched } else if cell.unclear_in == w.tick.to_u32() { w.net.quiet.doubt = .Unclear }
+    let left = cell.others
+    while left != 0 {
+        let place = heard_place(pos, left.trailing_zeros().to_u8())
+        left &= left - 1
+        if w.net.quiet.watched.contains(place) { continue }
+        if w.net.quiet.watched.len() == MOST_WATCHED { w.net.quiet.doubt = .Watched }
+        w.net.quiet.watched.push(place)
+    }
+}
+
+fn Quiet.raise(mut q: Quiet, i: u32, power: u8) {
+    if power <= q.members[i.to_u64()].now { return }
+    q.members[i.to_u64()].now = power
+    q.levels[power.to_u64()].push(i)
+    q.top = std.num.max(q.top, power)
+}
+
+/// The next one that may give power on, the strongest first.
+fn Quiet.strongest(mut q: Quiet) -> u32 {
+    while q.top > 0 {
+        if q.levels[q.top.to_u64()].try_pop() is .Some(i) {
+            if q.members[i.to_u64()].now == q.top { return i }
+        } else { q.top -= 1 }
+    }
+    NOT_THERE
+}
+
+fn World.spread_gain(mut w: World, blocks: Blocks, pos: BlockPos) {
+    w.add_member(blocks, pos)
+    while w.net.quiet.doubt == .None {
+        let i = w.net.quiet.strongest()
+        if i == NOT_THERE { return }
+        if !w.net.quiet.members[i.to_u64()].changes { w.note_change(i.to_u64()) }
+        let from = w.net.quiet.members[i.to_u64()]
+        let left = from.wires
+        while left != 0 {
+            let bit = left.trailing_zeros().to_u8()
+            left &= left - 1
+            let place = heard_place(from.pos, bit)
+            let other = w.net.member_at(place)
+            if other == NOT_THERE { other = w.add_member(blocks, place) }
+            if other == NOT_THERE { return }
+            if w.net.quiet.members[other.to_u64()].takes_from(bit) { w.net.quiet.raise(other, from.now - 1) }
+        }
+    }
+}
+
+/// Whether it takes power from the wire that finds it at this place.
+@inline
+fn Member.takes_from(member: Member, bit: u8) -> bool { bit < 12 && (member.joined >> WAY_BACK[bit.to_u64()]) & 1 != 0 }
+
+/// First everyone who loses what they had, then what they get from the others.
+fn World.spread_loss(mut w: World, blocks: Blocks, pos: BlockPos) {
+    w.add_member(blocks, pos)
+    while w.net.quiet.doubt == .None && w.net.quiet.lost.try_pop() is .Some(i) {
+        w.note_change(i.to_u64())
+        w.net.quiet.members[i.to_u64()].is_told = true
+        let from = w.net.quiet.members[i.to_u64()]
+        let left = from.wires
+        while left != 0 {
+            let bit = left.trailing_zeros().to_u8()
+            left &= left - 1
+            let place = heard_place(from.pos, bit)
+            let other = w.net.member_at(place)
+            if other == NOT_THERE {
+                if w.add_member(blocks, place) == NOT_THERE { return }
+                continue
+            }
+            let to = w.net.quiet.members[other.to_u64()]
+            if to.changes || to.before + 1 != from.before || !to.takes_from(bit) { continue }
+            w.net.quiet.members[other.to_u64()].givers -= 1
+            w.net.quiet.lose(other)
+        }
+    }
+    if w.net.quiet.doubt == .None { w.net.refill(blocks, w.chunks) }
+}
+
+fn Quiet.lose(mut q: Quiet, i: u32) {
+    let member = q.members[i.to_u64()]
+    if member.givers > 0 || member.before == 0 { return }
+    q.members[i.to_u64()].changes = true
+    q.members[i.to_u64()].now = 0
+    q.lost.push(i)
+}
+
+/// What the wires that lost their power still get from the wires that kept theirs, and from each other.
+fn Net.refill(mut net: Net, blocks: Blocks, chunks: Chunks) {
+    for i in 0..net.quiet.members.len() {
+        let member = net.quiet.members[i]
+        if !member.changes { continue }
+        let power = member.source
+        let left = member.joined
+        while left != 0 {
+            let giver = heard_place(member.pos, left.trailing_zeros().to_u8())
+            left &= left - 1
+            let gives = blocks.wire_power(chunks.get(giver))
+            if gives <= power + 1 { continue }
+            let there = net.member_at(giver)
+            if there == NOT_THERE || !net.quiet.members[there.to_u64()].changes { power = gives - 1 }
+        }
+        net.quiet.raise(i.to_u32(), power)
+    }
+    loop {
+        let i = net.quiet.strongest()
+        if i == NOT_THERE { return }
+        let from = net.quiet.members[i.to_u64()]
+        let left = from.wires & JOINED
+        while left != 0 && from.now > 1 {
+            let bit = left.trailing_zeros().to_u8()
+            left &= left - 1
+            let other = net.member_at(heard_place(from.pos, bit))
+            let to = net.quiet.members[other.to_u64()]
+            if to.changes && to.takes_from(bit) { net.quiet.raise(other, from.now - 1) }
+        }
+    }
+}
+
+fn World.check_watched(mut w: World, blocks: Blocks) {
+    if w.agenda.told.to_u64() + w.net.quiet.members.len() * MOST_TOLD_BY_WIRE > CHAIN_LIMIT.to_u64() {
+        w.net.quiet.doubt = .Unclear
+        return
+    }
+    for i in 0..w.net.quiet.watched.len() {
+        w.net.quiet.doubt = w.doubt_about(blocks, w.net.quiet.watched[i])
+        if w.net.quiet.doubt != .None { return }
+    }
+}
+
+/// A repeater, comparator or torch does nothing, however often it hears power news, when its input is not from this net
+/// and it has already followed it. Everything else that hears power counts as somebody who notices.
+fn World.doubt_about(w: World, blocks: Blocks, pos: BlockPos) -> Doubt {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let is_torch = kind.behavior is .Torch | .WallTorch
+    if !is_torch && !blocks.is_diode(state) { return .Watched }
+    let input = if is_torch { kind.holder_side(state) } else { kind.face(state) }
+    if w.net.reaches(blocks, w.chunks, pos.step(input)) { return .Watched }
+    if kind.behavior == .Comparator {
+        for side in [input.clockwise(), input.clockwise().opposite()] { if w.net.changes_at(pos.step(side)) { return .Watched } }
+        // The loot of a container would have to be made now.
+        if w.read_from(blocks, pos, state) is .Some(place) && blocks.reading_of(w.chunks.get(place)).changes_with_data() { return .Watched }
+    }
+    let has_followed = w.schedule.is_due(pos, kind.block) || match kind.behavior {
+        .Repeater => kind.is(kind.powered, state) == (w.diode_input(blocks, pos, state) > 0) || w.is_locked(blocks, pos, state),
+        .Comparator => {
+            let output = w.comparator_output(blocks, pos, state)
+            output == w.chunks.output(pos) && kind.is(kind.powered, state) == (output > 0)
+        }
+        _ => kind.is(kind.lit, state) != w.torch_input(blocks, pos, state),
+    }
+    if has_followed && (is_torch || w.is_held(blocks, pos, state)) { .None } else { .Unclear }
+}
+
+
+/// Whether the power that this block gives on can come from a wire that changes.
+fn Net.reaches(net: Net, blocks: Blocks, chunks: Chunks, giver: BlockPos) -> bool {
+    if net.changes_at(giver) { return true }
+    if !blocks.is_solid(chunks.get(giver)) { return false }
+    for face in ALL_FACES { if net.changes_at(giver.step(face)) { return true } }
+    false
+}
+
+fn Net.changes_at(net: Net, pos: BlockPos) -> bool {
+    let i = net.member_at(pos)
+    i != NOT_THERE && net.quiet.members[i.to_u64()].changes
+}
+
+fn World.change_members(mut w: World, blocks: Blocks) {
+    for i in 0..w.net.quiet.members.len() {
+        let member = w.net.quiet.members[i]
+        if member.changes {
+            let kind = blocks.kind(member.state)
+            w.put_state(blocks, member.pos, kind.with(member.state, kind.power, member.now), true)
+            w.agenda.told += TOLD_BY_CHANGE
+        }
+        w.net.settle(member.pos)
+    }
+}

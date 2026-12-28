@@ -24,15 +24,26 @@ struct NetCell {
     is_held: bool = false,
     /// Whether a change of only its power leaves all neighbours cold that hear about shapes.
     is_calm: bool = false,
-    /// The wires around that may be joined to it, with the bits of `joined`.
-    around: u16 = 0,
+    /// The wires that hear when it changes, one bit for each of `HEARD_PLACES`.
+    wires: u32 = 0,
+    /// The other blocks there that hear power.
+    others: u32 = 0,
     /// The wire has the power that it should have, and nothing it takes power from has changed since.
     is_settled: bool = false,
+    /// Its net is not a quiet one, see `quiet.blood`, or was not in the tick of this number.
+    is_watched: bool = false,
+    unclear_in: u32 = 0xffffffff,
 }
 
 /// A hash table that grows with the wires that change. An entry counts while it has the version of its tile, which is a
 /// chunk, or several far from each other. What concerns only the wires close by empties their entries instead.
-struct Net { versions: [u64; 256] = [1; 256], cells: Vec<NetCell> = [], used: u64 = 0 }
+struct Net {
+    versions: [u64; 256] = [1; 256], cells: Vec<NetCell> = [],
+    used: u64 = 0,
+    quiet: Quiet = Quiet {},
+    /// For tests that compare quiet nets with the steps of vanilla.
+    steps_only: bool = false,
+}
 
 fn net_tile(x: i32, z: i32) -> u64 { (((x >> 4) & 15) | (((z >> 4) & 15) << 4)).to_u64() }
 
@@ -76,6 +87,7 @@ fn Net.make_room(mut net: Net) {
         let at = net.slot(cell.key)
         net.cells[at] = cell
     }
+    net.mark_all()
 }
 
 /// Something at `pos` changed that can concern every wire around it.
@@ -106,10 +118,10 @@ fn World.update_net(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState
 
 /// The power in this wire changed, so every wire that may take power from it has to look again.
 fn World.unsettle_around(mut w: World, blocks: Blocks, pos: BlockPos) {
-    let left = w.net_cell(blocks, pos).around
+    let left = w.net_cell(blocks, pos).wires & JOINED
     w.net.unsettle(pos)
     while left != 0 {
-        w.net.unsettle(joined_place(pos, left.trailing_zeros().to_u8()))
+        w.net.unsettle(heard_place(pos, left.trailing_zeros().to_u8()))
         left &= left - 1
     }
 }
@@ -122,15 +134,20 @@ fn Net.unsettle(mut net: Net, pos: BlockPos) {
     if net.cells[at].key == key { net.cells[at].is_settled = false }
 }
 
-/// What the bits of `joined` mean, as steps along x, y and z.
-const JOINED_PLACES: [(i32, i32, i32); 12] = [
+/// Where power news of a wire goes besides itself, as steps along x, y and z. The bits of `joined` mean the first twelve.
+const HEARD_PLACES: [(i32, i32, i32); 24] = [
     (0, 0, -1), (0, 1, -1), (0, -1, -1), (0, 0, 1), (0, 1, 1), (0, -1, 1),
     (-1, 0, 0), (-1, 1, 0), (-1, -1, 0), (1, 0, 0), (1, 1, 0), (1, -1, 0),
+    (0, 1, 0), (0, 2, 0), (0, -1, 0), (0, -2, 0), (0, 0, -2), (0, 0, 2), (-2, 0, 0), (2, 0, 0),
+    (-1, 0, -1), (-1, 0, 1), (1, 0, -1), (1, 0, 1),
 ]
+const JOINED: u32 = 0xfff
+/// The same way in the other direction, for the first twelve.
+const WAY_BACK: [u16; 12] = [3, 5, 4, 0, 2, 1, 9, 11, 10, 6, 8, 7]
 
 @inline
-fn joined_place(pos: BlockPos, bit: u8) -> BlockPos {
-    let (x, y, z) = JOINED_PLACES[bit.to_u64()]
+fn heard_place(pos: BlockPos, bit: u8) -> BlockPos {
+    let (x, y, z) = HEARD_PLACES[bit.to_u64()]
     BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }
 }
 
@@ -188,18 +205,17 @@ fn World.net_cell(mut w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
 
 fn World.survey(w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
     let cell = NetCell { key: pos.pack(), version: w.net.version_at(pos), source: w.source_power(blocks, pos) }
+    for i in 0..24u8 {
+        let kind = blocks.kind(w.chunks.get(heard_place(pos, i)))
+        if kind.behavior == .Wire { cell.wires |= 1u32 << i.to_u32() } else if kind.hears_power { cell.others |= 1u32 << i.to_u32() }
+    }
     let open_above = !blocks.is_solid(w.chunks.get(pos.step(.Up)))
     for i in 0..4u8 {
         let beside = pos.step(Face.from_index(i + 2))
         let state = w.chunks.get(beside)
         let is_solid = blocks.is_solid(state)
-        let around: u16 = 0
-        if blocks.is_wire(state) { around |= 1 }
-        if blocks.is_wire(w.chunks.get(beside.step(.Up))) { around |= 2 }
-        if blocks.is_wire(w.chunks.get(beside.step(.Down))) { around |= 4 }
         let gives: u16 = if !is_solid { 5 } else if open_above { 3 } else { 1 }
-        cell.around |= around << (i * 3).to_u16()
-        cell.joined |= (around & gives) << (i * 3).to_u16()
+        cell.joined |= cell.wires.to_u16() & (gives << (i * 3).to_u16())
     }
     let codes = hash_set_codes(pos)
     let place: u64 = 0
@@ -246,7 +262,7 @@ fn World.net_power(w: World, blocks: Blocks, pos: BlockPos, cell: NetCell) -> u8
     let strongest: u8 = 1
     let left = cell.joined
     while left != 0 {
-        let giver = joined_place(pos, left.trailing_zeros().to_u8())
+        let giver = heard_place(pos, left.trailing_zeros().to_u8())
         left &= left - 1
         strongest = std.num.max(strongest, blocks.wire_power(w.chunks.get(giver)))
     }
