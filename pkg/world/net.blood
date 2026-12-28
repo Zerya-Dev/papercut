@@ -1,13 +1,17 @@
 namespace world
 
-const NET_CELLS: u64 = 2048
+const NET_TILES: u64 = 256
+const FEWEST_NET_CELLS: u64 = 64
+const NO_KEY: u64 = 0xffffffffffffffff
+/// A survey reads less far than this to each side, also through what the shapes of the neighbours depend on.
+const SURVEY_REACH: i32 = 4
 const ROUND_PLACES: u8 = 42
 
 /// What a wire needs to know about its surroundings to follow the power, worked out once and then remembered. In a net
 /// that switches, each wire changes several times, because the order of updates is part of the behaviour.
 @derive(Copy)
 struct NetCell {
-    key: u64 = 0xffffffffffffffff,
+    key: u64 = NO_KEY,
     version: u64 = 0,
     /// The strongest power that does not come from wires.
     source: u8 = 0,
@@ -26,23 +30,77 @@ struct NetCell {
     is_settled: bool = false,
 }
 
-/// `version` counts the changes that can concern many wires. What concerns only the wires close by empties their cells.
-struct Net { version: u64 = 1, cells: Vec<NetCell> = Vec.filled(NET_CELLS, NetCell {}) }
+/// A hash table that grows with the wires that change. An entry counts while it has the version of its tile, which is a
+/// chunk, or several far from each other. What concerns only the wires close by empties their entries instead.
+struct Net { versions: [u64; 256] = [1; 256], cells: Vec<NetCell> = [], used: u64 = 0 }
+
+fn net_tile(x: i32, z: i32) -> u64 { (((x >> 4) & 15) | (((z >> 4) & 15) << 4)).to_u64() }
+
+@inline
+fn Net.version_at(net: Net, pos: BlockPos) -> u64 { net.versions[net_tile(pos.x, pos.z)] }
+
+fn Net.is_known(net: Net, cell: NetCell) -> bool { cell.key != NO_KEY && cell.version == net.version_at(BlockPos.unpack(cell.key)) }
+
+/// Where this key is, or the free slot where it belongs. Only for a table that has slots.
+@inline
+fn Net.slot(net: Net, key: u64) -> u64 {
+    let last = net.cells.len() - 1
+    let at = spread(key) & last
+    while net.cells[at].key != key && net.cells[at].key != NO_KEY { at = (at + 1) & last }
+    at
+}
+
+fn Net.keep(mut net: Net, cell: NetCell) {
+    if net.cells.is_empty() { net.make_room() }
+    let at = net.slot(cell.key)
+    if net.cells[at].key == NO_KEY {
+        if (net.used + 1) * 2 > net.cells.len() {
+            net.make_room()
+            at = net.slot(cell.key)
+        }
+        net.used += 1
+    }
+    net.cells[at] = cell
+}
+
+/// Leaves out what does not count any more, so the table also shrinks.
+@cold
+fn Net.make_room(mut net: Net) {
+    let known: Vec<NetCell> = []
+    for cell in net.cells { if net.is_known(cell) { known.push(cell) } }
+    let size = FEWEST_NET_CELLS
+    while size < known.len() * 3 { size *= 2 }
+    net.cells = Vec.filled(size, NetCell {})
+    net.used = known.len()
+    for cell in known {
+        let at = net.slot(cell.key)
+        net.cells[at] = cell
+    }
+}
+
+/// Something at `pos` changed that can concern every wire around it.
+fn Net.forget_around(mut net: Net, pos: BlockPos) {
+    for x in [pos.x - SURVEY_REACH, pos.x + SURVEY_REACH] {
+        for z in [pos.z - SURVEY_REACH, pos.z + SURVEY_REACH] { net.versions[net_tile(x, z)] += 1 }
+    }
+}
+
+fn Net.forget_all(mut net: Net) { for i in 0..NET_TILES { net.versions[i] += 1 } }
 
 /// Must learn of every change of a block.
 fn World.update_net(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState, new: BlockState) {
     let kind = blocks.kind(old)
     if kind.block != blocks.block_of(new) {
-        w.net.version += 1
+        w.net.forget_around(pos)
         return
     }
     match kind.behavior {
         .Lamp | .Fluid => {}
         .Wire => {
-            if kind.shape(old) != kind.shape(new) { w.net.version += 1 } else { w.unsettle_around(blocks, pos) }
+            if kind.shape(old) != kind.shape(new) { w.net.forget_around(pos) } else { w.unsettle_around(blocks, pos) }
         }
         .Lever | .Button | .Torch | .WallTorch | .Repeater | .Comparator | .Observer => w.net.forget_near(pos),
-        _ => w.net.version += 1,
+        _ => w.net.forget_around(pos),
     }
 }
 
@@ -58,12 +116,11 @@ fn World.unsettle_around(mut w: World, blocks: Blocks, pos: BlockPos) {
 
 @inline
 fn Net.unsettle(mut net: Net, pos: BlockPos) {
+    if net.cells.is_empty() { return }
     let key = pos.pack()
-    let at = net_slot(key)
+    let at = net.slot(key)
     if net.cells[at].key == key { net.cells[at].is_settled = false }
 }
-
-fn net_slot(key: u64) -> u64 { spread(key) % NET_CELLS }
 
 /// What the bits of `joined` mean, as steps along x, y and z.
 const JOINED_PLACES: [(i32, i32, i32); 12] = [
@@ -79,13 +136,14 @@ fn joined_place(pos: BlockPos, bit: u8) -> BlockPos {
 
 /// Power reaches a wire from at most two blocks away, through a solid one.
 fn Net.forget_near(mut net: Net, pos: BlockPos) {
+    if net.cells.is_empty() { return }
     for x in -2..=2i32 {
         let left = 2 - (if x < 0 { -x } else { x })
         for y in -left..=left {
             let rest = left - (if y < 0 { -y } else { y })
             for z in -rest..=rest {
                 let key = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }.pack()
-                let at = net_slot(key)
+                let at = net.slot(key)
                 if net.cells[at].key == key { net.cells[at].version = 0 }
             }
         }
@@ -103,31 +161,33 @@ pub fn Blocks.hears_power(blocks: Blocks, state: BlockState) -> bool { blocks.ki
 /// Whether a look at this wire would find nothing new.
 @inline
 fn Net.is_settled(net: Net, pos: BlockPos) -> bool {
+    if net.cells.is_empty() { return false }
     let key = pos.pack()
-    let cell = net.cells[net_slot(key)]
-    cell.is_settled && cell.key == key && cell.version == net.version
+    let cell = net.cells[net.slot(key)]
+    cell.is_settled && cell.key == key && cell.version == net.version_at(pos)
 }
 
 fn Net.settle(mut net: Net, pos: BlockPos) {
     let key = pos.pack()
-    let at = net_slot(key)
+    let at = net.slot(key)
     if net.cells[at].key == key { net.cells[at].is_settled = true }
 }
 
 /// Also for a place without a wire: then it says what a wire would find there.
 fn World.net_cell(mut w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
-    let key = pos.pack()
-    let at = net_slot(key)
-    let known = w.net.cells[at]
-    if known.key == key && known.version == w.net.version { return known }
+    if !w.net.cells.is_empty() {
+        let key = pos.pack()
+        let known = w.net.cells[w.net.slot(key)]
+        if known.key == key && known.version == w.net.version_at(pos) { return known }
+    }
     let cell = w.survey(blocks, pos)
     // Beside a chunk that is missing, what it knows changes without news when that chunk comes.
-    if w.chunks.is_ready(ChunkPos.of(pos)) { w.net.cells[at] = cell }
+    if w.chunks.is_ready(ChunkPos.of(pos)) { w.net.keep(cell) }
     cell
 }
 
 fn World.survey(w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
-    let cell = NetCell { key: pos.pack(), version: w.net.version, source: w.source_power(blocks, pos) }
+    let cell = NetCell { key: pos.pack(), version: w.net.version_at(pos), source: w.source_power(blocks, pos) }
     let open_above = !blocks.is_solid(w.chunks.get(pos.step(.Up)))
     for i in 0..4u8 {
         let beside = pos.step(Face.from_index(i + 2))
@@ -205,7 +265,7 @@ fn World.run_seven_rounds(mut w: World, blocks: Blocks, at: u32, news: News) {
     // The 42 places are only 25 different ones. Who did not react need not hear it again in the same world.
     let heard: u64 = 0
     while done < ROUND_PLACES && w.agenda.first == at {
-        if news.version == w.net.version {
+        if news.version == w.net.version_at(news.pos) {
             let left = news.listeners >> done.to_u64()
             if left == 0 {
                 w.agenda.drop_first()
