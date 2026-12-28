@@ -30,6 +30,13 @@ const TURNED_SIDES: [u32; 6] = [0, 1, 5, 4, 2, 3]
 /// What the layout has to know of a template.
 struct Outline { id: str, size: (i32, i32, i32), joints: Vec<Joint> }
 
+@derive(Copy, Eq)
+enum Corners { Bottom, Top, All }
+
+/// Asks for a density at some of the corners of a part.
+@derive(Copy)
+struct CornerRule { function: u32, low: f32, high: f32, corners: Corners, needed: u32 }
+
 /// A part that a pool can give. The arrays go by the number of clockwise turns.
 struct Element {
     /// As in the recordings: the templates, joined with +.
@@ -40,6 +47,7 @@ struct Element {
     boxes: [Box; 4],
     joints: Vec<Vec<Joint>>,
     has_order: bool = false,
+    corner_rules: Vec<CornerRule> = [],
 }
 
 struct Pool {
@@ -57,6 +65,8 @@ struct Pool {
 struct Pools {
     pools: Vec<Pool> = [],
     elements: Vec<Element> = [],
+    /// What the corner rules ask for.
+    corner_functions: Vec<Density> = [],
 }
 
 const POOL_FOLDER: str = "worldgen/template_pool"
@@ -76,7 +86,11 @@ struct PoolLoader {
     outline_numbers: Map<str, u32> = Map.new(),
     notes: Vec<str> = [],
     portal_setups: u32 = 0,
+    corner_functions: Vec<NamedFunction> = [],
 }
+
+/// A density function that a pool asks for, and where.
+struct NamedFunction { id: str, place: str }
 
 fn PoolLoader.start(packs: pack.Packs) -> PoolLoader from { packs } {
     let l = PoolLoader { packs }
@@ -118,6 +132,7 @@ fn PoolLoader.load_all(mut l: PoolLoader) needs { std.sys.Fs } fails { pack.BadP
 }
 
 const MOST_WEIGHT: i32 = 150
+const MOST_CORNER_RULES: u64 = 10
 
 fn PoolLoader.read_pool(mut l: PoolLoader, id: str) -> Pool needs { std.sys.Fs } fails { pack.BadPack } {
     let file = l.packs.read(POOL_FOLDER, id)?
@@ -136,12 +151,17 @@ fn PoolLoader.read_pool(mut l: PoolLoader, id: str) -> Pool needs { std.sys.Fs }
     pool
 }
 
+/// In a list only the corner rules of the list itself count.
 fn PoolLoader.read_element(mut l: PoolLoader, json: Json) -> Element needs { std.sys.Fs } fails { pack.BadPack } {
+    let element = l.read_element_kind(json)?
+    element.corner_rules = if json.find("corner_constraint") is .Some(list) { l.read_corner_rules(list)? } else { [] }
+    element
+}
+
+fn PoolLoader.read_element_kind(mut l: PoolLoader, json: Json) -> Element needs { std.sys.Fs } fails { pack.BadPack } {
     let kind = json.get("element_type")?
     let id = kind.id()?
     if id == "minecraft:empty_pool_element" { return Element { name: "empty", is_empty: true, boxes: [NO_BOX; 4], joints: [[], [], [], []] } }
-    // TODO: vanilla's data has none of these. See section 5 of the description of jigsaw structures.
-    if json.find("corner_constraint") is .Some(constraint) { fail constraint.bad("we do not know constraints for corners yet") }
     let projection = json.get("projection")?
     let is_rigid = match projection.text()? {
         "rigid" => true,
@@ -177,6 +197,34 @@ fn PoolLoader.read_element(mut l: PoolLoader, json: Json) -> Element needs { std
         },
         other => fail kind.bad("we do not know the element $other"),
     }
+}
+
+fn PoolLoader.read_corner_rules(mut l: PoolLoader, list: Json) -> Vec<CornerRule> fails { pack.BadPack } {
+    if !list.node.is_array() { fail list.bad("this is no list") }
+    let count = list.count()?
+    if count < 1 || count > MOST_CORNER_RULES { fail list.bad("there must be 1 to $MOST_CORNER_RULES of them") }
+    let rules: Vec<CornerRule> = []
+    for i in 0..count {
+        let json = list.at(i)?
+        let function = json.get("density_function")?
+        if !function.node.is_str() { fail function.bad("this must be the name of a file") }
+        let accepted = json.get("acceptable_density")?
+        let (low, high) = if accepted.node.is_number() { (accepted.float()?, accepted.float()?) } else if accepted.node.is_array() { (accepted.at(0)?.float()?, accepted.at(1)?.float()?) } else { (accepted.get("min_inclusive")?.float()?, accepted.get("max_inclusive")?.float()?) }
+        if low > high { fail accepted.bad("the minimum is above the maximum") }
+        let corners: Corners = match json.find("corners") {
+            .None => .All,
+            .Some(given) => match given.text()? {
+                "bottom" => .Bottom,
+                "top" => .Top,
+                "all" => .All,
+                other => fail given.bad("we do not know the corners $other"),
+            },
+        }
+        let needed = json.get("required_corners")?.int_between(1, if corners == .All { 8 } else { 4 })?.to_u32()
+        l.corner_functions.push(NamedFunction { id: function.id()?, place: function.place.clone() })
+        rules.push(CornerRule { function: (l.corner_functions.len() - 1).to_u32(), low, high, corners, needed })
+    }
+    rules
 }
 
 /// Reads the size and the joints of a template. One that is missing has neither, and a note names it.
