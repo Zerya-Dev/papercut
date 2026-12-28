@@ -10,7 +10,8 @@ table that grows with these wires. A server without any has an empty one.
 
 - A block that comes, goes or changes its shape makes all entries of its chunk worthless, and those of the next chunk if
   it is at most four blocks away. For that, 256 tiles have a version. Chunks 16 apart share a tile.
-- A lever, torch, repeater, comparator or observer that only turns empties the entries at most two blocks away.
+- A lever, torch, repeater, comparator or observer that only turns makes wires at most two blocks away look up again what
+  power they get from others than wires. The rest of what they know stays.
 
 ## Quiet nets
 

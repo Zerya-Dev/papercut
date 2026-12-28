@@ -15,6 +15,8 @@ struct NetCell {
     version: u64 = 0,
     /// The strongest power that does not come from wires.
     source: u8 = 0,
+    /// Something near turned, so `source` has to be looked up again.
+    has_old_source: bool = false,
     /// The wires it is joined to: three bits for each horizontal side, for beside, above and below.
     joined: u16 = 0,
     /// The centers of the seven rounds, three bits each.
@@ -24,6 +26,8 @@ struct NetCell {
     is_held: bool = false,
     /// Whether a change of only its power leaves all neighbours cold that hear about shapes.
     is_calm: bool = false,
+    /// Only then can something that turns make a difference for `is_calm`: a repeater that gets locked.
+    is_beside_repeater: bool = false,
     /// The wires that hear when it changes, one bit for each of `HEARD_PLACES`.
     wires: u32 = 0,
     /// The other blocks there that hear power.
@@ -36,7 +40,7 @@ struct NetCell {
 }
 
 /// A hash table that grows with the wires that change. An entry counts while it has the version of its tile, which is a
-/// chunk, or several far from each other. What concerns only the wires close by empties their entries instead.
+/// chunk, or several far from each other. What only turns, like a lever, makes the entries close by look up their source again.
 struct Net {
     versions: [u64; 256] = [1; 256], cells: Vec<NetCell> = [],
     used: u64 = 0,
@@ -111,7 +115,10 @@ fn World.update_net(mut w: World, blocks: Blocks, pos: BlockPos, old: BlockState
         .Wire => {
             if kind.shape(old) != kind.shape(new) { w.net.forget_around(pos) } else { w.unsettle_around(blocks, pos) }
         }
-        .Lever | .Button | .Torch | .WallTorch | .Repeater | .Comparator | .Observer => w.net.forget_near(pos),
+        .Lever | .Button | .Torch | .WallTorch | .Repeater | .Comparator | .Observer => {
+            let turns = if kind.behavior is .Torch | .WallTorch { kind.lit } else { kind.powered }
+            if kind.with_flag(old, turns, kind.is(turns, new)) == new { w.net.forget_sources(pos) } else { w.net.forget_around(pos) }
+        }
         _ => w.net.forget_around(pos),
     }
 }
@@ -152,7 +159,7 @@ fn heard_place(pos: BlockPos, bit: u8) -> BlockPos {
 }
 
 /// Power reaches a wire from at most two blocks away, through a solid one.
-fn Net.forget_near(mut net: Net, pos: BlockPos) {
+fn Net.forget_sources(mut net: Net, pos: BlockPos) {
     if net.cells.is_empty() { return }
     for x in -2..=2i32 {
         let left = 2 - (if x < 0 { -x } else { x })
@@ -161,7 +168,9 @@ fn Net.forget_near(mut net: Net, pos: BlockPos) {
             for z in -rest..=rest {
                 let key = BlockPos { x: pos.x + x, y: pos.y + y, z: pos.z + z }.pack()
                 let at = net.slot(key)
-                if net.cells[at].key == key { net.cells[at].version = 0 }
+                if net.cells[at].key != key { continue }
+                net.cells[at].has_old_source = true
+                net.cells[at].is_settled = false
             }
         }
     }
@@ -194,8 +203,17 @@ fn Net.settle(mut net: Net, pos: BlockPos) {
 fn World.net_cell(mut w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
     if !w.net.cells.is_empty() {
         let key = pos.pack()
-        let known = w.net.cells[w.net.slot(key)]
-        if known.key == key && known.version == w.net.version_at(pos) { return known }
+        let at = w.net.slot(key)
+        let known = w.net.cells[at]
+        if known.key == key && known.version == w.net.version_at(pos) {
+            if known.has_old_source {
+                known.has_old_source = false
+                known.source = w.source_power(blocks, pos)
+                if known.is_beside_repeater { known.is_calm = w.is_calm(blocks, pos, w.chunks.get(pos)) }
+                w.net.cells[at] = known
+            }
+            return known
+        }
     }
     let cell = w.survey(blocks, pos)
     // Beside a chunk that is missing, what it knows changes without news when that chunk comes.
@@ -231,6 +249,7 @@ fn World.survey(w: World, blocks: Blocks, pos: BlockPos) -> NetCell {
     if blocks.is_wire(state) {
         cell.is_held = w.is_held(blocks, pos, state)
         cell.is_calm = w.is_calm(blocks, pos, state)
+        cell.is_beside_repeater = std.slice.any(ALL_FACES, { face => blocks.kind(w.chunks.get(pos.step(face))).behavior == .Repeater })
     }
     cell
 }
