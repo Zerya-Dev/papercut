@@ -39,3 +39,6 @@ void papercut_share_heaps(int32_t count) {
     (void)count;
 #endif
 }
+
+/* Ends the process at once, also while a thread waits for a disk that does not answer. */
+void papercut_leave(int32_t code) { _exit(code); }

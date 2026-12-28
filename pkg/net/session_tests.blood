@@ -1,13 +1,24 @@
 namespace net
 
 /// A client that knows just enough of the protocol to see the order of what arrives.
-priv struct Client { fd: std.os.Fd, inbox: std.bytes.Bytes, unpacker: Unpacker, threshold: Option<u64> = .None }
+struct Client { fd: std.os.Fd, inbox: std.bytes.Bytes, unpacker: Unpacker, threshold: Option<u64> = .None }
 
-priv fn Client.open(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
+fn Client.open(port: u16) -> Client needs { std.sys.Net } fails { std.sys.IoError } {
     Client { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?, inbox: std.bytes.Bytes.new(), unpacker: Unpacker.new() }
 }
 
-priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    c.knock(data, name)?
+    c.finish(data)?
+}
+
+fn Client.finish(mut c: Client, data: GameData) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    assert c.answer(data)? == .Some(.FinishConfiguration)
+    c.acknowledge(data)?
+}
+
+/// Logs in and says which packs it has, without waiting for what comes then.
+fn Client.knock(mut c: Client, data: GameData, name: str) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
     let out = std.bytes.Bytes.new()
     let p = data.packets
     p.handshake_in.put(mut out, .Intention { protocol: VarInt(data.protocol), host: "localhost", port: 25565, next: NextState(VarInt(2)) })
@@ -28,26 +39,34 @@ priv fn Client.enter(mut c: Client, data: GameData, name: str) needs { std.sys.N
     }
     assert compressed == p.threshold.is_some()
     c.threshold = p.threshold
-    c.configure(data)?
+    c.select_packs(data)?
 }
 
-priv fn Client.configure(mut c: Client, data: GameData) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
-    let p = data.packets
+fn Client.select_packs(mut c: Client, data: GameData) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
     let out = std.bytes.Bytes.new()
-    p.configuration_in.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
-    p.configuration_in.put(mut out, .FinishConfiguration)
+    data.packets.configuration_in.put(mut out, .SelectKnownPacks { packs: [vanilla_pack(data)] })
     c.send(out)?
-    // Brand, features and packs, then the end of the configuration.
-    for _ in 0..4 { let _ = p.configuration_out.read(c.next()?)? }
+    // Brand, features and packs.
+    for _ in 0..3 { let _ = data.packets.configuration_out.read(c.next()?)? }
+}
+
+fn Client.answer(mut c: Client, data: GameData) -> Option<ConfigurationOut> needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    data.packets.configuration_out.read(c.next()?)?
+}
+
+fn Client.acknowledge(c: Client, data: GameData) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+    let out = std.bytes.Bytes.new()
+    data.packets.configuration_in.put(mut out, .FinishConfiguration)
+    c.send(out)?
 }
 
 /// Sends whole frames, compressed if the server asked for it.
-priv fn Client.send(c: Client, frames: [u8]) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+fn Client.send(c: Client, frames: [u8]) needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
     if c.threshold is .Some(threshold) { std.sys.Net.send(c.fd, pack_frames(frames, threshold)?)? } else { std.sys.Net.send(c.fd, frames)? }
 }
 
 /// Waits for a frame and gives what is inside.
-priv fn Client.next(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
+fn Client.next(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError, BadPacket } {
     loop {
         if next_frame(c.inbox.view_range(0, c.inbox.len()), 0)? is .Packet { from, to } {
             let body = std.bytes.Bytes.new()
@@ -64,13 +83,13 @@ priv fn Client.next(mut c: Client) -> std.bytes.Bytes needs { std.sys.Net } fail
 }
 
 /// All packets up to the next marker, without chunks, and the tick in that marker.
-priv fn Client.tick(mut c: Client, data: GameData) -> (Vec<PlayOut>, i64) needs { std.sys.Net } fails { std.sys.IoError } {
+fn Client.tick(mut c: Client, data: GameData) -> (Vec<PlayOut>, i64) needs { std.sys.Net } fails { std.sys.IoError } {
     let (seen, tick) = c.tick_with_chunks(data)?
     seen.retain { packet => !(packet is .LevelChunkWithLight { .. }) }
     (seen, tick)
 }
 
-priv fn Client.tick_with_chunks(mut c: Client, data: GameData) -> (Vec<PlayOut>, i64) needs { std.sys.Net } fails { std.sys.IoError } {
+fn Client.tick_with_chunks(mut c: Client, data: GameData) -> (Vec<PlayOut>, i64) needs { std.sys.Net } fails { std.sys.IoError } {
     let seen: Vec<PlayOut> = []
     loop {
         // The list of commands cannot be read.
@@ -106,7 +125,7 @@ priv fn count_changes(seen: Vec<PlayOut>) -> u64 {
     count
 }
 
-priv fn wait_for_players(network: Network, count: u64) needs { std.sys.Clock } {
+fn wait_for_players(network: Network, count: u64) needs { std.sys.Clock } {
     while network.received().len() < count { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
@@ -234,7 +253,7 @@ layer world.ChunkSource.Cellar: world.ChunkSource {
 }
 
 /// The places of the chunks that came with a tick. None of them has light from a sky.
-priv fn Client.chunks(mut c: Client, data: GameData) -> Vec<(i32, i32)> needs { std.sys.Net } fails { std.sys.IoError } {
+fn Client.chunks(mut c: Client, data: GameData) -> Vec<(i32, i32)> needs { std.sys.Net } fails { std.sys.IoError } {
     let places: Vec<(i32, i32)> = []
     for packet in c.tick_with_chunks(data)?.0 {
         if packet is .LevelChunkWithLight { x, z, light, .. } {
@@ -324,7 +343,8 @@ test "new registries send a player through the configuration and back into the s
             out.clear()
             data.packets.play_in.put(mut out, .ConfigurationAcknowledged)
             alice.send(out)?
-            alice.configure(data)?
+            alice.select_packs(data)?
+            alice.finish(data)?
 
             wait_for_return(network)
             engine.tick(network.take_inputs(.None))?
@@ -469,18 +489,31 @@ test "others learn the attributes of a player who has just come" {
 
 /// Brings a connection to the last packet before it enters the world, and takes that in.
 priv fn Io.let_enter(mut io: Io, n: Network, data: GameData, id: u32, name: str) needs { std.sys.Net, std.sys.Poll } fails { BadPacket } {
+    io.wait_for_file(n, data, id, name)?
+    provide { Memories.None } { assert n.logins.find_next() }
+    io.let_in(n, data, 0)
+    io.receive_configuration(n, data, id, .FinishConfiguration)?
+}
+
+fn Io.wait_for_file(mut io: Io, n: Network, data: GameData, id: u32, name: str) fails { BadPacket } {
     let .Some(s) = io.sessions.remove(id) else { assert false }
-    s.phase = .ConfigEnding
+    s.phase = .KnownPacks
     s.profile = Profile.offline(name)
-    let packet = std.bytes.Bytes.new()
-    data.packets.configuration_in.put(mut packet, .FinishConfiguration)
-    let .Packet { from, to } = next_frame(packet, 0)? else { assert false }
-    provide { Memories.None } { io.before_play(n, data, id, mut s, packet.view_range(from, to), 0)? }
+    io.sessions.insert(id, move s)
+    io.receive_configuration(n, data, id, .SelectKnownPacks { packs: [vanilla_pack(data)] })?
+}
+
+fn Io.receive_configuration(mut io: Io, n: Network, data: GameData, id: u32, packet: ConfigurationIn) fails { BadPacket } {
+    let .Some(s) = io.sessions.remove(id) else { assert false }
+    let sent = std.bytes.Bytes.new()
+    data.packets.configuration_in.put(mut sent, packet)
+    let .Packet { from, to } = next_frame(sent, 0)? else { assert false }
+    io.before_play(n, data, id, mut s, sent.view_range(from, to), 0)?
     io.sessions.insert(id, move s)
 }
 
 /// A tick, and what the network thread does with it.
-priv fn Io.tick(mut io: Io, n: Network, data: GameData, mut engine: world.Engine) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, world.Journal } fails { std.sys.IoError } {
+fn Io.tick(mut io: Io, n: Network, data: GameData, mut engine: world.Engine) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, world.Journal } fails { std.sys.IoError } {
     engine.tick(n.take_inputs(.None))?
     n.publish(engine, engine.take_outputs())
     while n.parcels.try_recv() is .Ok(parcel) { if move parcel is .Tick { frame } { io.deliver(data, n.options, frame, 0) } }
@@ -727,8 +760,8 @@ test "whoever has something in the world that cannot be used is not let in" {
             defer network.stop()
             let alice = Client.open(network.port)?
             defer std.sys.Net.close_quiet(move alice.fd)
-            alice.enter(data, "Alice")?
-            assert data.packets.play_out.read(alice.next()?)? == .Some(.Disconnect { reason: Text.plain("Your bag is broken") })
+            alice.knock(data, "Alice")?
+            assert alice.answer(data)? == .Some(.Disconnect { reason: Text.plain("Your bag is broken") })
             assert network.take_inputs(counts(0, 0)).is_empty()
         }
     }

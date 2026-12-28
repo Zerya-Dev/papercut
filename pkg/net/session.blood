@@ -6,7 +6,7 @@ priv const FIRST_SESSION: u64 = 16
 
 priv const SECOND: u64 = 1_000_000_000
 priv const LOGIN_TIME: u64 = 30 * SECOND
-priv const KEEP_ALIVE_EVERY: u64 = 10 * SECOND
+const KEEP_ALIVE_EVERY: u64 = 10 * SECOND
 priv const GOODBYE_TIME: u64 = 2 * SECOND
 
 priv const READ_SIZE: u64 = 65536
@@ -31,6 +31,8 @@ priv enum Phase {
     Login
     LoginEnding
     KnownPacks
+    /// Waits in the configuration until the disk has said what the world has of the player.
+    Loading
     ConfigEnding
     /// Waits until the world lets the player in.
     Entering
@@ -43,7 +45,7 @@ priv enum Phase {
 
 priv fn Phase.is_after_login(p: Phase) -> bool {
     match p {
-        .KnownPacks | .ConfigEnding | .Entering | .Play | .Leaving => true,
+        .KnownPacks | .Loading | .ConfigEnding | .Entering | .Play | .Leaving => true,
         .Handshake | .Status | .Login | .LoginEnding | .Closing => false,
     }
 }
@@ -65,6 +67,10 @@ priv struct Session {
     awaits_keep_alive: bool,
     /// Is in the world already and only gets other registries.
     returns: bool = false,
+    /// Has a place among the players, from before the disk is asked.
+    is_admitted: bool = false,
+    /// What the disk has of the player, until the world gets it.
+    saved: Vec<world.Belongings> = [],
     /// How many bytes the client may still unpack here in this second.
     unpacks: u64 = MAX_UNPACKED_A_SECOND,
     bytes_in: u64 = 0,
@@ -145,6 +151,16 @@ priv fn Io.take_load(mut io: Io, woke: Option<Woke>) -> NetworkLoad {
 
 /// Serves the connections until `stop`, and starts with the first `load`. Give it a thread of its own.
 pub fn Network.run(n: Network) needs { Memories, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    scope {
+        let readers = fork { n.read_players() }
+        defer std.tasks.Task.join_ok(move readers)
+        defer n.logins.close()
+        defer n.farewell.close()
+        n.serve_all()?
+    }
+}
+
+priv fn Network.serve_all(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Data { data, .. } = n.parcels.recv() ?? { return } else { return }
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register(mut poll, n.listener, token(LISTENER), std.sys.Interest.of(.Readable))?
@@ -196,6 +212,7 @@ pub fn Network.run(n: Network) needs { Memories, std.sys.Net, std.sys.Poll, std.
                 }
             }
         }
+        io.let_in(n, data, now)
         if now >= next_check {
             next_check = now + SECOND
             io.check_clocks(data, n.options.kick_silent, now)
@@ -274,7 +291,7 @@ fn Io.accept_all(mut io: Io, listener: i32, now: u64) needs { std.sys.Net, std.s
 /// Reads and writes whatever one connection is ready for.
 priv fn Io.serve(
     mut io: Io, n: Network, data: GameData, mut unpacker: Unpacker, id: u32, event: std.sys.PollEvent, now: u64,
-) needs { Memories, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll } {
     let .Some(s) = io.sessions.remove(id) else { return }
     if event.readable || event.hangup || event.error {
         // With the start of a packet the session reads on in its own buffer: copying it back and forth for every byte
@@ -372,7 +389,7 @@ priv fn merged(first: Request, second: Request) -> Option<Request> {
 }
 
 /// Handles one packet of a client that is not in the game yet.
-fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) needs { Memories } fails { BadPacket } {
+fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, body: [u8], now: u64) fails { BadPacket } {
     match s.phase {
         .Handshake => {
             let .Some(.Intention { protocol, next, .. }) = data.packets.handshake_in.read(body)? else {
@@ -412,12 +429,16 @@ fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Sessio
             .Some(.ClientInformation { client }) => { s.settings = client.settings() },
             .Some(.SelectKnownPacks { packs }) => if packs.contains(vanilla_pack(data)) {
                 s.outbox.push_bytes(data.registries)
-                data.packets.configuration_out.put(mut s.outbox, .FinishConfiguration)
-                s.phase = .ConfigEnding
+                if s.returns { s.finish_configuration(data, now) } else { io.admit(n, data, id, mut s, now) }
             } else {
                 s.goodbye(data, "This client lacks the vanilla data pack ${data.version}", now)
             },
-            .Some(.FinishConfiguration) | .None => (),
+            .Some(.FinishConfiguration) | .Some(.KeepAlive { .. }) | .None => (),
+        },
+        .Loading => match data.packets.configuration_in.read(body)? {
+            .Some(.ClientInformation { client }) => { s.settings = client.settings() },
+            .Some(.KeepAlive { .. }) => { s.awaits_keep_alive = false },
+            .Some(.SelectKnownPacks { .. }) | .Some(.FinishConfiguration) | .None => (),
         },
         .ConfigEnding => {
             match data.packets.configuration_in.read(body)? {
@@ -426,7 +447,7 @@ fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Sessio
                     return
                 },
                 .Some(.FinishConfiguration) => (),
-                .Some(.SelectKnownPacks { .. }) | .None => return,
+                .Some(.SelectKnownPacks { .. }) | .Some(.KeepAlive { .. }) | .None => return,
             }
             if s.returns {
                 s.phase = .Entering
@@ -434,46 +455,78 @@ fn Io.before_play(mut io: Io, n: Network, data: GameData, id: u32, mut s: Sessio
                 n.inbox.with { mut inbox => for m in mut inbox.mailboxes { if m.player.raw == id { m.returned = true } } }
                 return
             }
-            let present: u64 = 0
-            io.sessions.for_each_mut { _, mut o =>
-                if o.phase == .Entering || o.phase == .Play || o.returns {
-                    if o.profile.uuid == s.profile.uuid {
-                        o.goodbye(data, "You logged in from another location", now)
-                    } else {
-                        present = present + 1
-                    }
-                }
-            }
-            // The client reads the packets of the game from here on, also a goodbye.
-            s.phase = .Entering
-            if present >= n.options.max_players {
-                s.goodbye(data, "The server is full", now)
-                return
-            }
-            let saved: Vec<world.Belongings> = match Memories.of_player(s.profile.uuid) {
-                .Belongings(.Some(b)) => [b],
-                .Belongings(.None) => [],
-                .Refused(why) => {
-                    s.goodbye(data, why, now)
-                    return
-                },
-            }
-            s.deadline = now + KEEP_ALIVE_EVERY
-            s.level = n.options.rights.level_of(s.profile.uuid)
-            n.inbox.with { mut inbox =>
-                // If the first left a tick after the second came, the others would lose the name of both.
-                for m in mut inbox.mailboxes { if m.profile.uuid == s.profile.uuid { m.gone = true } }
-                inbox.mailboxes.push(Mailbox {
-                    player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
-                    received: 0, letters: [], bytes: 0, saved, announced: false, gone: false,
-                })
-            }
+            s.enter_world(n, id, now)
         },
         .Leaving => if data.packets.play_in.read(body)? == .Some(.ConfigurationAcknowledged) {
             put_known_packs(mut s.outbox, data)
             s.phase = .KnownPacks
         },
         .Entering | .Play | .Closing => (),
+    }
+}
+
+/// Gives him a place if one is free, and has his file read. A second login ends the first one, also one that waits.
+priv fn Io.admit(mut io: Io, n: Network, data: GameData, id: u32, mut s: Session, now: u64) {
+    let present: u64 = 0
+    io.sessions.for_each_mut { _, mut o =>
+        if o.is_admitted && o.phase != .Closing {
+            if o.profile.uuid == s.profile.uuid {
+                o.goodbye(data, "You logged in from another location", now)
+            } else {
+                present = present + 1
+            }
+        }
+    }
+    s.phase = .Loading
+    if present >= n.options.max_players {
+        s.goodbye(data, "The server is full", now)
+        return
+    }
+    s.is_admitted = true
+    s.awaits_keep_alive = false
+    s.deadline = now + KEEP_ALIVE_EVERY
+    n.logins.ask(id, s.profile.uuid)
+}
+
+/// Hands those over to the world of whom the disk has told, and turns away whose files nobody can use.
+fn Io.let_in(mut io: Io, n: Network, data: GameData, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for found in n.logins.take_found() {
+        for id in found.sessions {
+            let .Some(s) = io.sessions.remove(id) else { continue }
+            if s.phase == .Loading {
+                match found.memory {
+                    .Belongings(saved) => {
+                        if saved is .Some(belongings) { s.saved = [belongings.clone()] }
+                        s.finish_configuration(data, now)
+                    },
+                    .Refused(why) => s.goodbye(data, why, now),
+                }
+                s.flush(mut io.poll, id)
+            }
+            io.sessions.insert(id, move s)
+        }
+    }
+}
+
+priv fn Session.finish_configuration(mut s: Session, data: GameData, now: u64) {
+    data.packets.configuration_out.put(mut s.outbox, .FinishConfiguration)
+    s.phase = .ConfigEnding
+    s.awaits_keep_alive = false
+    s.deadline = now + LOGIN_TIME
+}
+
+/// Puts him where the world learns of him.
+priv fn Session.enter_world(mut s: Session, n: Network, id: u32, now: u64) {
+    s.phase = .Entering
+    s.deadline = now + KEEP_ALIVE_EVERY
+    s.level = n.options.rights.level_of(s.profile.uuid)
+    n.inbox.with { mut inbox =>
+        // If the first left a tick after the second came, the others would lose the name of both.
+        for m in mut inbox.mailboxes { if m.profile.uuid == s.profile.uuid { m.gone = true } }
+        inbox.mailboxes.push(Mailbox {
+            player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
+            received: 0, letters: [], bytes: 0, saved: std.mem.take(mut s.saved), announced: false, gone: false,
+        })
     }
 }
 
@@ -952,7 +1005,7 @@ priv fn Io.renew(mut io: Io, old: GameData, new: GameData, now: u64) needs { std
                 s.deadline = now + LOGIN_TIME
                 s.chunks = Set.new()
             },
-            .ConfigEnding | .Entering => if !is_configured { s.goodbye(new, "The data packs have changed, please join again", now) },
+            .ConfigEnding | .Loading | .Entering => if !is_configured { s.goodbye(new, "The data packs have changed, please join again", now) },
             _ => (),
         }
         s.flush(mut io.poll, id)
@@ -1033,7 +1086,7 @@ priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, 
     packets.put(mut s.outbox, .ChunkBatchFinished { count: varint(change.add.len()) })
 }
 
-priv fn Io.check_clocks(mut io: Io, data: GameData, kick_silent: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Io.check_clocks(mut io: Io, data: GameData, kick_silent: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let sessions = std.mem.replace(mut io.sessions, Map.new())
     sessions.for_each_mut { id, mut s =>
         s.unpacks = MAX_UNPACKED_A_SECOND
@@ -1048,6 +1101,15 @@ priv fn Io.check_clocks(mut io: Io, data: GameData, kick_silent: bool, now: u64)
                             data.packets.play_out.put(mut s.outbox, .KeepAlive { id: now })
                             s.awaits_keep_alive = true
                         }
+                        s.deadline = now + KEEP_ALIVE_EVERY
+                    }
+                },
+                .Loading => {
+                    if s.awaits_keep_alive && kick_silent {
+                        s.goodbye(data, "Timed out", now)
+                    } else {
+                        data.packets.configuration_out.put(mut s.outbox, .KeepAlive { id: now })
+                        s.awaits_keep_alive = true
                         s.deadline = now + KEEP_ALIVE_EVERY
                     }
                 },
@@ -1103,7 +1165,7 @@ priv fn Session.goodbye(mut s: Session, data: GameData, reason: str, now: u64) {
         // The client already reads the packets of the next state, which start only with its answer.
         .LoginEnding if data.packets.threshold.is_some() => (),
         .Login | .LoginEnding => data.packets.login_out.put(mut s.outbox, .LoginDisconnect { json: std.json.encode(reason) }),
-        .KnownPacks | .ConfigEnding => data.packets.configuration_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
+        .KnownPacks | .Loading | .ConfigEnding => data.packets.configuration_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
         .Entering | .Play => data.packets.play_out.put(mut s.outbox, .Disconnect { reason: Text.plain(reason) }),
         .Handshake | .Status | .Leaving | .Closing => (),
     }
