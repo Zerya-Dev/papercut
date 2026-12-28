@@ -13,6 +13,7 @@ A Minecraft server written in Blood (`workspace.blood` + one `package.blood` per
 - `pkg/worldgen`: makes chunks from data packs and a seed, see [docs/world-generation.md](docs/world-generation.md).
   `pkg/generator` is the program with which MPT compares them, `pkg/rng` the random numbers. `pkg/terrain` makes them for a
   server, see [docs/chunks.md](docs/chunks.md).
+- Redstone wire is in `pkg/world`, see [docs/redstone-wire.md](docs/redstone-wire.md).
 - Water and lava are in `pkg/world`, see [docs/fluids.md](docs/fluids.md).
 - Fire, air and frost are in `pkg/world` and `pkg/entity`, see [docs/burning.md](docs/burning.md).
 - `pkg/entity`: mobs, without a world around them, see [docs/entities.md](docs/entities.md).

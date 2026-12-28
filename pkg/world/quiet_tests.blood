@@ -1,0 +1,177 @@
+namespace world
+
+const NET_SIDE: i32 = 11
+const NET_TICKS: u64 = 24
+
+/// What gives power and lets a net be quiet. The others notice power or shapes.
+const SOURCES: [str; 5] = [
+    "lever[face=floor]", "lever[face=floor,powered=true]", "redstone_block", "redstone_torch", "stone",
+]
+const LISTENERS: [str; 10] = [
+    "redstone_lamp", "note_block", "sticky_piston[facing=east]", "sticky_piston[facing=up]", "oak_door[half=lower]",
+    "redstone_torch", "repeater[facing=east]", "comparator[facing=west]", "stone_button[face=floor]", "redstone_block",
+]
+const MORE_LISTENERS: [str; 14] = [
+    "observer[facing=west]", "observer[facing=up]", "oak_fence_gate", "hopper", "dispenser", "powered_rail", "water",
+    "oak_fence", "cobblestone_wall", "white_carpet", "oak_slab", "ladder[facing=north]", "glowstone", "copper_bulb",
+]
+
+/// The same net twice: `slow` follows the steps of vanilla, `quick` may change a quiet net at once.
+struct Twins { quick: World, slow: World, places: Vec<BlockPos>, cakes: Vec<BlockPos>, random: entity.Random }
+
+fn Twins.below(mut t: Twins, end: u64) -> u64 { t.random.below(end.to_i32()).to_u64() }
+
+/// Of `share` in a hundred places one has a block that may notice what happens in the net.
+fn Twins.new(blocks: Blocks, seed: u64, listeners: [str], share: u64) -> Twins fails { BadState } {
+    let slow = World { seed: 0 }
+    slow.net.steps_only = true
+    let t = Twins { quick: World { seed: 0 }, slow, places: [], cakes: [], random: entity.Random.new(seed.to_i64()) }
+    let placed: Vec<(BlockPos, str)> = []
+    let cakes: Vec<BlockPos> = []
+    let steps = t.below(4)
+    for x in 0..NET_SIDE {
+        for z in 0..NET_SIDE {
+            let ground = 64 + t.below(steps + 1).to_i32()
+            for y in 63..=ground { placed.push((at(x, y, z), if t.below(25) == 0 { "glass" } else { "stone" })) }
+            let pos = at(x, ground + 1, z)
+            t.places.push(pos)
+            let drawn = t.below(100)
+            if x % 4 == 0 && x + 2 < NET_SIDE && z % 4 == 1 && t.below(3) == 0 { cakes.push(pos) }
+            if drawn < share { placed.push((pos, listeners[t.below(listeners.len())].clone())) }
+            else if drawn < share + 2 { placed.push((pos, SOURCES[t.below(SOURCES.len())].clone())) }
+            else if drawn < 97 { placed.push((pos, "redstone_wire")) }
+            if steps > 0 && t.below(12) == 0 { placed.push((at(x, ground + 3, z), if t.random.bool() { "stone" } else { "glass" })) }
+        }
+    }
+    for cake in cakes {
+        let reader = cake.step(.East)
+        for side in [reader.step(.Down), reader.step(.North), reader.step(.South)] { placed.push((side, "stone")) }
+        placed.append_move([(reader.step(.Up), "air"), (cake, "cake[bites=${t.below(7)}]"), (reader, "comparator[facing=west]")])
+    }
+    // Half of the nets begin with power that does not fit, as tools leave them, the others as if somebody had built them.
+    let is_built = t.random.bool()
+    for (pos, name) in placed {
+        let state = blocks.parse(name)?
+        t.on_both { mut w =>
+            if is_built { w.change(blocks, pos, state, .Ordinary) } else { w.put_block(blocks, pos, state) }
+        }
+    }
+    for pos in t.places {
+        t.on_both { mut w =>
+            let state = w.chunks.get(pos)
+            if blocks.is_wire(state) { w.put_block(blocks, pos, blocks.kind(state).with_shape(state, w.wire_shape(blocks, pos, false))) }
+        }
+    }
+    for cake in cakes { t.on_both { mut w => w.turn_comparator(blocks, cake.step(.East), w.chunks.get(cake.step(.East))) } }
+    t.cakes = cakes
+    t
+}
+
+fn Twins.on_both(mut t: Twins, act: (mut World) -> ()) {
+    act(mut t.quick)
+    act(mut t.slow)
+}
+
+/// A lever turns, a comparator reads another strength, or a block comes or goes.
+fn Twins.disturb(mut t: Twins, blocks: Blocks, pos: BlockPos) fails { BadState } {
+    let state = t.slow.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let bites = blocks.parse("cake[bites=${t.below(7)}]")?
+    let other = blocks.parse(["redstone_wire", "redstone_block", "stone", "air", "lever[face=floor,powered=true]"][t.below(5)])?
+    let is_replaced = t.below(6) == 0
+    t.on_both { mut w =>
+        if is_replaced { w.change(blocks, pos, other, .Ordinary) }
+        else if kind.behavior == .Lever { w.set_switch(blocks, pos, state, !kind.is(kind.powered, state)) }
+        else if blocks.block_of(state) == blocks.block_of(bites) { w.change(blocks, pos, bites, .Ordinary) }
+    }
+}
+
+/// Everything that players hear of a tick. In which order they hear of the wires is not part of the promise.
+fn World.heard(mut w: World, blocks: Blocks) -> (Vec<str>, Vec<str>) {
+    let (wires, others): (Vec<str>, Vec<str>) = ([], [])
+    for output in w.take_outputs() {
+        if output is .BlockChanged { state, .. } && blocks.is_wire(state) { wires.push("$output") } else { others.push("$output") }
+    }
+    wires.sort()
+    (wires, others)
+}
+
+/// Runs a tick on both and says where they differ.
+fn Twins.tick(mut t: Twins, blocks: Blocks) -> Option<str> {
+    t.on_both { mut w => w.run_tick(blocks, Functions {}, []) }
+    for pos in t.quick.chunks.different_from(t.slow.chunks) {
+        return .Some("${pos.x} ${pos.y} ${pos.z}: ${blocks.format(t.quick.chunks.get(pos))}, but step by step ${blocks.format(t.slow.chunks.get(pos))}")
+    }
+    let (quick, slow) = (t.quick.heard(blocks), t.slow.heard(blocks))
+    if quick.0 != slow.0 { return .Some("other news of wires") }
+    if quick.1 != slow.1 { return .Some("other news: ${std.text.join(quick.1, ", ")}, but step by step ${std.text.join(slow.1, ", ")}") }
+    if t.quick.hashes() != t.slow.hashes() { return .Some("other hashes: ${t.quick.hashes()} and ${t.slow.hashes()}") }
+    if t.quick.requests != t.slow.requests { return .Some("other scheduled ticks") }
+    .None
+}
+
+/// Returns how many changes the steps needed, and how many the short way.
+fn compare_net(blocks: Blocks, seed: u64, listeners: [str], share: u64) -> (u64, u64) needs { std.test.Asserts } fails { BadState } {
+    let t = Twins.new(blocks, seed, listeners, share)?
+    let sources = [pos for pos in t.places if t.cakes.contains(pos) || blocks.kind(t.slow.chunks.get(pos)).behavior is .Lever | .PowerSource]
+    let (steps, changes): (u64, u64) = (0, 0)
+    for tick in 0..NET_TICKS + sources.len() {
+        if tick >= NET_TICKS {
+            let pos = sources[tick - NET_TICKS]
+            t.on_both { mut w => w.remove(blocks, pos) }
+        } else {
+            for _ in 0..t.below(3) {
+                let pos = if sources.is_empty() || t.below(4) == 0 { t.places[t.below(t.places.len())] } else { sources[t.below(sources.len())] }
+                t.disturb(blocks, pos)?
+            }
+        }
+        let mistake = t.tick(blocks)
+        std.test.assert_eq("net $seed with $share in 100, tick $tick", mistake, Option.None)
+        steps += t.slow.last_changes.len()
+        changes += t.quick.last_changes.len()
+    }
+    (steps, changes)
+}
+
+fn compare_nets(blocks: Blocks, seeds: u64, listeners: [str]) needs { std.test.Asserts } fails { BadState } {
+    for share in [0u64, 1, 6] {
+        let (steps, changes): (u64, u64) = (0, 0)
+        for seed in 0..seeds {
+            let (more, fewer) = compare_net(blocks, seed, listeners, share)?
+            steps += more
+            changes += fewer
+        }
+        // Else hardly a net was quiet, and there was nothing to compare.
+        assert share > 0 || changes * 20 < steps * 19
+    }
+}
+
+const CAKE: str = r#"{"first_state":1653,"properties":{"bites":["0","1","2","3","4","5","6"]},"default_state":{"bites":"0"},"conductor":false}"#
+const CAKES: str = r#"{"behavior":"plain","blocks":["cake"],"comparator":{"bites=0":14,"bites=1":12,"bites=2":10,"bites=3":8,"bites=4":6,"bites=5":4,"bites=6":2}}"#
+
+test "a quiet net ends as it does step by step" {
+    compare_nets(Blocks.after_sample(Numbering {}, [("block/cake", CAKE), ("block_family/cake", CAKES)])?.0, 40, LISTENERS)?
+}
+
+@tag("minecraft")
+test "a quiet net ends as it does step by step, also beside other blocks of vanilla" {
+    provide { std.sys.Host } { compare_nets(load_builtin()?, 25, MORE_LISTENERS)? }
+}
+
+test "a field changes at once although a repeater listens to the wire before it" {
+    let f = bench_fields(1)?
+    f.world.run_tick(f.blocks, Functions {}, [])
+    for _ in 0..4 {
+        let lever = f.world.chunks.get(f.levers[0])
+        let kind = f.blocks.kind(lever)
+        f.world.set_switch(f.blocks, f.levers[0], lever, !kind.is(kind.powered, lever))
+        let places: Vec<BlockPos> = []
+        for _ in 0..3 {
+            f.world.run_tick(f.blocks, Functions {}, [])
+            for change in f.world.last_changes { if f.blocks.is_wire(change.before) { places.push(change.pos) } }
+        }
+        let different: Set<BlockPos> = Set.new()
+        for pos in places { let _ = different.insert(pos) }
+        assert places.len() == 170 && different.len() == places.len()
+    }
+}
