@@ -1,0 +1,72 @@
+namespace worldgen
+
+/// A small pack of our own with things that vanilla's pack never writes, in lines of `file <path> <content>`, and what vanilla
+/// makes of it with the seed 42: `feature <id> <changed blocks> <hash>` for the chunk at -1 -1, one after the other, and
+/// `starts <structure> <count> <hash>` for the chunks from 0 to 19, hashed as lines of `<x> <z> <box>`.
+priv const OWN_PACK: str = "pkg/worldgen/data/own_pack.txt"
+
+priv fn write_pack_file(folder: str, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, nbt.BadText } {
+    std.sys.Fs.make_dir_all(std.path.parent("$folder/$name") ?? folder)?
+    let bytes = std.bytes.of_str(content)
+    if name.ends_with(".nbt") && nbt.Value.parse(content)? is .Compound(fields) { bytes = nbt.write_file(nbt.Root { fields }) }
+    std.sys.Fs.write_atomic("$folder/$name", bytes)?
+}
+
+@tag("slow")
+@tag("minecraft")
+test "a pack with odd values as in vanilla" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let results: Vec<str> = []
+        for line in std.sys.Fs.read_text(OWN_PACK)?.lines() {
+            let words = line.split(" ")
+            if words[0] != "file" {
+                results.push(line.clone())
+                continue
+            }
+            write_pack_file(folder.path(), words[1], line[6 + words[1].len()..].clone())?
+        }
+        let notes: Vec<str> = []
+        let vanilla = pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?
+        let packs = pack.Packs.new([vanilla, pack.Pack.open("own", folder.path(), false, mut notes)?], mut notes)
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let names = [std.hash.fnv1a(std.bytes.of_str(state)) for state in blocks.states]
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "own:flat")?, 42)
+        let d = Decorator.load(packs, blocks, g.dimension)?
+        let w = Worker.new(g)
+        let chunks: Vec<Chunk> = []
+        for i in 0..9i32 {
+            w.generate(g, i / 3 - 2, i % 3 - 2)
+            chunks.push(w.take_chunk(g, i / 3 - 2, i % 3 - 2))
+        }
+        let area = Area.new(chunks.clone())
+        let seed = area.begin(g)
+        let place: u64 = 0
+        for line in results {
+            let words = line.split(" ")
+            if words[0] == "starts" {
+                let number = g.dimension.structures.list.find_index { structure => structure.id == words[1] } ?? 0
+                std.test.assert_eq(words[1], starts_text(g, mut w, number.to_u32()), "${words[2]} ${words[3]}")
+                continue
+            }
+            let _ = d.decorate_with(mut area, seed, 0, place)
+            let after = area.chunks.clone()
+            let effect = effect_of(chunks, after, blocks, names)
+            std.test.assert_eq(words[1], "${effect.words[0]} ${effect.words[1]}", "${words[2]} ${words[3]}")
+            chunks = after
+            place += 1
+        }
+    }
+}
+
+priv fn starts_text(g: Generator, mut w: Worker, structure: u32) -> str {
+    let (text, count) = ("", 0u64)
+    for i in 0..400i32 {
+        let .Some(start) = w.try_start(g, structure, i / 20, i % 20) else { continue }
+        let (low, high) = (start.box.low, start.box.high)
+        text.push("${i / 20} ${i % 20} ${low.0} ${low.1} ${low.2} ${high.0} ${high.1} ${high.2}\n")
+        count += 1
+    }
+    "$count ${hex_of(std.hash.fnv1a(std.bytes.of_str(text)))}"
+}
