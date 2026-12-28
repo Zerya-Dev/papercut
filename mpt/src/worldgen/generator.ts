@@ -135,9 +135,9 @@ export class Generator {
     return lines.map(({ structure, ...line }) => ({ ...line, feature: structure ?? line.feature }))
   }
 
-  /** The sets that this one can make. */
+  /** The sets that this one can make. It cannot know those of packs before it has opened a world with them. */
   canMake(set: string): boolean {
-    return ["*", set].some((name) => this.hello.structureSets?.includes(name))
+    return !set.startsWith("minecraft:") || ["*", set].some((name) => this.hello.structureSets?.includes(name))
   }
 
   get canFindStructures(): boolean {
