@@ -177,6 +177,7 @@ test("goes where structures are, and names the start and the piece that differ",
   expect(output).toMatch(/again: mpt worldgen live .* --structures huts /)
 
   await expect(run(layers, "live", "--structures", "villages")).rejects.toThrow("papercut cannot make minecraft:villages")
+  expect(await run(layers, "live", "--structures", "own:huts", "--count", "12")).toBe(0)
   expect(await run(layers, "live", "--count", "24")).toBe(0)
   expect(output).not.toContain("starts")
 })
