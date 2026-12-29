@@ -35,15 +35,22 @@ fn Decorator.holds(d: Decorator, mut a: Area, predicate: Predicate, at: Pos) -> 
             true
         },
         .All { inner } => {
-            for one in inner { if !d.holds(mut a, one, at) { return false } }
+            for one in inner { if !d.holds_part(mut a, one, at) { return false } }
             true
         },
         .Any { inner } => {
-            for one in inner { if d.holds(mut a, one, at) { return true } }
+            for one in inner { if d.holds_part(mut a, one, at) { return true } }
             false
         },
         .Not { inner } => !d.holds(mut a, inner[0], at),
     }
+}
+
+/// Most parts ask for a block. That needs no call.
+@inline(always)
+fn Decorator.holds_part(d: Decorator, mut a: Area, part: Predicate, at: Pos) -> bool {
+    if part is .Block { offset, set } { return d.has(set, a.at(at.plus(offset.x, offset.y, offset.z))) }
+    d.holds(mut a, part, at)
 }
 
 /// A place in a file, as a list of three numbers.
@@ -82,9 +89,9 @@ fn FeatureLoader.predicate(mut l: FeatureLoader, json: Json) -> Predicate fails 
         "minecraft:below_heightmap" => .Below { kind: read_height_kind(json.get("heightmap")?)? },
         "minecraft:volume_match" =>
             .Box { min: read_pos(json.get("min")?)?, max: read_pos(json.get("max")?)?, inner: [l.predicate(json.get("match")?)?] },
-        "minecraft:all_of" => .All { inner: l.predicates(json.get("predicates")?)? },
-        "minecraft:any_of" => .Any { inner: l.predicates(json.get("predicates")?)? },
-        "minecraft:not" => .Not { inner: [l.predicate(json.get("predicate")?)?] },
+        "minecraft:all_of" => l.joined(l.predicates(json.get("predicates")?)?, true),
+        "minecraft:any_of" => l.joined(l.predicates(json.get("predicates")?)?, false),
+        "minecraft:not" => l.opposite_of(l.predicate(json.get("predicate")?)?),
         other => fail kind.bad("we do not know the predicate $other"),
     }
 }
@@ -93,6 +100,59 @@ fn FeatureLoader.predicates(mut l: FeatureLoader, json: Json) -> Vec<Predicate> 
     let list: Vec<Predicate> = []
     for i in 0..json.count()? { list.push(l.predicate(json.at(i)?)?) }
     list
+}
+
+/// All or any of these in as few parts as possible. Nothing depends on their order, as a question changes nothing.
+fn FeatureLoader.joined(mut l: FeatureLoader, given: Vec<Predicate>, needs_all: bool) -> Predicate {
+    let parts: Vec<Predicate> = []
+    for one in given {
+        match one {
+            .All { inner } if needs_all => { for part in inner { l.add_part(mut parts, part, true) } },
+            .Any { inner } if !needs_all => { for part in inner { l.add_part(mut parts, part, false) } },
+            _ => l.add_part(mut parts, one, needs_all),
+        }
+    }
+    if parts.len() == 1 { return parts[0].clone() }
+    if needs_all { .All { inner: parts } } else { .Any { inner: parts } }
+}
+
+/// Two questions about the same block become one.
+fn FeatureLoader.add_part(mut l: FeatureLoader, mut parts: Vec<Predicate>, part: Predicate, needs_all: bool) {
+    if part is .Block { offset, set } {
+        for i in 0..parts.len() {
+            if parts[i] is .Block { offset: known, set: other } && known == offset {
+                parts[i] = .Block { offset, set: l.joined_set(other, set, needs_all) }
+                return
+            }
+        }
+    }
+    parts.push(part.clone())
+}
+
+fn FeatureLoader.joined_set(mut l: FeatureLoader, first: u32, second: u32, needs_all: bool) -> u32 {
+    let name = "joined $first ${if needs_all { "and" } else { "or" }} $second"
+    if l.set_names.get_cloned(name) is .Some(known) { return known }
+    let members: Vec<bool> = []
+    for state in 0..l.facts.len() {
+        let (a, b) = (l.sets[first.to_u64()][state], l.sets[second.to_u64()][state])
+        members.push(if needs_all { a && b } else { a || b })
+    }
+    l.add_set(name, members)
+}
+
+fn FeatureLoader.opposite_of(mut l: FeatureLoader, p: Predicate) -> Predicate {
+    match p {
+        .Block { offset, set } => {
+            let name = "opposite of $set"
+            if l.set_names.get_cloned(name) is .Some(known) { return .Block { offset, set: known } }
+            let members = [!is_member for is_member in l.sets[set.to_u64()]]
+            .Block { offset, set: l.add_set(name, members) }
+        },
+        .All { inner } => l.joined([l.opposite_of(one) for one in inner], false),
+        .Any { inner } => l.joined([l.opposite_of(one) for one in inner], true),
+        .Not { inner } => inner[0].clone(),
+        _ => .Not { inner: [p.clone()] },
+    }
 }
 
 fn FeatureLoader.predicate_or_always(mut l: FeatureLoader, json: Json, name: str) -> Predicate fails { pack.BadPack } {
