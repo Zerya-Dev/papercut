@@ -1,0 +1,129 @@
+namespace worldgen
+
+/// How strongly a Perlin noise bends along one axis: its second derivative, at most, whatever its gradients are. Found
+/// numerically as 12.04, the rest is margin.
+const MOST_BEND: f64 = 12.5
+
+/// Boxes in which a noise can differ more than this from what its corners say are not worth asking about.
+const MOST_DOUBT: f64 = 0.5
+/// Sums of larger amplitudes are no longer precise enough for `SURE`.
+const LOUDEST: f32 = 100.0
+
+/// How many blocks a box is wide and high, and how many of them lie beside each other in a chunk.
+const BOX: u64 = 4
+const BOXES: u64 = 4
+
+/// How far the noise in a box of 4 x 4 x 4 blocks can be outside of what its corners have, or nothing if that says little.
+/// Between two places a function leaves the straight line by at most an eighth of the squared distance times its bend.
+fn Noise.doubt(noise: Noise) -> Option<f32> {
+    let (doubt, loudness) = (0.0f64, 0.0f32)
+    for layer in noise.layers {
+        let side = BOX.to_f64() * layer.frequency
+        doubt += layer.amplitude.abs().to_f64() * 3.0 * side * side / 8.0 * MOST_BEND
+        loudness += layer.amplitude.abs()
+    }
+    if doubt <= MOST_DOUBT && loudness <= LOUDEST { .Some(doubt.to_f32() + SURE) } else { .None }
+}
+
+/// What is known in the chunk about a noise that depends on the height.
+struct RuleNoise {
+    has_bounds: bool = false,
+    /// The bounds in each box of 4 x 4 x 4 blocks, by x, then z, then y. They say nothing if there are none.
+    bounds: Vec<Extent> = [],
+    sections: Vec<SectionValues> = [],
+}
+
+/// Where the values of the blocks of a section are in `RuleNoises.values`, and for which 4 x 4 columns they are known, one
+/// bit for each.
+@derive(Copy)
+struct SectionValues { place: u64, tiles: u32 }
+
+/// The noises of the rules that depend on the height. Nothing is computed before a rule asks for it.
+struct RuleNoises {
+    chunk_x: i32 = 0,
+    chunk_z: i32 = 0,
+    heights: Heights = Heights { lowest: 0, highest: 0, sea_level: 0, anchor_top: 0 },
+    /// By the number of the noise.
+    noises: Vec<RuleNoise> = [],
+    /// By 4 x 4 columns, then x, then z, then y. Only the first `used` belong to this chunk.
+    values: Vec<Vec<f32>> = [],
+    used: u64 = 0,
+    places: Places3 = Places3 {},
+    corners: Vec<f32> = [],
+}
+
+fn RuleNoises.begin(mut n: RuleNoises, chunk: (i32, i32), heights: Heights, count: u64) {
+    n.chunk_x = chunk.0
+    n.chunk_z = chunk.1
+    n.heights = heights
+    n.used = 0
+    while n.noises.len() < count { n.noises.push(RuleNoise {}) }
+    for noise in mut n.noises {
+        noise.has_bounds = false
+        noise.sections.clear()
+    }
+}
+
+fn RuleNoises.grid(n: RuleNoises, tile: (u64, u64), count: u64, step: i32, rows: Line) -> Grid {
+    Grid {
+        x: Line { from: n.chunk_x * 16 + tile.0.to_i32() * 4, count, step }, y: rows,
+        z: Line { from: n.chunk_z * 16 + tile.1.to_i32() * 4, count, step },
+    }
+}
+
+fn RuleNoises.find_bounds(mut n: RuleNoises, noise: Noise, number: u32) {
+    let own = number.to_u64()
+    if n.noises[own].has_bounds { return }
+    n.noises[own].has_bounds = true
+    n.noises[own].bounds.clear()
+    let .Some(doubt) = noise.doubt() else { return }
+    let layers = n.heights.count() / BOX
+    let grid = n.grid((0, 0), BOXES + 1, BOX.to_i32(), Line { from: n.heights.lowest, count: layers + 1, step: BOX.to_i32() })
+    noise.fill(grid, 1.0, 1.0, [], mut n.places, mut n.corners)
+    for x in 0..BOXES {
+        for z in 0..BOXES {
+            for y in 0..layers {
+                let first = n.corners[(x * grid.z.count + z) * grid.y.count + y]
+                let (low, high) = (first, first)
+                for i in 1..8u64 {
+                    let corner = n.corners[((x + (i >> 2)) * grid.z.count + z + (i >> 1 & 1)) * grid.y.count + y + (i & 1)]
+                    low = if corner < low { corner } else { low }
+                    high = if corner > high { corner } else { high }
+                }
+                n.noises[own].bounds.push(Extent { low: low - doubt, high: high + doubt })
+            }
+        }
+    }
+}
+
+/// The value at a block. The first question computes the 4 x 4 columns around it for the whole section.
+fn RuleNoises.value(mut n: RuleNoises, noise: Noise, number: u32, column: u64, row: u64) -> f32 {
+    let (own, section, x, z) = (number.to_u64(), row >> 4, column >> 4, column & 15)
+    let tile = (x >> 2) * 4 + (z >> 2)
+    while n.noises[own].sections.len() <= section { n.noises[own].sections.push(SectionValues { place: 0, tiles: 0 }) }
+    let known = n.noises[own].sections[section]
+    if (known.tiles >> tile.to_u32()) & 1 == 0 {
+        if known.tiles == 0 {
+            known.place = n.used
+            n.used += 1
+            if n.values.len() < n.used { n.values.push(Vec.filled(4096, 0.0)) }
+        }
+        let rows = Line { from: n.heights.lowest + (section * 16).to_i32(), count: 16, step: 1 }
+        noise.fill(n.grid((x >> 2, z >> 2), 4, 1, rows), 1.0, 1.0, [], mut n.places, mut n.corners)
+        let to = n.values[known.place].slice_mut(tile * 256, tile * 256 + 256)
+        for i in 0..256u64 { to[i] = n.corners[i] }
+        known.tiles |= 1u32 << tile.to_u32()
+        n.noises[own].sections[section] = known
+    }
+    n.values[known.place][tile * 256 + ((x & 3) * 4 + (z & 3)) * 16 + (row & 15)]
+}
+
+fn RuleNoises.bytes(n: RuleNoises) -> u64 { n.values.len() * 4096 * 4 }
+
+/// Whether a noise after `find_bounds` is from `min` to `max` in a whole box of a section.
+fn RuleNoises.certainty(n: RuleNoises, number: u32, min: f64, max: f64, section: u64, box: u64) -> Certainty {
+    let bounds = n.noises[number.to_u64()].bounds
+    if bounds.is_empty() { return .Maybe }
+    let Extent { low, high } = bounds[(box >> 2) * (n.heights.count() / BOX) + section * BOXES + (box & 3)]
+    Certainty.of(low.to_f64() >= min && high.to_f64() <= max, high.to_f64() < min || low.to_f64() > max)
+}

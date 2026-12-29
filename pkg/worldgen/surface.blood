@@ -102,7 +102,7 @@ fn Worker.test(mut w: Worker, g: Generator, spot: Ground, condition: Condition) 
     match condition {
         .Biome { set } => g.dimension.rules.sets[set.to_u64()][w.biome_at(g, spot.column, y).to_u64()],
         .Noise { noise, min, max, is_3d } => {
-            let value = if is_3d { w.strip_noise(g, noise, spot) } else { w.flat_noise(g, noise, spot.column) }.to_f64()
+            let value = if is_3d { w.high_noise(g, noise, spot) } else { w.flat_noise(g, noise, spot.column) }.to_f64()
             value >= min.value() && value <= max.value()
         },
         .Fade { source, low, high } => {
@@ -173,27 +173,8 @@ fn Worker.flat_noise(mut w: Worker, g: Generator, noise: u32, column: u64) -> f3
     w.planes[at][column]
 }
 
-/// The last values of a noise that depends on the height: some blocks above each other in one column.
-@derive(std.Default)
-struct NoiseStrip { column: u64 = 0, low: i32 = 0, points: Vec<NoisePoint> = [], values: Vec<f32> = [] }
-
-/// A noise at a block. Rules ask from the top down, so the second question in a column brings the values for the blocks below.
-fn Worker.strip_noise(mut w: Worker, g: Generator, noise: u32, spot: Ground) -> f32 {
-    let Ground { x, y, z, column, .. } = spot
-    let strip = std.mem.take(mut w.strips[noise.to_u64()])
-    let is_here = strip.column == column && !strip.values.is_empty()
-    if !(is_here && y >= strip.low && y < strip.low + strip.values.len().to_i32()) {
-        let count: i32 = if is_here && y == strip.low - 1 { POINTS_AT_ONCE.to_i32() } else { 1 }
-        strip.column = column
-        strip.low = y + 1 - count
-        strip.points.clear()
-        for i in 0..count { strip.points.push(NoisePoint { at: i.to_u64(), x: x.to_f64(), y: (strip.low + i).to_f64(), z: z.to_f64() }) }
-        strip.values = Vec.filled(count.to_u64(), 0.0)
-        g.field.noises[noise.to_u64()].fill_points(strip.points, mut strip.values)
-    }
-    let value = strip.values[(y - strip.low).to_u64()]
-    w.strips[noise.to_u64()] = strip
-    value
+fn Worker.high_noise(mut w: Worker, g: Generator, noise: u32, spot: Ground) -> f32 {
+    w.rule_noises.value(g.field.noises[noise.to_u64()], noise, spot.column, (spot.y - g.dimension.heights.lowest).to_u64())
 }
 
 fn Generator.surface_noise(g: Generator, noise: u32, x: f64, z: f64) -> f32 { g.field.noises[noise.to_u64()].at(x, 0.0, z) }
@@ -234,13 +215,19 @@ struct GroundColumn { top: i32, depth: i32, lowest_surface: i32 }
 
 /// Turns air, stone and fluids into blocks. Needs the density, the substances, the biomes and the mask of the chunk.
 pub fn Worker.fill_blocks(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
+    w.begin_blocks(g, chunk_x, chunk_z)
+    if g.dimension.heights.is_empty() { return }
+    w.choose_programs(g, chunk_x, chunk_z)
+    w.fill_columns(g, chunk_x, chunk_z)
+}
+
+fn Worker.begin_blocks(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
     let d = g.dimension
     w.updates.clear()
     w.chunk = (chunk_x, chunk_z)
     while w.planes.len() < g.field.noises.len() { w.planes.push([]) }
     for plane in mut w.planes { plane.clear() }
-    while w.strips.len() < g.field.noises.len() { w.strips.push(NoiseStrip {}) }
-    for strip in mut w.strips { strip.values.clear() }
+    w.rule_noises.begin(w.chunk, d.heights, g.field.noises.len())
     w.answers.clear()
     for _ in 0..d.rules.conditions.len() { w.answers.push(.Unknown) }
     if w.blocks.is_empty() { w.blocks = Vec.filled(256 * d.room.height.to_u64(), d.names.air) }
@@ -259,7 +246,9 @@ pub fn Worker.fill_blocks(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i3
         let top = match w.filled.last_set(column) { .Some(row) => row.to_i32(), .None => -1 }
         w.columns.push(GroundColumn { top, depth, lowest_surface })
     }
-    w.choose_programs(g, chunk_x, chunk_z)
+}
+
+fn Worker.fill_columns(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
     for column in 0..256u64 {
         let (x, z) = (column / 16, column % 16)
         let across = w.columns[std.num.min(x + 1, 15) * 16 + z].top - w.columns[(std.num.max(x, 1) - 1) * 16 + z].top
@@ -279,15 +268,70 @@ fn Worker.mark_solid(mut w: Worker, count: u64) {
     }
 }
 
-/// Finds for each section what can be left out of the rules there.
+/// Finds for each section what can be left out of the rules there. Sections above all ground get no band.
 fn Worker.choose_programs(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32) {
     let d = g.dimension
-    let count = d.heights.count()
+    let first = w.columns[0]
+    let (depths, surfaces, top) = ((first.depth, first.depth), (first.lowest_surface, first.lowest_surface), first.top)
+    for column in w.columns {
+        depths = (std.num.min(depths.0, column.depth), std.num.max(depths.1, column.depth))
+        surfaces = (std.num.min(surfaces.0, column.lowest_surface), std.num.max(surfaces.1, column.lowest_surface))
+        top = std.num.max(top, column.top)
+    }
+    // Pillars rise above the ground later.
+    if d.names.eroded_badlands is .Some(biome) && w.near.contains(biome) { top = d.heights.count().to_i32() - 1 }
+    if w.programs.is_full() { w.programs = Programs {} }
+    if w.cuts.is_empty() { w.cuts = d.rules.cuts(d.heights) }
+
+    let ends: Vec<u64> = []
+    let certainties: Vec<Vec<Certainty>> = []
+    let has_vein = Vec.filled(d.rules.veins.len(), false)
+    let any_vein: Vec<Certainty> = Vec.filled(d.rules.veins.len(), .Maybe)
+    let start: u64 = 0
+    while start.to_i32() <= top {
+        let end = start + 1
+        while !w.cuts[end] { end += 1 }
+        let (low, high) = (d.heights.lowest + start.to_i32(), d.heights.lowest + end.to_i32() - 1)
+        let facts = BandFacts { low, high, biomes: w.biomes_between(g, low, high), surfaces, depths }
+        let conditions: Vec<Certainty> = Vec.with_capacity(d.rules.conditions.len())
+        for condition in d.rules.conditions { conditions.push(condition.certainty(d.rules, facts)) }
+        if !any_vein.is_empty() {
+            let program = w.programs.find(d.rules, conditions, any_vein)
+            for step in w.programs.list[program.to_u64()].steps { if step is .Vein { vein } { has_vein[vein.to_u64()] = true } }
+        }
+        ends.push(end)
+        certainties.push(move conditions)
+        start = end
+    }
+    w.fill_veins(g, chunk_x, chunk_z, has_vein)
+
+    w.bands.clear()
+    w.box_programs.clear()
+    start = 0
+    for i in 0..ends.len() {
+        let end = ends[i]
+        let veins: Vec<Certainty> = []
+        for values in w.vein_values { veins.push(if values.has_ore(start.to_u32(), end.to_u32()) { .Maybe } else { .Never }) }
+        let deep_conditions = certainties[i].clone()
+        for at in 0..deep_conditions.len() { if d.rules.conditions[at] is .Stone { .. } { deep_conditions[at] = .Never } }
+        let (program, deep_program) = (w.programs.find(d.rules, certainties[i], veins), w.programs.find(d.rules, deep_conditions, veins))
+        let boxes = w.choose_box_programs(g, start / 16, (program, deep_program), mut certainties[i], mut deep_conditions, veins)
+        w.bands.push(Band { low: start.to_u32(), high: end.to_u32() - 1, program, deep_program, boxes })
+        start = end
+    }
+}
+
+/// The density of the veins that a rule can ask for in this chunk.
+fn Worker.fill_veins(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i32, is_needed: Vec<bool>) {
+    let d = g.dimension
     w.vein_values.clear()
     w.evaluator.reset()
-    for vein in d.rules.veins {
-        let whole = Grid { x: chunk_line(chunk_x), y: d.heights.line(), z: chunk_line(chunk_z) }
-        let values = VeinValues { rows: w.evaluator.rows_above_zero(g.field, vein.density, whole) }
+    for i in 0..is_needed.len() {
+        let vein = d.rules.veins[i]
+        let values = VeinValues { rows: NO_ROWS }
+        if is_needed[i] {
+            values.rows = w.evaluator.rows_above_zero(g.field, vein.density, Grid { x: chunk_line(chunk_x), y: d.heights.line(), z: chunk_line(chunk_z) })
+        }
         if !values.rows.is_empty() {
             let left = w.evaluator.exact_rows_above_zero(g.field, vein.density, values.grid(d.heights, chunk_x, chunk_z))
             if left.is_empty() { values.rows = NO_ROWS }
@@ -297,30 +341,40 @@ fn Worker.choose_programs(mut w: Worker, g: Generator, chunk_x: i32, chunk_z: i3
         }
         w.vein_values.push(values)
     }
-    let first = w.columns[0]
-    let (depths, surfaces) = ((first.depth, first.depth), (first.lowest_surface, first.lowest_surface))
-    for column in w.columns {
-        depths = (std.num.min(depths.0, column.depth), std.num.max(depths.1, column.depth))
-        surfaces = (std.num.min(surfaces.0, column.lowest_surface), std.num.max(surfaces.1, column.lowest_surface))
+}
+
+/// Finds what noises leave of two programs in each box of a section. Nothing if no rule asks for such a noise.
+fn Worker.choose_box_programs(
+    mut w: Worker, g: Generator, section: u64, programs: (u32, u32), mut conditions: Vec<Certainty>, mut deep_conditions: Vec<Certainty>, veins: Vec<Certainty>,
+) -> Option<u32> {
+    let rules = g.dimension.rules
+    let asked: Vec<u32> = []
+    for program in [programs.0, programs.1] { w.programs.list[program.to_u64()].add_noises(rules, mut asked) }
+    if asked.is_empty() { return .None }
+    let boxes: [u64; 64] = [0; 64]
+    for i in 0..asked.len() {
+        let .Noise { noise, min, max, .. } = rules.conditions[asked[i].to_u64()] else { continue }
+        w.rule_noises.find_bounds(g.field.noises[noise.to_u64()], noise)
+        for box in 0..64u64 {
+            boxes[box] |= w.rule_noises.certainty(noise, min.value(), max.value(), section, box).code().to_u64() << (2 * i).to_u32()
+        }
     }
-    if w.programs.list.len() > MOST_PROGRAMS { w.programs = Programs {} }
-    if w.cuts.is_empty() { w.cuts = d.rules.cuts(d.heights) }
-    w.bands.clear()
-    let start: u64 = 0
-    for end in 1..count + 1 {
-        if !w.cuts[end] { continue }
-        let (low, high) = (d.heights.lowest + start.to_i32(), d.heights.lowest + end.to_i32() - 1)
-        let facts = BandFacts { low, high, biomes: w.biomes_between(g, low, high), surfaces, depths }
-        let conditions: Vec<Certainty> = Vec.with_capacity(d.rules.conditions.len())
-        for condition in d.rules.conditions { conditions.push(condition.certainty(d.rules, facts)) }
-        let veins: Vec<Certainty> = []
-        for values in w.vein_values { veins.push(if values.has_ore(start.to_u32(), end.to_u32()) { .Maybe } else { .Never }) }
-        let program = w.programs.find(d.rules, conditions, veins)
-        for i in 0..conditions.len() { if d.rules.conditions[i] is .Stone { .. } { conditions[i] = .Never } }
-        let deep_program = w.programs.find(d.rules, conditions, veins)
-        w.bands.push(Band { low: start.to_u32(), high: end.to_u32() - 1, program, deep_program })
-        start = end
+    let first = w.box_programs.len()
+    for answers in boxes {
+        // The first program stands for everything that was known about the section.
+        let known = w.programs.boxes.get_cloned((programs.0, answers)) ?? {
+            for i in 0..asked.len() {
+                let given = Certainty.from_code((answers >> (2 * i).to_u32() & 3).to_u8())
+                conditions[asked[i].to_u64()] = given
+                deep_conditions[asked[i].to_u64()] = given
+            }
+            let found = (w.programs.find(rules, conditions, veins), w.programs.find(rules, deep_conditions, veins))
+            w.programs.boxes.insert((programs.0, answers), found)
+            found
+        }
+        w.box_programs.push(known)
     }
+    .Some(first.to_u32())
 }
 
 /// Whether any row from `from` to `to` - 1 has ore.
@@ -387,8 +441,14 @@ fn Worker.fill_column(mut w: Worker, g: Generator, column: u64, place: (i32, i32
             continue
         }
         while band_at == w.bands.len() || w.bands[band_at].low.to_i32() > row { band_at -= 1 }
-        let Band { low, program, deep_program, .. } = w.bands[band_at]
+        let Band { low, program, deep_program, boxes, .. } = w.bands[band_at]
         let run = std.num.min(plain_run(w.solid.part(column, row.to_u64()), w.mask.part(column, row.to_u64()), row & 15), row - low.to_i32() + 1)
+        if boxes is .Some(first) {
+            let own = w.box_programs[first.to_u64() + box_of(column, row.to_u64())]
+            program = own.0
+            deep_program = own.1
+            run = std.num.min(run, (row & 3) + 1)
+        }
         let only: Option<u16> = if run > 0 { w.programs.list[program.to_u64()].only_state() } else { .None }
         if run > 0 && only.is_none() && !opened && spot.above >= reach {
             only = w.programs.list[deep_program.to_u64()].only_state()
