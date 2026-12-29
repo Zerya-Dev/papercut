@@ -1,0 +1,97 @@
+namespace worldgen
+
+test "a noise stays between the bounds of its boxes" {
+    let random = rng.Random.xoroshiro(20261229)
+    let heights = Heights { lowest: -64, highest: -1, sea_level: 63, anchor_top: 319 }
+    let known = RuleNoises {}
+    let (bounded, tight) = (0u64, 0.0f32)
+    for _ in 0..200u64 {
+        let modifiers = [if random.below(4) == 0 { 0.0 } else { random.double() * 1.5 } for _ in 0..random.below(4) + 1]
+        let shape = NoiseShape { base_octave: 0 - random.below(6) - 3, modifiers, base_amplitude: random.double() * 2.0 }
+        let noise = Noise.new(shape, mut random)
+        let chunk = (random.below(3750000) - 1875000, random.below(3750000) - 1875000)
+        known.begin(chunk, heights, 1)
+        known.find_bounds(noise, 0)
+        for column in 0..256u64 {
+            let (x, z) = (chunk.0 * 16 + (column >> 4).to_i32(), chunk.1 * 16 + (column & 15).to_i32())
+            for row in 0..64u64 {
+                let right = noise.at(x.to_f64(), (row.to_i32() - 64).to_f64(), z.to_f64())
+                assert known.value(noise, 0, column, row).to_bits() == right.to_bits()
+                if known.noises[0].bounds.is_empty() { continue }
+                let Extent { low, high } = known.noises[0].bounds[(box_of(column, row) >> 2) * 16 + row / 4]
+                assert low < right && right < high
+                bounded += 1
+                tight = std.f32.max(tight, std.f32.max(1.0 - (right - low) / (high - low), 1.0 - (high - right) / (high - low)))
+            }
+        }
+    }
+    assert bounded > 1000000
+    // Bounds that no value comes near would be of no use.
+    assert tight > 0.8
+}
+
+/// Puts rules on random noises that depend on the height before those of the dimension.
+priv fn add_random_rules(mut rules: Rules, noises: u64, states: u64, mut random: rng.Random) {
+    let first: Vec<u32> = []
+    for _ in 0..8u64 {
+        let middle = random.double() * 1.6 - 0.8
+        let width = random.double() * 0.5
+        let noise = random.below(noises.to_i32()).to_u32()
+        rules.conditions.push(.Noise { noise, min: Double.of(middle - width), max: Double.of(middle + width), is_3d: true })
+        let condition = (rules.conditions.len() - 1).to_u32()
+        if random.bool() {
+            rules.conditions.push(.Not { condition })
+            condition += 1
+        }
+        rules.rules.push(.Block { state: random.below(states.to_i32()).to_u16() })
+        let rule = (rules.rules.len() - 1).to_u32()
+        for _ in 0..random.below(3) {
+            rules.rules.push(.When { condition: random.below(rules.conditions.len().to_i32()).to_u32(), rule })
+            rule = (rules.rules.len() - 1).to_u32()
+        }
+        rules.rules.push(.When { condition, rule })
+        first.push((rules.rules.len() - 1).to_u32())
+    }
+    first.push(rules.root)
+    rules.rules.push(.Sequence { rules: first })
+    rules.root = (rules.rules.len() - 1).to_u32()
+}
+
+@tag("slow")
+@tag("minecraft")
+test "what is left out of the rules never changes a block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let packs = vanilla()?
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let random = rng.Random.xoroshiro(4)
+        let boxes: u64 = 0
+        for round in 0..24i64 {
+            let dimension = Dimension.load(packs, blocks, "minecraft:normal", if round % 4 == 3 { "minecraft:the_nether" } else { "minecraft:overworld" })?
+            add_random_rules(mut dimension.rules, dimension.shapes.len(), blocks.states.len(), mut random)
+            dimension.reach = dimension.rules.reach()
+            let g = Generator.new(move dimension, round * 7919)
+            let w = Worker.new(g)
+            for _ in 0..6u64 {
+                let (x, z) = (random.below(20000) - 10000, random.below(20000) - 10000)
+                w.fill_substances(g, x, z)
+                w.fill_biomes(g, x, z)
+                w.carve(g, x, z)
+                let substances = w.substances.clone()
+                w.fill_blocks(g, x, z)
+                let (made, updates) = (w.blocks.clone(), w.updates.clone())
+                boxes += w.box_programs.len()
+
+                w.substances = substances
+                w.begin_blocks(g, x, z)
+                let rules = g.dimension.rules
+                w.fill_veins(g, x, z, Vec.filled(rules.veins.len(), true))
+                let whole = w.programs.find(rules, Vec.filled(rules.conditions.len(), .Maybe), Vec.filled(rules.veins.len(), .Maybe))
+                w.bands = [Band { low: 0, high: g.dimension.heights.count().to_u32() - 1, program: whole, deep_program: whole, boxes: .None }]
+                w.fill_columns(g, x, z)
+                assert w.blocks == made
+                assert w.updates == updates
+            }
+        }
+        assert boxes > 10000
+    }
+}

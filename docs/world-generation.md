@@ -12,6 +12,11 @@ the same bits: a sum in another order is already another world. `pkg/rng` holds 
 3. `Decorator.tasks` lists what stands in the chunk: in each step first the structures, then the features. Each task sees an
    `Area` of 3 x 3 chunks and may change all of them, so neighbours must not be decorated at the same time.
 
+The material rules are asked for a block only where they can differ. `choose_programs` takes out of them what cannot happen in a
+section, because of its height, its biomes and its veins. Where a rule asks a noise that depends on the height, `RuleNoises`
+looks at boxes of 4 x 4 x 4 blocks: the noise at the corners says how far it can be from there inside of the box, as Perlin
+noise bends only so much. What stays open is computed for 4 x 4 columns at once.
+
 Marks and waiting ticks in a `Chunk` are for the server, which works on them once the chunk is ready.
 
 ## Add a kind
