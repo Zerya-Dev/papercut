@@ -1,0 +1,163 @@
+namespace worldgen
+
+/// Three times three chunks of the Nether without features, a decorator for them, and noises for block providers.
+fn bare_nether() -> (Decorator, Vec<Chunk>) needs { std.sys.Fs, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
+    let packs = vanilla()?
+    let blocks = Blocks.read(BLOCK_REPORT)?
+    let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:the_nether")?, 42)
+    let d = Decorator.load(packs, blocks, g.dimension)?
+    d.noises = Decorator.load(packs, blocks, Dimension.load(packs, blocks, "minecraft:normal", "minecraft:overworld")?)?.noises
+    let w = Worker.new(g)
+    let chunks: Vec<Chunk> = []
+    for x in 0..3i32 {
+        for z in 0..3i32 {
+            w.generate(g, x, z)
+            chunks.push(w.take_chunk(g, x, z))
+        }
+    }
+    (move d, chunks)
+}
+
+fn area_with(chunks: Vec<Chunk>, seed: i64) -> Area {
+    let area = Area.new(chunks.clone())
+    area.random = StageRandom.new(rng.Random.xoroshiro(seed))
+    area
+}
+
+/// The number of different blocks. Both must have drawn as many random numbers.
+fn count_different(move one: Area, move other: Area) -> u64 {
+    assert one.random.below(1000000000) == other.random.below(1000000000)
+    let (first, second) = (one.into_chunks(), other.into_chunks())
+    let count: u64 = 0
+    for i in 0..first.len() { for at in 0..first[i].blocks.len() { if first[i].blocks[at] != second[i].blocks[at] { count += 1 } } }
+    count
+}
+
+fn random_place(mut random: rng.Random) -> Pos { Pos { x: random.below(14) + 17, y: random.below(110) + 5, z: random.below(14) + 17 } }
+
+@tag("minecraft")
+test "tries around a place are the same as single steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (d, chunks) = bare_nether()?
+        let random = rng.Random.xoroshiro(11)
+        let written: u64 = 0
+        for seed in 0..60i64 {
+            let state = random.below(200).to_u16() + 1
+            d.features.push(.Simple { provider: .One { state }, wakes: false })
+            let reach = random.below(6) + 1
+            let count: Modifier = .Count { count: .One { value: random.below(200) } }
+            let offset: Modifier = .Offset { x: .Uniform { min: 0 - reach, max: reach }, y: .Trapezoid { min: 0 - reach, max: reach, plateau: 0 }, z: .Uniform { min: 0 - reach, max: reach } }
+            // What is written changes the answer for later tries.
+            let filter: Modifier = .Filter { predicate: .Block { offset: Pos { x: 0, y: random.below(2) - 1, z: 0 }, set: random.below(d.sets.len().to_i32()).to_u32() } }
+            let single: Modifier = .Count { count: .One { value: 1 } }
+            let feature = (d.features.len() - 1).to_u32()
+            d.placed.push(Placed { feature, modifiers: [count.clone(), offset.clone(), filter.clone()] })
+            d.placed.push(Placed { feature, modifiers: [count, offset, single, filter] })
+            let last = (d.placed.len() - 1).to_u32()
+            let (short, long) = (area_with(chunks, seed), area_with(chunks, seed))
+            for _ in 0..10u64 {
+                let at = random_place(mut random)
+                assert d.place(mut short, last - 1, at) == d.place(mut long, last, at)
+            }
+            let untouched = area_with(chunks, 0)
+            for x in 16..32i32 { for z in 16..32i32 { for y in 1..120i32 { if short.at(Pos { x, y, z }) != untouched.at(Pos { x, y, z }) { written += 1 } } } }
+            assert count_different(short, long) == 0
+        }
+        assert written > 100
+    }
+}
+
+@tag("minecraft")
+test "a count on every layer finds the floors that a search for each try finds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (d, chunks) = bare_nether()?
+        d.features.push(.Simple { provider: .One { state: 1 }, wakes: false })
+        let feature = (d.features.len() - 1).to_u32()
+        let found: u64 = 0
+        for seed in 0..240i64 {
+            let count: IntSource = .Uniform { min: 1, max: (seed % 12).to_i32() + 1 }
+            d.placed.push(Placed { feature, modifiers: [.EveryLayer { count: count.clone() }] })
+            let (short, long) = (area_with(chunks, seed), area_with(chunks, seed))
+            let at = Pos { x: 16, y: 0, z: 16 }
+            let _ = d.place(mut short, (d.placed.len() - 1).to_u32(), at)
+            let places: Vec<Pos> = []
+            let layer: u64 = 0
+            loop {
+                let before = places.len()
+                let i: i32 = 0
+                while i < count.draw(mut long.random) {
+                    let x = at.x + long.random.below(16)
+                    let z = at.z + long.random.below(16)
+                    let floors = d.floors(mut long, x, z)
+                    if layer < floors.len() { places.push(Pos { x, y: floors[layer], z }) }
+                    i += 1
+                }
+                layer += 1
+                if places.len() == before { break }
+                continue()
+            }
+            for place in places { let _ = d.run(mut long, feature, place) }
+            found += places.len()
+            assert count_different(short, long) == 0
+        }
+        assert found > 500
+    }
+}
+
+/// A block provider that depends on one or two noises.
+fn random_noise_provider(d: Decorator, mut random: rng.Random, number: u32) -> Provider {
+    let states: Vec<u16> = [random.below(60).to_u16() + 1 for _ in 0..random.below(8) + 2]
+    let scale = random.float() * 0.5 + 0.01
+    if random.bool() { return .Noise { noise: number, scale: scale.to_f64(), states } }
+    let slow = random.below(d.noises.len().to_i32()).to_u32()
+    .TwoNoises { noise: number, scale: scale.to_f64(), slow, slow_scale: scale / 4.0, least: 1, most: 3, states }
+}
+
+@tag("minecraft")
+test "what is kept of a noise is what it would give again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (d, chunks) = bare_nether()?
+        let random = rng.Random.xoroshiro(12)
+        assert d.noises.len() > 1
+        let providers = [random_noise_provider(d, mut random, i.to_u32()) for i in 0..d.noises.len()]
+        let (kept, fresh) = (area_with(chunks, 0), area_with(chunks, 0))
+        for _ in 0..200000u64 {
+            let provider = providers[random.below(providers.len().to_i32()).to_u64()]
+            // Far enough apart that many places share a slot, near enough to come again.
+            let at = Pos { x: random.below(3) * 16 - 16 + random.below(3), y: random.below(3) * 32 + random.below(3), z: random.below(3) * 16 - 16 + random.below(3) }
+            fresh.provided = []
+            assert d.provide(mut kept, provider, at) == d.provide(mut fresh, provider, at)
+        }
+    }
+}
+
+@tag("minecraft")
+test "a patch that stops early turns the same ground" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (d, chunks) = bare_nether()?
+        let random = rng.Random.xoroshiro(13)
+        d.sets.push([true for _ in 0..d.facts.len()])
+        let anything = (d.sets.len() - 1).to_u32()
+        let turned: u64 = 0
+        for seed in 0..60i64 {
+            let number = random.below(d.noises.len().to_i32()).to_u32()
+            let ground = if random.bool() { random_noise_provider(d, mut random, number) } else { Provider.One { state: random.below(60).to_u16() + 1 } }
+            let short = Patch {
+                replaceable: anything, ground: ground.clone(), plants: 0, side: if random.bool() { DOWN } else { UP }, depth: .Uniform { min: 1, max: 9 }, more_depth: 0.5, range: 5,
+                plant_chance: 0.0, radius: .One { value: 3 }, edge_chance: 0.5, is_wet: false,
+            }
+            // A provider inside of rules does not count as steady.
+            let long = short.clone()
+            long.ground = .Rules { rules: [], fallback: [ground] }
+            let (one, other) = (area_with(chunks, seed), area_with(chunks, seed))
+            for _ in 0..200u64 {
+                let at = random_place(mut random)
+                let found = d.patch_column(mut one, short, at)
+                assert found == d.patch_column(mut other, long, at)
+                if found is .Some(_) { turned += 1 }
+            }
+            assert count_different(one, other) == 0
+        }
+        assert turned > 500
+    }
+}
