@@ -1,0 +1,152 @@
+/// Vehicles as vanilla writes them in its files.
+namespace world
+
+/// What files say about all of one kind.
+@derive(Eq, Show)
+pub struct VehicleForm {
+    pub name: str, pub slots: u64,
+    /// What is written about this kind of cart. Boats have none of it.
+    pub cart: Vec<str> = [],
+    pub display_offset: i32 = 6,
+}
+
+const FOR_CARTS: [str; 4] = ["FlippedRotation", "HasTicked", "DisplayState", "DisplayOffset"]
+const FOR_COLLECTORS: [str; 1] = ["Enabled"]
+const FOR_FURNACES: [str; 3] = ["PushX", "PushZ", "Fuel"]
+const FOR_EXPLOSIVES: [str; 3] = ["fuse", "explosion_power", "explosion_speed_factor"]
+
+fn cart_fields(kind: entity.VehicleKind) -> Vec<str> {
+    let names: Vec<str> = []
+    if kind.is_hull { return names }
+    for name in FOR_CARTS { names.push(name.clone()) }
+    if kind.cart.collects { for name in FOR_COLLECTORS { names.push(name.clone()) } }
+    if kind.cart.furnace.is_some() { for name in FOR_FURNACES { names.push(name.clone()) } }
+    if kind.cart.explosive.is_some() { for name in FOR_EXPLOSIVES { names.push(name.clone()) } }
+    names
+}
+
+/// Nothing if Papercut does not know it or one of those on it. Then all of them stay in the file.
+pub fn read_saved_vehicle<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.KeptVehicle> {
+    let name = pack.full_id(c.text("id")?)
+    let kind = n.vehicle_forms().find_index({ form => form.name == name })?
+    let kept = read_vehicle(n, kind.to_u16(), c)
+    kept.uuid = uuid_of(c, "UUID")?
+    kept.at = spot_of(numbers_of(c, "Pos", 3)?)
+    if c.list(PASSENGERS) is .Some(list) {
+        for one in list.items() {
+            let .Compound(fields) = one else { return .None }
+            if read_saved_vehicle(n, fields) is .Some(above) { kept.carried.push(above) } else { kept.riders.push(read_saved_mob(n, fields)?) }
+        }
+    }
+    let own = c.clone()
+    own.remove(PASSENGERS)
+    kept.extra = nbt.write_file(nbt.Root { fields: own })
+    .Some(kept)
+}
+
+/// Everything but who and where it is, and who rides it.
+fn read_vehicle<N: EntityNames>(n: N, kind: u16, c: nbt.Compound) -> entity.KeptVehicle {
+    let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
+    let slots = n.vehicle_forms()[kind.to_u64()].slots
+    let has_cart = !n.vehicle_forms()[kind.to_u64()].cart.is_empty()
+    let kept = entity.KeptVehicle {
+        kind, uuid: (0, 0), velocity: motion_of(c), yaw: turn[0].to_f32(), pitch: turn[1].to_f32(), on_ground: is_set(c, "OnGround"), fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c), fire: ticks_of(c, "Fire", 0), has_gravity: has_gravity(c),
+        cart: if has_cart { read_cart(n, n.vehicle_forms()[kind.to_u64()], c) } else { entity.Cart {} },
+    }
+    if slots == 0 { return kept }
+    if c.text(LOOT_FIELD) is .Some(table) {
+        kept.loot = entity.Loot { table: pack.full_id(table), seed: c.whole(LOOT_SEED_FIELD) ?? 0 }
+    } else if c.list(ITEMS_FIELD) is .Some(list) && !list.items().is_empty() {
+        kept.things = [item.Kept {} for _ in 0..slots]
+        read_player_slots(n.item_list(), list, mut kept.things, slots)
+    }
+    kept
+}
+
+fn read_cart<N: EntityNames>(n: N, form: VehicleForm, c: nbt.Compound) -> entity.Cart {
+    let offset = whole_i32(c, "DisplayOffset", form.display_offset)
+    entity.Cart {
+        is_turned: is_set(c, "FlippedRotation"), is_shut: c.whole("Enabled") == .Some(0),
+        push_x: c.number("PushX") ?? 0.0, push_z: c.number("PushZ") ?? 0.0, fuel: ticks_of(c, "Fuel", 0), fuse: whole_i32(c, "fuse", -1),
+        power: c.number("explosion_power").map({ move power => power.to_f32() }), speed_power: (c.number("explosion_speed_factor") ?? 1.0).to_f32(),
+        shown: if c.get("DisplayState") is .Some(value) { n.state_in(value) } else { .None },
+        display_offset: if offset == form.display_offset { .None } else { .Some(offset) },
+    }
+}
+
+fn write_cart<N: EntityNames>(n: N, mut c: nbt.Compound, form: VehicleForm, cart: entity.Cart) {
+    for name in form.cart {
+        match name {
+            "FlippedRotation" => { c.set(name, yes_or_no(cart.is_turned)) },
+            // Vanilla writes it, but it stays off even after some ticks.
+            "HasTicked" => { if !c.has(name) { c.set(name, yes_or_no(false)) } },
+            "Enabled" => { c.set(name, yes_or_no(!cart.is_shut)) },
+            "PushX" => { c.set(name, .Double(cart.push_x)) },
+            "PushZ" => { c.set(name, .Double(cart.push_z)) },
+            "Fuel" => { c.set(name, short_value(cart.fuel)) },
+            "fuse" => { c.set(name, .Int(cart.fuse)) },
+            "explosion_power" => { if cart.power is .Some(power) { c.set(name, .Float(power)) } else { c.remove(name) } },
+            "explosion_speed_factor" => { if cart.speed_power != 1.0 { c.set(name, .Float(cart.speed_power)) } else { c.remove(name) } },
+            "DisplayState" => { if cart.shown is .Some(state) { c.set(name, n.state_value(state)) } else { c.remove(name) } },
+            "DisplayOffset" => { if cart.display_offset is .Some(offset) { c.set(name, .Int(offset)) } else { c.remove(name) } },
+            _ => {},
+        }
+    }
+}
+
+fn pose_of_vehicle(v: entity.KeptVehicle) -> Pose { Pose { at: v.at, velocity: v.velocity, yaw: v.yaw, pitch: v.pitch, fall: v.fall, barred: v.barred, on_ground: v.on_ground } }
+
+pub fn vehicle_fields<N: EntityNames>(n: N, v: entity.KeptVehicle) -> nbt.Compound {
+    let form = n.vehicle_forms()[v.kind.to_u64()]
+    let c = fields_before(v.extra)
+    let was = read_saved_vehicle(n, c)
+    if was.is_none() { c.set("id", .of(form.name)) }
+    change_body(mut c, v.uuid, if was is .Some(old) { .Some(pose_of_vehicle(old)) } else { .None }, pose_of_vehicle(v))
+    if ticks_of(c, "Fire", 0) != v.fire { c.set("Fire", short_value(v.fire)) }
+    if !v.has_gravity { c.set("NoGravity", yes_or_no(true)) } else { c.remove("NoGravity") }
+    write_cart(n, mut c, form, v.cart)
+    if form.slots > 0 { write_hold(n.item_list(), mut c, form, v) }
+    let riders: Vec<nbt.Value> = [.Compound(mob_fields(n, rider)) for rider in v.riders]
+    for above in v.carried { riders.push(.Compound(vehicle_fields(n, above))) }
+    if !riders.is_empty() { c.set(PASSENGERS, .List(nbt.List.of(riders))) }
+    c
+}
+
+fn write_hold(items: item.Items, mut c: nbt.Compound, form: VehicleForm, v: entity.KeptVehicle) {
+    if v.loot.table != "" {
+        if c.text(LOOT_FIELD).map({ move table => pack.full_id(table) }) != .Some(v.loot.table.clone()) { c.set(LOOT_FIELD, .of(v.loot.table)) }
+        if v.loot.seed != 0 { c.set(LOOT_SEED_FIELD, .Long(v.loot.seed)) }
+        return
+    }
+    c.remove(LOOT_FIELD)
+    c.remove(LOOT_SEED_FIELD)
+    let things = if v.things.is_empty() { [item.Kept {} for _ in 0..form.slots] } else { v.things.clone() }
+    let lost: Vec<nbt.Compound> = []
+    let slots = slots_for_file(items, c, ITEMS_FIELD, things, mut lost)
+    c.set(ITEMS_FIELD, slot_list(move slots))
+}
+
+const VEHICLE_FIELDS: [str; 11] = ["Motion", "Rotation", "Fire", "Air", "NoGravity", "Silent", "id", "Pos", "UUID", "OnGround", "fall_distance"]
+const HOLD_FIELDS: [str; 3] = ["Items", "LootTable", "LootTableSeed"]
+
+/// What `/summon` and tests say about a vehicle, in the names of vanilla's files.
+pub fn Blocks.read_vehicle(blocks: Blocks, kind: u16, mut spawn: Spawn, given: nbt.Compound) fails { Missing } {
+    let form = blocks.vehicle_forms[kind.to_u64()]
+    let extra = nbt.Compound.new()
+    for field in given.fields {
+        let name = field.name.to_str()
+        if std.slice.any(ONLY_KEPT, { one => one == name }) || name == "Silent" { extra.set(name, field.value.clone()) }
+        else if name == PASSENGERS {
+            let .List(list) = field.value else { fail Missing { what: "$name in the data of ${form.name}" } }
+            for one in list.items() {
+                spawn.riders.push(try { blocks.read_rider(spawn, one)? } catch { BadField { name, .. } => fail Missing { what: "$name in the passengers of ${form.name}" } })
+            }
+        } else if !std.slice.any(VEHICLE_FIELDS, { one => one == name }) && !form.cart.any({ one => one == name }) && (form.slots == 0 || !std.slice.any(HOLD_FIELDS, { one => one == name })) {
+            fail Missing { what: "$name in the data of ${form.name}" }
+        }
+    }
+    let kept = read_vehicle(blocks, kind, given)
+    if uuid_of(given, "UUID") is .Some(uuid) { spawn.uuid = .Some(uuid) }
+    if !extra.fields.is_empty() { kept.extra = nbt.write_file(nbt.Root { fields: extra }) }
+    spawn.vehicle = .Some(kept)
+}

@@ -144,14 +144,14 @@ Our own families are in `packs/papercut/`.
 | --- | --- | --- |
 | `behavior` | | see `behavior_named` in `pkg/world/families.blood` |
 | `blocks` | `[]` | names, or patterns with one `*` like `*_door` |
-| `delay` | 0 | ticks until a button goes off, a lamp goes dark, a repeater passes on |
+| `delay` | 0 | ticks until a button goes off, a lamp goes dark, a repeater passes on, a detector rail looks again |
 | `needs_power` | false | a hand does not open it |
 | `sticky` | false | the piston takes its block back |
 | `glue` | `""` | `slime` or `honey`: takes blocks along when a piston moves it |
 | `surface` | `""` | `slime` slows who stands on it, `honey` holds who slides down its sides, on `powder` only falling blocks stand, `bubbles` carry up, or down with `drag=true` |
 | `fall_damage` | 1 | the part of the damage that a fall on it does |
 | `slows` | `[1, 1]` | what is left of the next move of someone in it, to the sides and up or down |
-| `touch` | `""` | what it does to whoever touches it: `fire`, `campfire`, `lava`, `snow` (freezes and puts out), `water` (puts out). Only when `lit` is not `false` |
+| `touch` | `""` | what it does to whoever touches it: `fire`, `campfire`, `lava`, `snow` (freezes and puts out), `water` (puts out), `portal` (see `portal`). Only when `lit` is not `false` |
 | `touch_damage` | 0 | how much touching it hurts |
 | `touch_heights` | `[16, 16, 16]` | how high `touch` counts, in sixteenths, for `level` 1 to 3 |
 | `floor_damage` | 0 | how much standing on it hurts |
@@ -171,11 +171,13 @@ Our own families are in `packs/papercut/`.
 | `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |
 | `keeps_dry` | false | no fluid flows into it, and a bucket changes it only for creative players, if it can be `waterlogged` |
 | `placed` | `""` | what differs from the default state when an item places it, like `age=4` |
-| `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland. A `*` is what the pattern in `blocks` stands for |
+| `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland, the frame of a portal. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |
 | `adds` | false | the same item goes into the same cell, for example a second candle |
-| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf`, `lectern` and `campfire` (take the held item or give one back), or the block state that it becomes |
-| `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
+| `click` | `""` | what a click does if nothing else handles it: `nothing` (and nothing is placed), `nothing in front`, `next PROPERTY`, `eat PROPERTY`, `plant` (into a pot), `sign` (opens the editor or takes dye), `disc`, `pot`, `books`, `shelf`, `lectern` and `campfire` (take the held item or give one back), `eye` (see `eye`), or the block state that it becomes |
+| `portal` | | where it leads: `leads_to` and, from there, `leads_back_to` are dimensions. `arrives` is `portal` (the nearest one of the same block, or a new one with a frame of `partner`) or `platform` (one of `partner` beside the middle, and the spawn point on the way back) |
+| `eye` | | for a block with the property `eye`: the `item` that sets it, and the block that it `opens` when twelve of them in a ring look inwards |
+| `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power. `"cart"` asks the cart on it how full it is |
 | `picked` | `[]` | components and properties that the item has when a player picks the block, `*` for all components |
 | `left_in_creative` | `[]` | the same for a block that breaks in creative mode. Without any of it nothing falls out |
 | `when_shot` | `""` | what it does when a projectile hits it: `ring`, `tilt`, `signal`, `break`, `light` (a burning one lights it) or `press` (only one that sticks) |
@@ -218,7 +220,7 @@ own files are in `packs/papercut/data/papercut/papercut/block_data/`.
 | `block_entity` | the name of the file | the kind |
 | `id` | | number in the client's registry of block entities |
 | `slots` | 0 | how many stacks it holds, in `Items` or in its only field of the kind `item` |
-| `comparator` | `""` | what a comparator reads in it: `slots` (how full they are), `used slots`, `from behind` (which ones, only behind the block), `last slot`, `successes`, `song` or `page` |
+| `comparator` | `""` | what a comparator reads in it: `slots` (how full they are), `used slots`, `from behind` (which ones, only behind the block), `last slot`, `successes`, `song`, `page`, or `cart` (the slots of a vehicle on it) |
 | `untold_slots` | `[]` | slots that `/item` changes without telling comparators, as in vanilla |
 | `works` | `""` | what it does by itself: `hopper`, `furnace`, `blast_furnace`, `smoker`, `campfire`, `crafter` or `spawner` |
 | `hoppers` | `""` | what hoppers and droppers can do with its slots: `all`, `no_boxes` (all, but no shulker boxes go in), `furnace`, `brewing`, `crafter`, `discs`, `books`, or nothing |
@@ -246,7 +248,7 @@ What opens when a player clicks a block.
 | --- | --- | --- |
 | `type`, `title` | | the client's names for the window and its title. The block's own name replaces the title |
 | `double_type`, `double_title` | | the same for a double chest |
-| `stacks` | `block` | whose items it shows: `block`, `lectern` (its only one), `ender_chest` (the player's own) or `table` (they lie there while the window is open) |
+| `stacks` | `block` | whose items it shows: `block`, `lectern` (its only one), `ender_chest` (the player's own), `vehicle` or `table` (they lie there while the window is open) |
 | `slots` | 0 | how many a `table` has. For a `block` its data says it. A `table` without `lacks` and `makes` is a crafting table |
 | `makes` | `""` | what is made on a `table`: `stonecutter`, `smithing` or `grindstone` |
 | `keeps_boxes_out` | false | shulker boxes do not go in |
@@ -364,6 +366,28 @@ A kind of projectile, see [entities.md](entities.md).
 | `hatch` | brings young of `mob`: one time in `one_in`, and then `many` instead of one in `many_in` |
 | `teleport` | takes its owner there: `harm`, `damage`, `sound`, and with `guest_chance` a `guest` |
 | `burst` | shows its pieces and is gone |
+
+## `vehicle/<name>.json`
+
+Kinds of vehicles that differ only in their name, see [entities.md](entities.md).
+
+| field | default | meaning |
+| --- | --- | --- |
+| `entities` | | their names without `minecraft:`. The items that place them, and that they break into, have the same ones |
+| `width`, `height`, `eye_height` | | in blocks |
+| `tracking_range`, `update_interval` | | in chunks and ticks: who sees it, and how often clients hear of its way |
+| `seats` | | `count`, and in blocks: `up` above its place, `alone` ahead of it for one rider, `two` for each of two, `animals_ahead` more for animals. `look` is how many degrees a player turns his head to each side |
+| `slots`, `window` | 0, none | how many stacks fit into it, and the full name of the file of the window that shows them |
+| `boat` | | it floats: the sounds of its paddles `in_water` and `on_land` |
+| `cart` | | it rolls on rails, and is in nobody's way. Every part can be left out: |
+| `cart.takes_in` | false | who is in its way sits down in it |
+| `cart.slows_when_full` | false | the fuller it is, the sooner it stops |
+| `cart.collects` | false | it takes from containers above it and what lies around, unless an activator rail stops it |
+| `cart.display_offset` | 6 | how high in it the block that it shows is, in sixteenths. Clients know the same number |
+| `cart.furnace` | | `fuels` (items or tags), the `ticks` that one burns, and the `most` that fit in |
+| `cart.explosive` | | the `power` of its explosion, the `fuse` that an activator rail gives it, and the `sound` of lighting it |
+
+A vehicle has either `boat` or `cart`.
 
 ## `launcher/<name>.json`
 

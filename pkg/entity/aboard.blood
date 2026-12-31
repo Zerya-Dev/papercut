@@ -1,0 +1,160 @@
+/// Who gets into a vehicle, where he sits in it, and who is pushed away from it.
+namespace entity
+
+/// A boat takes in whoever comes so near to its side.
+const TAKES_WITHIN: f64 = 0.20000000298023224
+const TAKES_BELOW: f64 = 0.009999999776482582
+const DIAGONAL: f32 = 1.4142135
+const CLEARANCE: f64 = 0.000009999999747378752
+
+/// The place in the world where this rider touches his seat.
+fn Entities.seat_in(e: Entities, rules: Rules, v: u64, rider: i32) -> Spot {
+    let ahead = e.way_ahead(rules, v, rider)
+    let one = e.vehicles.list[v]
+    let turn = -one.body.yaw * RADIANS
+    one.body.at.plus(Spot { x: ahead.to_f64() * rules.circle.sin(turn).to_f64(), y: rules.vehicles[one.kind.to_u64()].seats.up, z: ahead.to_f64() * rules.circle.cos(turn).to_f64() })
+}
+
+/// Where a player looks while he sits there. His client turns him with a boat, and tells it.
+pub fn Entities.look_in_seat(e: Entities, rules: Rules, vehicle: i32, yaw: f32) -> f32 {
+    let .Some(v) = e.vehicles.find(vehicle) else { return yaw }
+    let most = rules.vehicles[e.vehicles.list[v].kind.to_u64()].seats.look
+    let turned = wrap(yaw - e.vehicles.list[v].body.yaw)
+    yaw + std.num.clamp(turned, -most, most) - turned
+}
+
+/// How far in front of the middle he sits.
+fn Entities.way_ahead(e: Entities, rules: Rules, v: u64, rider: i32) -> f32 {
+    let one = e.vehicles.list[v]
+    let seats = rules.vehicles[one.kind.to_u64()].seats
+    let riders = e.rides.riders_of(one.id)
+    if riders.len() < 2 { return seats.alone }
+    (if riders[0] == rider { seats.first } else { seats.second }) + if e.is_animal(rules, rider) { seats.animals_ahead } else { 0.0 }
+}
+
+fn Entities.is_animal(e: Entities, rules: Rules, id: i32) -> bool { if e.find(id) is .Some(i) { rules.kinds[e.lives[i].kind.to_u64()].category == .Creature } else { false } }
+
+/// A mob in a boat faces its way, and an animal in a full one sits across.
+fn Entities.face_ahead(mut e: Entities, rules: Rules, v: u64, i: u64) {
+    if !e.vehicles.list[v].is_hull || rules.kinds[e.lives[i].kind.to_u64()].traits.turns_in_boats { return }
+    let (id, boat) = (e.lives[i].id, e.vehicles.list[v].id)
+    let is_full = e.rides.riders_of(boat).len() == rules.vehicles[e.vehicles.list[v].kind.to_u64()].seats.count
+    let across: f32 = if !is_full || !e.is_animal(rules, id) { 0.0 } else if id % 2 == 0 { 90.0 } else { 270.0 }
+    let yaw = e.vehicles.list[v].body.yaw + across
+    e.bodies[i].yaw = yaw
+    e.minds[i].body = yaw
+    e.minds[i].head = kept_near(e.minds[i].head, yaw, HEAD_LIMIT)
+}
+
+fn Entities.has_seat(e: Entities, rules: Rules, v: u64) -> bool {
+    let one = e.vehicles.list[v]
+    e.rides.riders_of(one.id).len() < rules.vehicles[one.kind.to_u64()].seats.count && !one.hull.is_eye_wet && one.hull.drowned < DROWNS_AFTER
+}
+
+/// Whether a player is the first who sits in a boat, so that his client moves it.
+pub fn Entities.has_helmsman(e: Entities, id: i32) -> bool { if e.vehicles.find(id) is .Some(v) && !e.vehicles.list[v].is_hull { false } else if e.rides.first_on(id) is .Some(first) { e.is_player(first) } else { false } }
+
+/// Whether it gets on, or only waits until it does. The vehicle pushes nobody of either.
+fn Entities.gets_on(mut e: Entities, rules: Rules, rider: i32, vehicle: i32) -> bool {
+    match e.mount(rules, rider, vehicle, .Free { sneaks: false }) { .None | .Some(.GotOff) => true, _ => false }
+}
+
+/// After its move a boat takes in those at it who fit, and pushes the others.
+fn Entities.meet_others<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64) {
+    let body = e.vehicles.list[i].body.clone()
+    let id = e.vehicles.list[i].id
+    let box = body.box()
+    let (low, high) = (Spot { x: TAKES_WITHIN, y: -TAKES_BELOW, z: TAKES_WITHIN }, Spot { x: TAKES_WITHIN, y: -TAKES_BELOW, z: TAKES_WITHIN })
+    let area = Box { low: box.low.minus(low), high: box.high.plus(high) }
+    let own = e.rides.root_of(id)
+    let takes = !e.has_helmsman(id)
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for other in e.near.clone() {
+        let k = other.to_u64()
+        if !e.lives[k].is_alive() || !e.bodies[k].box().touches(area) || e.rides.root_of(e.lives[k].id) == own { continue }
+        let kind = s.rules.kinds[e.lives[k].kind.to_u64()]
+        let fits = e.bodies[k].half < body.half && !kind.traits.boards_no_boats && e.rides.vehicle_of(e.lives[k].id).is_none()
+        if takes && fits && e.gets_on(s.rules, e.lives[k].id, id) { continue }
+        let _ = e.push_vehicle(i, k, true)
+    }
+    for k in 0..e.vehicles.list.len() {
+        let there = e.vehicles.list[k].body
+        if k == i || e.vehicles.list[k].is_out || !there.box().touches(area) || there.at.y >= box.high.y || e.rides.root_of(e.vehicles.list[k].id) == own { continue }
+        let .Some(push) = push_between(body.at, there.at) else { continue }
+        if !e.rides.carries_somebody(e.vehicles.list[k].id) { e.vehicles.list[k].body.shove(push, true) }
+        if !e.rides.carries_somebody(id) { e.vehicles.list[i].body.shove(Spot { x: -push.x, z: -push.z }, true) }
+    }
+    let people = s.everybody()
+    for k in 0..people.len() {
+        if !people[k].is_pushed_in(area, own) || people[k].at.y > body.at.y { continue }
+        let .Some(push) = push_between(body.at, people[k].at) else { continue }
+        if !e.rides.carries_somebody(id) { e.vehicles.list[i].body.shove(Spot { x: -push.x, z: -push.z }, true) }
+        e.shoves[k] = e.shoves[k].plus(push)
+    }
+}
+
+/// The boat and the mob push each other, unless the mob stands higher.
+fn Entities.push_vehicle(mut e: Entities, v: u64, k: u64, is_now: bool) {
+    let boat = e.vehicles.list[v].body
+    if e.bodies[k].at.y > boat.at.y { return }
+    let .Some(push) = push_between(boat.at, e.bodies[k].at) else { return }
+    if !e.rides.carries_somebody(e.vehicles.list[v].id) { e.vehicles.list[v].body.shove(Spot { x: -push.x, z: -push.z }, is_now) }
+    if e.lives[k].is_alive() && !e.stands_firm(k) { e.bodies[k].shove(push, is_now) }
+}
+
+/// The boxes of the mobs in this area that stop a vehicle. `own` is the root of its tower.
+pub fn Entities.add_solids(mut e: Entities, area: Box, own: i32, mut into: Vec<Box>) {
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for other in e.near {
+        let k = other.to_u64()
+        if e.lives[k].is_alive() && e.bodies[k].box().touches(area) && e.rides.root_of(e.lives[k].id) != own { into.push(e.bodies[k].box()) }
+    }
+}
+
+/// The places of the vehicles that somebody in this box pushes. `own` is the lowest one of his tower, or 0.
+fn Entities.vehicles_in(e: Entities, box: Box, own: i32) -> Vec<u64> {
+    [v for v in 0..e.vehicles.list.len() if !e.vehicles.list[v].is_out && e.vehicles.list[v].body.box().touches(box) && (own == 0 || e.rides.root_of(e.vehicles.list[v].id) != own)]
+}
+
+/// The same for the mob `i`. As in vanilla it also pushes the carts of its own tower, but not the one in which it sits.
+fn Entities.vehicles_beside(e: Entities, i: u64, box: Box, own: i32) -> Vec<u64> {
+    if own == 0 { return e.vehicles_in(box, own) }
+    let under = e.rides.vehicle_of(e.lives[i].id)
+    [v for v in e.vehicles_in(box, 0) if e.rides.root_of(e.vehicles.list[v].id) != own || !e.vehicles.list[v].is_hull && under != .Some(e.vehicles.list[v].id)]
+}
+
+/// Where somebody stands who gets out of a boat: on the floor on the side to which he looks, or on top of the boat.
+fn Scene.put_ashore<T: Terrain>(s: Scene<T>, boat: Body, who: Shape, yaw: f32, mut solids: Vec<Box>) -> Spot {
+    let turn = yaw * RADIANS
+    let (x, z) = (-s.rules.circle.sin(turn).to_f64(), s.rules.circle.cos(turn).to_f64())
+    let reach = (((boat.half * 2.0).to_f32() * DIAGONAL).to_f64() + who.half * 2.0 + CLEARANCE) / 2.0 / std.num.max(x.abs(), z.abs())
+    let there = Spot { x: boat.at.x + x * reach, y: boat.at.y + boat.height, z: boat.at.z + z * reach }
+    let c = there.cell()
+    let below = c.plus(0, -1, 0)
+    let is_afloat = s.facts_at(below).depth(.Water) > 0
+    let ashore = if is_afloat { Option<Spot>.None } else { s.first_room([(c, there), (below, there)], who, mut solids) }
+    ashore ?? Spot { y: there.y, ..boat.at }
+}
+
+/// What a block that a piston moves does to it. `honey` is that block if somebody sticks to it.
+pub fn Entities.push_vehicle_along<T: Terrain>(mut e: Entities, s: Scene<T>, v: u64, solid: Box, push: Push, honey: Option<Mover>, others: [Mover]) {
+    s.take_along(mut e.vehicles.list[v].body, solid, push, mut e.solids)
+    if honey is .Some(honey) { s.stick_to(mut e.vehicles.list[v].body, honey, others, push.toward, mut e.solids) }
+}
+
+/// Everybody gets out at once.
+@cold
+fn Entities.throw_off<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32) { for rider in e.rides.riders_of(id) { e.dismount(s, rider) } }
+
+/// Puts it there with all who ride it.
+pub fn Entities.put_vehicle_at(mut e: Entities, v: u64, at: Spot, turn: Option<(f32, f32)>) {
+    let body = e.vehicles.list[v].body.clone()
+    e.vehicles.list[v].body.at = at
+    if turn is .Some((yaw, pitch)) {
+        e.vehicles.list[v].body.yaw = yaw
+        e.vehicles.list[v].body.pitch = pitch
+    }
+    e.shift_riders(e.vehicles.list[v].id, at.minus(body.at), if turn is .Some((yaw, pitch)) { .Some((yaw - body.yaw, pitch - body.pitch)) } else { .None })
+}

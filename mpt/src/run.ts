@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome,
+  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome, Key
 } from "./protocol.ts"
 import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract, PACK_FORMAT } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
@@ -132,6 +132,10 @@ export interface Player {
   fly(on?: boolean): Promise<void>
   /** Steers the vehicle that the player sits on to a place, as a client does in every tick. */
   drive(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
+  /** Rows the boat that the player steers, as a client tells the server which paddles move. */
+  paddle(left: boolean, right: boolean): Promise<void>
+  /** Holds these movement keys and no others, until the next call. */
+  keys(...held: Key[]): Promise<void>
   sprint(on?: boolean): Promise<void>
   /** Leaving takes no time, joining takes a tick. */
   leave(): Promise<void>
@@ -599,6 +603,8 @@ export class Run {
       sneak: (on = true) => act({ kind: "sneak", on }),
       fly: (on = true) => act({ kind: "fly", on }),
       drive: async (place, look) => act({ kind: "drive", to: parsePlace(place), ...look }),
+      paddle: (left, right) => act({ kind: "paddle", left, right }),
+      keys: (...held) => act({ kind: "keys", held }),
       sprint: (on = true) => act({ kind: "sprint", on }),
       leave: () => {
         const call = new Call()

@@ -1,0 +1,432 @@
+/// Where somebody comes out who goes into a portal, see docs/dimensions.md.
+namespace world
+
+/// How far from the matching place a portal counts, by dimension.
+const NEAR_THERE: i32 = 16
+const NEAR_BACK: i32 = 128
+const BUILDING_RANGE: i32 = 16
+/// A portal in the air is not lower than this, and not nearer to the top of the dimension.
+const LOWEST_IN_AIR: i32 = 70
+const ROOM_ABOVE: i32 = 10
+/// The chunks around the place that building may reach.
+const SITE: i32 = 2
+/// The ticks until a portal takes somebody again.
+const REST: i32 = 300
+/// For players, for what they lead, and for vehicles.
+const SHORT_REST: i32 = 10
+const REST_OF_SHOTS: i32 = 2
+
+/// What somebody keeps on the way through a portal.
+@derive(Copy, Eq, Show)
+struct Passing { velocity: entity.Spot, barred: i32 }
+
+fn Passing.give(p: Passing, mut body: entity.Body) {
+    body.velocity = p.velocity
+    body.barred = p.barred
+}
+
+@derive(Copy, Eq, Show)
+struct Traveler { at: entity.Spot, velocity: entity.Spot, yaw: f32, pitch: f32, half: f64, height: f64, is_centered: bool }
+
+@derive(Copy, Eq, Show)
+enum Attempt {
+    Gone,
+    /// The other side is not loaded yet.
+    Waits,
+    Stays,
+}
+
+fn traveler_of(body: entity.Body, is_centered: bool) -> Traveler {
+    Traveler { at: body.at, velocity: body.velocity, yaw: body.yaw, pitch: body.pitch, half: body.half, height: body.height, is_centered }
+}
+
+fn World.traveler(w: World, one: Entity) -> Option<Traveler> {
+    match one {
+        .Player { id } => {
+            let person = w.players[w.find_player(id)?].person()
+            // Vanilla has heights as f32, and the place in the other portal shows it.
+            let height = person.height.to_f32().to_f64()
+            .Some(Traveler { at: person.at, velocity: entity.Spot {}, yaw: person.yaw, pitch: person.pitch, half: person.box().high.x - person.at.x, height, is_centered: true })
+        }
+        .Mob { id } => .Some(traveler_of(w.herd.bodies[w.herd.find(id)?], true)),
+        .Vehicle { id } => .Some(traveler_of(w.herd.vehicles.list[w.herd.vehicles.find(id)?].body, true)),
+        .Item { id } => .Some(traveler_of(w.drops.list[w.drops.find(id)?].body, false)),
+        .Orb { id } => .Some(traveler_of(w.orbs.list[w.orbs.find(id)?].body, false)),
+        .FallingBlock { id } => .Some(traveler_of(w.falling.list[w.falling.find(id)?].body, false)),
+        .Tnt { id } => .Some(traveler_of(w.tnt.list[w.tnt.find(id)?].body, false)),
+        .Projectile { id } => .Some(traveler_of(w.projectiles.list[w.projectiles.find(id)?].body, false)),
+    }
+}
+
+/// Anybody but a player.
+fn World.entity_of(w: World, id: i32) -> Option<Entity> {
+    if w.herd.find(id).is_some() { return .Some(.Mob { id }) }
+    if w.herd.vehicles.find(id).is_some() { return .Some(.Vehicle { id }) }
+    if w.drops.find(id).is_some() { return .Some(.Item { id }) }
+    if w.projectiles.find(id).is_some() { return .Some(.Projectile { id }) }
+    if w.falling.find(id).is_some() { return .Some(.FallingBlock { id }) }
+    if w.orbs.find(id).is_some() { return .Some(.Orb { id }) }
+    if w.tnt.find(id).is_some() { return .Some(.Tnt { id }) }
+    .None
+}
+
+fn World.barred(w: World, one: Entity) -> i32 {
+    match one {
+        .Player { id } => if w.find_player(id) is .Some(i) { w.players[i].barred } else { 0 },
+        .Mob { id } => if w.herd.find(id) is .Some(i) { w.herd.bodies[i].barred } else { 0 },
+        .Vehicle { id } => if w.herd.vehicles.find(id) is .Some(i) { w.herd.vehicles.list[i].body.barred } else { 0 },
+        .Item { id } => if w.drops.find(id) is .Some(i) { w.drops.list[i].body.barred } else { 0 },
+        .Orb { id } => if w.orbs.find(id) is .Some(i) { w.orbs.list[i].body.barred } else { 0 },
+        .FallingBlock { id } => if w.falling.find(id) is .Some(i) { w.falling.list[i].body.barred } else { 0 },
+        .Tnt { id } => if w.tnt.find(id) is .Some(i) { w.tnt.list[i].body.barred } else { 0 },
+        .Projectile { id } => if w.projectiles.find(id) is .Some(i) { w.projectiles.list[i].body.barred } else { 0 },
+    }
+}
+
+/// Lets it rest from portals. For who is led by a player that is as short as for the player.
+fn World.bar(mut w: World, blocks: Blocks, one: Entity) {
+    let ticks = w.rest_of(blocks, one)
+    match one {
+        .Player { id } => if w.find_player(id) is .Some(i) {
+            w.players[i].barred = ticks
+            w.players[i].changed = true
+        },
+        .Mob { id } => if w.herd.find(id) is .Some(i) { w.herd.bodies[i].barred = ticks },
+        .Vehicle { id } => if w.herd.vehicles.find(id) is .Some(i) { w.herd.vehicles.list[i].body.barred = ticks },
+        .Item { id } => if w.drops.find(id) is .Some(i) { w.drops.list[i].body.barred = ticks },
+        .Orb { id } => if w.orbs.find(id) is .Some(i) { w.orbs.list[i].body.barred = ticks },
+        .FallingBlock { id } => if w.falling.find(id) is .Some(i) { w.falling.list[i].body.barred = ticks },
+        .Tnt { id } => if w.tnt.find(id) is .Some(i) { w.tnt.list[i].body.barred = ticks },
+        .Projectile { id } => if w.projectiles.find(id) is .Some(i) { w.projectiles.list[i].body.barred = ticks },
+    }
+}
+
+fn World.rest_of(mut w: World, blocks: Blocks, one: Entity) -> i32 {
+    match one {
+        .Player { .. } | .Vehicle { .. } => SHORT_REST,
+        .Projectile { .. } => REST_OF_SHOTS,
+        .Mob { id } => {
+            if w.herd.rides.is_empty() { return REST }
+            let steerer = w.steerer_of(blocks, id)
+            if steerer is .Some(person) && w.players.any({ p => p.id.number() == person }) { SHORT_REST } else { REST }
+        }
+        _ => REST,
+    }
+}
+
+/// The whole portal that this block is a part of.
+fn World.portal_around(w: World, blocks: Blocks, pos: BlockPos) -> Opening {
+    let state = w.chunks.get(pos)
+    let kind = blocks.kind(state)
+    let along: Face = if kind.get(kind.axis, state) == AXIS_X { .East } else { .South }
+    let corner = pos
+    for _ in 1..WIDEST { if w.chunks.get(corner.moved(along, 0, -1)) == state { corner = corner.moved(along, 0, -1) } }
+    for _ in 1..WIDEST { if w.chunks.get(corner.moved(along, -1, 0)) == state { corner = corner.moved(along, -1, 0) } }
+    let o = Opening { corner, along, width: 1, height: 1 }
+    while o.width < WIDEST && w.chunks.get(o.cell(o.width, 0)) == state { o.width += 1 }
+    while o.height < WIDEST && w.chunks.get(o.cell(0, o.height)) == state { o.height += 1 }
+    o
+}
+
+fn square_between(a: BlockPos, b: BlockPos) -> i64 {
+    let (x, y, z) = ((a.x - b.x).to_i64(), (a.y - b.y).to_i64(), (a.z - b.z).to_i64())
+    x * x + y * y + z * z
+}
+
+/// The nearest block of a portal in a square of any height. Of equally near ones the first counts, so the order of the loops is a rule.
+fn World.nearest_portal(w: World, blocks: Blocks, portal: Portal, target: BlockPos, range: i32) -> Option<BlockPos> {
+    let kind = blocks.kind_at(portal.block)
+    let (one, other) = (kind.with(kind.default, kind.axis, AXIS_X).id, kind.with(kind.default, kind.axis, AXIS_Z).id)
+    let (first, last) = (std.num.min(one, other), std.num.max(one, other))
+    let best: Option<BlockPos> = .None
+    let least = std.i64.MAX
+    for chunk_z in (target.z - range) >> 4..=(target.z + range) >> 4 {
+        for chunk_x in (target.x - range) >> 4..=(target.x + range) >> 4 {
+            for i in 0..w.chunks.heights.count.to_u64() {
+                let corner = w.chunks.heights.section_corner(ChunkPos { x: chunk_x, z: chunk_z }, i)
+                if !w.chunks.may_have(corner, first, last) { continue }
+                let section = w.chunks.section_at(corner)
+                for x in std.num.max(corner.x, target.x - range)..=std.num.min(corner.x + 15, target.x + range) {
+                    for z in std.num.max(corner.z, target.z - range)..=std.num.min(corner.z + 15, target.z + range) {
+                        for y in corner.y..corner.y + 16 {
+                            let pos = BlockPos { x, y, z }
+                            let state = w.chunks.read(section, pos).id
+                            if state != one && state != other { continue }
+                            let far = square_between(pos, target)
+                            if far < least {
+                                least = far
+                                best = .Some(pos)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// What a cell of the site of a new portal is for.
+@derive(Copy, Eq, Show)
+enum Role {
+    /// Ground before and behind the opening.
+    Floor,
+    /// Room in the opening, and before and behind it.
+    Clear,
+    Frame,
+}
+
+/// Counted from the lower corner of the opening: along the portal, up, and across from its plane.
+@derive(Copy, Eq, Show)
+struct SiteCell { along: i32, up: i32, across: i32, role: Role }
+
+/// Whether a portal without a site of its own makes this ground or room: before, in and behind the opening, not beside or over it.
+fn SiteCell.is_dug(cell: SiteCell) -> bool { cell.along >= 0 && cell.along < NARROWEST && cell.up < LOWEST }
+
+fn SiteCell.place(cell: SiteCell, foot: BlockPos, along: Face) -> BlockPos {
+    foot.moved(along, cell.along, cell.up).moved(if along == .East { .South } else { .East }, cell.across, 0)
+}
+
+/// A new portal with a step before and behind it. Its blocks come into the world in this order.
+fn portal_site() -> Vec<SiteCell> {
+    let cells: Vec<SiteCell> = []
+    for across in -1i32..=1 {
+        for along in -1..=NARROWEST {
+            for up in -1..=LOWEST {
+                let is_rim = along < 0 || along == NARROWEST || up < 0 || up == LOWEST
+                let role: Role = if across == 0 && is_rim { .Frame } else if up < 0 { .Floor } else { .Clear }
+                cells.push(SiteCell { along, up, across, role })
+            }
+        }
+    }
+    cells
+}
+
+/// Whether the lowest of these cells are ground and the others have room.
+fn World.suits(w: World, blocks: Blocks, cells: [SiteCell], foot: BlockPos, along: Face) -> bool {
+    for cell in cells {
+        let pos = cell.place(foot, along)
+        if !w.chunks.holds(pos) { return false }
+        let facts = blocks.facts(w.chunks.get(pos))
+        let is_right = if cell.up < 0 { facts.is_legacy_solid() } else { facts.is_air() || facts.is_replaceable() && facts.fluid == .None }
+        if !is_right { return false }
+    }
+    true
+}
+
+/// The columns around the middle one, ring by ring. Of equally good sites the first counts, so this order is a rule.
+fn columns_around(middle: BlockPos, range: i32) -> Vec<BlockPos> {
+    let all = [middle]
+    for ring in 1..=range {
+        for step in 0..ring * 8 {
+            let on = step % (ring * 2) + 1
+            let (x, z) = match step / (ring * 2) {
+                0 => (ring, on - ring),
+                1 => (ring - on, ring),
+                2 => (-ring, ring - on),
+                _ => (on - ring, -ring),
+            }
+            all.push(BlockPos { x: middle.x + x, y: middle.y, z: middle.z + z })
+        }
+    }
+    all
+}
+
+/// How good a site is, the least is the best: any with room before and behind it goes before those that just hold the frame, then the nearer one.
+@derive(Copy, Eq, Ord, Show)
+struct Rank { is_tight: bool, far: i64 }
+
+/// Where the lower corner of the opening of a new portal comes, if it has ground anywhere near.
+fn World.place_for_portal(w: World, blocks: Blocks, target: BlockPos, along: Face) -> Option<BlockPos> {
+    let site = portal_site()
+    let (plane, sides) = ([c for c in site if c.across == 0], [c for c in site if c.across != 0])
+    let lowest = w.chunks.heights.min_y()
+    let highest = std.num.min(lowest + blocks.dimension(w.place).logical_height, w.chunks.heights.end_y()) - 5
+    let best: Option<(Rank, BlockPos)> = .None
+    for column in columns_around(target, BUILDING_RANGE) {
+        let floor = highest - 1
+        while floor >= lowest {
+            if floor & 15 == 15 && w.chunks.section_at(BlockPos { y: floor, ..column }) == MISSING {
+                floor -= 16
+                continue
+            }
+            let foot = BlockPos { y: floor + 1, ..column }
+            floor -= 1
+            let rank = Rank { is_tight: false, far: square_between(foot, target) }
+            if best is .Some((least, _)) && rank >= least { continue }
+            if !w.suits(blocks, plane, foot, along) { continue }
+            rank.is_tight = !w.suits(blocks, sides, foot, along)
+            if best is .Some((least, _)) && rank >= least { continue }
+            best = .Some((rank, foot))
+        }
+    }
+    .Some(best?.1)
+}
+
+/// Always finds a place, if need be in the air or in the rock, where it makes its own ground and room.
+fn World.build_portal(mut w: World, blocks: Blocks, portal: Portal, target: BlockPos, along: Face) -> Opening {
+    let frame = blocks.kind_at(blocks.kind_at(portal.block).partner).default
+    let site = portal_site()
+    let found = w.place_for_portal(blocks, target, along)
+    let foot = found ?? {
+        let highest = w.chunks.heights.min_y() + blocks.dimension(w.place).logical_height - ROOM_ABOVE
+        BlockPos { y: std.num.min(std.num.max(target.y, LOWEST_IN_AIR), highest), ..target.moved(along, -1, 0) }
+    }
+    if found.is_none() {
+        for cell in site { if cell.is_dug() { w.change(blocks, cell.place(foot, along), if cell.role == .Clear { BlockState.AIR } else { frame }, .Ordinary) } }
+    }
+    for cell in site { if cell.role == .Frame { w.change(blocks, cell.place(foot, along), frame, .Ordinary) } }
+    let o = Opening { corner: foot, along, width: NARROWEST, height: LOWEST }
+    w.fill_opening(blocks, portal, o)
+    o
+}
+
+/// How far somebody of this size is from one side to the other, from 0 to 1.
+fn share(way: f64, room: f64, or: f64) -> f64 { if room > 0.0 { std.num.clamp(way / room, 0.0, 1.0) } else { or } }
+
+/// The same place in another portal. The living and vehicles come out in the middle between its sides.
+fn Traveler.place_in(t: Traveler, from: Opening, to: Opening) -> Spot {
+    let (x, z) = (t.at.x - from.corner.x.to_f64(), t.at.z - from.corner.z.to_f64())
+    let (along, across) = if from.along == .East { (x, z) } else { (z, x) }
+    if t.is_centered { across = 0.5 }
+    let part = share(along - t.half, from.width.to_f64() - t.half * 2.0, 0.5)
+    let height = share(t.at.y - from.corner.y.to_f64(), from.height.to_f64() - t.height, 0.0)
+    let (room, room_up) = (to.width.to_f64() - t.half * 2.0, to.height.to_f64() - t.height)
+    along = if room > 0.0 { t.half + part * room } else { to.width.to_f64() / 2.0 }
+    let up = if room_up > 0.0 { height * room_up } else { 0.0 }
+    let (x, z) = if to.along == .East { (along, across) } else { (across, along) }
+    Spot { x: to.corner.x.to_f64() + x, y: to.corner.y.to_f64() + up, z: to.corner.z.to_f64() + z }
+}
+
+fn turned(yaw: f32, by: f32) -> f32 { yaw + by }
+
+/// Whoever has not seen the credits holds what he rides in the End.
+fn World.carries_newcomer(w: World, one: Entity) -> bool {
+    let id = match one { .Mob { id } | .Vehicle { id } => id, _ => { return false } }
+    let above = w.herd.rides.above(id)
+    w.players.any({ p => !p.has_seen_credits && above.contains(p.id.number()) })
+}
+
+fn World.hold_back(mut w: World, one: Entity, from: u8, ground: Ground) -> Attempt {
+    w.go_to(from)
+    if ground == .Loads { return .Waits }
+    if one is .Player { id } && w.find_player(id) is .Some(i) { w.tell_closed(i) }
+    .Stays
+}
+
+/// Takes somebody through the portal that he touches at `pos`. Whoever asks stays in this dimension.
+fn World.go_through(mut w: World, blocks: Blocks, one: Entity, pos: BlockPos) -> Attempt {
+    let .Some(portal) = blocks.portal(w.chunks.get(pos)) else { return .Stays }
+    let .Some(traveler) = w.traveler(one) else { return .Stays }
+    let from = w.place
+    let place = portal.from(from)
+    if portal.arrives == .Portal && place == portal.there && !w.game.portals.opens_nether {
+        w.bar(blocks, one)
+        return .Stays
+    }
+    let passing = Passing { velocity: traveler.velocity, barred: w.rest_of(blocks, one) }
+    if portal.arrives == .Platform {
+        if from == portal.there && w.carries_newcomer(one) {
+            w.bar(blocks, one)
+            return .Stays
+        }
+        let place = if from == portal.there { w.game.spawn.place } else { portal.there }
+        w.visit(blocks, place)
+        let ground = w.prepare(ChunkPos.of(if from == portal.there { w.game.spawn.pos } else { PLATFORM }), SITE)
+        if ground != .Ready { return w.hold_back(one, from, ground) }
+        let way = if from == portal.there { w.way_home(blocks, one, traveler) } else { w.way_to_platform(blocks, portal, one, traveler) }
+        w.keep_portal_open(chunk_at(way.goal.point()))
+        w.go_to(from)
+        passing.velocity = way.velocity
+        let _ = w.cross(blocks, one, place, way.goal, .Some(way.turn), .Some(passing))
+        w.go_to(from)
+        return .Gone
+    }
+    let opening = w.portal_around(blocks, pos)
+    let scale = blocks.dimension(from).scale / blocks.dimension(place).scale
+    let limit = (BORDER - NEAR_BACK).to_f64()
+    let target = BlockPos {
+        x: std.f64.floor(std.num.clamp(traveler.at.x * scale, -limit, limit)).to_i32(), y: std.f64.floor(traveler.at.y).to_i32(),
+        z: std.f64.floor(std.num.clamp(traveler.at.z * scale, -limit, limit)).to_i32(),
+    }
+    let range = if place == portal.there { NEAR_THERE } else { NEAR_BACK }
+    w.visit(blocks, place)
+    let ground = w.prepare(ChunkPos.of(target), std.num.max(range / 16, SITE))
+    if ground != .Ready { return w.hold_back(one, from, ground) }
+    let exit = if w.nearest_portal(blocks, portal, target, range) is .Some(near) { w.portal_around(blocks, near) } else { w.build_portal(blocks, portal, target, opening.along) }
+    w.keep_portal_open(ChunkPos.of(exit.corner))
+    w.go_to(from)
+    let turn: Option<(f32, f32)> = .None
+    if exit.along != opening.along {
+        turn = .Some((turned(traveler.yaw, 90.0), traveler.pitch))
+        passing.velocity = entity.Spot { x: -traveler.velocity.z, y: traveler.velocity.y, z: traveler.velocity.x }
+    }
+    let _ = w.cross(blocks, one, place, traveler.place_in(opening, exit), turn, .Some(passing))
+    w.go_to(from)
+    .Gone
+}
+
+/// After everybody has moved. What flies goes through at once, the others at the beginning of the next tick.
+fn World.settle_knocks(mut w: World, blocks: Blocks) {
+    if w.knocks.is_empty() { return }
+    w.knocks.sort_by { a, b => a.0.cmp(b.0) }
+    let last = 0i32
+    for (id, cell) in std.mem.take(mut w.knocks) {
+        // Who waits touches the portal in every tick again.
+        if id == last { continue }
+        last = id
+        let .Some(one) = w.entity_of(id) else { continue }
+        if w.barred(one) > 0 {
+            w.bar(blocks, one)
+        } else if !(one is .Projectile { .. }) || w.go_through(blocks, one, BlockPos { x: cell.x, y: cell.y, z: cell.z }) == .Waits {
+            w.knocks.push((id, cell))
+        }
+    }
+}
+
+fn World.take_through_portals(mut w: World, blocks: Blocks) {
+    w.take_players_through(blocks)
+    if w.knocks.is_empty() { return }
+    for (id, cell) in std.mem.take(mut w.knocks) {
+        let .Some(one) = w.entity_of(id) else { continue }
+        if w.herd.rides.vehicle_of(id).is_some() { continue }
+        if w.go_through(blocks, one, BlockPos { x: cell.x, y: cell.y, z: cell.z }) == .Waits { w.knocks.push((id, cell)) }
+    }
+}
+
+fn World.take_players_through(mut w: World, blocks: Blocks) {
+    let i = 0u64
+    while i < w.players.len() {
+        let id = w.players[i].id
+        w.wait_in_portal(blocks, i)
+        if i < w.players.len() && w.players[i].id == id { i += 1 }
+    }
+}
+
+/// Who leaves a portal too early does not begin from nothing again at once.
+const LOST_WAIT: i32 = 4
+
+fn World.wait_in_portal(mut w: World, blocks: Blocks, i: u64) {
+    let (id, was_barred, waited) = (w.players[i].id, w.players[i].barred, w.players[i].waited)
+    if was_barred > 0 && !w.players[i].is_crossing { w.players[i].barred -= 1 }
+    let is_free = w.players[i].health > 0.0 && w.players[i].mode != .Spectator && !w.is_riding(i)
+    let at: Option<entity.Cell> = if is_free { w.players[i].at_portal } else { .None }
+    if at is .Some(cell) {
+        let pos = BlockPos { x: cell.x, y: cell.y, z: cell.z }
+        if w.players[i].barred > 0 {
+            w.players[i].barred = SHORT_REST
+        } else if waited < w.wait_for(blocks, i, pos) {
+            w.players[i].waited += 1
+        } else if w.go_through(blocks, .Player { id }, pos) == .Gone {
+            return
+        }
+    } else if waited > 0 {
+        w.players[i].waited = std.num.max(waited - LOST_WAIT, 0)
+    }
+    if w.players[i].barred != was_barred || w.players[i].waited != waited { w.players[i].changed = true }
+}
+
+fn World.wait_for(w: World, blocks: Blocks, i: u64, pos: BlockPos) -> i32 {
+    if blocks.portal(w.chunks.get(pos)) is .Some(portal) && portal.arrives == .Platform { return 0 }
+    if w.players[i].mode.is_mortal() { w.game.portals.delay } else { w.game.portals.creative_delay }
+}

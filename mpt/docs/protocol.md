@@ -54,6 +54,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - `drive` is what a client says about the vehicle that it steers itself, such as a saddled pig under a player with a carrot
   on a stick: where the vehicle is now (`to`, its feet), where it looks and whether it stands. The player has no physics,
   so the test says the way. A player turns in the saddle with `move` and `yaw`; its place in that `move` counts for nothing.
+- `paddle` says which paddles of the steered boat move (`left`, `right`). `keys` says which movement keys are `held` from
+  now on: `forward`, `backward`, `left`, `right`, `jump`.
 - `write` sends the four `lines` of a sign, for its front or, with `back: true`, its back.
 - `press` presses a button of a window by its number, `choose` picks one item of the bundle in `slot`, `shut` closes a slot
   of a crafter.
@@ -219,6 +221,7 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - `fuse` in `state` is the ticks until primed TNT explodes, when the client is told.
 - `swelling`, `charged` and `lit` in `state` are of a creeper: the way it swells (1 or -1), and whether it is charged or
   has been lit. They are told when they are others than before, at first when they are not -1 and false.
+- `left_paddle` and `right_paddle` in `state` say whether a boat rows with them.
 - `boost` in `state` is the ticks that the boost of a ridden pig takes, 0 when it is over.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.

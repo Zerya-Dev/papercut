@@ -70,6 +70,7 @@ fn World.has(w: World, entity: Entity) -> bool {
         .Orb { id } => w.orbs.find(id).is_some(),
         .Tnt { id } => w.tnt.find(id).is_some(),
         .Projectile { id } => w.projectiles.find(id).is_some(),
+        .Vehicle { id } => w.herd.vehicles.find(id).is_some(),
     }
 }
 
@@ -91,7 +92,7 @@ fn World.reach_player(mut w: World, entity: Entity) -> Option<u64> {
 fn World.count_players(w: World) -> u64 {
     let count = w.players.len()
     for other in w.game.away { count += other.players.len() }
-    count
+    count + w.game.absent.len()
 }
 
 pub fn Engine.count_players(e: Engine) -> u64 { e.world.count_players() }
@@ -136,12 +137,13 @@ fn World.place_for(w: World, blocks: Blocks, input: Input) -> u8 {
 
 /// Brings everybody home and forgets the other dimensions.
 fn World.close_others(mut w: World, blocks: Blocks) {
+    for absent in move std.mem.take(mut w.game.absent) { w.come_back(blocks, move absent) }
     if w.game.away.is_empty() { return }
     for place in w.open_places() {
         if place == OVERWORLD_PLACE { continue }
         w.go_to(place)
         while !w.players.is_empty() {
-            w.cross_player(blocks, 0, OVERWORLD_PLACE, w.game.spawn.pos.standing())
+            w.cross_player(blocks, 0, OVERWORLD_PLACE, w.game.spawn.pos.standing(), .None)
             w.go_to(place)
         }
     }
@@ -151,23 +153,38 @@ fn World.close_others(mut w: World, blocks: Blocks) {
 }
 
 /// Moves an entity with all who ride it into another dimension, and returns what it is there: everybody but a player gets a new
-/// number. Portals will come through here too. Whoever calls it is in the dimension of the entity before, and in the new one after it.
-fn World.cross(mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Spot, turn: Option<(f32, f32)>) -> Option<Entity> {
+/// number. `passing` says what it takes along, or else it goes on only on the axes of `keeps`. Whoever calls it is in the dimension of the entity before, and in the new one after it.
+fn World.cross(
+    mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Spot, turn: Option<(f32, f32)>, passing: Option<Passing> = .None, keeps: entity.Axes = entity.ALL_AXES,
+) -> Option<Entity> {
     match entity {
         .Player { id } => {
-            w.cross_player(blocks, w.find_player(id)?, place, goal)
-            let i = w.players.len() - 1
-            if turn is .Some((yaw, pitch)) { w.players[i].face(yaw, pitch) }
+            w.cross_player(blocks, w.find_player(id)?, place, goal, turn, passing.is_some())
+            if passing is .Some(passing) {
+                let i = w.players.len() - 1
+                w.players[i].barred = passing.barred
+                w.players[i].changed = true
+            }
             .Some(entity)
         }
-        .Mob { id } => .Some(.Mob { id: w.cross_tower(blocks, id, place, goal, turn)? }),
+        .Mob { id } => {
+            let mob = w.herd.keep_one(blocks.entities, blocks.shelf(w.game.variants), id)?
+            mob.velocity = mob.velocity.only(keeps)
+            .Some(.Mob { id: w.cross_tower(blocks, id, .Mob(mob), place, goal, turn, passing) })
+        }
+        .Vehicle { id } => {
+            let one = w.herd.keep_vehicle(blocks.entities, blocks.shelf(w.game.variants), id)?
+            one.velocity = one.velocity.only(keeps)
+            .Some(.Vehicle { id: w.cross_tower(blocks, id, .Vehicle(one), place, goal, turn, passing) })
+        }
         .Item { id } => {
             let kept = w.drops.keep_one(blocks.shelf(w.game.variants), id)?
             w.drops.take_out_one(id)
             w.visit(blocks, place)
             kept.at = goal.point()
-            kept.velocity.y = 0.0
-            kept.on_ground = true
+            let (velocity, barred) = carried_speed(kept.velocity, kept.barred, passing, keeps)
+            kept.velocity = velocity
+            kept.barred = barred
             if turn is .Some((yaw, _)) { kept.yaw = yaw }
             .Some(.Item { id: w.bring_drop(blocks, kept) })
         }
@@ -176,7 +193,9 @@ fn World.cross(mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Sp
             w.orbs.take_out_one(id)
             w.visit(blocks, place)
             kept.at = goal.point()
-            kept.velocity.y = 0.0
+            let (velocity, barred) = carried_speed(kept.velocity, kept.barred, passing, keeps)
+            kept.velocity = velocity
+            kept.barred = barred
             .Some(.Orb { id: w.bring_orb(kept) })
         }
         .FallingBlock { id } => {
@@ -184,7 +203,9 @@ fn World.cross(mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Sp
             w.falling.take_out_one(id)
             w.visit(blocks, place)
             kept.at = goal.point()
-            kept.velocity.y = 0.0
+            let (velocity, barred) = carried_speed(kept.velocity, kept.barred, passing, keeps)
+            kept.velocity = velocity
+            kept.barred = barred
             .Some(.FallingBlock { id: w.bring_falling(kept) })
         }
         .Tnt { id } => {
@@ -192,94 +213,146 @@ fn World.cross(mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Sp
             w.tnt.take_out_one(id)
             w.visit(blocks, place)
             kept.at = goal.point()
-            kept.velocity.y = 0.0
+            let (velocity, barred) = carried_speed(kept.velocity, kept.barred, passing, keeps)
+            kept.velocity = velocity
+            kept.barred = barred
             .Some(.Tnt { id: w.bring_tnt(kept) })
         }
         .Projectile { id } => {
             let kept = w.projectiles.keep_one(blocks.shelf(w.game.variants), id)?
             w.projectiles.take_out_one(id)
+            w.tell_gone(id)
             w.visit(blocks, place)
             kept.at = goal.point()
-            kept.velocity.y = 0.0
+            let (velocity, barred) = carried_speed(kept.velocity, kept.barred, passing, keeps)
+            kept.velocity = velocity
+            kept.barred = barred
+            if turn is .Some((yaw, _)) { kept.yaw = yaw }
             let i = w.add_projectile(blocks, kept, w.herd.seed_of(w.herd.next_id))
             .Some(.Projectile { id: w.projectiles.list[i].id })
         }
     }
 }
 
+fn carried_speed(velocity: entity.Spot, barred: i32, passing: Option<Passing>, keeps: entity.Axes) -> (entity.Spot, i32) {
+    if passing is .Some(passing) { (passing.velocity, passing.barred) } else { (velocity.only(keeps), barred) }
+}
+
 /// Riders arrive before what they ride. Players among them stay who they are and sit down again.
-fn World.cross_tower(mut w: World, blocks: Blocks, id: i32, place: u8, goal: Spot, turn: Option<(f32, f32)>) -> Option<i32> {
-    let kept = w.herd.keep_one(blocks.entities, blocks.shelf(w.game.variants), id)?
-    let old = kept.at
-    let (yaw, pitch) = turn ?? (kept.yaw, kept.pitch)
-    let turned = (yaw - kept.yaw, pitch - kept.pitch)
+fn World.cross_tower(mut w: World, blocks: Blocks, id: i32, move kept: Root, place: u8, goal: Spot, turn: Option<(f32, f32)>, passing: Option<Passing>) -> i32 {
+    let (old, old_yaw, old_pitch) = match kept { .Mob(mob) => (mob.at, mob.yaw, mob.pitch), .Vehicle(one) => (one.at, one.yaw, one.pitch) }
+    let (yaw, pitch) = turn ?? (old_yaw, old_pitch)
+    let turned = (yaw - old_yaw, pitch - old_pitch)
+    let tower = w.herd.rides.above(id)
     let persons: Vec<(PlayerId, (u64, u64), Spot)> = []
-    for person in w.herd.rides.above(id) {
-        let .Some(i) = w.players.find_index({ p => p.id.number() == person }) else { continue }
-        let .Some(v) = w.herd.find(w.vehicle_of(w.players[i].id) ?? continue) else { continue }
+    let beside: Vec<entity.Spot> = []
+    // Whoever sat down last gets off first, and learns who still sits there.
+    for back in 0..tower.len() {
+        let rider = tower[tower.len() - 1 - back]
+        let .Some(vehicle) = w.herd.rides.vehicle_of(rider) else { continue }
+        let .Some(i) = w.players.find_index({ p => p.id.number() == rider }) else {
+            w.let_off(blocks, rider)
+            if w.herd.place_of(rider) is .Some(at) { beside.push(goal.point().plus(at.minus(old))) }
+            continue
+        }
+        let ridden = w.uuid_of_ridden(vehicle)
+        w.get_off(blocks, i)
         let p = w.players[i]
-        persons.push((p.id, w.herd.lives[v].uuid, Spot { x: goal.x + p.x - old.x, y: goal.y + p.y - old.y, z: goal.z + p.z - old.z }))
+        persons.push((p.id, ridden, Spot { x: goal.x + p.x - old.x, y: goal.y + p.y - old.y, z: goal.z + p.z - old.z }))
     }
+    persons.reverse()
+    beside.reverse()
     let from = w.place
     for (person, _, spot) in persons {
         w.go_to(from)
         let .Some(i) = w.find_player(person) else { continue }
         let (own_yaw, own_pitch) = (w.players[i].yaw + turned.0, std.num.clamp(w.players[i].pitch + turned.1, -90.0, 90.0))
-        if w.vehicle_of(person).is_some() {
-            w.slip_off(i)
-            w.game.outputs.push(.PlayerTeleported { player: person })
-        }
-        w.cross_player(blocks, i, place, spot)
-        let k = w.players.len() - 1
-        w.players[k].face(wrap_degrees(own_yaw.to_f64()).to_f32(), own_pitch)
+        w.cross_player(blocks, i, place, spot, .Some((wrap_degrees(own_yaw.to_f64()).to_f32(), own_pitch)), passing.is_some())
     }
     w.go_to(from)
-    w.herd.take_tower(id)
+    tower.push(id)
+    for one in tower { if w.herd.find(one).is_some() || w.herd.vehicles.find(one).is_some() { w.herd.take_tower(one) } }
     w.herd.sweep()
+    w.renew_hulls()
     w.collect_events()
     w.visit(blocks, place)
-    let root = w.herd.bring_across(blocks.entities, kept)
+    let root = match kept { .Mob(mob) => w.herd.bring_across(blocks.entities, mob), .Vehicle(one) => w.bring_vehicle(blocks, one, true) }
     w.clothe(blocks)
-    if w.herd.find(root) is .Some(k) { w.herd.put_at(k, goal.point(), turn) }
-    let tower = w.herd.rides.above(root)
-    tower.push(root)
+    if w.herd.find(root) is .Some(k) {
+        w.herd.put_at(k, goal.point(), turn)
+        if passing is .Some(passing) { passing.give(mut w.herd.bodies[k]) }
+    }
+    if w.herd.vehicles.find(root) is .Some(v) {
+        w.herd.put_vehicle_at(v, goal.point(), turn)
+        if passing is .Some(passing) { passing.give(mut w.herd.vehicles.list[v].body) }
+    }
+    w.renew_hulls()
+    let arrived = w.herd.rides.above(root)
+    // They arrive where they got off, and only their own turn brings them back to their seats.
+    for k in 0..arrived.len() { if k < beside.len() { w.herd.move_one(arrived[k], beside[k]) } }
+    arrived.push(root)
+    // Mobs sit down after the players, who learn their own seats before.
+    let after: Vec<(i32, i32)> = []
+    for one in arrived {
+        let .Some(under) = w.herd.rides.vehicle_of(one) else { continue }
+        if persons.any({ p => p.1 == w.uuid_of_ridden(under) }) { after.push((one, under)) }
+    }
+    for (one, _) in after { w.herd.rides.leave(one) }
     for (person, vehicle, _) in persons {
         let .Some(i) = w.find_player(person) else { continue }
-        for one in tower { if w.herd.find(one) is .Some(k) && w.herd.lives[k].uuid == vehicle { let _ = w.get_on(blocks, i, one, .Forced) } }
+        if arrived.find_index({ one => w.uuid_of_ridden(one) == vehicle }) is .Some(k) { let _ = w.get_on(blocks, i, arrived[k], .Forced) }
     }
+    for (one, under) in after { let _ = w.herd.mount(blocks.entities, one, under, .Forced) }
     w.collect_events()
-    .Some(root)
+    root
 }
 
-/// He keeps everything but what belongs to the dimension that he leaves. In the new one he is the last of `players`.
-fn World.cross_player(mut w: World, blocks: Blocks, i: u64, place: u8, goal: Spot) {
+fn World.cross_player(mut w: World, blocks: Blocks, i: u64, place: u8, goal: Spot, turn: Option<(f32, f32)>, by_portal: bool = false) {
+    let (from, was_crossing) = (w.place, w.players[i].is_crossing)
+    let .Some(player) = w.take_out(blocks, i) else { return }
+    w.visit(blocks, place)
+    let id = player.id
+    if place == from { player.is_crossing = was_crossing }
+    if turn is .Some((yaw, pitch)) { player.face(yaw, pitch) }
+    let (yaw, pitch) = (player.yaw, player.pitch)
+    w.put_in(move player, goal)
+    w.game.outputs.push(.PlayerCrossed { player: id, at: goal, yaw, pitch, by_portal, was_awake: w.chunks.is_awake(goal.chunk(), w.game.tick) })
+}
+
+/// He keeps everything but what belongs to the dimension that he leaves.
+fn World.take_out(mut w: World, blocks: Blocks, i: u64) -> Option<Player> {
     w.slip_off(i)
     w.close_window(blocks, i, true)
-    let .Some(player) = w.players.try_remove(i) else { return }
+    let player = w.players.try_remove(i)?
     w.players_hash = replaced(w.players_hash, player.hash, 0)
     if player.anchor is .Some(anchor) {
         w.lost_anchors.push(anchor)
         w.loading.centers.push((player.id, .None))
     }
-    w.visit(blocks, place)
-    let id = player.id
     player.anchor = .None
     player.view_debt = 0
     player.warned_until = 0
     player.section = .None
-    player.came = w.herd.next_id - 1
     player.drift = entity.Spot {}
     player.ride_start = .None
     player.rested = .None
     player.writes = .None
     player.dig = Dig {}
-    player.fitted = Fitted { version: 0, at: goal, mode: player.mode }
     player.is_crossing = true
+    player.at_portal = .None
+    player.waited = 0
+    .Some(player)
+}
+
+/// In the new dimension he is the last of `players`.
+fn World.put_in(mut w: World, move player: Player, goal: Spot) {
+    player.came = w.herd.next_id - 1
+    player.fitted = Fitted { version: 0, at: goal, mode: player.mode }
     player.hash = player.entry()
     w.players_hash = replaced(w.players_hash, 0, player.hash)
     w.players.push(move player)
     w.place_player(w.players.len() - 1, goal)
-    w.game.outputs.push(.PlayerCrossed { player: id })
+    w.renew_horizon()
 }
 
 fn Player.face(mut p: Player, yaw: f32, pitch: f32) {

@@ -15,6 +15,16 @@ priv const FIELD_POINTS: u8 = 8
 priv const FIELD_CRITICAL: u8 = 8
 priv const FIELD_PIERCES: u8 = 9
 priv const FIELD_IN_GROUND: u8 = 10
+priv const FIELD_HURT_TIME: u8 = 8
+priv const FIELD_LEANS: u8 = 9
+priv const FIELD_DAMAGE: u8 = 10
+/// The left one, and the right one comes after it.
+priv const FIELD_PADDLES: u8 = 11
+priv const FIELD_ROCKS: u8 = 13
+// Those of carts have the same numbers.
+priv const FIELD_SHOWN: u8 = 11
+priv const FIELD_DISPLAY_OFFSET: u8 = 12
+priv const FIELD_BURNS: u8 = 13
 priv const PICKUP_VOLUME: f32 = 0.2
 
 /// Something without a life, as somebody sees it who did not see it before.
@@ -26,7 +36,7 @@ struct ThingPortrait { id: i32, uuid: Uuid, place: Place, motion: Motion, turn: 
 struct ShotNumbers { type: u16, owner: i32 }
 
 @derive(Copy, Eq)
-enum ThingLooks { Item { stack: item.Stack, is_alight: bool }, Block { state: u16, from: world.BlockPos }, Orb { points: i32, is_alight: bool }, Tnt { fuse: i32, state: u16, frost: i32 }, Arrow { is_alight: bool, is_critical: bool, pierces: u8, in_ground: bool } }
+enum ThingLooks { Item { stack: item.Stack, is_alight: bool }, Block { state: u16, from: world.BlockPos }, Orb { points: i32, is_alight: bool }, Tnt { fuse: i32, state: u16, frost: i32 }, Arrow { is_alight: bool, is_critical: bool, pierces: u8, in_ground: bool }, Vehicle { is_alight: bool, wear: entity.Wear, paddles: [bool; 2], rocks: i32 }, Cart { is_alight: bool, wear: entity.Wear, shown: Option<u16>, display_offset: Option<i32>, burns: bool } }
 
 /// What lies around or falls, for those who tell players about it.
 trait Thing {
@@ -114,6 +124,26 @@ impl Thing for entity.Projectile {
     fn shot(p: entity.Projectile) -> Option<ShotNumbers> { .Some(ShotNumbers { type: p.sight.type, owner: p.owner_id }) }
 }
 
+impl Thing for entity.Vehicle {
+    fn id(v: entity.Vehicle) -> i32 { v.id }
+    fn uuid(v: entity.Vehicle) -> (u64, u64) { v.uuid }
+    fn body(v: entity.Vehicle) -> view entity.Body { v.body }
+    fn born(v: entity.Vehicle) -> (entity.Spot, entity.Spot) { v.born }
+    fn born_pitch(v: entity.Vehicle) -> f32 { v.body.pitch }
+    fn looks(v: entity.Vehicle) -> ThingLooks { vehicle_looks(v, v.cart.fuel > 0) }
+    /// The flames show only after its first turn.
+    fn looks_at_birth(v: entity.Vehicle) -> ThingLooks { vehicle_looks(v, false) }
+    fn has_gravity(v: entity.Vehicle) -> bool { v.has_gravity }
+    fn range(v: entity.Vehicle) -> f64 { v.sight.range }
+    fn pause(v: entity.Vehicle) -> u32 { v.sight.pause }
+    fn shot(v: entity.Vehicle) -> Option<ShotNumbers> { .Some(ShotNumbers { type: v.sight.type, owner: 0 }) }
+}
+
+fn vehicle_looks(v: entity.Vehicle, burns: bool) -> ThingLooks {
+    if v.is_hull { return .Vehicle { is_alight: v.plight.is_alight, wear: v.wear, paddles: v.hull.paddles, rocks: v.hull.rocks } }
+    .Cart { is_alight: v.plight.is_alight, wear: v.wear, shown: v.cart.shown, display_offset: v.cart.display_offset, burns }
+}
+
 /// What was sent about it, and to whom.
 struct TrackedThing {
     portrait: ThingPortrait,
@@ -125,6 +155,8 @@ struct TrackedThing {
     section: (i32, i32, i32),
     /// Its viewers know that it is gone.
     is_gone: bool = false,
+    /// Who sits on it.
+    riders: Vec<i32> = [],
 }
 
 fn TrackedThing.of<T: Thing>(thing: T) -> TrackedThing {
@@ -187,6 +219,45 @@ priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], within: u8, se
     known.truncate(kept)
 }
 
+/// Tells about all vehicles from place `next` on whose numbers are below `end`.
+fn Tracker.tell_vehicles(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec<Seat>, end: i32, has_rides: bool, mut next: u64, mut news: HerdNews) {
+    let list = w.herd.vehicles.list
+    while next < list.len() && list[next].id < end {
+        let id = list[next].id
+        t.drop_vehicles(next, id, mut news)
+        if next == t.vehicles.len() || t.vehicles[next].portrait.id != id { let _ = t.vehicles.insert(next, TrackedThing.of(list[next])) ?? () }
+        t.vehicles[next].tell_vehicle(w, blocks, list[next], has_rides, seats, mut news)
+        next += 1
+    }
+}
+
+/// Those from place `next` on with a number below `end` are no longer in the world.
+fn Tracker.drop_vehicles(mut t: Tracker, next: u64, end: i32, mut news: HerdNews) {
+    while next < t.vehicles.len() && t.vehicles[next].portrait.id < end {
+        t.vehicles[next].tell(.Disappears { id: t.vehicles[next].portrait.id }, mut news)
+        let _ = t.vehicles.remove(next) ?? { return }
+    }
+}
+
+priv fn TrackedThing.tell_vehicle(mut t: TrackedThing, w: world.World, blocks: world.Blocks, v: entity.Vehicle, has_rides: bool, seats: Vec<Seat>, mut news: HerdNews) {
+    let section = section_at(v.body.at)
+    let range = v.sight.range
+    let has_others = false
+    if has_rides {
+        let riders = w.shown_riders(v.id)
+        has_others = riders != t.riders
+        t.riders = riders
+        if !t.riders.is_empty() { range = std.num.max(range, seen_above(w, blocks, v.id)) }
+    }
+    let is_new = section != t.section || t.counter == 0
+    if seats.any({ s => s.looks_anew }) || is_new || has_others {
+        t.section = section
+        t.choose_viewers(w.place, v.body.at, range, is_new, seats, mut news)
+    }
+    if has_others { t.tell(.Riders { ride: Ride { vehicle: v.id, riders: t.riders.clone() } }, mut news) }
+    t.send(v, mut news)
+}
+
 fn forget_viewer(mut things: Vec<TrackedThing>, player: world.PlayerId, mut seen: Vec<i32>) {
     for t in mut things {
         if t.viewers.contains(player.raw) { seen.push(t.portrait.id) }
@@ -195,7 +266,7 @@ fn forget_viewer(mut things: Vec<TrackedThing>, player: world.PlayerId, mut seen
 }
 
 /// Who sees a falling block that lands now, or TNT that ends. They hear nothing more about it.
-fn Tracker.lose_thing(mut t: Tracker, id: i32) -> Vec<u32> { lose(mut t.falling, id) ?? lose(mut t.tnt, id) ?? lose(mut t.projectiles, id) ?? [] }
+fn Tracker.lose_thing(mut t: Tracker, id: i32) -> Vec<u32> { lose(mut t.falling, id) ?? lose(mut t.tnt, id) ?? lose(mut t.projectiles, id) ?? lose(mut t.vehicles, id) ?? [] }
 
 /// Who hears of an item at once. One that is gone within its tick stays unknown.
 fn Tracker.hear_drop(mut t: Tracker, w: world.World, id: i32, seats: Vec<Seat>, mut news: HerdNews) {
@@ -211,6 +282,20 @@ fn Tracker.hear_drop(mut t: Tracker, w: world.World, id: i32, seats: Vec<Seat>, 
         thing.viewers = viewers.clone()
         told = .ThingAppears { thing: thing.portrait }
         let _ = t.drops.insert(place_in(t.drops, id), move thing) ?? ()
+    }
+    let who = news.audience(viewers)
+    news.events.push(Notice { who, news: told })
+}
+
+fn Tracker.hear_launch(mut t: Tracker, w: world.World, id: i32, seats: Vec<Seat>, mut news: HerdNews) {
+    let (viewers, told): (Vec<u32>, MobNews) = ([], .Disappears { id })
+    if w.herd.vehicles.find(id) is .Some(i) {
+        let vehicle = w.herd.vehicles.list[i]
+        let thing = TrackedThing.of(vehicle)
+        viewers = [s.player.raw for s in seats if s.in_world && s.sees_mob(w.place, vehicle.body.at, vehicle.sight.range)]
+        thing.viewers = viewers.clone()
+        told = .ThingAppears { thing: thing.portrait }
+        let _ = t.vehicles.insert(place_in(t.vehicles, id), move thing) ?? ()
     }
     let who = news.audience(viewers)
     news.events.push(Notice { who, news: told })
@@ -248,6 +333,7 @@ fn Tracker.viewers_of_drop(t: Tracker, id: i32) -> Vec<u32> {
     for p in t.tnt { if p.portrait.id == id { return p.viewers.clone() } }
     for p in t.projectiles { if p.portrait.id == id { return p.viewers.clone() } }
     for o in t.orbs { if o.portrait.id == id { return o.viewers.clone() } }
+    for v in t.vehicles { if v.portrait.id == id { return v.viewers.clone() } }
     []
 }
 
@@ -260,6 +346,7 @@ priv fn TrackedThing.choose_viewers(mut t: TrackedThing, within: u8, at: entity.
             if !was_seen {
                 let who = news.audience([s.player.raw])
                 news.notices.push(Notice { who, news: .ThingAppears { thing: t.portrait } })
+                if !t.riders.is_empty() { news.notices.push(Notice { who, news: .Riders { ride: Ride { vehicle: t.portrait.id, riders: t.riders.clone() } } }) }
             }
         } else if was_seen && s.in_world {
             let who = news.audience([s.player.raw])
@@ -340,7 +427,7 @@ fn put_thing(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, t: Thin
         .Orb { .. } => (data.orb_type, 0),
         .Block { state, .. } => (data.falling_block_type, data.blocks.shown(state)),
         .Tnt { .. } => (data.tnt_type, 0),
-        .Arrow { .. } => (0, 0),
+        .Arrow { .. } | .Vehicle { .. } | .Cart { .. } => (0, 0),
     }
     if t.shot is .Some(shot) { kind = shot.type.to_i32()
         detail = shot.owner }
@@ -358,6 +445,12 @@ fn put_gift(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, gift: Th
     put_thing(mut out, data, items, gift)
     data.packets.play_out.put(mut out, sound)
     data.packets.play_out.put(mut out, .RemoveEntities { entities: [VarInt(gift.id)] })
+}
+
+fn push_wear(mut fields: Vec<DataField>, wear: entity.Wear, old: entity.Wear) {
+    if wear.ticks != old.ticks { fields.push(DataField { number: FIELD_HURT_TIME, value: .Int { value: VarInt(wear.ticks) } }) }
+    if wear.leans_back != old.leans_back { fields.push(DataField { number: FIELD_LEANS, value: .Int { value: VarInt(if wear.leans_back { -1 } else { 1 }) } }) }
+    if wear.damage != old.damage { fields.push(DataField { number: FIELD_DAMAGE, value: .Float { value: wear.damage } }) }
 }
 
 /// What differs from `before`, or from what everybody expects.
@@ -386,6 +479,21 @@ fn put_looks(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, id: i32
             if is_critical != was_critical { fields.push(DataField { number: FIELD_CRITICAL, value: .Byte { value: if is_critical { 1 } else { 0 } } }) }
             if pierces != old_pierces { fields.push(DataField { number: FIELD_PIERCES, value: .Byte { value: pierces } }) }
             if in_ground != was_in_ground { fields.push(DataField { number: FIELD_IN_GROUND, value: .Bool { value: in_ground } }) }
+        },
+        .Vehicle { is_alight, wear, paddles, rocks } => {
+            let (was_alight, old, old_paddles, old_rocks): (bool, entity.Wear, [bool; 2], i32) = if before is .Some(.Vehicle { is_alight: a, wear: w, paddles: p, rocks: r }) { (a, w, p, r) } else { (false, entity.Wear {}, [false; 2], 0) }
+            if is_alight != was_alight { fields.push(flames_field(is_alight)) }
+            push_wear(mut fields, wear, old)
+            for i in 0..2u8 { if paddles[i.to_u64()] != old_paddles[i.to_u64()] { fields.push(DataField { number: FIELD_PADDLES + i, value: .Bool { value: paddles[i.to_u64()] } }) } }
+            if rocks != old_rocks { fields.push(DataField { number: FIELD_ROCKS, value: .Int { value: VarInt(rocks) } }) }
+        },
+        .Cart { is_alight, wear, shown, display_offset, burns } => {
+            let (was_alight, old, old_shown, old_offset, burned): (bool, entity.Wear, Option<u16>, Option<i32>, bool) = if before is .Some(.Cart { is_alight: a, wear: w, shown: s, display_offset: d, burns: b }) { (a, w, s, d, b) } else { (false, entity.Wear {}, .None, .None, false) }
+            if is_alight != was_alight { fields.push(flames_field(is_alight)) }
+            push_wear(mut fields, wear, old)
+            if shown != old_shown && shown is .Some(state) { fields.push(DataField { number: FIELD_SHOWN, value: .MaybeBlockState { value: VarInt(data.blocks.shown(state)) } }) }
+            if display_offset != old_offset && display_offset is .Some(offset) { fields.push(DataField { number: FIELD_DISPLAY_OFFSET, value: .Int { value: VarInt(offset) } }) }
+            if burns != burned { fields.push(DataField { number: FIELD_BURNS, value: .Bool { value: burns } }) }
         },
         .Block { from, .. } => fields.push(DataField { number: FIELD_FROM, value: .Pos { value: from } }),
     }

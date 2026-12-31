@@ -1,0 +1,108 @@
+/// Carts that burn: one with a furnace, and one with TNT.
+namespace world
+
+const LIT: u8 = 70
+/// Together they are the fuse that a blow leaves.
+const PART_OF_FUSE: i32 = 20
+const STRONGEST_BLAST: f64 = 128.0
+const FASTEST_BLAST: f64 = 5.0
+const POWER_OF_SPEED: f64 = 1.5
+/// The square of the speed from which a blow or a wall sets it off.
+const DANGEROUS_SPEED: f64 = 0.01
+const DANGEROUS_FALL: f64 = 3.0
+const SPEED_OF_FALL: f64 = 0.1
+
+/// He feeds it with what is in this hand, and it goes away from him. False if that is no fuel or too much.
+fn World.feed_furnace(mut w: World, blocks: Blocks, i: u64, k: u64, is_off_hand: bool) -> bool {
+    let kind = w.herd.vehicles.list[k].kind.to_u64()
+    let .Some(furnace) = blocks.entities.vehicles[kind].cart.furnace else { return false }
+    let held = w.players[i].bag.slots[w.players[i].slot_of(is_off_hand)]
+    if w.players[i].mode == .Spectator || held.is_empty() || !blocks.entities.vehicles[kind].cart.fuels.contains(held.item) { return false }
+    let fuel = w.herd.vehicles.list[k].cart.fuel + furnace.ticks
+    if fuel > furnace.most { return false }
+    w.use_up(blocks, i, is_off_hand)
+    let (feet, at) = (w.players[i].feet(), w.herd.vehicles.list[k].body.at)
+    w.herd.vehicles.list[k].cart.fuel = fuel
+    w.herd.vehicles.list[k].cart.push_x = at.x - feet.x
+    w.herd.vehicles.list[k].cart.push_y = 0.0
+    w.herd.vehicles.list[k].cart.push_z = at.z - feet.z
+    true
+}
+
+fn World.explosive_of(w: World, blocks: Blocks, i: u64) -> Option<entity.Explosive> { blocks.entities.vehicles[w.herd.vehicles.list[i].kind.to_u64()].cart.explosive.clone() }
+
+/// It begins to burn, unless it does already. With the rule `tnt_explodes` off nobody sees it.
+fn World.light_cart(mut w: World, explosive: entity.Explosive, i: u64, fuse: i32) {
+    w.herd.vehicles.list[i].cart.fuse = fuse
+    if !w.game.blasts.tnt_explodes { return }
+    w.herd.note(.Status { id: w.herd.vehicles.list[i].id, code: LIT })
+    if fields_before(w.herd.vehicles.list[i].extra).number("Silent") is .Some(silent) && silent != 0.0 { return }
+    w.herd.note(.Sound { sound: explosive.sound.at, from: .Blocks, at: w.herd.vehicles.list[i].body.at, volume: 1.0, pitch: 1.0 })
+}
+
+fn World.light_early(mut w: World, explosive: entity.Explosive, i: u64) {
+    if w.herd.vehicles.list[i].cart.fuse >= 0 { return }
+    let fuse = w.herd.vehicles.list[i].random.below(PART_OF_FUSE) + w.herd.vehicles.list[i].random.below(PART_OF_FUSE)
+    w.light_cart(explosive, i, fuse)
+}
+
+/// What its last way did to a cart with TNT: a deep fall blows it up, and an activator rail lights it.
+fn World.light_on_way(mut w: World, blocks: Blocks, i: u64) {
+    let .Some(explosive) = w.explosive_of(blocks, i) else { return }
+    let ride = w.herd.vehicles.list[i].ride
+    if ride.landed_from >= DANGEROUS_FALL {
+        w.blow_up_cart(blocks, explosive, i, ride.landed_from * SPEED_OF_FALL, Culprit {})
+        if w.herd.vehicles.list[i].is_out { return }
+    }
+    let is_told = ride.track is .Some(track) && track.deed == .Commands && track.is_powered
+    if is_told && w.game.blasts.tnt_explodes && w.herd.vehicles.list[i].cart.fuse < 0 { w.light_cart(explosive, i, explosive.fuse) }
+}
+
+/// The end of its turn: the fuse gets shorter, and a wall that it grazes at speed blows it up.
+fn World.burn_fuse(mut w: World, blocks: Blocks, i: u64) {
+    let .Some(explosive) = w.explosive_of(blocks, i) else { return }
+    let speed = w.herd.vehicles.list[i].body.velocity.flat_square()
+    let fuse = w.herd.vehicles.list[i].cart.fuse
+    if fuse > 0 { w.herd.vehicles.list[i].cart.fuse -= 1 }
+    if fuse == 0 || w.herd.vehicles.list[i].body.hit_side && speed >= DANGEROUS_SPEED { w.blow_up_cart(blocks, explosive, i, speed.sqrt(), Culprit {}) }
+}
+
+/// Fire and explosions light a cart with TNT instead of harming it, and an arrow that burns blows it up.
+fn World.set_off(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32, by: Culprit) -> bool {
+    let .Some(explosive) = w.explosive_of(blocks, i) else { return false }
+    if w.is_burning_arrow(blocks, by) && by.way is .Some(way) { w.blow_up_cart(blocks, explosive, i, way.square().sqrt(), by) }
+    if w.herd.vehicles.list[i].is_out { return true }
+    let facts = blocks.entities.harm(harm)
+    if !facts.is_fire && !facts.is_explosion && !w.is_burning_arrow(blocks, by) { return false }
+    let _ = w.herd.vehicles.list[i].wear.take(amount)
+    w.light_early(explosive, i)
+    true
+}
+
+fn World.is_burning_arrow(w: World, blocks: Blocks, by: Culprit) -> bool {
+    let .Some(.Projectile { id }) = by.direct else { return false }
+    let .Some(i) = w.projectiles.find(id) else { return false }
+    let shot = w.projectiles.list[i].shot
+    shot.plight.is_alight && blocks.entities.projectiles[shot.kind.to_u64()].stick.is_some()
+}
+
+/// A blow that would break it lights a cart with TNT that is on its way.
+fn World.set_off_on_way(mut w: World, blocks: Blocks, i: u64) -> bool {
+    let .Some(explosive) = w.explosive_of(blocks, i) else { return false }
+    if w.herd.vehicles.list[i].body.velocity.flat_square() < DANGEROUS_SPEED { return false }
+    w.light_early(explosive, i)
+    true
+}
+
+/// The faster it was, the stronger. Only one that burned spares rails. With the rule `tnt_explodes` off one that burns only goes away.
+fn World.blow_up_cart(mut w: World, blocks: Blocks, explosive: entity.Explosive, i: u64, speed: f64, by: Culprit) {
+    let (id, center, cart) = (w.herd.vehicles.list[i].id, w.herd.vehicles.list[i].body.at, w.herd.vehicles.list[i].cart)
+    if w.game.blasts.tnt_explodes {
+        let base = std.num.clamp((cart.power ?? explosive.power).to_f64(), 0.0, STRONGEST_BLAST)
+        let factor = std.num.clamp(cart.speed_power.to_f64(), 0.0, STRONGEST_BLAST)
+        let power = base + factor * w.herd.vehicles.list[i].random.double() * POWER_OF_SPEED * std.num.min(speed, FASTEST_BLAST)
+        let blame = Culprit { by: by.by, direct: .Some(.Vehicle { id }) }
+        w.explode(blocks, Blast { center, power: std.num.min(power, STRONGEST_BLAST).to_f32(), cause: .Tnt, by: blame, spares_rails: cart.fuse >= 0 })
+    } else if cart.fuse < 0 { return }
+    w.lose_vehicle(blocks, id)
+}

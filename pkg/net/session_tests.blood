@@ -900,3 +900,49 @@ test "clients know whether the dead come back at once, when they join and when i
         }
     }
 }
+
+test "players hear of what came between two ticks with the next one, and after a restart they see each other once one moves" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.None } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            let bob = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move bob.fd)
+            bob.enter(data, "Bob")?
+            wait_for_players(network, 2)
+            engine.let_in(network.take_inputs(counts(0, 0)))?
+            network.let_in(engine, engine.take_outputs())
+            engine.tick([])?
+            network.publish(engine, engine.take_outputs())
+            let (seen, number) = alice.tick(data)?
+            assert number == 1 && seen.any({ p => p is .Login { .. } }) && seen.any({ p => p is .AddEntity { .. } })
+            let _ = bob.tick(data)?
+            engine.reset(0)?
+            network.restart(engine, engine.take_outputs())
+            let (seen, number) = alice.tick(data)?
+            assert number == 0 && seen.any({ p => p is .RemoveEntities { .. } })
+            let _ = bob.tick(data)?
+            let seen_at: Vec<str> = []
+            for tick in 1..=4 {
+                let inputs: Vec<world.Input> = if tick == 3 { [.Command { player: world.PlayerId { raw: 2 }, text: "tp @s 1.5 66 0.5" }] } else { [] }
+                engine.tick(inputs)?
+                network.publish(engine, engine.take_outputs())
+                let (to_alice, number) = alice.tick(data)?
+                let (to_bob, _) = bob.tick(data)?
+                if to_alice.any({ p => p is .AddEntity { .. } }) { seen_at.push("alice $number") }
+                if to_alice.any({ p => p is .EntityPositionSync { .. } || p is .MoveEntityPos { .. } }) { seen_at.push("bob steps $number") }
+                if to_bob.any({ p => p is .AddEntity { .. } }) { seen_at.push("bob $number") }
+            }
+            assert std.text.join(seen_at, ", ") == "alice 3, bob 3, bob steps 4"
+        }
+    }
+}

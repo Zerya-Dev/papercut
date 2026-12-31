@@ -29,6 +29,7 @@ enum Contents {
     EnderChest,
     /// They lie there only while the window is open.
     Table,
+    Vehicle,
 }
 
 /// What has to be free, or the block does not open.
@@ -41,6 +42,8 @@ enum Gauge { Fixed { value: i16 }, Field { name: str } }
 
 @derive(Eq, Show)
 struct WindowType {
+    /// The name of its file, by which vehicles know it.
+    id: str,
     /// The client's names for its look and its title, alone and as a double chest.
     look: str,
     title: str,
@@ -76,6 +79,8 @@ pub struct Window {
     priv state: BlockState,
     /// The blocks whose stacks these are, in the order of the slots.
     priv halves: Vec<BlockPos>,
+    /// The number of the vehicle whose stacks these are, or 0.
+    priv vehicle: i32 = 0,
     /// What lies on a table.
     priv own: Vec<item.Stack> = [],
     priv own_sum: u64 = 0,
@@ -116,13 +121,14 @@ fn read_window(sheet: Sheet) -> WindowType fails { pack.BadPack } {
         }
     }
     WindowType {
-        look: sheet.text("type", "")?, title: sheet.text("title", "")?,
+        id: sheet.id.clone(), look: sheet.text("type", "")?, title: sheet.text("title", "")?,
         double_look: sheet.text("double_type", "")?, double_title: sheet.text("double_title", "")?,
         contents: match sheet.text("stacks", "block")? {
             "block" => .Block,
             "lectern" => .Lectern,
             "ender_chest" => .EnderChest,
             "table" => .Table,
+            "vehicle" => .Vehicle,
             _ => fail sheet.bad("stacks", "nobody has them"),
         },
         slots: (sheet.count("slots")? ?? 0).to_u8(), keeps_boxes_out: sheet.bool("keeps_boxes_out", false)?, gauges,
@@ -175,6 +181,7 @@ fn World.open_window(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> boo
             for half in halves { slots += w.slots_of(blocks, half).to_u8() }
             if blocks.trade_of(state) is .Furnace { station } { .Furnace { station } } else if type.keeps_boxes_out { .Boxless { slots } } else { .Container { slots } }
         },
+        .Vehicle => return false,
     }
     let own: Vec<item.Stack> = if type.contents == .Table { layout.empty_slots() } else { [] }
     w.players[i].window = .Some(Window { number: w.players[i].windows, layout, look: if is_double { type.double_look } else { type.look }, title, type: number, pos, state, halves: halves.clone(), own })
@@ -279,6 +286,7 @@ pub fn World.window_stacks(w: World, blocks: Blocks, i: u64) -> Vec<item.Stack> 
         },
         .EnderChest => w.players[i].ender_chest.clone(),
         .Table => open.own.clone(),
+        .Vehicle => w.things_in(open.vehicle),
     }
     let count = open.layout.empty_slots().len()
     while stacks.len() < count { stacks.push(item.Stack {}) }
@@ -298,6 +306,7 @@ fn World.put_window_stacks(mut w: World, blocks: Blocks, i: u64, move stacks: Ve
             }
         },
         .Lectern => w.leave_on_lectern(blocks, halves[0], stacks),
+        .Vehicle => w.put_things_in(open.vehicle, stacks),
         .EnderChest => {
             w.players[i].ender_chest = stacks
             w.players[i].chest_sum = w.game.variants.code_of_all(w.players[i].ender_chest)
@@ -349,6 +358,7 @@ fn World.click_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, click
     let mode = w.players[i].mode
     let lack = if open == 0 || blocks.windows[type].lacks.is_empty() { w.missing_in_click(blocks, i, layout, click) } else { blocks.windows[type].lacks }
     for half in w.open_halves(i) { if w.unread_loot(blocks, half) is .Some(what) { lack = what } }
+    if w.unread_loot_in(blocks, w.open_vehicle(i)) is .Some(what) { lack = what }
     if !lack.is_empty() {
         w.game.outputs.push(.Message { player: w.players[i].id, text: "$LACKS$lack yet" })
     } else if mode != .Spectator && w.players[i].health > 0.0 {
@@ -366,7 +376,10 @@ fn World.click_in_window(mut w: World, blocks: Blocks, i: u64, number: u8, click
 /// A command can put a table into a chest that is open.
 fn World.unpack_window(mut w: World, blocks: Blocks, i: u64) {
     for half in w.open_halves(i) { w.unpack_loot(blocks, half, false) }
+    w.unpack_vehicle(blocks, w.open_vehicle(i), false)
 }
+
+fn World.open_vehicle(w: World, i: u64) -> i32 { match w.players[i].window { .Some(open) => open.vehicle, .None => 0 } }
 
 fn World.open_halves(w: World, i: u64) -> Vec<BlockPos> { match w.players[i].window { .Some(open) => open.halves.clone(), .None => [] } }
 
@@ -478,6 +491,7 @@ fn World.lose_window(mut w: World, blocks: Blocks, i: u64) -> Vec<BlockPos> {
 
 fn World.is_window_valid(w: World, blocks: Blocks, i: u64) -> bool {
     let .Some(open) = w.players[i].window else { return true }
+    if open.vehicle != 0 { return w.can_look_into(i, open.vehicle) }
     if !w.players[i].can_reach(open.pos, WINDOW_REACH) { return false }
     if open.layout == .Lectern { return blocks.window_of(w.chunks.get(open.pos)) == .Some(open.type) }
     open.halves.all({ half => blocks.keeps_the_same(open.state, w.chunks.get(half)) })
@@ -503,6 +517,7 @@ fn World.watch_windows(mut w: World, blocks: Blocks) {
         }
         let code = w.players[i].chest_sum
         for half in open.halves { if w.chunks.kept_cell(half) is .Some(own) { code = mix2(code, own.code) } else { code = mix2(code, 0) } }
+        if w.herd.vehicles.find(open.vehicle) is .Some(k) { code = mix2(code, w.herd.vehicles.list[k].things_sum) }
         for value in w.window_values(blocks, i) { code = mix2(code, value.to_u64()) }
         if code == open.told { continue }
         w.game.outputs.push(.BagChanged { player: w.players[i].id })
@@ -516,5 +531,6 @@ fn World.watch_windows(mut w: World, blocks: Blocks) {
 fn Window.code(window: Window) -> u64 {
     let hash = mix2(mix2(window.number.to_u64() << 8 | window.type.to_u64(), window.own_sum), window.choice.place.to_u64() << 16 | window.choice.item.to_u64())
     for half in window.halves { hash = mix2(hash, half.pack()) }
+    if window.vehicle != 0 { hash = mix2(hash, window.vehicle.to_u64()) }
     hash
 }

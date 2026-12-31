@@ -1,11 +1,16 @@
-/// The clocks of the dimensions, and what a day of them is divided into. All of them stand still, see `Game.day_time`.
+/// The clocks of the dimensions, and what a day of them is divided into.
 namespace world
 
 const TIMELINES: str = "timeline"
+const CLOCKS: str = "world_clock"
 const OVERWORLD_CLOCK: str = "minecraft:overworld"
 
 @derive(Eq, Show, bind.Pack)
-pub struct ClockState { pub id: str, pub ticks: i64 }
+pub struct ClockState { pub id: str, pub ticks: i64, pub pace: Pace = Pace {} }
+
+/// In every tick a clock goes on by `rate`, unless somebody paused it. `part` is less than a whole tick.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Pace { pub rate: f32 = 1.0, pub part: f32 = 0.0, pub is_paused: bool = false }
 
 /// A file of a pack. Without a period it never begins again.
 struct Timeline { id: str, clock: str, period: Option<i64>, markers: Vec<Marker> }
@@ -13,6 +18,7 @@ struct Timeline { id: str, clock: str, period: Option<i64>, markers: Vec<Marker>
 struct Marker { id: str, ticks: i64, is_offered: bool = false }
 
 fn Blocks.read_timelines(mut blocks: Blocks, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    blocks.clocks = packs.list(CLOCKS)
     for id in packs.list(TIMELINES) {
         let file = packs.read(TIMELINES, id)?
         blocks.sign_text(file.text)
@@ -52,13 +58,60 @@ fn World.set_clock(mut w: World, clock: str, ticks: i64) {
         w.set_time(ticks)
         return
     }
-    w.game.clocks.retain { c => c.id != clock }
-    w.game.clocks.push(ClockState { id: clock.clone(), ticks })
+    let one = w.game.clock_of(clock)
+    w.game.clocks[one].ticks = ticks
+    w.game.clocks[one].pace.part = 0.0
+    w.game.outputs.push(.TimeChanged { clock: .Some(clock.clone()) })
+}
+
+/// Where the clock is among `Game.clocks`, from now on if it was not.
+fn Game.clock_of(mut game: Game, clock: str) -> u64 {
+    if game.clocks.find_index({ c => c.id == clock }) is .Some(i) { return i }
+    game.clocks.push(ClockState { id: clock.clone(), ticks: 0 })
+    game.clocks.len() - 1
+}
+
+/// What players are told of all clocks. While no time passes, all of them look paused.
+pub fn Game.dials(game: Game, blocks: Blocks) -> Vec<ClockState> {
+    [{
+        let clock = if id == OVERWORLD_CLOCK { ClockState { id: id.clone(), ticks: game.day_time, pace: game.day_pace } } else { game.clocks.find({ c => c.id == id }) ?? ClockState { id: id.clone(), ticks: 0 } }
+        clock.pace.is_paused = clock.pace.is_paused || !game.time_passes
+        clock
+    } for id in blocks.clocks]
+}
+
+fn Game.advance_clocks(mut game: Game, blocks: Blocks) {
+    if !game.time_passes { return }
+    game.day_time += game.day_pace.take_steps(1.0)
+    for id in blocks.clocks {
+        if id == OVERWORLD_CLOCK { continue }
+        let one = game.clock_of(id)
+        game.clocks[one].ticks += game.clocks[one].pace.take_steps(1.0)
+    }
+}
+
+/// What the state will be at `age` if only time passes until then.
+pub fn GameState.at_age(state: GameState, age: i64) -> GameState {
+    let later = GameState { age, ..state.clone() }
+    if !state.time_passes { return later }
+    let steps = (age - state.age).to_f32()
+    later.day_time += later.day_pace.take_steps(steps)
+    for clock in mut later.clocks { clock.ticks += clock.pace.take_steps(steps) }
+    later
+}
+
+/// The whole ticks that the clock goes on by.
+fn Pace.take_steps(mut pace: Pace, steps: f32) -> i64 {
+    if pace.is_paused { return 0 }
+    let sum = pace.part + pace.rate * steps
+    pace.part = sum - sum.floor()
+    sum.floor().to_i64()
 }
 
 fn World.set_time(mut w: World, ticks: i64) {
     w.game.day_time = ticks
-    w.game.outputs.push(.TimeChanged)
+    w.game.day_pace.part = 0.0
+    w.game.outputs.push(.TimeChanged { clock: .Some(OVERWORLD_CLOCK.clone()) })
 }
 
 /// Never below 0.

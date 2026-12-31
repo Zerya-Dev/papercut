@@ -19,7 +19,7 @@ fn Ride.packet(r: Ride) -> PlayOut { .SetPassengers { vehicle: VarInt(r.vehicle)
 enum Jump { To { teleport: Teleport }, Riders { ride: Ride }, Across }
 
 @derive(Copy, Eq, Show)
-pub struct Teleport { pub id: i32, pub place: Place, pub look: Look }
+pub struct Teleport { pub id: i32, pub place: Place, pub look: Look, pub keeps_look: bool = false }
 
 /// What the caller's thread knows about one connected player. It turns requests into world input and
 /// decides which chunks the player gets, so the outcome depends only on the packets, never on threads.
@@ -34,6 +34,8 @@ pub struct Seat {
     pub mode: world.Mode,
     pub settings: Settings,
     pub sneaking: bool,
+    /// Where the keys lead: ahead and to the left.
+    pub keys: (i8, i8),
     pub sprinting: bool,
     pub flying: bool,
     /// How far this player sees, in chunks.
@@ -47,8 +49,12 @@ pub struct Seat {
     pub vanished: bool,
     /// It came back in this tick, and sees the others from the next one on.
     pub is_back: bool,
-    /// Whoever crosses or respawns first sees what was there before when it leaves this section, walks, or somebody else arrives.
+    /// Whoever crosses or respawns first sees what was there before when its client answers, it leaves this section, or somebody else arrives.
     waits_in: Option<(i32, i32, i32)> = .None,
+    /// Nothing moved where he arrived. While he waits he sees only the players who came like that too.
+    woke_it: bool = false,
+    /// The world was emptied around everybody. They do not see each other until one of them moves, as in vanilla.
+    put_back: bool = false,
     /// This player may see others now, or no longer.
     pub looks_anew: bool,
     /// What others last saw of this player.
@@ -107,6 +113,7 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
         mode: .Creative,
         settings,
         sneaking: false,
+        keys: (0, 0),
         sprinting: false,
         flying: true,
         radius: 0,
@@ -166,6 +173,7 @@ pub fn Seat.ignore_until_teleport(mut s: Seat) {
     s.ignoring = true
     s.sneaking = false
     s.sprinting = false
+    s.keys = (0, 0)
     s.distrust()
     s.touched = true
 }
@@ -258,6 +266,7 @@ fn Seat.section(s: Seat) -> (i32, i32, i32) { section_at(entity.Spot { x: s.plac
 fn Seat.stop_waiting(mut s: Seat) {
     if s.waits_in.is_none() { return }
     s.waits_in = .None
+    s.woke_it = false
     s.looks_anew = true
 }
 
@@ -271,6 +280,7 @@ pub fn Seat.start_anew(mut s: Seat) {
     s.distrust()
     s.sneaking = false
     s.sprinting = false
+    s.keys = (0, 0)
     s.vanished = false
     s.is_back = true
     s.looks_anew = true
@@ -299,6 +309,9 @@ pub fn Seat.follow(mut s: Seat, engine: world.Engine) -> Teleport {
     s.teleport(place, look)
 }
 
+/// The same when he gets on or off, and looks on where his client has him look, which it may not have told yet.
+pub fn Seat.sit_or_stand(mut s: Seat, engine: world.Engine) -> Teleport { Teleport { keeps_look: true, ..s.follow(engine) } }
+
 /// Learns whom the player rides, and goes along.
 fn Seat.ride_along(mut s: Seat, engine: world.Engine) {
     let w = world_of(engine, s.within)
@@ -317,6 +330,8 @@ fn Seat.ride_along(mut s: Seat, engine: world.Engine) {
     }
 }
 
+fn Seat.standing(s: Seat) -> world.Input { .Stand { player: s.player, sneaking: s.sneaking, sprinting: s.sprinting, ahead: s.keys.0, aside: s.keys.1 } }
+
 /// Commands go to their own list because they run before the other packets of a step.
 pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.Input>, mut rest: Vec<world.Input>) {
     let player = s.player
@@ -327,8 +342,9 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             s.confirmed = id
             s.ignoring = false
             s.go(if s.ride.is_some() { s.place } else { place }, look, false)
+            s.stop_waiting()
             rest.push(s.movement())
-            if s.sneaking || s.sprinting { rest.push(.Stand { player, sneaking: s.sneaking, sprinting: s.sprinting }) }
+            if s.sneaking || s.sprinting || s.keys != (0, 0) { rest.push(s.standing()) }
         },
         .Move { place, look, on_ground } => {
             if s.ignoring || !settled { return }
@@ -344,8 +360,10 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         },
         .Drive { place, look, on_ground } => {
             if s.ignoring || !settled { return }
+            s.stop_waiting()
             rest.push(.Drive { player, x: place.x, y: place.y, z: place.z, yaw: look.yaw, pitch: look.pitch, on_ground })
         },
+        .Row { left, right } => if !s.ignoring && settled { rest.push(.Row { player, left, right }) },
         .UseBlock { main_hand, pos, face, point, sequence } => {
             if s.ignoring || !settled || !main_hand {
                 s.acknowledge(sequence)
@@ -416,14 +434,17 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         },
         .Attack { entity } => if !s.ignoring && settled { rest.push(.Attack { player, entity }) },
         .Interact { entity, is_off_hand } => if !s.ignoring && settled { rest.push(.Interact { player, entity, is_off_hand }) },
-        .Sneak { on } => {
-            if on != s.sneaking { rest.push(.Stand { player, sneaking: on, sprinting: s.sprinting }) }
-            s.sneaking = on
+        .Press { sneaks, ahead, aside } => {
+            let is_new = sneaks != s.sneaking || (ahead, aside) != s.keys
+            s.sneaking = sneaks
+            s.keys = (ahead, aside)
+            if is_new { rest.push(s.standing()) }
             s.touched = true
         },
         .Sprint { on } => {
-            if on != s.sprinting { rest.push(.Stand { player, sneaking: s.sneaking, sprinting: on }) }
+            let is_new = on != s.sprinting
             s.sprinting = on
+            if is_new { rest.push(s.standing()) }
             s.touched = true
         },
         .Fly { on } => {
@@ -477,11 +498,6 @@ pub fn Seat.return_anew(mut s: Seat) {
     s.has_answered = false
     s.rate = FIRST_RATE
     s.budget = 0.0
-}
-
-fn experience_of(w: world.World, player: world.PlayerId) -> world.Experience {
-    for p in w.players { if p.id == player { return p.experience } }
-    world.Experience {}
 }
 
 fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {

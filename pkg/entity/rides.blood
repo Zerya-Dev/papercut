@@ -12,7 +12,10 @@ pub struct Rides {
 
 /// Why somebody cannot get on: how the two sit already, what is wrong with the vehicle, and what with the rider.
 @derive(Copy, Eq, Show)
-pub enum Refusal { SitsThere, Loop, CarriesNobody, Full, Sneaks }
+pub enum Refusal { SitsThere, Loop, CarriesNobody, Full, Sneaks, GotOff }
+
+/// For so many ticks nobody who got off gets on somebody by himself again.
+const BOARDING_PAUSE: i32 = 60
 
 /// How somebody gets on. `Forced` asks neither whether he wants to nor whether there is room.
 @derive(Copy, Eq, Show)
@@ -75,9 +78,8 @@ fn Rides.part(mut r: Rides, rider: i32) -> Option<i32> {
 }
 
 /// Lets somebody get on. Where he sits he is only in his next turn.
-pub fn Entities.mount(mut e: Entities, rider: i32, vehicle: i32, how: Mounting) -> Option<Refusal> {
-    let refuses: Option<Refusal> = if how is .Free { sneaks } && sneaks { .Some(.Sneaks) } else { .None }
-    for why in [e.rides.refusal(rider, vehicle), e.refusal_of_vehicle(vehicle, how), refuses] {
+pub fn Entities.mount(mut e: Entities, rules: Rules, rider: i32, vehicle: i32, how: Mounting) -> Option<Refusal> {
+    for why in [e.rides.refusal(rider, vehicle), e.refusal_of_vehicle(rules, vehicle, how), e.refusal_of_rider(rider, how)] {
         if why.is_some() { return why }
     }
     let is_ahead = e.is_player(rider) && !(e.rides.first_on(vehicle) is .Some(first) && e.is_player(first))
@@ -89,10 +91,22 @@ fn Rides.refusal(r: Rides, rider: i32, vehicle: i32) -> Option<Refusal> {
     if r.vehicle_of(rider) == .Some(vehicle) { .Some(.SitsThere) } else if rider == vehicle || r.is_above(vehicle, rider) { .Some(.Loop) } else { .None }
 }
 
-fn Entities.refusal_of_vehicle(e: Entities, vehicle: i32, how: Mounting) -> Option<Refusal> {
-    // Players cannot be saved with a chunk, so nobody sits on them.
-    if e.find(vehicle).is_none() { return .Some(.CarriesNobody) }
-    if how != .Forced && e.rides.carries_somebody(vehicle) { .Some(.Full) } else { .None }
+fn Entities.refusal_of_vehicle(e: Entities, rules: Rules, vehicle: i32, how: Mounting) -> Option<Refusal> {
+    let has_seat = if e.vehicles.find(vehicle) is .Some(v) { e.has_seat(rules, v) } else {
+        // Players cannot be saved with a chunk, so nobody sits on them.
+        if e.find(vehicle).is_none() { return .Some(.CarriesNobody) }
+        !e.rides.carries_somebody(vehicle)
+    }
+    if has_seat || how == .Forced { .None } else { .Some(.Full) }
+}
+
+fn Entities.refusal_of_rider(e: Entities, rider: i32, how: Mounting) -> Option<Refusal> {
+    let .Free { sneaks } = how else { return .None }
+    if sneaks { return .Some(.Sneaks) }
+    let is_resting = if e.find(rider) is .Some(i) { e.lives[i].age < e.lives[i].boards_from }
+        else if e.vehicles.find(rider) is .Some(v) { e.vehicles.list[v].ticks < e.vehicles.list[v].boards_from }
+        else { false }
+    if is_resting { .Some(.GotOff) } else { .None }
 }
 
 /// Whether the first of its riders is a mob.
@@ -102,7 +116,7 @@ fn Entities.carries_mob(e: Entities, id: i32) -> bool {
 }
 
 /// Every number that is not here belongs to a player.
-fn Entities.is_player(e: Entities, id: i32) -> bool { e.find(id).is_none() }
+fn Entities.is_player(e: Entities, id: i32) -> bool { e.find(id).is_none() && e.vehicles.find(id).is_none() }
 
 /// A player who got off, and whom only the world can put down.
 @derive(Copy, Eq, Show)
@@ -118,23 +132,36 @@ pub struct Landed {
 @cold
 pub fn Entities.dismount<T: Terrain>(mut e: Entities, s: Scene<T>, rider: i32) {
     let .Some(vehicle) = e.rides.part(rider) else { return }
-    let below: Option<Beside> = if e.find(vehicle) is .Some(v) { .Some(s.beside(e.bodies[v], s.rules.kinds[e.lives[v].kind.to_u64()])) } else { .None }
     if e.find(rider) is .Some(i) {
+        e.lives[i].boards_from = e.lives[i].age + BOARDING_PAUSE
         if !e.lives[i].is_alive() { return }
         let body = e.bodies[i]
-        let at = s.put_down(below, Shape { at: body.at, half: body.half, heights: [body.height] }, mut e.solids)
+        let at = e.put_off(s, vehicle, Shape { at: body.at, half: body.half, heights: [body.height] }, body.yaw)
         e.move_to(i, at)
+    } else if e.vehicles.find(rider) is .Some(v) {
+        // Only the living are put beside it.
+        e.vehicles.list[v].boards_from = e.vehicles.list[v].ticks + BOARDING_PAUSE
     } else if s.everybody().find_index({ p => p.id == rider }) is .Some(k) {
         let p = s.everybody()[k]
-        let at = if p.is_dead { p.at } else { s.put_down(below, Shape { at: p.at, half: PERSON_HALF, heights: PERSON_HEIGHTS }, mut e.solids) }
+        let at = if p.is_dead { p.at } else { e.put_off(s, vehicle, Shape { at: p.at, half: PERSON_HALF, heights: PERSON_HEIGHTS }, p.yaw) }
         e.landed.push(Landed { person: rider, vehicle, at })
     }
 }
 
+/// Where somebody of this shape gets to who gets off.
+fn Entities.put_off<T: Terrain>(mut e: Entities, s: Scene<T>, vehicle: i32, who: Shape, yaw: f32) -> Spot {
+    if e.vehicles.find(vehicle) is .Some(v) {
+        let body = e.vehicles.list[v].body
+        if e.vehicles.list[v].is_hull { return s.put_ashore(body, who, yaw, mut e.solids) }
+        return s.put_down(.Some(s.beside_cart(body, e.vehicles.list[v].cart.is_turned)), who, mut e.solids)
+    }
+    let below: Option<Beside> = if e.find(vehicle) is .Some(v) { .Some(s.beside(e.bodies[v], s.rules.kinds[e.lives[v].kind.to_u64()])) } else { .None }
+    s.put_down(below, who, mut e.solids)
+}
+
 /// It is on its way out: whoever sits on it gets off, and it gets off itself.
 @cold
-fn Entities.leave_tower<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
-    let id = e.lives[i].id
+pub fn Entities.leave_tower<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32, mut events: Vec<Event>) {
     let _ = e.rides.part(id)
     for rider in e.rides.riders_of(id) {
         let landings = e.landed.len()
@@ -155,7 +182,17 @@ pub fn Entities.seat_newborn(e: Entities, mut event: Event) {
     event = .Appeared { birth: Newborn { riders: e.rides.riders_of(birth.id), vehicle, ..birth.clone() } }
 }
 
-fn Entities.seat_box(e: Entities, i: u64) -> Option<Box> { .Some(e.bodies[e.find(e.rides.vehicle_of(e.lives[i].id)?)?].box()) }
+/// Where somebody is whom others can ride.
+pub fn Entities.box_of(e: Entities, id: i32) -> Option<Box> {
+    if e.vehicles.find(id) is .Some(i) { return .Some(e.vehicles.list[i].body.box()) }
+    .Some(e.bodies[e.find(id)?].box())
+}
+
+fn Entities.seat_box(e: Entities, i: u64) -> Option<Box> {
+    let vehicle = e.rides.vehicle_of(e.lives[i].id)?
+    if e.vehicles.find(vehicle) is .Some(v) { return .Some(e.vehicles.list[v].body.box()) }
+    .Some(e.bodies[e.find(vehicle)?].box())
+}
 
 /// The vehicle that this mob leads with its goals: it sits on it as the first, and both can.
 pub fn Entities.led_by(e: Entities, rules: Rules, i: u64) -> Option<u64> {
@@ -173,26 +210,59 @@ pub fn Rides.forget(mut r: Rides, id: i32) {
     for rider in r.riders_of(id) { let _ = r.part(rider) }
 }
 
-/// A command puts it there with all mobs above it. It stands, and forgets where it wanted to go. `turn` is its new yaw and pitch.
+/// Puts it there with all mobs above it. `turn` is its new yaw and pitch.
 pub fn Entities.put_at(mut e: Entities, i: u64, at: Spot, turn: Option<(f32, f32)>) {
     let way = at.minus(e.bodies[i].at)
-    let turned = if turn is .Some((yaw, pitch)) { (yaw - e.bodies[i].yaw, pitch - e.bodies[i].pitch) } else { (0.0f32, 0.0f32) }
+    let turned: Option<(f32, f32)> = if turn is .Some((yaw, pitch)) { .Some((yaw - e.bodies[i].yaw, pitch - e.bodies[i].pitch)) } else { .None }
     e.move_to(i, at)
-    e.bodies[i].velocity.y = 0.0
-    e.bodies[i].on_ground = true
-    e.minds[i].course.path = .None
     if turn is .Some((yaw, pitch)) {
         e.bodies[i].yaw = yaw
         e.bodies[i].pitch = pitch
         e.minds[i].head = yaw
     }
-    for id in e.rides.above(e.lives[i].id) {
+    e.shift_riders(e.lives[i].id, way, turned)
+}
+
+/// After a jump within its dimension it stands, and forgets where it wanted to go. `keeps` says on which axes it goes on.
+pub fn Entities.set_down(mut e: Entities, id: i32, keeps: Axes) {
+    let still = Axes { y: false, ..keeps }
+    if e.vehicles.find(id) is .Some(v) {
+        e.vehicles.list[v].body.velocity = e.vehicles.list[v].body.velocity.only(still)
+        e.vehicles.list[v].body.on_ground = true
+    }
+    let .Some(i) = e.find(id) else { return }
+    e.bodies[i].velocity = e.bodies[i].velocity.only(still)
+    e.bodies[i].on_ground = true
+    e.minds[i].course.path = .None
+}
+
+fn Entities.shift_riders(mut e: Entities, vehicle: i32, way: Spot, turned: Option<(f32, f32)>) {
+    for id in e.rides.above(vehicle) {
+        if e.vehicles.find(id) is .Some(v) {
+            e.vehicles.list[v].body.at = e.vehicles.list[v].body.at.plus(way)
+            e.vehicles.list[v].body.is_marked = true
+            if turned is .Some((yaw, pitch)) {
+                e.vehicles.list[v].body.yaw += yaw
+                e.vehicles.list[v].body.pitch += pitch
+            }
+        }
         let .Some(k) = e.find(id) else { continue }
         e.move_to(k, e.bodies[k].at.plus(way))
-        e.bodies[k].yaw += turned.0
-        if turn.is_some() { e.minds[k].head = e.bodies[k].yaw }
-        e.bodies[k].pitch += turned.1
+        let .Some((yaw, pitch)) = turned else { continue }
+        e.bodies[k].yaw += yaw
+        e.bodies[k].pitch += pitch
+        e.minds[k].head = e.bodies[k].yaw
     }
+}
+
+pub fn Entities.place_of(e: Entities, id: i32) -> Option<Spot> {
+    if e.vehicles.find(id) is .Some(v) { return .Some(e.vehicles.list[v].body.at) }
+    .Some(e.bodies[e.find(id)?].at)
+}
+
+pub fn Entities.move_one(mut e: Entities, id: i32, at: Spot) {
+    if e.vehicles.find(id) is .Some(v) { e.vehicles.list[v].body.at = at }
+    if e.find(id) is .Some(i) { e.move_to(i, at) }
 }
 
 /// Puts it somewhere else between two moves.

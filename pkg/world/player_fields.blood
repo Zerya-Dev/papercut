@@ -25,6 +25,8 @@ pub fn read_player<N: EntityNames>(n: N, c: nbt.Compound, spawn: entity.Spot) ->
         b.pitch = std.num.clamp(turn[1], -90.0, 90.0).to_f32()
     }
     b.fall = c.number("fall_distance") ?? 0.0
+    b.barred = read_cooldown(c)
+    b.has_seen_credits = (c.whole("seenCredits") ?? 0) != 0
     b.mode = mode_of(c.whole("playerGameType") ?? 0)
     let (values, modifiers) = read_attributes(c, { place => entity.usual_of_player(place) })
     b.values = values
@@ -58,6 +60,7 @@ pub fn read_player<N: EntityNames>(n: N, c: nbt.Compound, spawn: entity.Spot) ->
     }
     let chosen = c.whole("SelectedItemSlot") ?? 0
     b.ridden = read_ridden(n, c)
+    b.pearls = read_pearls(n, c)
     b.chosen = if chosen >= 0 && chosen < 9 { chosen.to_u8() } else { 0 }
     b
 }
@@ -84,12 +87,15 @@ pub fn write_player<N: EntityNames>(n: N, mut c: nbt.Compound, b: Belongings, uu
     let was: Option<Belongings> = if c.fields.is_empty() { .None } else { .Some(read_player(n, c, entity.Spot {})) }
     let items = n.item_list()
     if b.ridden is .Some(ridden) { c.set(ROOT_VEHICLE, .Compound(ridden_fields(n, ridden))) } else if was is .Some(old) && old.ridden.is_some() { c.remove(ROOT_VEHICLE) }
+    write_pearls(n, mut c, b.pearls)
     c.set("DataVersion", .Int(DATA_VERSION))
     c.set("UUID", uuid_value(uuid))
     c.set("Dimension", .of(dimension))
     c.set("Pos", .List(nbt.List.of([.Double(b.x), .Double(b.y), .Double(b.z)])))
     c.set("Rotation", .List(nbt.List.of([.Float(b.yaw), .Float(b.pitch)])))
     c.set("fall_distance", .Double(b.fall))
+    c.set("PortalCooldown", .Int(b.barred))
+    c.set("seenCredits", yes_or_no(b.has_seen_credits))
     if was.map({ move old => old.mode }) != .Some(b.mode) { change_mode(mut c, b.mode) }
     c.set("Health", .Float(b.health))
     if b.absorption != 0.0 || c.has(YELLOW_HEARTS) { c.set(YELLOW_HEARTS, .Float(b.absorption)) }
@@ -114,13 +120,15 @@ pub fn write_player<N: EntityNames>(n: N, mut c: nbt.Compound, b: Belongings, uu
 /// Nothing if Papercut does not know one of the tower. Then it stays in the file.
 fn read_ridden<N: EntityNames>(n: N, c: nbt.Compound) -> Option<Ridden> {
     let fields = c.compound(ROOT_VEHICLE)?
-    .Some(Ridden { root: read_saved_mob(n, fields.compound("Entity")?)?, on: uuid_of(fields, "Attach")? })
+    let saved = fields.compound("Entity")?
+    let root: Root = if read_saved_vehicle(n, saved) is .Some(one) { .Vehicle(one) } else { .Mob(read_saved_mob(n, saved)?) }
+    .Some(Ridden { root, on: uuid_of(fields, "Attach")? })
 }
 
 fn ridden_fields<N: EntityNames>(n: N, ridden: Ridden) -> nbt.Compound {
     let c = nbt.Compound.new()
     c.set("Attach", uuid_value(ridden.on))
-    c.set("Entity", .Compound(mob_fields(n, ridden.root)))
+    c.set("Entity", .Compound(match ridden.root { .Mob(mob) => mob_fields(n, mob), .Vehicle(one) => vehicle_fields(n, one) }))
     c
 }
 
@@ -362,6 +370,8 @@ fn younger(layers: [(EffectKind, nbt.Compound)], kind: EffectKind, dose: Dose) -
     .None
 }
 
+const FALL_ONTO_FLOOR: f64 = -0.0784000015258789
+
 /// What a file of a new player would get, and what vanilla adds for commands.
 fn World.player_data(w: World, blocks: Blocks, i: u64) -> nbt.Compound {
     let p = w.players[i]
@@ -369,6 +379,9 @@ fn World.player_data(w: World, blocks: Blocks, i: u64) -> nbt.Compound {
     let c = nbt.Compound.new()
     write_player(blocks, mut c, belongings, p.uuid(), blocks.dimension(w.place).id)
     c.set("OnGround", yes_or_no(p.on_ground))
+    // Clients move players. Of its own the server only knows who falls against the floor and who hangs in the air.
+    let stands = p.on_ground || p.is_crossing || blocks.scene(w.chunks, w.people, w.pistons.solids, w.moment()).has_floor(p.person().box())
+    if p.flying || p.mode == .Spectator { c.set("Motion", three(entity.Spot {})) } else if stands { c.set("Motion", three(entity.Spot { y: FALL_ONTO_FLOOR })) }
     let held = p.bag.held()
     if !held.is_empty() { c.set("SelectedItem", .Compound(blocks.items.saved(blocks.shelf(w.game.variants).kept(held)))) }
     c

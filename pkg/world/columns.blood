@@ -18,20 +18,33 @@ fn Distances.loading(d: Distances) -> i32 { d.view + 2 }
 /// Blocks tick up to this far, entities one chunk less.
 fn Distances.running(d: Distances) -> i32 { std.num.min(d.view, d.simulation) + 1 }
 
+/// Something that keeps the chunks around one loaded.
+@derive(Copy, Eq, Show)
+struct Hold { chunk: ChunkPos, reach: Distances }
+
 /// Where entities are in a world that has every chunk: as far from the players as in one that loads them.
-struct Horizon { distances: Distances, centers: Vec<ChunkPos> = [], forced: Vec<ChunkPos> = [] }
+struct Horizon {
+    distances: Distances,
+    holds: Vec<Hold> = [],
+    /// What held chunks when the tick `changed` began, in which `holds` changed for the last time.
+    before: Vec<Hold> = [],
+    changed: u64 = 0,
+    /// What held chunks until just now, and the tick in which they go. Nothing runs there.
+    ending: Vec<(Hold, u64)> = [],
+    /// Everything is near, whatever holds it.
+    is_open: bool = true,
+}
 
 /// A forced chunk is loaded with its neighbours and lets their blocks tick, but only its own entities.
 const FORCED: Distances = Distances { view: 0, simulation: 0 }
 
-fn Horizon.loads(h: Horizon, pos: ChunkPos) -> bool { h.is_near(pos, h.distances.loading(), FORCED.loading()) }
+fn Hold.loads(hold: Hold, pos: ChunkPos) -> bool { hold.chunk.distance(pos).to_i32() <= hold.reach.loading() }
 
-fn Horizon.runs_entities(h: Horizon, pos: ChunkPos) -> bool { h.is_near(pos, h.distances.running() - 1, FORCED.running() - 1) }
+fn Horizon.loads(h: Horizon, pos: ChunkPos) -> bool { h.is_open || h.holds.any({ one => one.loads(pos) }) || h.ending.any({ one => one.0.loads(pos) }) }
 
-/// While nothing holds a chunk, everything is near.
-fn Horizon.is_near(h: Horizon, pos: ChunkPos, to_players: i32, to_forced: i32) -> bool {
-    h.centers.is_empty() && h.forced.is_empty() || h.centers.any({ here => here.distance(pos) <= to_players.to_u32() }) || h.forced.any({ here => here.distance(pos) <= to_forced.to_u32() })
-}
+fn Hold.runs_entities(hold: Hold, pos: ChunkPos) -> bool { hold.chunk.distance(pos).to_i32() < hold.reach.running() }
+
+fn Horizon.runs_entities(h: Horizon, pos: ChunkPos) -> bool { h.is_open || h.holds.any({ one => one.runs_entities(pos) }) }
 
 /// A chunk that a player wants to have loaded.
 struct Column {
@@ -79,6 +92,7 @@ pub struct Business {
     pub falling: Vec<entity.KeptFall> = [],
     pub tnt: Vec<entity.KeptTnt> = [],
     pub projectiles: Vec<entity.KeptProjectile> = [],
+    pub vehicles: Vec<entity.KeptVehicle> = [],
     pub orbs: Vec<entity.KeptOrb> = [],
     /// For how many ticks players were near.
     pub lived: i64 = 0,
@@ -111,7 +125,7 @@ pub fn Business.hashes(b: Business) -> (u64, u64) { (b.count_blocks(0), b.count_
 
 pub const NO_BUSINESS: (u64, u64) = (0, 0)
 
-pub fn Business.has_guests(b: Business) -> bool { !b.mobs.is_empty() || !b.drops.is_empty() || !b.falling.is_empty() || !b.orbs.is_empty() || !b.tnt.is_empty() || !b.projectiles.is_empty() }
+pub fn Business.has_guests(b: Business) -> bool { !b.mobs.is_empty() || !b.drops.is_empty() || !b.falling.is_empty() || !b.orbs.is_empty() || !b.tnt.is_empty() || !b.projectiles.is_empty() || !b.vehicles.is_empty() }
 
 pub fn Business.add_guests(mut b: Business, move other: Business) {
     b.mobs.append_move(other.mobs)
@@ -120,6 +134,7 @@ pub fn Business.add_guests(mut b: Business, move other: Business) {
     b.orbs.append_move(other.orbs)
     b.tnt.append_move(other.tnt)
     b.projectiles.append_move(other.projectiles)
+    b.vehicles.append_move(other.vehicles)
 }
 
 pub fn Business.guest_uuids(b: Business) -> Set<(u64, u64)> {
@@ -130,6 +145,7 @@ pub fn Business.guest_uuids(b: Business) -> Set<(u64, u64)> {
     for one in b.orbs { let _ = all.insert(one.uuid) }
     for one in b.tnt { let _ = all.insert(one.uuid) }
     for one in b.projectiles { let _ = all.insert(one.uuid) }
+    for one in b.vehicles { let _ = all.insert(one.uuid) }
     all
 }
 
@@ -142,6 +158,7 @@ fn Business.count_guests(b: Business, from: u64) -> u64 {
     b.orbs.pack(mut bytes.items)
     if !b.tnt.is_empty() { b.tnt.pack(mut bytes.items) }
     if !b.projectiles.is_empty() { b.projectiles.pack(mut bytes.items) }
+    if !b.vehicles.is_empty() { b.vehicles.pack(mut bytes.items) }
     mix2(from, std.hash.xxh64(bytes, 0))
 }
 
@@ -200,6 +217,14 @@ pub fn Chunks.runs_blocks(chunks: Chunks, pos: ChunkPos) -> bool {
 pub fn Chunks.runs_entities(chunks: Chunks, pos: ChunkPos) -> bool {
     if chunks.is_endless { return chunks.horizon is .None || chunks.horizon is .Some(h) && h.runs_entities(pos) }
     chunks.column(pos) is .Some(c) && c.is_ready() && c.walkers > 0
+}
+
+/// Whether somebody or a command kept the entities there moving when the last tick ended.
+fn Chunks.is_awake(chunks: Chunks, pos: ChunkPos, now: u64) -> bool {
+    if !chunks.is_endless { return chunks.runs_entities(pos) }
+    let .Some(h) = chunks.horizon else { return true }
+    let holds = if h.changed == now { h.before } else { h.holds }
+    holds.any({ one => one.runs_entities(pos) })
 }
 
 /// Changes so close to a chunk that is not loaded that something there may have missed them.

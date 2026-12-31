@@ -187,6 +187,7 @@ struct Tracker {
     orbs: Vec<TrackedThing> = [],
     tnt: Vec<TrackedThing> = [],
     projectiles: Vec<TrackedThing> = [],
+    vehicles: Vec<TrackedThing> = [],
     /// The fields of the parts of one mob at a time, here so that a tick needs no new memory for them.
     parts: Vec<DataField> = [],
     /// Somebody rode when the last tick ended.
@@ -205,6 +206,7 @@ fn Tracker.lose_viewer(mut t: Tracker, player: world.PlayerId) -> Vec<i32> {
     forget_viewer(mut t.orbs, player, mut seen)
     forget_viewer(mut t.tnt, player, mut seen)
     forget_viewer(mut t.projectiles, player, mut seen)
+    forget_viewer(mut t.vehicles, player, mut seen)
     seen
 }
 
@@ -268,7 +270,7 @@ fn Seat.sees_mob(s: Seat, within: u8, at: entity.Spot, range: f64) -> bool {
 /// An event of the world, before the end of its tick.
 fn Tracker.hear(mut t: Tracker, w: world.World, blocks: world.Blocks, event: entity.Event, seats: Vec<Seat>, mut news: HerdNews) {
     let (id, told): (i32, MobNews) = match event {
-        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Step { .. } | .Spark { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } => { return },
+        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Step { .. } | .Spark { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } | .AtPortal { .. } => { return },
         .Appeared { birth } => {
             let kind = blocks.entities.kinds[birth.kind.to_u64()]
             let parts = part_fields(birth.parts, birth.has_ai, false, kind)
@@ -296,6 +298,10 @@ fn Tracker.hear(mut t: Tracker, w: world.World, blocks: world.Blocks, event: ent
         .Gone { id } => (id, .Disappears { id }),
         .Dropped { id } => {
             t.hear_drop(w, id, seats, mut news)
+            return
+        },
+        .Launched { id } => {
+            t.hear_launch(w, id, seats, mut news)
             return
         },
         .Flashed { id, uuid, born, charge } => {
@@ -328,11 +334,15 @@ priv fn Portrait.dress(mut p: Portrait, news: [(u8, item.Stack)]) {
 /// Looks at all mobs once after each tick. Clients draw the way between two places themselves, so most ticks send nothing.
 fn Tracker.tick(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec<Seat>, mut news: HerdNews) {
     let herd = w.herd
-    if herd.is_empty() && t.mobs.is_empty() { return }
+    let has_vehicles = !herd.vehicles.is_empty() || !t.vehicles.is_empty()
+    if herd.is_empty() && t.mobs.is_empty() && !has_vehicles { return }
     let looks_anew = seats.any({ s => s.looks_anew })
     let has_rides = t.knows_riders || w.has_rides()
     t.knows_riders = w.has_rides()
+    let next = 0u64
     for i in 0..herd.len() {
+        // Players hear of mobs and vehicles in the order of their numbers.
+        if has_vehicles { t.tell_vehicles(w, blocks, seats, herd.lives[i].id, has_rides, mut next, mut news) }
         if i == t.mobs.len() || t.mobs[i].id != herd.lives[i].id { let _ = t.mobs.insert(i, Tracked.of(w, blocks, i)) ?? () }
         let section = section_at(herd.bodies[i].at)
         let kind = blocks.entities.kinds[herd.lives[i].kind.to_u64()]
@@ -349,6 +359,10 @@ fn Tracker.tick(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec
         t.mobs[i].send(herd.bodies[i], herd.lives[i], herd.minds[i], kind, t.parts, mut news)
     }
     t.mobs.truncate(herd.len())
+    if has_vehicles {
+        t.tell_vehicles(w, blocks, seats, i32.MAX, has_rides, mut next, mut news)
+        t.drop_vehicles(next, i32.MAX, mut news)
+    }
 }
 
 /// Everybody of a tower is where this one is, as far as clients are concerned.
@@ -359,15 +373,23 @@ fn Portrait.sit(mut p: Portrait, w: world.World) {
 
 /// Whether others sit on it than before. `range` grows to the one of whoever above it is seen from farthest away.
 priv fn Tracked.notice_riders(mut m: Tracked, w: world.World, blocks: world.Blocks, mut range: f64) -> bool {
-    let herd = w.herd
     let (had, was_riding) = (std.mem.take(mut m.portrait.riders), m.portrait.ride.is_some())
     m.portrait.sit(w)
     if was_riding && m.portrait.ride.is_none() { m.is_off = true }
     if m.portrait.riders.is_empty() { return !had.is_empty() }
-    for id in herd.rides.above(m.id) {
-        range = std.num.max(range, if herd.find(id) is .Some(i) { blocks.entities.kinds[herd.lives[i].kind.to_u64()].tracking_range } else { FARTHEST })
-    }
+    range = std.num.max(range, seen_above(w, blocks, m.id))
     had != m.portrait.riders
+}
+
+/// From how far away somebody above this one is seen.
+fn seen_above(w: world.World, blocks: world.Blocks, id: i32) -> f64 {
+    let herd = w.herd
+    let farthest = 0.0f64
+    for above in herd.rides.above(id) {
+        farthest = std.num.max(farthest, if herd.find(above) is .Some(i) { blocks.entities.kinds[herd.lives[i].kind.to_u64()].tracking_range }
+            else if herd.vehicles.find(above) is .Some(v) { herd.vehicles.list[v].sight.range } else { FARTHEST })
+    }
+    farthest
 }
 
 priv fn Tracked.choose_viewers(mut m: Tracked, within: u8, at: entity.Spot, range: f64, is_new: bool, seats: Vec<Seat>, mut news: HerdNews) {

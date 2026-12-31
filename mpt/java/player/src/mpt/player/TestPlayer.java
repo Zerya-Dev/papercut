@@ -10,6 +10,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.socket.DuplexChannel;
+import java.util.stream.Collectors;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Instant;
@@ -96,6 +97,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerAbilitiesPacket;
+import net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
@@ -190,6 +192,7 @@ final class TestPlayer {
     private Chunks chunks;
     private Probes probes;
     private boolean sneaking;
+    private Set<String> keys = Set.of();
     private boolean sprinting;
     private int entityId;
     private int serverView;
@@ -267,7 +270,15 @@ final class TestPlayer {
     }
 
     CompletableFuture<Observations.Observed> observe(long tick) {
-        return onNetworkThread(answer -> observations.observe(tick, answer));
+        return onNetworkThread(answer -> {
+            // A new scene, but not every server lets the player join again for it.
+            if (tick == 0) {
+                sneaking = false;
+                sprinting = false;
+                keys = Set.of();
+            }
+            observations.observe(tick, answer);
+        });
     }
 
     /** From now on nothing is kept for `observe`. Without positions that ends. */
@@ -353,6 +364,11 @@ final class TestPlayer {
         switch (kind) {
             case "move" -> move(action);
             case "drive" -> drive(action);
+            case "paddle" -> play(new ServerboundPaddleBoatPacket(action.get("left").getAsBoolean(), action.get("right").getAsBoolean()));
+            case "keys" -> {
+                keys = action.getAsJsonArray("held").asList().stream().map(JsonElement::getAsString).collect(Collectors.toSet());
+                sendInput();
+            }
             case "use" -> use(blockPos(action), face(action.get("face").getAsString()), action.getAsJsonArray("at"));
             case "attack" -> {
                 play(new ServerboundAttackPacket(entity(action)));
@@ -505,7 +521,8 @@ final class TestPlayer {
     }
 
     private void sendInput() {
-        play(new ServerboundPlayerInputPacket(new Input(false, false, false, false, false, sneaking, sprinting)));
+        play(new ServerboundPlayerInputPacket(new Input(keys.contains("forward"), keys.contains("backward"), keys.contains("left"), keys.contains("right"),
+            keys.contains("jump"), sneaking, sprinting)));
     }
 
     private void sprint(boolean on) {
@@ -701,6 +718,7 @@ final class TestPlayer {
                 dimension = entered;
                 sneaking = false;
                 sprinting = false;
+                keys = Set.of();
                 if (!p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA)) {
                     probes.entities.selfAgain(entityId);
                 }

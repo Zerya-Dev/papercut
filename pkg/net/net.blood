@@ -91,11 +91,25 @@ priv struct Letter { number: u64, request: Request, bytes: u64 }
 
 /// What goes to the network thread, in this order.
 priv enum Parcel { Tick { frame: Frame }, Data { data: GameData, looks_anew: bool } }
-/// A player who came back from death, and the entities that it saw until then.
-struct Reborn { player: world.PlayerId, mode: world.Mode, experience: world.Experience, seen: Vec<i32> }
+/// A player who came back from death or from the credits, and the entities that it saw until then.
+struct Reborn { returned: Returned, seen: Vec<i32> }
 
-/// A player who came into another dimension, and the entities that it saw until then.
-struct Crossed { returned: Returned, seen: Vec<i32>, teleport: Teleport }
+/// A player who came into another dimension, and the entities that it saw until then. There is one for each time.
+struct Crossed {
+    /// Its place in `Frame.outputs`.
+    output: u64,
+    returned: Returned,
+    /// Whom he saw go in the same tick, before he went himself.
+    went_before: Vec<i32> = [],
+    /// Entities moved there before he came.
+    was_awake: bool,
+    seen: Vec<i32>,
+    from: Standing,
+    within: u8,
+    teleport: Teleport,
+    bag: Option<BagNews> = .None,
+    by_portal: bool,
+}
 
 @derive(Copy)
 struct Standing { player: world.PlayerId, within: u8, place: Place }
@@ -110,9 +124,11 @@ struct Returned {
 /// One finished tick on its way to the network thread.
 struct Frame {
     tick: i64,
+    /// Not when players only came in between two ticks.
+    ends_tick: bool,
     /// Ticks that the world has lived, also before this start.
     age: i64,
-    day_time: i64,
+    dials: Vec<world.ClockState>,
     difficulty: world.Difficulty,
     spawn: world.SpawnPoint,
     limits_crafting: bool,
@@ -245,7 +261,13 @@ pub fn Network.take_inputs(n: Network, counts: Option<Map<str, u64>>) -> Vec<wor
             let at = seats.find_index { s => s.player == player } ?? seats.len()
             if at == seats.len() { seats.push(Seat.new(player, settings)) }
             if returned.contains(player) { seats[at].return_anew() }
+            let drives = requests.any({ r => r is .Drive { .. } })
             for request in move requests { seats[at].handle(move request, mut inputs, mut rest) }
+            // A vehicle that moves is news for everybody on it.
+            if drives && seats[at].waits_in.is_none() && seats[at].ride is .Some(own) {
+                let vehicle = own.vehicle
+                for s in mut seats { if s.ride is .Some(ride) && ride.vehicle == vehicle { s.stop_waiting() } }
+            }
         }
         seats.retain { s => !left.contains(s.player) }
     }
@@ -269,6 +291,7 @@ pub fn Network.drop_inputs(n: Network) {
 /// Every stack that the frame shows to somebody.
 fn Frame.shown_stacks(f: Frame) -> Vec<item.Stack> {
     let shown: Vec<item.Stack> = []
+    for c in f.crossed { if c.bag is .Some(bag) { for stack in bag.whole { shown.push(stack) } } }
     for (_, bag) in f.bags {
         for stack in bag.whole { shown.push(stack) }
         for (_, stack) in bag.slots { shown.push(stack) }
@@ -302,59 +325,86 @@ fn Frame.shown_stacks(f: Frame) -> Vec<item.Stack> {
     shown
 }
 
-/// With whoever arrives, those who wait in his dimension see all that is there.
-fn welcome(mut seats: Vec<Seat>, player: world.PlayerId) {
+/// With whoever arrives, those who wait in his dimension see all that is there, but not who came in the same tick, `along`.
+fn welcome(mut seats: Vec<Seat>, player: world.PlayerId, along: [world.PlayerId]) {
     let Some(i) = seats.find_index({ s => s.player == player }) else { return }
     let within = seats[i].within
-    for s in mut seats { if s.player != player && s.within == within { s.stop_waiting() } }
+    for s in mut seats { if s.player != player && s.within == within && !along.any({ one => one == s.player }) { s.stop_waiting() } }
 }
 
 /// Everybody forgets him and he forgets everybody. Returns whom he saw.
-fn part_from_all(mut seats: Vec<Seat>, player: world.PlayerId, mut gone: Vec<(world.PlayerId, world.PlayerId)>) -> Vec<i32> {
+fn part_from_all(mut seats: Vec<Seat>, player: world.PlayerId, mut gone: Vec<(world.PlayerId, world.PlayerId)>, along: [world.PlayerId]) -> Vec<i32> {
     let everybody = [s.player.raw for s in seats]
     let seen: Vec<i32> = []
-    welcome(mut seats, player)
+    welcome(mut seats, player, along)
     for s in mut seats {
         if s.player == player {
             seen = [other.to_i32() for other in everybody if s.seen.contains(other)]
             s.start_anew()
             s.waits_in = .Some(s.section())
+            s.woke_it = false
+            s.put_back = false
         } else if s.seen.remove(player.raw) { gone.push((s.player, player)) }
     }
     seen
 }
 
-fn Frame.crossing_of(f: Frame, player: world.PlayerId) -> Option<u64> { f.crossed.find_index({ c => c.returned.player == player }) }
+/// The last time that he crossed.
+fn Frame.crossing_of(f: Frame, player: world.PlayerId) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..f.crossed.len() { if f.crossed[i].returned.player == player { last = .Some(i) } }
+    last
+}
 
-fn Frame.hear_of_crossing(mut f: Frame, engine: world.Engine, mut seats: Vec<Seat>, player: world.PlayerId, mut gone: Vec<(world.PlayerId, world.PlayerId)>) {
+/// `crossed` says all but `returned`, `seen` and the number of the teleport.
+fn Frame.hear_of_crossing(mut f: Frame, engine: world.Engine, mut seats: Vec<Seat>, move crossed: Crossed, mut gone: Vec<(world.PlayerId, world.PlayerId)>) {
+    let player = crossed.from.player
     let Some(i) = seats.find_index({ s => s.player == player }) else { return }
     // Who has just joined enters the last of his dimensions at once.
     if f.returned.any({ r => r.player == player }) { return }
     let (sneaking, sprinting) = (seats[i].sneaking, seats[i].sprinting)
-    let seen = part_from_all(mut seats, player, mut gone)
+    let went_before = [g.1.raw.to_i32() for g in gone if g.0 == player]
+    gone.retain { g => g.0 != player }
+    let seen = part_from_all(mut seats, player, mut gone, [c.returned.player for c in f.crossed])
     seats[i].sneaking = sneaking
     seats[i].sprinting = sprinting
     let teleport = seats[i].follow(engine)
     seats[i].waits_in = .Some(seats[i].section())
+    seats[i].woke_it = !crossed.was_awake
     if seats[i].returns { return }
-    if f.reborn.any({ r => r.player == player }) {
+    if f.reborn.any({ r => r.returned.player == player }) {
         f.teleports.push((player, .To { teleport }))
         return
     }
     let returned = seats[i].returned(engine)
-    if f.crossed.find_index({ c => c.returned.player == player }) is .Some(at) {
-        f.crossed[at].teleport = teleport
-        return
-    }
-    f.crossed.push(Crossed { returned, seen, teleport })
+    let from = if f.crossing_of(player) is .Some(last) { Standing { player, within: f.crossed[last].within, place: f.crossed[last].teleport.place } } else { crossed.from }
+    f.crossed.push(Crossed { returned, went_before, seen, from, teleport: Teleport { id: teleport.id, ..crossed.teleport }, ..crossed })
     f.teleports.push((player, .Across))
 }
 
 /// Sends what players learn from the tick that `engine` just ended, and its marker. A player enters the world with
 /// `PlayerJoined`. False once `run` has ended.
-pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
+pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool { n.send_out(engine, outputs, true) }
+
+/// Sends what players learn between two ticks. Without a marker it belongs to the next tick.
+pub fn Network.let_in(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool { n.send_out(engine, outputs, false) }
+
+/// The world was emptied. Sends this and drops everything received before.
+pub fn Network.restart(n: Network, engine: world.Engine, outputs: [world.Output]) {
+    n.drop_inputs()
+    n.seats.with { mut seats =>
+        for s in mut seats {
+            s.put_back = true
+            s.shown = .None
+            s.touched = true
+        }
+    }
+    let _ = n.publish(engine, outputs)
+}
+
+fn Network.send_out(n: Network, engine: world.Engine, outputs: [world.Output], ends_tick: bool) -> bool {
     let frame = Frame {
-        tick: engine.world.game.tick.to_i64(), age: engine.world.age(), day_time: engine.world.game.day_time, difficulty: engine.world.game.difficulty, spawn: engine.world.game.spawn, limits_crafting: engine.world.game.limits_crafting, respawns_at_once: engine.world.game.respawns_at_once, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
+        tick: engine.world.game.tick.to_i64(), ends_tick, age: engine.world.age(), dials: engine.world.game.dials(engine.blocks), difficulty: engine.world.game.difficulty, spawn: engine.world.game.spawn, limits_crafting: engine.world.game.limits_crafting, respawns_at_once: engine.world.game.respawns_at_once, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
         views: [], grounds: [GroundNews { place } for place in engine.places()], people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
@@ -365,14 +415,15 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                 s.looks_anew = true
             }
         }
+        let stood = [Standing { player: s.player, within: s.within, place: s.place } for s in seats]
         for s in mut seats { s.within = engine.place_of(s.player) ?? s.within }
         for s in mut seats { if s.in_world { s.ride_along(engine) } }
         let within = world.OVERWORLD_PLACE
-        for output in outputs {
-            match output {
+        for i in 0..outputs.len() {
+            match outputs[i] {
                 .Within { place } => { within = place },
                 .PlayerJoined { player } => {
-                    welcome(mut seats, player)
+                    welcome(mut seats, player, [])
                     for s in mut seats {
                         if s.player == player {
                             s.in_world = true
@@ -387,7 +438,11 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                 .PlayerTeleported { player } => {
                     for s in mut seats { if s.player == player { frame.teleports.push((player, .To { teleport: s.follow(engine) })) } }
                 },
-                .Unseated { player, .. } => for s in mut seats { if s.player == player { frame.unseated.push((player, s.follow(engine))) } },
+                .PlayerSeated { player, at } => for s in mut seats {
+                    // He may have been somewhere else again before the tick ended.
+                    if s.player == player { frame.teleports.push((player, .To { teleport: Teleport { place: Place { x: at.x, y: at.y, z: at.z }, ..s.sit_or_stand(engine) } })) }
+                },
+                .Unseated { player, .. } => for s in mut seats { if s.player == player { frame.unseated.push((player, s.sit_or_stand(engine))) } },
                 .RidersTold { player, vehicle, riders } => frame.teleports.push((player, .Riders { ride: Ride { vehicle, riders: riders.clone() } })),
                 .BlockAck { player, sequence } => {
                     for s in mut seats { if s.player == player { s.acknowledge(sequence) } }
@@ -402,6 +457,14 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                     for s in mut seats { if s.seen.remove(player.raw) { gone.push((s.player, player)) } }
                 },
                 .PlayerVanished { player } => for s in mut seats {
+                    if s.player == player {
+                        s.vanished = true
+                        s.looks_anew = true
+                        s.touched = true
+                    }
+                },
+                .CreditsRolled { player } => for s in mut seats {
+                    if s.seen.remove(player.raw) { gone.push((s.player, player)) }
                     if s.player == player {
                         s.vanished = true
                         s.looks_anew = true
@@ -425,16 +488,21 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                     if s.player == player && s.swing(hand) && is_told { frame.arms.push((player, hand)) }
                 },
                 .PlayerRespawned { player } => {
-                    let seen = part_from_all(mut seats, player, mut gone)
+                    let seen = part_from_all(mut seats, player, mut gone, [])
                     let Some(i) = seats.find_index({ s => s.player == player }) else { continue }
+                    let returned = seats[i].returned(engine)
                     seats[i].aura = world.Aura {}
                     seats[i].sight = world.UNSEEN
                     // His new life says already in which dimension he is.
                     frame.crossed.retain { c => c.returned.player != player }
                     frame.teleports.retain { t => t.0 != player || t.1 != .Across }
-                    frame.reborn.push(Reborn { player, mode: seats[i].mode, experience: experience_of(world_of(engine, seats[i].within), player), seen })
+                    frame.reborn.push(Reborn { returned, seen })
                 },
-                .PlayerCrossed { player } => frame.hear_of_crossing(engine, mut seats, player, mut gone),
+                .PlayerCrossed { player, at, yaw, pitch, by_portal, was_awake } => {
+                    let Some(from) = stood.find({ s => s.player == player }) else { continue }
+                    let teleport = Teleport { id: 0, place: Place { x: at.x, y: at.y, z: at.z }, look: Look { yaw, pitch } }
+                    frame.hear_of_crossing(engine, mut seats, move Crossed { output: i, returned: Returned { player }, seen: [], from, within, teleport, by_portal, was_awake }, mut gone)
+                },
                 .ChunkReady { pos } => {
                     let is_ready = world_of(engine, within).chunks.is_ready(pos)
                     for s in mut seats { if s.in_world && s.within == within && is_ready { s.chunk_is_ready(pos) } }
@@ -445,12 +513,20 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
         n.grounds.with { mut grounds =>
             // Whoever comes back from the configuration has forgotten everything too.
             for s in seats { if s.returns { let _ = grounds.lose_viewer(s.player) } }
-            for r in mut frame.reborn { r.seen.append_move(grounds.lose_viewer(r.player)) }
+            for r in mut frame.reborn { r.seen.append_move(grounds.lose_viewer(r.returned.player)) }
             for c in mut frame.crossed { c.seen.append_move(grounds.lose_viewer(c.returned.player)) }
+            for i in 0..outputs.len() {
+                let .Entity { event: .Gone { id } } = outputs[i] else { continue }
+                for c in mut frame.crossed {
+                    if i > c.output || !c.seen.contains(id) { continue }
+                    c.seen.retain { s => s != id }
+                    c.went_before.push(id)
+                }
+            }
             grounds.hear_all(engine, outputs, seats, mut frame.herd)
             let at = 0u64
-            for output in outputs {
-                match output {
+            for i in 0..outputs.len() {
+                match outputs[i] {
                     .Within { place } => { at = grounds.reach(place) },
                     .HandUsed { player, .. } | .PlayerTuned { player, .. } | .AuraChanged { player, .. } | .AbsorptionChanged { player, .. } | .PlightSeen { player, .. } | .BubblesRose { player } | .PlayerHurt { player, .. } | .PlayerThrown { player, .. } | .PlayerDied { player, .. } | .PlayerVanished { player } => {
                         let viewers = [s.player.raw for s in seats if s.player == player || s.seen.contains(player.raw)]
@@ -463,7 +539,17 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                         frame.taken.push(frame.herd.audience(viewers))
                     },
                     .WindowClosed { player, number } => { for s in mut seats { if s.player == player { s.closed.push(number) } } },
-                    .BagChanged { player } | .PlayerJoined { player } | .PlayerCrossed { player } => {
+                    .PlayerCrossed { player, .. } => for c in mut frame.crossed {
+                        if c.output != i { continue }
+                        for s in mut seats {
+                            if s.player != player { continue }
+                            s.distrust()
+                            c.bag = s.look_into_bag(engine)
+                        }
+                    },
+                    .BagChanged { player } | .PlayerJoined { player } => {
+                        // What changes before he crosses comes with the whole bag.
+                        if frame.crossed.any({ c => c.returned.player == player && c.output > i }) { continue }
                         for s in mut seats {
                             if s.player == player && s.look_into_bag(engine) is .Some(news) { frame.bags.push((player, move news)) }
                         }

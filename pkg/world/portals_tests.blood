@@ -1,0 +1,237 @@
+namespace world
+
+/// A lit frame along x whose lower corner is here.
+fn gate(x: i32, y: i32, z: i32) -> Vec<(BlockPos, str)> {
+    let found: Vec<(BlockPos, str)> = []
+    for i in 0..4i32 {
+        for up in 0..5i32 {
+            let is_inside = i > 0 && i < 3 && up > 0 && up < 4
+            found.push((at(x + i, y + up, z), if is_inside { "nether_portal[axis=x]" } else { "obsidian" }))
+        }
+    }
+    found
+}
+
+const PIG_IN_GATE: str = "summon pig 1.5 64 0.5 {NoAI:1b}"
+
+fn Engine.pigs_at(e: Engine, place: u8) -> u64 { if e.world_at(place) is .Some(w) { w.herd.len() } else { 0 } }
+
+@tag("minecraft")
+test "whoever goes through a portal keeps its other side running for 300 ticks, also after a restart" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene(gate(0, 63, 0))?
+        e.set_distances(Distances { view: 3, simulation: 3 })
+        e.tick([command(PIG_IN_GATE)])?
+        for _ in 0..5 { e.tick([])? }
+        assert (e.pigs_at(0), e.pigs_at(1)) == (0, 1)
+        let state = e.world.game_state()
+        assert [t.place for t in state.tickets] == [1]
+        let left = state.tickets[0].until - state.age
+        assert e.world_at(1) is .Some(nether) && nether.chunks.runs_entities(state.tickets[0].chunk)
+        assert left > 290 && left <= 300
+        for _ in 0..left { e.tick([])? }
+        assert e.world.game_state().tickets.is_empty()
+        assert e.world_at(1) is .Some(nether) && !nether.chunks.runs_entities(state.tickets[0].chunk)
+
+        let later = Engine.new(load_builtin()?, 7)?
+        later.go_on(state, true, entity.Identity { high: 1 })?
+        assert later.places() == [0, 1] && later.world.game_state().tickets == state.tickets
+        let gone = GameState { age: state.age + 500, ..state }
+        let much_later = Engine.new(load_builtin()?, 7)?
+        much_later.go_on(gone, true, entity.Identity { high: 1 })?
+        assert much_later.places() == [0] && much_later.world.game_state().tickets.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "without the rule nothing gets into the Nether, and what touches the portal goes on resting" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene(gate(0, 63, 0))?
+        e.tick([command("gamerule allow_entering_nether_using_portals false"), command(PIG_IN_GATE)])?
+        for _ in 0..20 { e.tick([])? }
+        assert (e.pigs_at(0), e.pigs_at(1)) == (1, 0)
+        assert e.world.herd.bodies[0].barred > 290
+        e.tick([command("gamerule allow_entering_nether_using_portals true")])?
+        for _ in 0..20 { e.tick([])? }
+        assert e.pigs_at(0) == 1
+    }
+}
+
+@tag("minecraft")
+test "a new portal takes the nearest deep floor, even where a narrow one is nearer still" {
+    provide { std.sys.Host, Journal.Off } {
+        let floors: Vec<(BlockPos, str)> = [(at(x, 79, 0), "stone") for x in -4..=4i32]
+        let target = at(0, 80, 0)
+        let narrow_only = floor_scene(floors)?
+        assert narrow_only.world.place_for_portal(narrow_only.blocks, target, .East) == .Some(at(0, 64, 0))
+        for i in 0..12i32 { floors.push((at(6 + i % 4, 75, i / 4 - 1), "stone")) }
+        let both = floor_scene(floors)?
+        assert both.world.place_for_portal(both.blocks, target, .East) == .Some(at(7, 76, 0))
+    }
+}
+
+/// The hashes of each tick and the recording: a pig goes through a portal, a player after it, and both have a way back.
+fn record_portal() -> (Vec<Hashes>, Vec<u8>) needs { std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    provide { Journal.Memory } {
+        let e = floor_scene(gate(0, 63, 0))?
+        let hashes: Vec<Hashes> = []
+        for tick in 0..30u64 {
+            let inputs: Vec<Input> = []
+            if tick == 1 { inputs.push(command(PIG_IN_GATE)) }
+            if tick == 8 { inputs.push(command("tp @s 2.5 64 0.5")) }
+            e.tick(inputs)?
+            hashes.push(e.hashes())
+        }
+        e.flush()?
+        (hashes, JournalMemory.recorded())
+    }
+}
+
+@tag("minecraft")
+test "a replay goes through portals as it was" {
+    provide { std.sys.Host } {
+        let session = record_portal()?
+        let result = Replay.new(load_builtin()?, session.1)?
+        assert result.finish_empty(session.1)? is .None
+        assert result.engine.hashes() == session.0[29]
+        assert result.engine.place_of(CLICKER) == .Some(1) && result.engine.pigs_at(1) == 1
+    }
+}
+
+/// The clicker stands in the End, in a portal that leads home.
+fn at_credits() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = floor_scene([])?
+    e.tick([command("execute in the_end run setblock 0 60 0 end_portal"), command("give @s diamond 5"), command("execute in the_end run tp @s 0.5 60 0.5")])?
+    e.tick([])?
+    e
+}
+
+@tag("minecraft")
+test "what the last player leaves behind near him stands still, is found for 20 ticks, and is there when he comes back" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene([])?
+        e.set_distances(Distances { view: 3, simulation: 3 })
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }])?
+        e.tick([command("summon item 1.5 64 0.5 {Item:{id:'minecraft:stone',count:1}}"), command("summon item 72.5 64 0.5 {Item:{id:'minecraft:dirt',count:1}}")])?
+        for _ in 0..3 { e.tick([])? }
+        assert e.world.drops.list.len() == 2
+        e.tick([.Command { player: CLICKER, text: "execute in the_end run tp @s 0.5 65 0.5" }])?
+        e.tick([])?
+        let age = e.world.drops.list[0].age
+        for _ in 1..LINGERING_TICKS {
+            assert [d.age for d in e.world.drops.list] == [age]
+            e.tick([])?
+        }
+        assert e.world.drops.list.is_empty()
+        e.tick([.Command { player: CLICKER, text: "execute in overworld run tp @s 0.5 65 0.5" }])?
+        e.tick([])?
+        assert e.world.drops.list.len() == 2 && e.world.drops.list[0].age <= age + 2
+    }
+}
+
+@tag("minecraft")
+test "at the credits a player is in no dimension, and leaves the game with all that he has" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = at_credits()?
+        assert e.place_of(CLICKER) is .None
+        assert e.absent().len() == 1 && e.absent()[0].1.has_seen_credits
+        let e2 = at_credits()?
+        e2.tick([.Respawn { player: CLICKER }])?
+        assert e2.world.players[0].barred == 0
+        assert e2.absent().is_empty() && e2.place_of(CLICKER) == .Some(0)
+        assert after(mut e2, "clear @s diamond 0")?.contains("5")
+        e.tick([.Leave { player: CLICKER }])?
+        e.tick([command("list")])?
+        assert e.absent().is_empty() && e.count_players() == 0
+    }
+}
+
+@tag("minecraft")
+test "a flying pearl is saved with its owner, comes back with him, and is saved with its chunk while he is not there" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_far_pearl()?
+        let pearl = e.world.projectiles.list[0].uuid
+        assert e.world.business(e.blocks).values().all({ b => b.projectiles.is_empty() })
+        let belongings = e.in_world(1, { mut w, blocks => w.belongings_of(blocks, 0) })
+        assert [(p.dimension.clone(), p.shot.uuid) for p in belongings.pearls] == [("minecraft:overworld", pearl)]
+        e.tick([.Leave { player: CLICKER }])?
+        assert e.world.projectiles.is_empty()
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4, saved: [belongings] }])?
+        assert e.world.projectiles.list.len() == 1 && e.world.projectiles.list[0].uuid == pearl
+        for _ in 0..5 { e.tick([])? }
+        assert e.world.projectiles.is_empty() && e.place_of(CLICKER) == .Some(0)
+    }
+}
+
+/// The portal that a fire lights, not the one of the End.
+fn Blocks.nether_portal(blocks: Blocks) -> Portal {
+    let lit = blocks.portals[0]
+    for one in blocks.portals { if one.arrives == .Portal { lit = one } }
+    lit
+}
+
+@tag("minecraft")
+test "a frame counts from 2 by 3 to 21 by 21, and only as a whole and empty rectangle" {
+    provide { std.sys.Host, Journal.Off } {
+        let blocks = load_builtin()?
+        let portal = blocks.nether_portal()
+        let corner = at(3, 70, 5)
+        for along in [Face.East, .South] {
+            for (width, height, is_right) in [(2i32, 3i32, true), (1, 3, false), (2, 2, false), (21, 21, true), (22, 3, false), (2, 22, false)] {
+                let w = World { game: Game {} }
+                for i in 0..width { for up in [-1i32, height] { w.put_block(blocks, corner.moved(along, i, up), blocks.parse("obsidian")?) } }
+                for up in 0..height { for i in [-1i32, width] { w.put_block(blocks, corner.moved(along, i, up), blocks.parse("obsidian")?) } }
+                let whole: Option<Opening> = if is_right { .Some(Opening { corner, along, width, height }) } else { .None }
+                for (i, up) in [(0i32, 0i32), (width - 1, height - 1), (width / 2, height / 2)] {
+                    assert w.find_opening(blocks, corner.moved(along, i, up), along, portal) == whole
+                }
+                assert w.find_opening(blocks, corner.moved(along, -1, 0), along, portal) == .None
+                w.put_block(blocks, corner.moved(along, 0, height - 1), blocks.parse("fire")?)
+                assert w.find_opening(blocks, corner, along, portal) == whole
+                for name in ["nether_portal[axis=x]", "obsidian", "stone"] {
+                    w.put_block(blocks, corner.moved(along, 0, height - 1), blocks.parse(name)?)
+                    assert w.find_opening(blocks, corner, along, portal) == .None
+                }
+                w.put_block(blocks, corner.moved(along, 0, height - 1), BlockState.AIR)
+                w.put_block(blocks, corner.moved(along, width, 1), BlockState.AIR)
+                assert w.find_opening(blocks, corner, along, portal) == .None
+            }
+        }
+    }
+}
+
+@tag("minecraft")
+test "of equally near sites a new portal takes the first one around the middle, beginning in the east" {
+    provide { std.sys.Host, Journal.Off } {
+        let blocks = load_builtin()?
+        let target = at(0, 80, 0)
+        // Each narrow floor holds one site, whose corner is a block behind its beginning.
+        let sites = [at(6, 80, 0), at(0, 80, 6), at(-6, 80, 0), at(0, 80, -6)]
+        for first in 0..sites.len() {
+            let w = World { game: Game {} }
+            for foot in sites[first..] { for x in -1..=2i32 { w.put_block(blocks, at(foot.x + x, 79, foot.z), blocks.parse("stone")?) } }
+            assert w.place_for_portal(blocks, target, .East) == .Some(sites[first])
+        }
+        assert World { game: Game {} }.place_for_portal(blocks, target, .East) == .None
+    }
+}
+
+@tag("minecraft")
+test "without a site a new portal makes ground and room, never under 70 or near the roof" {
+    provide { std.sys.Host, Journal.Off } {
+        let blocks = load_builtin()?
+        for (along, side) in [(Face.East, Face.South), (.South, .East)] {
+            for (y, foot_y) in [(20i32, 70i32), (90, 90), (400, 310)] {
+                let w = World { game: Game {} }
+                let foot = at(0, foot_y, 0).moved(along, -1, 0)
+                let in_way = foot.moved(side, 1, 1)
+                w.put_block(blocks, in_way, blocks.parse("stone")?)
+                assert w.build_portal(blocks, blocks.nether_portal(), at(0, y, 0), along) == Opening { corner: foot, along, width: 2, height: 3 }
+                assert w.chunks.get(in_way) == BlockState.AIR
+                let (obsidian, count) = (blocks.parse("obsidian")?, 0u32)
+                for across in -2..=2i32 { for i in -2..=3i32 { for up in -2..=4i32 { if w.chunks.get(foot.moved(along, i, up).moved(side, across, 0)) == obsidian { count += 1 } } } }
+                assert count == 14 + 4
+            }
+        }
+    }
+}

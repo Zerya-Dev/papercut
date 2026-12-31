@@ -1,4 +1,5 @@
-import { test, type Context } from "mpt"
+import { test, type Context, type Player } from "mpt"
+import { data, one } from "./data/riding.ts"
 
 // How far a player may move in one tick and what blocks the move. Each scene has a lever that is out of reach from the
 // start, so the lever flips only if the server accepted the move.
@@ -102,6 +103,31 @@ test("move: a click in the tick of a refused move does nothing", async ({ scene,
   await player.use("0 1 2")
   await step()
 })
+
+for (const [name, put] of [
+  ["a refused move", (player: Player) => player.tryMoveTo("28.5 1 3.5", { ground: true })],
+  ["a teleport", (player: Player) => player.command("tp Tester 3.5 65 4.5 -90 30")],
+] as const) {
+  for (const [kind, food, kept] of [["pig", "carrot", "Health"], ["furnace_minecart", "coal", "Fuel"]] as const) {
+    test(`move: ${kind} struck and used in the tick of ${name}`, async (context) => {
+      const { scene, player, step, check } = context
+      const blocks: Record<string, string> = {}
+      for (let x = 1; x <= 8; x++) for (let z = 2; z <= 4; z++) blocks[`${x} 0 ${z}`] = "stone"
+      await scene.place(blocks)
+      await player.command("gamemode survival")
+      await player.moveTo("2.5 1 3.5", { yaw: -90, pitch: 30, ground: true })
+      await player.give(food, 2, { slot: "hotbar.0" })
+      await scene.spawn(kind, "4.5 1 3.5", kind === "pig" ? "{NoAI:1b}" : "{}")
+      await step(3)
+      await put(player)
+      await player.attack(kind)
+      await player.interact(kind)
+      await step(2)
+      check("left in the hand", player.inventory)
+      check("the other", await data(context, one(kind), kept, "Motion"))
+    })
+  }
+}
 
 test("move: may pass through a wall but not end inside it", async ({ scene, player, step }) => {
   await scene.place({ ...EAST, "2 1 0": "stone", "2 2 0": "stone", "2 3 0": "stone" })

@@ -540,6 +540,8 @@ priv struct News {
     near: Option<Near> = .None,
     /// One of `HerdNews.audiences`.
     audience: Option<u32> = .None,
+    /// One of `Frame.crossed`, which stands here for the packets of the player.
+    crossing: Option<u64> = .None,
     from: u64,
     to: u64,
 }
@@ -581,10 +583,7 @@ priv fn Near.covers(n: Near, place: Place) -> bool {
     x * x + y * y + z * z < n.range * n.range
 }
 
-priv fn reborn_as(frame: Frame, player: world.PlayerId) -> Option<(world.Mode, world.Experience)> {
-    for r in frame.reborn { if r.player == player { return .Some((r.mode, r.experience)) } }
-    .None
-}
+priv fn reborn_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.reborn.find_index({ r => r.returned.player == player }) }
 
 priv fn watchers(f: Frame, player: world.PlayerId) -> Option<u32> {
     for w in f.watched { if w.0 == player { return .Some(w.1) } }
@@ -622,15 +621,16 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
     let thrown: Vec<(world.PlayerId, entity.Spot)> = []
     // Somebody hears of his own health after everything that he sees.
     let healths: Vec<News> = []
+    let experiences: Vec<News> = []
     let within = world.OVERWORLD_PLACE
     let placed = 0u64
-    for output in frame.outputs {
+    for at in 0..frame.outputs.len() {
         let from = news.len()
         while placed < pieces.len() {
             pieces[placed].within = within
             placed += 1
         }
-        match output {
+        match frame.outputs[at] {
             .Within { place } => { within = place },
             .BlockChanged { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
@@ -718,6 +718,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .EntityEvent { entity: player.raw.to_i32(), event: POOF })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
             },
+            .CreditsRolled { player } => {
+                packets.put(mut news, .GameEvent { event: CREDITS, value: 1.0 })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
             .BlockStruck { pos, face, is_loud } => {
                 packets.put(mut news, .LevelEvent { event: if is_loud { BLOCK_HIT } else { BLOCK_CHIPPED }, pos, detail: face.index().to_i32(), is_global: false })
                 pieces.push(News { player: .None, chunk: .None, near: .Some(Near.event(pos)), from, to: news.len() })
@@ -728,7 +732,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .ExperienceChanged { player, bar, level, total } => {
                 packets.put(mut news, PlayOut.experience(world.Experience { level, bar, total }))
-                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+                experiences.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .LevelReached { player, level } => {
                 let volume = LEVEL_VOLUME * std.num.min(level, LOUDEST_LEVEL).to_f32() / LOUDEST_LEVEL.to_f32()
@@ -773,6 +777,8 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .AuraChanged { player, aura } => {
+                // It goes along with his first sight.
+                if reborn_in(frame, player).is_some() && aura.is_seen() { continue }
                 packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields: aura_fields(data, aura) } })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
             },
@@ -782,7 +788,9 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .PlightSeen { player, .. } => {
                 if sights == frame.sights.len() { continue }
-                packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields: frame.sights[sights].clone() } })
+                let fields = frame.sights[sights].clone()
+                if reborn_in(frame, player) is .Some(k) && frame.reborn[k].returned.aura.is_seen() { fields.append_move(aura_fields(data, frame.reborn[k].returned.aura)) }
+                packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields } })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
                 sights += 1
             },
@@ -880,9 +888,9 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, PlayOut.sound(PlaceSound { event: sound.to_i32(), pitch, category: category_number(source) }, pos, seed))
                 pieces.push(News { player: .None, not: except, chunk: .None, near: .Some(Near.sound(pos, 1.0)), from, to: news.len() })
             },
-            .Happened { pos, event, detail } => {
-                packets.put(mut news, .LevelEvent { event, pos, detail, is_global: false })
-                pieces.push(News { player: .None, chunk: .None, near: .Some(Near.event(pos)), from, to: news.len() })
+            .Happened { pos, event, detail, is_global } => {
+                packets.put(mut news, .LevelEvent { event, pos, detail, is_global })
+                pieces.push(News { player: .None, chunk: .None, near: if is_global { .None } else { .Some(Near.event(pos)) }, from, to: news.len() })
             },
             .ArmMoved { player, .. } => {
                 let .Some(at) = frame.arms.find_index({ arm => arm.0 == player }) else { continue }
@@ -908,8 +916,11 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     pieces.push(News { player: .None, chunk: .None, audience: .Some(notice.who), from, to: news.len() })
                 }
             },
-            .TimeChanged => {
-                packets.put(mut news, PlayOut.time(data, frame.age, frame.day_time))
+            .TimeChanged { clock } => {
+                packets.put(mut news, match clock {
+                    .Some(one) => PlayOut.time(data, frame.age, frame.dials.filter({ d => d.id == one })),
+                    .None => PlayOut.time(data, frame.age, frame.dials),
+                })
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
             .Reply { player, key, words, failed } => {
@@ -955,7 +966,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
             .ModeChanged { player, mode } => {
-                put_mode(mut news, data, mode)
+                packets.put(mut news, PlayOut.abilities(mode))
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
                 if io.listed.remove(player.raw) is .Some(listed) {
                     let start = news.len()
@@ -963,9 +974,16 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     pieces.push(News { player: .None, chunk: .None, from: start, to: news.len() })
                     io.listed.insert(player.raw, Listed { profile: listed.profile.clone(), skin: listed.skin, mode })
                 }
+                let start = news.len()
+                put_mode(mut news, data, mode)
+                pieces.push(News { player: .Some(player), chunk: .None, from: start, to: news.len() })
             },
             .BagChanged { .. } | .WindowClosed { .. } | .ItemThrown { .. } | .PlayerRespawned { .. } => (),
-            .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } | .RidersTold { .. } | .PlayerCrossed { .. } => (),
+            .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } | .PlayerSeated { .. } | .RidersTold { .. } => (),
+            .PlayerCrossed { player, .. } => {
+                let crossing = frame.crossed.find_index({ c => c.output == at })
+                if crossing.is_some() { pieces.push(News { player: .Some(player), chunk: .None, crossing, from, to: from }) }
+            },
         }
     }
     for (player, velocity) in thrown {
@@ -988,7 +1006,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
         if entering {
             s.phase = .Play
             let own: Returned = if returned is .Some(at) { frame.returned[at].clone() } else { Returned { player } }
-            put_enter(mut s.outbox, data, own, s.level, frame.age, frame.day_time, frame.difficulty, frame.limits_crafting, frame.respawns_at_once, options, frame.spawn, within_of(frame, player))
+            put_enter(mut s.outbox, data, own, s.level, frame.age, frame.dials, frame.difficulty, frame.limits_crafting, frame.respawns_at_once, options, frame.spawn, within_of(frame, player))
             for who in io.listed.values_view() { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
             put_condition(mut s.outbox, data, own)
             if returned.is_some() { put_book(mut s.outbox, data, own.book) }
@@ -1006,46 +1024,46 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             let here = within_of(frame, player)
             let ground = ground_at(shown, here)
             let crossing: Option<u64> = if entering { .None } else { frame.crossing_of(player) }
-            let reborn = reborn_as(frame, player)
-            if reborn is .Some((mode, _)) {
+            let reborn = reborn_in(frame, player)
+            if reborn is .Some(at) {
                 // As in vanilla the client never has to forget entities by itself.
                 for r in frame.reborn {
-                    if r.player == player { for id in r.seen { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) } }
+                    if r.returned.player == player { for id in r.seen { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) } }
                 }
-                put_respawn(mut s.outbox, data, mode, options.dimensions[here.to_u64()])
+                put_respawn(mut s.outbox, data, frame.reborn[at].returned, options.dimensions[here.to_u64()])
                 s.chunks = Set.new()
             }
-            for t in frame.teleports {
-                if t.0 != player { continue }
-                match t.1 {
-                    .To { teleport } => packets.put(mut s.outbox, PlayOut.position(teleport)),
-                    .Riders { ride } => packets.put(mut s.outbox, ride.packet()),
-                    .Across => if crossing is .Some(at) {
-                        put_crossing(mut s.outbox, data, options, frame, frame.crossed[at], s.level, here)
-                        for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, frame.looks, bag.1) } }
-                        put_effects(mut s.outbox, data, frame.crossed[at].returned)
-                        s.chunks = Set.new()
-                    },
-                }
-            }
-            if reborn is .Some((_, experience)) {
-                put_return(mut s.outbox, data, options, frame, player, s.level, experience)
-            }
+            let jumped = 0u64
+            put_jumps(mut s.outbox, data, frame, player, mut jumped)
+            if reborn is .Some(at) { put_return(mut s.outbox, data, options, frame, frame.reborn[at].returned, s.level) }
             if crossing.is_none() { for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, frame.looks, bag.1) } } }
             // Otherwise it would not hear of the blocks that a reset takes away.
-            let is_new = reborn.is_some() || crossing.is_some()
+            let is_new = reborn.is_some()
             if is_new { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, false) } } }
             let lacking = [s.lacks_beside(r.pos) for r in shown[ground].relit]
             let place = place_of(frame, player)
+            let ahead = frame.next_crossing(player, 0)
             for piece in pieces {
+                if piece.crossing is .Some(at) {
+                    if crossing.is_none() || piece.player != .Some(player) { continue }
+                    put_crossing(mut s.outbox, data, options, frame, frame.crossed[at], s.level)
+                    if frame.crossed[at].by_portal { packets.put(mut s.outbox, PlayOut.portal_travel()) }
+                    put_jumps(mut s.outbox, data, frame, player, mut jumped)
+                    s.chunks = Set.new()
+                    ahead = frame.next_crossing(player, at + 1)
+                    continue
+                }
+                let (here, place) = if ahead is .Some(at) { (frame.crossed[at].from.within, frame.crossed[at].from.place) } else { (here, place) }
                 let is_mine = piece.player == .None || piece.player == .Some(player)
-                let is_near = if piece.within != here && (piece.chunk.is_some() || piece.near.is_some()) { false }
+                // The blocks of a tick are told at its end, when he is gone.
+                let is_near = if piece.within != here && (piece.chunk.is_some() || piece.near.is_some()) || ahead.is_some() && piece.chunk.is_some() { false }
                     else if piece.chunk is .Some(chunk) { s.chunks.contains(chunk) }
                     else if piece.near is .Some(near) { near.covers(place) }
                     else if piece.audience is .Some(who) { frame.herd.audiences[who.to_u64()].contains(id) } else { true }
                 if is_mine && is_near && piece.not != .Some(player) { s.outbox.push_bytes(news.view_range(piece.from, piece.to)) }
             }
-            if !is_new { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, true) } } }
+            if crossing.is_some() { for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, frame.looks, bag.1) } } }
+            if !is_new && crossing.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, true) } } }
             let added: Vec<world.ChunkPos> = []
             for v in frame.views { if v.0 == player { added = v.1.add.clone() } }
             for i in 0..shown[ground].relit.len() {
@@ -1065,14 +1083,35 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 if !tells(healths, player) {
                     packets.put(mut s.outbox, .SetHealth { health: own.health, food: VarInt(own.food.level.to_i32()), saturation: own.food.saturation })
                 }
-                packets.put(mut s.outbox, PlayOut.experience(own.experience))
+                if !tells(experiences, player) { packets.put(mut s.outbox, PlayOut.experience(own.experience)) }
             }
+            for own in experiences { if own.player == .Some(player) { s.outbox.push_bytes(news.view_range(own.from, own.to)) } }
+            if crossing.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, false) } } }
             for ack in frame.acks { if ack.0 == player { packets.put(mut s.outbox, .BlockChangedAck { sequence: VarInt(ack.1) }) } }
-            s.outbox.push_bytes(marker)
+            if frame.ends_tick { s.outbox.push_bytes(marker) }
         }
         s.flush(mut io.poll, id)
     }
     io.sessions = sessions
+}
+
+/// Where he is sent in his dimension, up to the next time that he crosses. `at` is a place in `Frame.teleports`.
+priv fn put_jumps(mut out: std.bytes.Bytes, data: GameData, frame: Frame, player: world.PlayerId, mut at: u64) {
+    while at < frame.teleports.len() {
+        let next = at
+        at += 1
+        if frame.teleports[next].0 != player { continue }
+        match frame.teleports[next].1 {
+            .To { teleport } => data.packets.play_out.put(mut out, PlayOut.position(teleport)),
+            .Riders { ride } => data.packets.play_out.put(mut out, ride.packet()),
+            .Across => return,
+        }
+    }
+}
+
+priv fn Frame.next_crossing(f: Frame, player: world.PlayerId, from: u64) -> Option<u64> {
+    for i in from..f.crossed.len() { if f.crossed[i].returned.player == player { return .Some(i) } }
+    .None
 }
 
 priv fn tells(pieces: Vec<News>, player: world.PlayerId) -> bool { pieces.any({ p => p.player == .Some(player) }) }

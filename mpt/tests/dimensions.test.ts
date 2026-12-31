@@ -243,6 +243,23 @@ test("dimensions: time, weather, rules and difficulty belong to the server, the 
   check("passing", player.saw("dimension"))
 })
 
+test("dimensions: who goes there and back in one tick is told of both changes", there, async (context) => {
+  const { scene, player, step, check } = context
+  await scene.floor("stone", { size: 3 })
+  await player.command("gamemode survival")
+  await player.command("summon pig 2.5 65 2.5 {NoAI:1b}")
+  await player.command("summon cow 3.5 65 2.5 {NoAI:1b}")
+  await step(10)
+  await player.command("execute in the_nether run tp @s 1.5 65 1.5")
+  await player.command("execute in overworld run tp @s 2.5 65 1.5")
+  await step(10)
+  check("back", { dimension: player.dimension(), floor: player.block("0 0 0"), sees: player.entities().map(({ type }) => type).sort() })
+  check("passing", player.saw("dimension"))
+  await player.command("data get entity @s Pos")
+  await step(2)
+  check("answers", player.messages())
+})
+
 test("dimensions: who dies elsewhere comes back where the world spawn is, which may be in another dimension", there, async (context) => {
   const { scene, player, step, check } = context
   await scene.floor("stone", { size: 3 })

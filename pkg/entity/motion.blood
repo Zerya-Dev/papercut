@@ -41,6 +41,8 @@ pub struct Body {
     pub hit_side: bool = false,
     /// How far it has fallen since it last stood.
     pub fall: f64 = 0.0,
+    /// Ticks until a portal takes it again.
+    pub barred: i32 = 0,
     pub half: f64,
     pub height: f64,
     pub step: f64 = 0.0,
@@ -182,6 +184,12 @@ fn Scene.is_free<T: Terrain>(s: Scene<T>, area: Box, mut scratch: Vec<Box>) -> b
     scratch.clear()
     s.gather(area, mut scratch)
     scratch.is_empty()
+}
+
+/// Whether something holds up whoever stands there, even if they do not know yet that they stand.
+pub fn Scene.has_floor<T: Terrain>(s: Scene<T>, start: Box) -> bool {
+    let scratch: Vec<Box> = []
+    !s.is_free(start.moved(Spot { y: -FLOOR_GAP }), mut scratch)
 }
 
 /// How far a box gets along one axis. The pairs are its low and high ends on that axis, and on the two others.
@@ -395,7 +403,7 @@ fn Scene.cell_below<T: Terrain>(s: Scene<T>, body: Body, depth: f64) -> Cell {
 }
 
 /// Moves the body by its velocity, as far as blocks let it, and changes the velocity where it ran into one.
-fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut scratch: Vec<Box>, holds_at_once: bool = true) -> Landing {
+fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut scratch: Vec<Box>, holds_at_once: bool = true, is_slowed: bool = true) -> Landing {
     let way = body.velocity
     if body.web.holds() {
         way = Spot { x: way.x * body.web.side.to_f64(), y: way.y * body.web.up.to_f64(), z: way.z * body.web.side.to_f64() }
@@ -441,15 +449,21 @@ fn Scene.move_body<T: Terrain>(s: Scene<T>, mut body: Body, gravity: f64, mut sc
     if stops_y { body.velocity.y = s.rebound(body, way.y, found.y, gravity) }
     body.has_bounced = stops_y && body.velocity.y > 0.0
     if body.on_ground && holds_at_once { s.stand_on(mut body) }
-    let factor = s.speed_factor(body).to_f64()
-    body.velocity.x *= factor
-    body.velocity.z *= factor
+    if is_slowed {
+        let factor = s.speed_factor(body).to_f64()
+        body.velocity.x *= factor
+        body.velocity.z *= factor
+    }
     Landing { found, landed_from }
 }
 
 /// What the bubbles that the last move ended in, or a fast one went through, do to the speed. Each block of them counts.
-fn Scene.carry<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot) {
-    if !body.is_in_bubbles { return }
+fn Scene.carry<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot) { let _ = s.carry_below(mut body, from, false) }
+
+/// Returns the bubbles whose upper end it touches. They leave the speed of what `floats` alone.
+fn Scene.carry_below<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot, floats: bool) -> Bubbles {
+    let found: Bubbles = .None
+    if !body.is_in_bubbles { return found }
     let way = body.at.minus(from)
     let area = if way.square() > FAST { body.box().stretched(from.minus(body.at)) } else { body.box() }
     let (low, high) = (area.low.cell(), area.high.cell())
@@ -460,6 +474,10 @@ fn Scene.carry<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot) {
                 let bubbles = s.facts_at(Cell { x, y, z }).matter.bubbles
                 if bubbles == .None { continue }
                 let is_top = s.state(x, y + 1, z) == 0
+                if is_top {
+                    found = bubbles
+                    if floats { continue }
+                }
                 let v = body.velocity.y
                 body.velocity.y = match (bubbles, is_top) {
                     (.Up, true) => std.num.min(v + 0.1, 1.8),
@@ -470,6 +488,7 @@ fn Scene.carry<T: Terrain>(s: Scene<T>, mut body: Body, from: Spot) {
             }
         }
     }
+    found
 }
 
 /// Slime holds on to whoever does not jump on it. Sneaking mobs do not exist yet.
@@ -599,6 +618,7 @@ fn Touched.meet(mut t: Touched, matter: Matter, c: Cell) {
         .Lava => t.lava = true,
         .Snow => t.snow = true,
         .Water => t.water = true,
+        .Portal => if t.portal.is_none() { t.portal = .Some(c) },
         .None => (),
     }
     if matter.is_coolant { t.cools_at(c) }
@@ -609,6 +629,13 @@ pub fn Scene.touched_on<T: Terrain>(s: Scene<T>, start: Box, way: Spot, goes_on:
     let parts = s.hold_up(start, way).touched
     if !goes_on && parts[0] != (Touched {}) { into.push(parts[0]) }
     if parts[1] != (Touched {}) { into.push(parts[1]) }
+}
+
+/// What somebody touches who was moved by others, where he is now.
+fn Scene.touch_here<T: Terrain>(s: Scene<T>, mut body: Body) {
+    let box = body.box()
+    body.touched.clear()
+    s.touched_on(box, Spot {}, false, mut body.touched)
 }
 
 /// The height of the velocity after hitting something above or below.

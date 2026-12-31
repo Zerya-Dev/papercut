@@ -12,6 +12,7 @@ pub struct KeptMob {
     pub pitch: f32 = 0.0,
     pub on_ground: bool = false,
     pub fall: f64 = 0.0,
+    pub barred: i32 = 0,
     pub health: f32,
     pub hurt_time: i32 = 0,
     pub death_time: i32 = 0,
@@ -72,6 +73,7 @@ pub struct KeptDrop {
     pub yaw: f32 = 0.0,
     pub on_ground: bool = false,
     pub fall: f64 = 0.0,
+    pub barred: i32 = 0,
     pub stack: item.Kept,
     pub health: u8 = DROP_HEALTH,
     pub fire: i32 = 0,
@@ -108,15 +110,20 @@ fn Entities.kept(e: Entities, rules: Rules, shelf: item.Shelf, i: u64) -> KeptMo
     let parts = l.parts.kept(kind.parts)
     if !l.has_wet_eyes { parts.zombie.in_water = -1 }
     if !body.is_in_snow() { parts.zombie.in_snow = -1 }
-    let riders: Vec<KeptMob> = []
-    for rider in e.rides.riders_of(l.id) {
-        if e.find(rider) is .Some(k) && !e.lives[k].is_out { riders.push(KeptMob { at: Spot { y: e.bodies[k].at.y, ..body.at }, ..e.kept(rules, shelf, k) }) }
-    }
     KeptMob {
-        kind: l.kind, uuid: l.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, pitch: body.pitch, on_ground: body.on_ground, fall: body.fall,
+        kind: l.kind, uuid: l.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, pitch: body.pitch, on_ground: body.on_ground, fall: body.fall, barred: body.barred,
         health: l.health, hurt_time: l.hurt_time, death_time: l.death_time, fire: l.plight.fire, air: l.plight.air, frost: l.plight.frost, has_ai: l.has_ai, is_silent: l.is_silent, has_gravity: l.has_gravity,
-        parts, values, modifiers, gear: l.kept_gear(shelf), extra: e.extras.get_cloned(l.id) ?? [], riders,
+        parts, values, modifiers, gear: l.kept_gear(shelf), extra: e.extras.get_cloned(l.id) ?? [], riders: e.kept_riders(rules, shelf, l.id, body.at),
     }
+}
+
+/// Those who ride this one. Players are in files of their own.
+fn Entities.kept_riders(e: Entities, rules: Rules, shelf: item.Shelf, vehicle: i32, at: Spot) -> Vec<KeptMob> {
+    let riders: Vec<KeptMob> = []
+    for rider in e.rides.riders_of(vehicle) {
+        if e.find(rider) is .Some(k) && !e.lives[k].is_out { riders.push(KeptMob { at: Spot { y: e.bodies[k].at.y, ..at }, ..e.kept(rules, shelf, k) }) }
+    }
+    riders
 }
 
 /// Makes of a mob what `k` says, but it stays the same one and goes on with its thoughts.
@@ -144,7 +151,7 @@ pub fn Entities.recast(mut e: Entities, rules: Rules, i: u64, k: KeptMob) {
     e.lives[i].has_gravity = k.has_gravity
     e.lives[i].plight = Plight.with(k.fire, k.air, k.frost)
     let step = e.bodies[i].step
-    e.bodies[i] = Body { at: k.at, velocity: k.velocity, yaw: k.yaw, pitch: k.pitch, half, height, step, on_ground: k.on_ground, fall: k.fall }
+    e.bodies[i] = Body { at: k.at, velocity: k.velocity, yaw: k.yaw, pitch: k.pitch, half, height, step, on_ground: k.on_ground, fall: k.fall, barred: k.barred }
     e.minds[i].head = k.yaw
     e.minds[i].body = k.yaw
     if k.at != from { e.sections.moved(i.to_u32(), from, k.at) }
@@ -157,7 +164,11 @@ pub fn Entities.take_out(mut e: Entities, leaves: (Spot) -> bool) {
         if e.lives[i].is_out || (!e.rides.is_empty() && e.rides.vehicle_of(e.lives[i].id).is_some()) || !leaves(e.bodies[i].at) { continue }
         if e.rides.is_empty() || e.players_above(e.lives[i].id) == 0 { e.take_tower(e.lives[i].id) }
     }
-    if e.has_gone { e.remove_gone() }
+    for i in 0..e.vehicles.list.len() {
+        let id = e.vehicles.list[i].id
+        if !e.vehicles.list[i].is_out && leaves(e.vehicles.list[i].body.at) && e.players_above(id) == 0 { e.take_tower(id) }
+    }
+    e.sweep()
 }
 
 /// Everybody in the tower of `root` leaves the world at once. Players only get off, without a new place.
@@ -166,6 +177,10 @@ pub fn Entities.take_tower(mut e: Entities, root: i32) {
     all.push(root)
     for id in all {
         e.rides.forget(id)
+        if e.vehicles.find(id) is .Some(i) {
+            e.vehicles.end(i)
+            e.events.push(.Gone { id })
+        }
         let .Some(i) = e.find(id) else { continue }
         if e.lives[i].is_out { continue }
         e.lives[i].is_out = true
@@ -174,7 +189,10 @@ pub fn Entities.take_tower(mut e: Entities, root: i32) {
     }
 }
 
-pub fn Entities.sweep(mut e: Entities) { if e.has_gone { e.remove_gone() } }
+pub fn Entities.sweep(mut e: Entities) {
+    e.vehicles.sweep()
+    if e.has_gone { e.remove_gone() }
+}
 
 /// Takes out all that came after the first so many.
 pub fn Entities.take_back_to(mut e: Entities, count: u64) {
@@ -222,6 +240,7 @@ fn Entities.bring_one(mut e: Entities, rules: Rules, k: KeptMob) -> i32 {
     e.lives[i].death_time = k.death_time
     e.bodies[i].on_ground = k.on_ground
     e.bodies[i].fall = k.fall
+    e.bodies[i].barred = k.barred
     if !k.extra.is_empty() { e.extras.insert(id, k.extra.clone()) }
     id
 }
@@ -234,7 +253,7 @@ pub fn Drops.keep_one(d: Drops, shelf: item.Shelf, id: i32) -> Option<KeptDrop> 
 
 fn Drop.kept(d: Drop, shelf: item.Shelf) -> KeptDrop {
     KeptDrop {
-        uuid: d.uuid, at: d.body.at, velocity: d.body.velocity, yaw: d.body.yaw, on_ground: d.body.on_ground, fall: d.body.fall,
+        uuid: d.uuid, at: d.body.at, velocity: d.body.velocity, yaw: d.body.yaw, on_ground: d.body.on_ground, fall: d.body.fall, barred: d.body.barred,
         stack: shelf.kept(d.stack), health: d.health, fire: d.plight.fire, age: d.age, wait: d.wait, owner: d.owner, has_gravity: d.has_gravity, extra: d.extra.clone(),
     }
 }
@@ -256,6 +275,7 @@ pub fn Drops.bring(mut d: Drops, id: i32, k: KeptDrop, stack: item.Stack, shelf:
     d.list[i].health = k.health
     d.list[i].body.on_ground = k.on_ground
     d.list[i].body.fall = k.fall
+    d.list[i].body.barred = k.barred
     d.list[i].extra = k.extra.clone()
 }
 
@@ -275,6 +295,7 @@ pub struct KeptFall {
     pub velocity: Spot = Spot {},
     pub on_ground: bool = false,
     pub fall: f64 = 0.0,
+    pub barred: i32 = 0,
     pub age: i32 = 0,
     pub harm: Option<Blow> = .None,
     pub has_gravity: bool = true,
@@ -291,7 +312,7 @@ pub fn FallingBlocks.keep_one(f: FallingBlocks, id: i32) -> Option<KeptFall> { .
 
 fn FallingBlock.kept(b: FallingBlock) -> KeptFall {
     KeptFall {
-        uuid: b.uuid, state: b.state, at: b.body.at, velocity: b.body.velocity, on_ground: b.body.on_ground, fall: b.body.fall, age: b.age, harm: b.harm,
+        uuid: b.uuid, state: b.state, at: b.body.at, velocity: b.body.velocity, on_ground: b.body.on_ground, fall: b.body.fall, barred: b.body.barred, age: b.age, harm: b.harm,
         has_gravity: b.has_gravity, is_silent: b.is_silent, leaves_item: b.leaves_item, vanishes: b.vanishes, is_wet: b.is_wet, extra: b.extra.clone(),
     }
 }
@@ -310,6 +331,7 @@ pub fn FallingBlocks.bring(mut f: FallingBlocks, id: i32, k: KeptFall, seed: i64
     let i = f.add(id, k.uuid, k.state, k.at, k.velocity.kept_speed(), seed)
     f.list[i].body.on_ground = k.on_ground
     f.list[i].body.fall = k.fall
+    f.list[i].body.barred = k.barred
     f.list[i].age = k.age
     f.list[i].harm = k.harm
     f.list[i].has_gravity = k.has_gravity
@@ -328,6 +350,7 @@ pub struct KeptTnt {
     pub velocity: Spot = Spot {},
     pub on_ground: bool = false,
     pub fall: f64 = 0.0,
+    pub barred: i32 = 0,
     pub charge: Charge,
     pub frost: i32 = 0,
     pub extra: Vec<u8> = [],
@@ -338,7 +361,7 @@ pub fn PrimedTnts.keep(p: PrimedTnts) -> Vec<KeptTnt> { [t.kept() for t in p.lis
 pub fn PrimedTnts.keep_one(p: PrimedTnts, id: i32) -> Option<KeptTnt> { .Some(p.list[p.find(id)?].kept()) }
 
 fn PrimedTnt.kept(t: PrimedTnt) -> KeptTnt {
-    KeptTnt { uuid: t.uuid, at: t.body.at, velocity: t.body.velocity, on_ground: t.body.on_ground, fall: t.body.fall, charge: t.charge, frost: t.frost, extra: t.extra.clone() }
+    KeptTnt { uuid: t.uuid, at: t.body.at, velocity: t.body.velocity, on_ground: t.body.on_ground, fall: t.body.fall, barred: t.body.barred, charge: t.charge, frost: t.frost, extra: t.extra.clone() }
 }
 
 pub fn PrimedTnts.take_out_one(mut p: PrimedTnts, id: i32) {
@@ -356,6 +379,7 @@ pub fn PrimedTnts.bring(mut p: PrimedTnts, id: i32, k: KeptTnt) {
     let i = p.list.len() - 1
     p.list[i].body.on_ground = k.on_ground
     p.list[i].body.fall = k.fall
+    p.list[i].body.barred = k.barred
     p.list[i].frost = k.frost
     p.list[i].extra = k.extra.clone()
 }
@@ -373,6 +397,7 @@ pub struct KeptProjectile {
     pub weapon: item.Kept = item.Kept {},
     pub extra: Vec<u8> = [],
     pub fall: f64 = 0.0,
+    pub barred: i32 = 0,
 }
 
 pub fn Projectiles.keep(p: Projectiles, shelf: item.Shelf) -> Vec<KeptProjectile> { [one.kept(shelf) for one in p.list if !one.is_out] }
@@ -384,7 +409,7 @@ pub fn Projectiles.keep_one(p: Projectiles, shelf: item.Shelf, id: i32) -> Optio
 fn Projectile.kept(one: Projectile, shelf: item.Shelf) -> KeptProjectile {
     KeptProjectile {
         uuid: one.uuid, at: one.body.at, velocity: one.body.velocity, yaw: one.body.yaw, pitch: one.body.pitch,
-        fall: one.body.fall, shot: one.shot, stack: shelf.kept(one.stack), weapon: shelf.kept(one.weapon), extra: one.extra.clone(),
+        fall: one.body.fall, barred: one.body.barred, shot: one.shot, stack: shelf.kept(one.stack), weapon: shelf.kept(one.weapon), extra: one.extra.clone(),
     }
 }
 
@@ -402,7 +427,80 @@ pub fn Projectiles.take_out(mut p: Projectiles, leaves: (Spot) -> bool) {
 pub fn Projectiles.bring(mut p: Projectiles, rules: Rules, id: i32, seed: i64, k: KeptProjectile, stack: item.Stack, weapon: item.Stack) -> u64 {
     let i = p.add(rules, ProjectileBirth { id, uuid: k.uuid, at: k.at, velocity: k.velocity.kept_speed(), yaw: k.yaw, pitch: k.pitch, seed }, k.shot, stack)
     p.list[i].body.fall = k.fall
+    p.list[i].body.barred = k.barred
     p.list[i].weapon = weapon
     p.list[i].extra = k.extra.clone()
     i
+}
+
+/// One with those who ride it, as it rests with its chunk. How worn it is goes away with it, as in vanilla.
+@derive(Eq, Show, bind.Pack)
+pub struct KeptVehicle {
+    pub kind: u16, pub uuid: (u64, u64), pub at: Spot = Spot {}, pub velocity: Spot = Spot {}, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0, pub on_ground: bool = false, pub fall: f64 = 0.0, pub fire: i32 = 0,
+    pub barred: i32 = 0, pub has_gravity: bool = true, pub things: Vec<item.Kept> = [], pub loot: Loot = Loot {}, pub cart: Cart = Cart {}, pub extra: Vec<u8> = [], pub riders: Vec<KeptMob> = [],
+    /// Vehicles on it, as a cart takes in boats.
+    pub carried: Vec<KeptVehicle> = [],
+}
+
+pub fn Entities.keep_vehicles(e: Entities, rules: Rules, shelf: item.Shelf) -> Vec<KeptVehicle> {
+    [e.kept_vehicle(rules, shelf, i) for i in 0..e.vehicles.list.len() if !e.vehicles.list[i].is_out && e.stays_with_chunk(e.vehicles.list[i].id)]
+}
+
+pub fn Entities.keep_vehicle(e: Entities, rules: Rules, shelf: item.Shelf, id: i32) -> Option<KeptVehicle> { .Some(e.kept_vehicle(rules, shelf, e.vehicles.find(id)?)) }
+
+/// See `Entities.stray`.
+pub fn Entities.stray_vehicle(mut e: Entities, rules: Rules, shelf: item.Shelf, i: u64) {
+    let id = e.vehicles.list[i].id
+    if e.vehicles.list[i].is_out || e.players_above(id) > 0 { return }
+    e.vehicles.strays.push(e.kept_vehicle(rules, shelf, i))
+    e.take_tower(id)
+}
+
+fn Entities.kept_vehicle(e: Entities, rules: Rules, shelf: item.Shelf, i: u64) -> KeptVehicle {
+    let one = e.vehicles.list[i]
+    let body = one.body
+    KeptVehicle {
+        kind: one.kind, uuid: one.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, pitch: body.pitch, on_ground: body.on_ground, fall: body.fall, fire: one.plight.fire, barred: body.barred, has_gravity: one.has_gravity,
+        things: if one.things.all({ stack => stack.is_empty() }) { [] } else { [shelf.kept(stack) for stack in one.things] }, loot: one.loot.clone(), cart: one.cart, extra: one.extra.clone(), riders: e.kept_riders(rules, shelf, one.id, body.at),
+        carried: [e.kept_vehicle(rules, shelf, k) for k in 0..e.vehicles.list.len() if e.rides.vehicle_of(e.vehicles.list[k].id) == .Some(one.id)],
+    }
+}
+
+/// Goes on with a vehicle and with those who ride it. Its things have to be in the slots already. From another dimension its
+/// riders arrive first. Returns its number.
+pub fn Entities.bring_vehicle(mut e: Entities, rules: Rules, k: KeptVehicle, things: Vec<item.Stack>, is_across: bool = false) -> i32 {
+    let early = if is_across { [e.bring_across(rules, rider) for rider in k.riders] } else { [] }
+    let id = e.next_id
+    e.next_id += 1
+    let i = e.vehicles.add(rules, VehicleBirth { id, uuid: k.uuid, kind: k.kind, at: k.at, velocity: k.velocity.kept_speed(), yaw: k.yaw, pitch: k.pitch, seed: e.seed_of(id) })
+    e.vehicles.list[i].take_back(k, things)
+    e.events.push(.Launched { id })
+    for above in early { e.rides.join(above, id, std.u64.MAX) }
+    if is_across { return id }
+    for rider in k.riders {
+        let above = e.bring(rules, rider)
+        e.rides.join(above, id, std.u64.MAX)
+    }
+    id
+}
+
+fn Vehicle.take_back(mut v: Vehicle, k: KeptVehicle, things: Vec<item.Stack>) {
+    v.body.on_ground = k.on_ground
+    v.body.fall = k.fall
+    v.body.barred = k.barred
+    v.has_gravity = k.has_gravity
+    v.plight = Plight.with(k.fire, FULL_AIR, 0)
+    v.loot = k.loot.clone()
+    v.cart = Cart { push_y: 0.0, ..k.cart }
+    v.extra = k.extra.clone()
+    for slot in 0..v.things.len() { v.things[slot] = if slot < things.len() { things[slot] } else { item.Stack {} } }
+}
+
+/// Makes of a vehicle what somebody wrote about it. Who rides it stays on it.
+pub fn Entities.recast_vehicle(mut e: Entities, i: u64, k: KeptVehicle, things: Vec<item.Stack>) {
+    e.vehicles.list[i].body.at = k.at
+    e.vehicles.list[i].body.velocity = k.velocity.kept_speed()
+    e.vehicles.list[i].body.yaw = k.yaw
+    e.vehicles.list[i].body.pitch = k.pitch
+    e.vehicles.list[i].take_back(k, things)
 }

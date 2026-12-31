@@ -12,6 +12,8 @@ const SETTINGS: str = "data/minecraft/world_gen_settings.dat"
 const RULES: str = "data/minecraft/game_rules.dat"
 const RANDOM_TICKS: str = "minecraft:random_tick_speed"
 const FIRE_RADIUS: str = "minecraft:fire_spread_radius_around_player"
+const PORTAL_DELAY: str = "minecraft:players_nether_portal_default_delay"
+const CREATIVE_PORTAL_DELAY: str = "minecraft:players_nether_portal_creative_delay"
 const CLOCKS: str = "data/minecraft/world_clocks.dat"
 const SEQUENCES: str = "data/minecraft/random_sequences.dat"
 
@@ -139,7 +141,7 @@ pub fn Level.follow(mut l: Level, was: world.GameState, now: world.GameState, cl
     })
     if !l.changed.contains(LEVEL) { l.changed.push(LEVEL.clone()) }
     l.follow_rules(was, now)
-    l.follow_forced(was, now)
+    l.follow_tickets(was, now)
 }
 
 fn add_to_list(mut c: nbt.Compound, name: str, move item: nbt.Value) {
@@ -150,16 +152,28 @@ fn add_to_list(mut c: nbt.Compound, name: str, move item: nbt.Value) {
     c.set(name, .List(nbt.List.of(items)))
 }
 
+/// As in vanilla, only what is unusual about a clock stands beside its ticks.
+fn put_clock(mut clock: nbt.Compound, ticks: i64, pace: world.Pace) {
+    clock.set("total_ticks", .Long(ticks))
+    if pace.part == 0.0 { clock.remove("partial_tick") } else { clock.set("partial_tick", .Float(pace.part)) }
+    if pace.rate == 1.0 { clock.remove("rate") } else { clock.set("rate", .Float(pace.rate)) }
+    if pace.is_paused { clock.set("paused", .Byte(1)) } else { clock.remove("paused") }
+}
+
+fn pace_of(clock: nbt.Compound) -> world.Pace {
+    world.Pace { rate: (clock.number("rate") ?? 1.0).to_f32(), part: (clock.number("partial_tick") ?? 0.0).to_f32(), is_paused: (clock.whole("paused") ?? 0) != 0 }
+}
+
 fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) {
-    if now.day_time != was.day_time {
-        l.change_file(CLOCKS, { mut clocks => clocks.change(OVERWORLD, { mut clock => clock.set("total_ticks", .Long(now.day_time)) }) })
+    if now.day_time != was.day_time || now.day_pace != was.day_pace {
+        l.change_file(CLOCKS, { mut clocks => clocks.change(OVERWORLD, { mut c => put_clock(mut c, now.day_time, now.day_pace) }) })
     }
     for clock in now.clocks {
         if was.clocks.contains(clock) { continue }
-        l.change_file(CLOCKS, { mut clocks => clocks.change(clock.id, { mut c => c.set("total_ticks", .Long(clock.ticks)) }) })
+        l.change_file(CLOCKS, { mut clocks => clocks.change(clock.id, { mut c => put_clock(mut c, clock.ticks, clock.pace) }) })
     }
     for (rule, before, after) in [
-        ("minecraft:block_drops", was.drops_items, now.drops_items), ("minecraft:mob_drops", was.drops_loot, now.drops_loot),
+        ("minecraft:advance_time", was.time_passes, now.time_passes), ("minecraft:block_drops", was.drops_items, now.drops_items), ("minecraft:mob_drops", was.drops_loot, now.drops_loot),
         ("minecraft:natural_health_regeneration", was.heals, now.heals), ("minecraft:keep_inventory", was.keeps_inventory, now.keeps_inventory),
         ("minecraft:entity_drops", was.drops_entities, now.drops_entities), ("minecraft:limited_crafting", was.limits_crafting, now.limits_crafting),
         ("minecraft:immediate_respawn", was.respawns_at_once, now.respawns_at_once),
@@ -170,11 +184,12 @@ fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) 
         ("minecraft:block_explosion_drop_decay", was.blasts.block_decays, now.blasts.block_decays),
         ("minecraft:ender_pearls_vanish_on_death", was.shots.pearls_vanish, now.shots.pearls_vanish), ("minecraft:projectiles_can_break_blocks", was.shots.break_blocks, now.shots.break_blocks),
         ("minecraft:spawn_mobs", was.brings_mobs, now.brings_mobs), ("minecraft:spawn_monsters", was.brings_monsters, now.brings_monsters),
-        ("minecraft:spawner_blocks_work", was.runs_spawners, now.runs_spawners),
+        ("minecraft:spawner_blocks_work", was.runs_spawners, now.runs_spawners), ("minecraft:allow_entering_nether_using_portals", was.portals.opens_nether, now.portals.opens_nether),
     ] {
         if before != after { l.change_file(RULES, { mut rules => rules.set(rule, world.yes_or_no(after)) }) }
     }
-    for (rule, before, after) in [("minecraft:respawn_radius", was.respawn_radius, now.respawn_radius), (FIRE_RADIUS, was.fire_radius, now.fire_radius), (RANDOM_TICKS, was.random_ticks.to_i32(), now.random_ticks.to_i32())] {
+    for (rule, before, after) in [("minecraft:respawn_radius", was.respawn_radius, now.respawn_radius), (FIRE_RADIUS, was.fire_radius, now.fire_radius), (RANDOM_TICKS, was.random_ticks.to_i32(), now.random_ticks.to_i32()),
+        (PORTAL_DELAY, was.portals.delay, now.portals.delay), (CREATIVE_PORTAL_DELAY, was.portals.creative_delay, now.portals.creative_delay)] {
         if before != after { l.change_file(RULES, { mut rules => rules.set(rule, .Int(after)) }) }
     }
     let new = [s.clone() for s in now.loot if !was.loot.contains(s)]
@@ -202,9 +217,13 @@ pub fn Level.state(l: Level) -> world.GameState {
     for field in l.state_of(CLOCKS).fields {
         let .Compound(clock) = field.value else { continue }
         let (id, ticks) = (full_name(field.name.to_str()), clock.whole("total_ticks") ?? 0)
-        if id == OVERWORLD { state.day_time = ticks } else { state.clocks.push(world.ClockState { id, ticks }) }
+        if id == OVERWORLD {
+            state.day_time = ticks
+            state.day_pace = pace_of(clock)
+        } else { state.clocks.push(world.ClockState { id, ticks, pace: pace_of(clock) }) }
     }
     let rules = l.state_of(RULES)
+    state.time_passes = (rules.whole("minecraft:advance_time") ?? 1) != 0
     state.drops_items = (rules.whole("minecraft:block_drops") ?? 1) != 0
     state.drops_loot = (rules.whole("minecraft:mob_drops") ?? 1) != 0
     state.drops_entities = (rules.whole("minecraft:entity_drops") ?? 1) != 0
@@ -224,6 +243,11 @@ pub fn Level.state(l: Level) -> world.GameState {
     state.brings_monsters = (rules.whole("minecraft:spawn_monsters") ?? 1) != 0
     state.runs_spawners = (rules.whole("minecraft:spawner_blocks_work") ?? 1) != 0
     state.fire_radius = std.num.clamp(rules.whole(FIRE_RADIUS) ?? 128, -1, std.i32.MAX.to_i64()).to_i32()
+    state.portals = world.PortalRules {
+        delay: std.num.clamp(rules.whole(PORTAL_DELAY) ?? 80, 0, std.i32.MAX.to_i64()).to_i32(),
+        creative_delay: std.num.clamp(rules.whole(CREATIVE_PORTAL_DELAY) ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
+        opens_nether: (rules.whole("minecraft:allow_entering_nether_using_portals") ?? 1) != 0,
+    }
     state.random_ticks = std.num.clamp(rules.whole(RANDOM_TICKS) ?? 3, 0, std.i32.MAX.to_i64()).to_u32()
     state.heals = (rules.whole("minecraft:natural_health_regeneration") ?? 1) != 0
     state.keeps_inventory = (rules.whole("minecraft:keep_inventory") ?? 0) != 0
@@ -239,6 +263,7 @@ pub fn Level.state(l: Level) -> world.GameState {
     }
     state.loot.sort_by { a, b => a.name.cmp(b.name) }
     state.forced = l.forced()
+    state.tickets = l.portal_tickets(state.age)
     state
 }
 

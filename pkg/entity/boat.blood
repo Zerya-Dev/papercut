@@ -1,0 +1,299 @@
+/// How a boat floats, slides and is rowed.
+namespace entity
+
+/// So far a paddle turns in a tick, and there it is heard.
+const STROKE: f32 = 0.3926991
+const HEARD_AT: f64 = 0.7853981852531433
+const WHOLE_TURN: f64 = 6.283185307179586
+const CACTUS_DAMAGE: f32 = 1.0
+const BOAT_GRAVITY: f64 = 0.04
+const BOAT_LIFT: f64 = 0.061538461538461535
+const BOAT_DAMPING: f64 = 0.75
+/// What is left of the speed sideways after a tick, by the place.
+const IN_AIR: f32 = 0.9
+const IN_WATER: f32 = 0.9
+const UNDER_WATER: f32 = 0.45
+const UNDER_WATER_LIFT: f32 = 0.01
+const FLOWING_PULL: f64 = -0.0007
+/// Where a boat comes to lie that arrives in water, above its lowest point there.
+const ARRIVAL_LIFT: f64 = 0.101
+const HULL_SKIN: f64 = 0.001
+/// So long riders stay in a boat under water.
+const DROWNS_AFTER: i32 = 60
+/// So long it rocks on top of bubbles, until they lift it or pull it down.
+const ROCKS_FOR: i32 = 60
+const BUBBLES_LIFT: f64 = 0.6
+const BUBBLES_PULL: f64 = 0.7
+const LIFTED: u8 = 72
+const PULLED: u8 = 71
+/// Clients play the sound of the bubbles, but the server draws for it too.
+const BUBBLE_SOUND_CHANCE: i32 = 100
+
+@derive(Copy, Eq, Show)
+pub enum Berth { Water, UnderWater, UnderFlowing, Land, Air }
+
+/// What a boat remembers from one tick to the next.
+@derive(Copy, Eq, Show)
+pub struct Hull {
+    /// None before its first turn.
+    pub place: Option<Berth> = .None,
+    pub is_eye_wet: bool = false,
+    /// What is left of the speed on this ground, and how high the water stands.
+    grip: f32 = 0.0,
+    surface: f64 = 0.0,
+    pub drowned: i32 = 0,
+    /// Which paddles its player moves, left then right, and how far they came.
+    pub paddles: [bool; 2] = [false; 2],
+    strokes: [f32; 2] = [0.0; 2],
+    /// How long it still rocks, or 0.
+    pub rocks: i32 = 0,
+    was_wet: bool = false,
+}
+
+fn Hull.digest(h: Hull, mut sum: Digest) {
+    let place: u64 = match h.place { .None => 0, .Some(.Water) => 1, .Some(.UnderWater) => 2, .Some(.UnderFlowing) => 3, .Some(.Land) => 4, .Some(.Air) => 5 }
+    sum.add(place << 2 | flag(h.paddles[0], 0) | flag(h.paddles[1], 1))
+    sum.add_two(h.drowned, h.rocks << 1 | (if h.was_wet { 1 } else { 0 }))
+    sum.add_floats(h.strokes[0], h.strokes[1])
+}
+
+/// The cells from `low` up to where `high` is no longer in them.
+fn cells_of(low: Spot, high: Spot) -> (Cell, Cell) { (low.cell(), Spot { x: high.x.ceil(), y: high.y.ceil(), z: high.z.ceil() }.cell()) }
+
+/// The highest water that stands above `low` in the cells of this box, and whether some of it flows.
+fn Scene.water_over<T: Terrain>(s: Scene<T>, area: Box, low: f64) -> Option<(f64, bool)> {
+    let (first, end) = cells_of(area.low, area.high)
+    let found: Option<(f64, bool)> = .None
+    for x in first.x..end.x {
+        for y in first.y..end.y {
+            for z in first.z..end.z {
+                let c = Cell { x, y, z }
+                let facts = s.facts_at(c)
+                if facts.water == 0 { continue }
+                let top = (y.to_f32() + s.fluid_height(c, .Water).to_f32()).to_f64()
+                if top <= low { continue }
+                let flows = facts.water < 8 || facts.falls
+                found = .Some(if found is .Some((height, some_flows)) { (std.num.max(height, top), some_flows || flows) } else { (top, flows) })
+            }
+        }
+    }
+    found
+}
+
+/// The lily pads in whose cells its box is. It breaks them.
+pub fn Entities.pads_in_hull<T: Terrain>(e: Entities, s: Scene<T>, i: u64) -> Vec<Cell> {
+    let box = e.vehicles.list[i].body.box()
+    let (first, end) = cells_of(box.low, box.high)
+    let found: Vec<Cell> = []
+    for x in first.x..end.x {
+        for y in first.y..end.y {
+            for z in first.z..end.z {
+                let c = Cell { x, y, z }
+                if s.facts_at(c).is_lily_pad { found.push(c) }
+            }
+        }
+    }
+    found
+}
+
+/// Where the boat is now, with what counts there.
+fn Scene.place_boat<T: Terrain>(s: Scene<T>, body: Body, mut hull: Hull, mut solids: Vec<Box>) -> Berth {
+    let box = body.box()
+    let above = box.high.y + HULL_SKIN
+    if s.water_over(Box { low: Spot { y: box.high.y, ..box.low }, high: Spot { y: above, ..box.high } }, above) is .Some((_, flows)) {
+        return if flows { .UnderFlowing } else { .UnderWater }
+    }
+    if s.water_over(Box { low: box.low, high: Spot { y: box.low.y + HULL_SKIN, ..box.high } }, box.low.y) is .Some((top, _)) {
+        hull.surface = top
+        return .Water
+    }
+    hull.grip = s.grip_below(box, mut solids)
+    if hull.grip > 0.0 { .Land } else { .Air }
+}
+
+/// The mean of how slippery the blocks are that touch this box from below, or 0 without any.
+fn Scene.grip_below<T: Terrain>(s: Scene<T>, box: Box, mut solids: Vec<Box>) -> f32 {
+    let slab = Box { low: Spot { y: box.low.y - HULL_SKIN, ..box.low }, high: Spot { y: box.low.y, ..box.high } }
+    let (first, end) = cells_of(slab.low, slab.high)
+    let (sum, count) = (0.0f32, 0i32)
+    solids.clear()
+    for x in first.x..end.x {
+        for z in first.z..end.z {
+            // A fence reaches up out of the cell below.
+            for y in first.y - 1..end.y {
+                let state = s.state(x, y, z)
+                if s.rules.ground.facts(state).is_lily_pad { continue }
+                let corner = s.rules.ground.corner(state, x, y, z)
+                if !s.rules.ground.solid(state).any({ part => part.moved(corner).touches(slab) }) { continue }
+                sum += s.rules.ground.facts(state).matter.friction
+                count += 1
+            }
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f32() }
+}
+
+/// Lets the boat sink, float or slide on, without moving it. Without a player at the helm.
+fn Scene.drift_boat<T: Terrain>(s: Scene<T>, mut v: Vehicle, before: Option<Berth>, mut solids: Vec<Box>) {
+    let gravity = if v.has_gravity { BOAT_GRAVITY } else { 0.0 }
+    let place = v.hull.place ?? .Air
+    if before is .Some(.Air) && place != .Air && place != .Land {
+        let to = Spot { y: s.water_row(v.body.box()) - v.body.height + ARRIVAL_LIFT, ..v.body.at }
+        if s.is_free(Box.around(to, v.body.half, v.body.height), mut solids) {
+            v.body.at = to
+            v.body.velocity.y = 0.0
+        }
+        v.hull.place = .Some(.Water)
+        return
+    }
+    let (lift, pull, drag) = match place {
+        .Water => ((v.hull.surface - v.body.at.y) / v.body.height, -gravity, IN_WATER),
+        .UnderFlowing => (0.0f64, FLOWING_PULL, IN_WATER),
+        .UnderWater => (UNDER_WATER_LIFT.to_f64(), -gravity, UNDER_WATER),
+        .Air => (0.0f64, -gravity, IN_AIR),
+        .Land => (0.0f64, -gravity, v.hull.grip),
+    }
+    let speed = v.body.velocity
+    let y = speed.y + pull
+    v.body.velocity = Spot { x: speed.x * drag.to_f64(), y: if lift > 0.0 { (y + lift * BOAT_LIFT) * BOAT_DAMPING } else { y }, z: speed.z * drag.to_f64() }
+}
+
+/// The height of the water in the first row, from the top of the box up, over which there is none.
+fn Scene.water_row<T: Terrain>(s: Scene<T>, box: Box) -> f64 {
+    let (first, end) = cells_of(box.low, box.high)
+    let y = whole(box.high.y)
+    let (depth, over) = (s.deepest_water(first, end, y), s.deepest_water(first, end, y + 1))
+    while over > 0 {
+        y += 1
+        depth = over
+        over = s.deepest_water(first, end, y + 1)
+    }
+    (y.to_f32() + depth.to_f32() * NINTH).to_f64()
+}
+
+/// In the row `y` over the ground from `first` up to `end`.
+fn Scene.deepest_water<T: Terrain>(s: Scene<T>, first: Cell, end: Cell, y: i32) -> u8 {
+    let deepest: u8 = 0
+    for x in first.x..end.x { for z in first.z..end.z { deepest = std.num.max(deepest, s.facts_at(Cell { x, y, z }).water) } }
+    deepest
+}
+
+/// The turn of a vehicle, up to its riders. Returns what hurt it on the way.
+pub fn Entities.advance_vehicle<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) -> Vec<(Harm, f32)> {
+    e.vehicles.list[i].body.wait_for_portals()
+    if !e.vehicles.list[i].is_hull { return e.advance_cart(s, i, mut events) }
+    let hits: Vec<(Harm, f32)> = []
+    let id = e.vehicles.list[i].id
+    let before = e.vehicles.list[i].look_around(s, mut e.solids, mut events)
+    if e.vehicles.list[i].hull.drowned >= DROWNS_AFTER && e.rides.carries_somebody(id) { e.throw_off(s, id) }
+    e.vehicles.list[i].wear.fade()
+    e.vehicles.list[i].burn(s, mut hits)
+    let from = e.vehicles.list[i].body.at
+    if e.has_helmsman(id) {
+        e.vehicles.list[i].body.velocity = Spot {}
+        s.touch_here(mut e.vehicles.list[i].body)
+    } else {
+        e.vehicles.list[i].hull.paddles = [false; 2]
+        e.vehicles.list[i].float(s, before, mut e.solids, mut events)
+    }
+    if e.vehicles.list[i].rock(s, from, mut events) { e.throw_off(s, id) }
+    e.vehicles.list[i].scorch(mut hits, mut events)
+    e.vehicles.list[i].stroke(s.rules, mut events)
+    e.meet_others(s, i)
+    let riders = e.rides.riders_of(id)
+    while riders.try_pop() is .Some(rider) { e.waiting.push(rider) }
+    hits
+}
+
+/// The paddles go on, and each is heard once in a turn.
+fn Vehicle.stroke(mut v: Vehicle, rules: Rules, mut events: Vec<Event>) {
+    for side in 0..2 {
+        if !v.hull.paddles[side] {
+            v.hull.strokes[side] = 0.0
+            continue
+        }
+        let (from, to) = (v.hull.strokes[side], v.hull.strokes[side] + STROKE)
+        v.hull.strokes[side] = to
+        if from.to_f64() % WHOLE_TURN > HEARD_AT || to.to_f64() % WHOLE_TURN < HEARD_AT { continue }
+        let .Some(oars) = rules.vehicles[v.kind.to_u64()].oars else { continue }
+        let sound = match v.hull.place { .Some(.Air) | .None => { continue }, .Some(.Land) => oars.on_land.at, _ => oars.in_water.at }
+        events.push(.Sound { sound, from: .Neutral, at: v.body.at, volume: 1.0, pitch: v.random.float() * 0.4 + 0.8 })
+    }
+}
+
+/// The player at the helm moves these paddles.
+pub fn Entities.row(mut e: Entities, person: i32, paddles: [bool; 2]) {
+    let .Some(id) = e.rides.vehicle_of(person) else { return }
+    let .Some(i) = e.vehicles.find(id) else { return }
+    if e.rides.first_on(id) == .Some(person) { e.vehicles.list[i].hull.paddles = paddles }
+}
+
+/// Where the client of the player at the helm says that it is. It ends its fall without harm.
+pub fn Entities.drive_vehicle<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, to: Claim) {
+    let way = to.at.minus(e.vehicles.list[i].body.at)
+    e.vehicles.list[i].body.at = to.at
+    e.vehicles.list[i].body.yaw = to.yaw
+    e.vehicles.list[i].body.pitch = to.pitch
+    e.vehicles.list[i].body.on_ground = to.on_ground
+    if to.on_ground || s.touches(e.vehicles.list[i].body.box(), .Water) { e.vehicles.list[i].body.fall = 0.0 } else if way.y < 0.0 { e.vehicles.list[i].body.fall -= way.y }
+}
+
+fn Vehicle.burn<T: Terrain>(mut v: Vehicle, s: Scene<T>, mut hits: Vec<(Harm, f32)>) {
+    if v.plight.burn(s.touches(v.body.box(), .Lava)) { hits.push((.OnFire, BURN_DAMAGE)) }
+    v.plight.is_alight = v.plight.fire > 0
+}
+
+/// What the blocks that it touched do to it. They act on a boat twice in a tick.
+fn Vehicle.scorch(mut v: Vehicle, mut hits: Vec<(Harm, f32)>, mut events: Vec<Event>) {
+    v.body.tell_portal(v.id, mut events)
+    if v.body.touched.is_empty() && v.plight.code() == 0 && !v.body.is_pricked { return }
+    for _ in 0..2 {
+        let ordeal = v.plight.feel_as_thing(v.body, mut v.random, mut events)
+        if v.body.is_pricked { hits.push((.Cactus, CACTUS_DAMAGE)) }
+        if ordeal.fire > 0.0 { hits.push((.InFire, ordeal.fire)) }
+        if ordeal.lava > 0.0 { hits.push((.Lava, ordeal.lava)) }
+    }
+}
+
+/// Finds out where it is. Returns where it was, if it had a turn already.
+fn Vehicle.look_around<T: Terrain>(mut v: Vehicle, s: Scene<T>, mut solids: Vec<Box>, mut events: Vec<Event>) -> Option<Berth> {
+    v.ticks += 1
+    v.body.is_marked = false
+    let is_wet = s.touches(v.body.box(), .Water)
+    if is_wet && !v.hull.was_wet && v.ticks > 1 { v.random.splash(v.body, mut events) }
+    v.hull.was_wet = is_wet
+    let eyes = Spot { y: v.body.at.y + s.rules.vehicles[v.kind.to_u64()].eye_height, ..v.body.at }
+    let c = eyes.cell()
+    v.hull.is_eye_wet = c.y.to_f64() + s.fluid_height(c, .Water) > eyes.y
+    let place = s.place_boat(v.body, mut v.hull, mut solids)
+    v.hull.drowned = if place is .UnderWater | .UnderFlowing { v.hull.drowned + 1 } else { 0 }
+    std.mem.replace(mut v.hull.place, .Some(place))
+}
+
+fn Vehicle.float<T: Terrain>(mut v: Vehicle, s: Scene<T>, before: Option<Berth>, mut solids: Vec<Box>, mut events: Vec<Event>) {
+    v.body.velocity = v.body.velocity.plus(s.push(v.body.box(), v.body.velocity))
+    s.drift_boat(mut v, before, mut solids)
+    let landing = s.move_body(mut v.body, if v.has_gravity { BOAT_GRAVITY } else { 0.0 }, mut solids)
+    // A boat asks the block under it twice in a tick.
+    if v.body.on_ground { s.stand_on(mut v.body) }
+    if landing.landed_from.is_some() { s.splash_honey(v.body, v.id, mut events) }
+}
+
+/// What bubbles under the boat do to it. Whether they throw everybody off.
+fn Vehicle.rock<T: Terrain>(mut v: Vehicle, s: Scene<T>, from: Spot, mut events: Vec<Event>) -> bool {
+    let bubbles = s.carry_below(mut v.body, from, true)
+    // Like the block under it, bubbles act on a boat twice in a tick.
+    let _ = s.carry_below(mut v.body, from, true)
+    if bubbles == .None {
+        v.hull.rocks = 0
+        return false
+    }
+    if v.random.below(BUBBLE_SOUND_CHANCE) == 0 { let _ = v.random.float() }
+    if v.hull.rocks == 0 { v.hull.rocks = ROCKS_FOR }
+    v.hull.rocks -= 1
+    if v.hull.rocks > 0 { return false }
+    let is_lifted = bubbles == .Up
+    v.body.velocity.y = if is_lifted { BUBBLES_LIFT } else { v.body.velocity.y - BUBBLES_PULL }
+    events.push(.Status { id: v.id, code: if is_lifted { LIFTED } else { PULLED } })
+    !is_lifted
+}

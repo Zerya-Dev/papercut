@@ -89,6 +89,8 @@ export type PlayerRequest =
 
 export type PlayerResponse = DriverResponse
 
+export type Key = "forward" | "backward" | "left" | "right" | "jump"
+
 export type Action =
   /** `mayBeRefused` is for the runner: the test goes on when the server puts the player back. */
   | { kind: "move"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean; mayBeRefused?: true }
@@ -120,6 +122,10 @@ export type Action =
   | { kind: "fly"; on: boolean }
   /** Where the client has brought the vehicle that the player steers. */
   | { kind: "drive"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean }
+  /** Whether the client rows with the left and the right paddle of the boat that it steers. */
+  | { kind: "paddle"; left: boolean; right: boolean }
+  /** The movement keys that are held from now on. Sneaking and sprinting have their own actions. */
+  | { kind: "keys"; held: Key[] }
   /** Types a line into the chat. */
   | { kind: "say"; text: string }
   /** Asks for the item of a block, as a click with the middle button does. */
@@ -308,6 +314,9 @@ export interface EntityState {
   frost?: number
   /** Of a ridden pig: how many ticks the boost takes that the carrot on a stick has given it. */
   boost?: number
+  /** Of a boat: whether this paddle is rowing. */
+  left_paddle?: boolean
+  right_paddle?: boolean
   /** What an experience orb is worth. */
   points?: number
   /** The ticks until primed TNT explodes. */

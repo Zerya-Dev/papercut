@@ -99,7 +99,7 @@ what its enchantments do. What a kind does differently is `equipment` in its fil
 ## Who sits on whom
 
 `Rides` in `pkg/entity/rides.blood` is the only place that knows it, by the numbers of entities, which players have too. `Entities.mount` and
-`Entities.dismount` change it, or `World.get_on` and `World.get_off` for a player, whose client has to hear where he is. A boat will need nothing new there.
+`Entities.dismount` change it, or `World.get_on` and `World.get_off` for a player, whose client has to hear where he is.
 
 - Whoever rides has no turn of his own in the list: he acts right after his vehicle, see `Entities.waiting`. A player on a mob is a wish of the
   mob, `Errand.Carry`. While nobody rides, all of this costs one question for each mob.
@@ -137,6 +137,23 @@ A kind is a file in a data pack: its numbers, how it is thrown, and `hits`, the 
 - `pkg/world/shots.blood` has all who shoot: hands, bows and dispensers.
 - `pkg/world/shot_blocks.blood` is what blocks do when they are hit. `when_shot` in the block's family names it, so a projectile never
   asks which block it hit.
+
+## Vehicles
+
+What carries somebody without being alive. A kind is a file in a data pack, see [data-packs.md](data-packs.md). `Vehicles` is a list beside the
+mobs in `Entities`, so whoever asks for a rider, a seat or a box finds both. A world without them pays nothing.
+
+- `pkg/entity/vehicle.blood` has the kinds and what all vehicles share: seats, slots, loot, and `Wear`, the blows that they took.
+- `pkg/entity/boat.blood` is what only boats do: the place where one is, friction, floating, paddles. `aboard.blood` is who gets in, out or is
+  pushed.
+- `pkg/entity/cart.blood` is what only carts do: rolling on rails and beside them, taking in who is in the way, pushing others. A rail is a `Track`
+  of the ground: its shape, whether it drives or commands, and whether it has power.
+- `pkg/world/carts.blood` and `fuel_and_fuse.blood` are what the world does with a cart after it rolled: rails that feel it, hoppers, fuel, TNT.
+- `pkg/world/vehicles.blood` gives turns, by number among falling blocks. Boats are in the way of others: `World.add_hulls` puts their boxes
+  behind those of moving blocks, and `solids_for` finds what stops one of them.
+- `pkg/world/vehicle_blows.blood` breaks them, `vehicle_placing.blood` puts them down for hands and dispensers, and `holds.blood` opens them.
+- Hoppers and droppers find a vehicle with slots where there is no container: `World.hold_around`.
+- The server never moves a vehicle that a player steers. `World.drive` takes the way that his client sends, or puts it back.
 
 ## Explosions
 

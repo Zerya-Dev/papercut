@@ -3,15 +3,18 @@ namespace world
 
 /// What a player leaves the world with, as `RootVehicle` in his file: everybody of his tower but him, and whom he sat on.
 @derive(Eq, Show, bind.Pack)
-pub struct Ridden { pub root: entity.KeptMob, pub on: (u64, u64) }
+pub struct Ridden { pub root: Root, pub on: (u64, u64) }
+
+@derive(Eq, Show, bind.Pack)
+pub enum Root { Mob(entity.KeptMob), Vehicle(entity.KeptVehicle) }
 
 fn PlayerId.number(id: PlayerId) -> i32 { id.raw.to_i32() }
 
 /// Whom he rides.
 pub fn World.vehicle_of(w: World, id: PlayerId) -> Option<i32> { w.herd.rides.vehicle_of(id.number()) }
 
-/// Mobs and players share their numbers.
-fn World.living(w: World, id: i32) -> Entity { if w.herd.find(id).is_some() { .Mob { id } } else { .Player { id: PlayerId { raw: id.to_u32() } } } }
+/// Mobs, vehicles and players share their numbers.
+fn World.living(w: World, id: i32) -> Entity { if w.herd.find(id).is_some() { .Mob { id } } else if w.herd.vehicles.find(id).is_some() { .Vehicle { id } } else { .Player { id: PlayerId { raw: id.to_u32() } } } }
 
 /// Who decides where this mob goes.
 fn World.steerer_of(mut w: World, blocks: Blocks, id: i32) -> Option<i32> {
@@ -44,6 +47,13 @@ fn World.carry_player(mut w: World, blocks: Blocks, person: i32) -> bool {
 }
 
 fn World.take_seat(mut w: World, blocks: Blocks, i: u64) {
+    if w.vehicle_of(w.players[i].id) is .Some(vehicle) {
+        let yaw = w.herd.look_in_seat(blocks.entities, vehicle, w.players[i].yaw)
+        if yaw != w.players[i].yaw {
+            w.players[i].yaw = yaw
+            w.players[i].changed = true
+        }
+    }
     let .Some(at) = w.herd.place_of_rider(blocks.entities, w.players[i].id.number()) else { return }
     let p = w.players[i]
     if p.x == at.x && p.y == at.y && p.z == at.z && p.fall == 0.0 && !p.on_ground { return }
@@ -59,12 +69,12 @@ fn World.take_seat(mut w: World, blocks: Blocks, i: u64) {
 /// The client of a player who sits down learns at once where that is.
 fn World.get_on(mut w: World, blocks: Blocks, i: u64, vehicle: i32, how: entity.Mounting) -> Option<entity.Refusal> {
     let id = w.players[i].id
-    if w.herd.mount(id.number(), vehicle, how) is .Some(why) { return .Some(why) }
+    if w.herd.mount(blocks.entities, id.number(), vehicle, how) is .Some(why) { return .Some(why) }
     let .Some(at) = w.herd.place_of_rider(blocks.entities, id.number()) else { return .None }
     w.players[i].fall = 0.0
     w.players[i].on_ground = false
     w.players[i].stands = false
-    w.put_player(i, Spot { x: at.x, y: at.y, z: at.z })
+    w.seat_player(i, Spot { x: at.x, y: at.y, z: at.z })
     w.tell_riders(i, vehicle)
     .None
 }
@@ -124,7 +134,7 @@ fn World.settle_rides(mut w: World, blocks: Blocks) {
         let at = Spot { x: landed.at.x, y: landed.at.y, z: landed.at.z }
         if landed.is_told { w.place_player(i, at) } else {
             w.tell_riders(i, landed.vehicle)
-            w.put_player(i, at)
+            w.seat_player(i, at)
         }
         if i < w.people.len() { w.people[i] = w.person(i) }
     }
@@ -133,11 +143,22 @@ fn World.settle_rides(mut w: World, blocks: Blocks) {
     }
 }
 
-/// A command puts a mob somewhere else, and whoever sits on it goes along. `turn` is where it looks from now on.
-fn World.put_mob(mut w: World, blocks: Blocks, id: i32, goal: Spot, turn: Option<(f32, f32)>) {
-    let .Some(k) = w.herd.find(id) else { return }
-    let (yaw, pitch) = (w.herd.bodies[k].yaw, w.herd.bodies[k].pitch)
-    w.herd.put_at(k, entity.Spot { x: goal.x, y: goal.y, z: goal.z }, turn)
+/// Puts a mob somewhere else, and whoever sits on it goes along. `turn` is where it looks from now on.
+fn World.put_mob(mut w: World, blocks: Blocks, id: i32, goal: Spot, turn: Option<(f32, f32)>, keeps: entity.Axes = entity.ALL_AXES) {
+    let at = entity.Spot { x: goal.x, y: goal.y, z: goal.z }
+    let (yaw, pitch) = (0.0f32, 0.0f32)
+    if w.herd.vehicles.find(id) is .Some(v) {
+        yaw = w.herd.vehicles.list[v].body.yaw
+        pitch = w.herd.vehicles.list[v].body.pitch
+        w.herd.put_vehicle_at(v, at, turn)
+        w.renew_hull(v)
+    } else {
+        let .Some(k) = w.herd.find(id) else { return }
+        yaw = w.herd.bodies[k].yaw
+        pitch = w.herd.bodies[k].pitch
+        w.herd.put_at(k, at, turn)
+    }
+    w.herd.set_down(id, keeps)
     for person in w.herd.rides.above(id) {
         let .Some(i) = w.players.find_index({ p => p.id.number() == person }) else { continue }
         let .Some(at) = w.herd.place_of_rider(blocks.entities, person) else { continue }
@@ -191,15 +212,20 @@ fn World.urge(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) -> bool {
 
 /// What he has with him when he leaves.
 pub fn World.belongings_of(w: World, blocks: Blocks, i: u64) -> Belongings {
-    let b = Belongings { place: w.place, ..w.players[i].belongings(blocks.shelf(w.game.variants)) }
-    let .Some(v) = w.herd.find(w.vehicle_of(w.players[i].id) ?? { return b }) else { return b }
+    let b = Belongings { place: w.place, pearls: w.pearls_of(blocks, w.players[i].uuid()), ..w.players[i].belongings(blocks.shelf(w.game.variants)) }
+    let .Some(vehicle) = w.vehicle_of(w.players[i].id) else { return b }
+    let (at, on) = if w.herd.find(vehicle) is .Some(v) { (w.herd.bodies[v].at, w.herd.lives[v].uuid) } else {
+        let .Some(v) = w.herd.vehicles.find(vehicle) else { return b }
+        (w.herd.vehicles.list[v].body.at, w.herd.vehicles.list[v].uuid)
+    }
     // As in vanilla, a rider is saved in the middle of his vehicle, but at his own height.
-    b.x = w.herd.bodies[v].at.x
-    b.z = w.herd.bodies[v].at.z
+    b.x = at.x
+    b.z = at.z
     let root = w.herd.rides.root_of(w.players[i].id.number())
     if w.herd.players_above(root) != 1 { return b }
-    let .Some(tower) = w.herd.keep_one(blocks.entities, blocks.shelf(w.game.variants), root) else { return b }
-    b.ridden = .Some(Ridden { root: tower, on: w.herd.lives[v].uuid })
+    let shelf = blocks.shelf(w.game.variants)
+    if w.herd.keep_one(blocks.entities, shelf, root) is .Some(mob) { b.ridden = .Some(Ridden { root: .Mob(mob), on }) }
+    if w.herd.keep_vehicle(blocks.entities, shelf, root) is .Some(one) { b.ridden = .Some(Ridden { root: .Vehicle(one), on }) }
     b
 }
 
@@ -214,22 +240,45 @@ fn World.take_ridden(mut w: World, i: u64) {
     if !is_alone { return }
     w.herd.take_tower(root)
     w.herd.sweep()
+    w.renew_hulls()
     w.collect_events()
+}
+
+fn World.seat_player(mut w: World, i: u64, goal: Spot) {
+    w.place_player(i, goal)
+    w.game.outputs.push(.PlayerSeated { player: w.players[i].id, at: goal })
 }
 
 /// Goes on with the tower that he left with.
 fn World.bring_ridden(mut w: World, blocks: Blocks, i: u64, ridden: Ridden) {
-    if w.knows_somebody_of(ridden.root) { return }
-    let root = w.herd.bring(blocks.entities, ridden.root)
+    let root = match ridden.root {
+        .Mob(mob) => {
+            if w.knows_somebody_of(mob) { return }
+            w.herd.bring(blocks.entities, mob)
+        },
+        .Vehicle(one) => {
+            if w.knows_vehicle(one) { return }
+            let id = w.bring_vehicle(blocks, one)
+            w.renew_hulls()
+            id
+        },
+    }
     w.clothe(blocks)
     let tower = w.herd.rides.above(root)
     tower.push(root)
-    let seat = tower.find_index({ id => if w.herd.find(id) is .Some(k) { w.herd.lives[k].uuid == ridden.on } else { false } })
+    let seat = tower.find_index({ id => w.uuid_of_ridden(id) == ridden.on })
     if seat is .Some(k) { let _ = w.get_on(blocks, i, tower[k], .Forced) } else {
         w.herd.take_tower(root)
         w.herd.sweep()
+        w.renew_hulls()
     }
     w.collect_events()
+}
+
+fn World.uuid_of_ridden(w: World, id: i32) -> (u64, u64) {
+    if w.herd.find(id) is .Some(k) { return w.herd.lives[k].uuid }
+    if w.herd.vehicles.find(id) is .Some(k) { return w.herd.vehicles.list[k].uuid }
+    (0, 0)
 }
 
 /// Whether one of a tower is in the world already.

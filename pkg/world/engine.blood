@@ -167,7 +167,7 @@ pub fn Engine.let_in(mut e: Engine, inputs: [Input]) needs { Journal } fails { s
 pub fn Engine.give(mut e: Engine, player: PlayerId, slot: u8, stack: item.Kept) needs { Journal } fails { std.sys.IoError } {
     e.record(.Given { player, slot, stack: stack.clone() })
     e.write_log()?
-    e.world.put_in_bag(e.blocks, player, slot, stack)
+    e.world.give_across(e.blocks, player, slot, stack)
 }
 
 /// Runs one tick that starts with these inputs.
@@ -234,6 +234,7 @@ pub fn World.hashes(w: World) -> Hashes {
             entities: mix2(mix2(hashes.entities, theirs.entities), salt), time: hashes.time,
         }
     }
+    for absent in w.game.absent { hashes.players = mix2(mix2(hashes.players, absent.player.hash), absent.belongings.place.to_u64()) }
     hashes
 }
 
@@ -247,7 +248,7 @@ fn World.own_hashes(w: World, game: Game) -> Hashes {
     }
 }
 
-fn World.has_entities(w: World) -> bool { !w.herd.is_empty() || !w.drops.is_empty() || !w.falling.is_empty() || !w.orbs.is_empty() || !w.tnt.is_empty() || !w.projectiles.is_empty() }
+fn World.has_entities(w: World) -> bool { !w.herd.is_empty() || !w.drops.is_empty() || !w.falling.is_empty() || !w.orbs.is_empty() || !w.tnt.is_empty() || !w.projectiles.is_empty() || !w.herd.vehicles.is_empty() }
 
 fn World.entities_hash(w: World, game: Game) -> u64 {
     if !w.has_entities() { return game.loot.hash }
@@ -255,6 +256,9 @@ fn World.entities_hash(w: World, game: Game) -> u64 {
     if !w.orbs.is_empty() { hash = mix2(hash, w.orbs.hash()) }
     if !w.tnt.is_empty() { hash = mix2(hash, w.tnt.hash()) }
     if !w.projectiles.is_empty() { hash = mix2(hash, w.projectiles.hash()) }
+    for one in w.tickets { hash = mix2(mix2(hash, BlockPos { x: one.hold.chunk.x, y: match one.kind { .Portal => 0, .Pearl => 1, .Search => 2 }, z: one.hold.chunk.z }.pack()), one.until.to_u64()) }
+    for (id, at) in w.knocks { hash = mix2(mix2(hash, id.to_u64()), BlockPos { x: at.x, y: at.y, z: at.z }.pack()) }
+    if !w.herd.vehicles.is_empty() { hash = mix2(hash, w.herd.vehicles.hash()) }
     if w.falling.is_empty() { hash } else { mix2(hash, w.falling.hash()) }
 }
 
@@ -271,7 +275,7 @@ fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
     let players = std.mem.take(mut w.players)
     let gone = std.mem.take(mut w.changed)
     let changes = std.mem.take(mut w.changes)
-    let chunks = Chunks { heights: w.chunks.heights, is_endless: w.chunks.is_endless, is_saved: w.chunks.is_saved, horizon: w.chunks.horizon.clone().map({ move h => Horizon { distances: h.distances, centers: h.centers } }) }
+    let chunks = Chunks { heights: w.chunks.heights, is_endless: w.chunks.is_endless, is_saved: w.chunks.is_saved, horizon: w.chunks.horizon.clone().map({ move h => Horizon { distances: h.distances } }) }
     let loading = w.loading.start_over(w.chunks)
     if w.chunks.is_endless {
         let placed = w.chunks.placed()
@@ -283,13 +287,13 @@ fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
     w.collect_events()
     let pending = std.mem.take(mut w.game.outputs)
     let meter = std.mem.replace(mut w.game.meter, Meter {})
-    if w.game.day_time != NOON { pending.push(.TimeChanged) }
+    if w.game.day_time != NOON || w.game.time_passes { pending.push(.TimeChanged { clock: .None }) }
     if w.chunks.is_endless && w.game.spawn != (SpawnPoint {}) { pending.push(.SpawnMoved) }
     if w.game.difficulty != .Easy { pending.push(.DifficultyChanged) }
     let random = entity.Random.new(mix2(seed.to_u64(), DROP_SALT).to_i64())
     let game = Game {
         seed, spawn: if w.chunks.is_endless { SpawnPoint {} } else { w.game.spawn }, outputs: pending, meter, is_loaded: w.game.is_loaded, saves_itself: w.game.saves_itself, variants: w.game.variants.start_anew(),
-        drops_items: is_game, random_ticks: if is_game { RANDOM_TICKS } else { 0 }, brings_mobs: is_game, allows_monsters: is_game,
+        drops_items: is_game, random_ticks: if is_game { RANDOM_TICKS } else { 0 }, brings_mobs: is_game, allows_monsters: is_game, time_passes: is_game,
     }
     w = World { game, chunks, climate: w.climate.clone(), loading, changes, random }
     for pos in gone { w.mark_changed(pos) }
@@ -360,6 +364,7 @@ fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [I
     }
     w.game.meter.end()
     w.game.tick += 1
+    w.game.advance_clocks(blocks)
     for place in w.open_places() {
         w.go_to(place)
         w.run_turn(blocks)
@@ -398,6 +403,7 @@ fn World.run_turn(mut w: World, blocks: Blocks) {
     w.run_piston_events(blocks)
     if !w.pistons.moving.is_empty() { w.outline_moving_blocks(blocks) }
     w.game.meter.end()
+    w.take_through_portals(blocks)
     if w.has_entities() { w.run_entities(blocks) }
     if !w.pistons.moving.is_empty() {
         w.game.meter.begin(.Pistons, 0, NO_PLACE)
@@ -441,7 +447,7 @@ fn World.can_act(w: World, input: Input) -> bool {
     let player = match input {
         .Move { player, .. } | .UseBlock { player, .. } | .BreakBlock { player, .. } | .FinishBreak { player, .. } | .GiveUpBreak { player, .. }
             | .Stand { player, .. } | .Attack { player, .. } | .Interact { player, .. } | .ThrowHeld { player, .. } | .SwapHands { player } | .PickBlock { player, .. }
-            | .UseItem { player, .. } | .LetGo { player } | .WriteSign { player, .. } | .PressInWindow { player, .. } | .Drive { player, .. } | .Fly { player, .. } => player,
+            | .UseItem { player, .. } | .LetGo { player } | .WriteSign { player, .. } | .PressInWindow { player, .. } | .Drive { player, .. } | .Row { player, .. } | .Fly { player, .. } => player,
         _ => { return true },
     }
     let i = w.find_player(player) ?? { return false }
@@ -449,6 +455,7 @@ fn World.can_act(w: World, input: Input) -> bool {
 }
 
 fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input) {
+    if !w.game.absent.is_empty() && w.hear_absent(blocks, input) { return }
     if input is .Join { .. } { w.visit(blocks, w.place_for(blocks, input)) } else if !w.game.away.is_empty() { w.go_to(w.place_for(blocks, input)) }
     if !w.can_act(input) { return }
     match input {
@@ -460,6 +467,7 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
             w.join(move who)
             if !saved.is_empty() && w.find_player(player) is .Some(i) { w.bag_changed(blocks, i) }
             for b in saved { if b.ridden is .Some(ridden) && w.find_player(player) is .Some(i) { w.bring_ridden(blocks, i, ridden) } }
+            for b in saved { w.bring_pearls(blocks, b.pearls) }
             if w.find_player(player) is .Some(i) { w.open_book(blocks, i, 0) }
         }
         .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(blocks, i) },
@@ -474,6 +482,7 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
             let is_real = x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
             if is_real { w.drive(blocks, i, entity.Claim { at: entity.Spot { x, y, z }, yaw: wrap_degrees(yaw.to_f64()).to_f32(), pitch: std.num.clamp(pitch, -90.0, 90.0), on_ground }) }
         },
+        .Row { player, left, right } => if w.find_player(player) is .Some(i) { w.herd.row(w.players[i].id.number(), [left, right]) },
         .UseBlock { player, pos, face, point, sequence } => if w.find_player(player) is .Some(i) {
             w.acknowledge(i, sequence)
             w.use_block(blocks, i, pos, face, point)
@@ -503,7 +512,8 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
             w.players[i].changed = true
         },
         .Fly { player, on } => if w.find_player(player) is .Some(i) { w.players[i].flying = on && !w.players[i].mode.is_mortal() },
-        .Stand { player, sneaking, sprinting } => if w.find_player(player) is .Some(i) {
+        .Stand { player, sneaking, sprinting, ahead, aside } => if w.find_player(player) is .Some(i) {
+            w.players[i].keys = entity.Keys { ahead, aside }
             w.players[i].sneaking = sneaking
             w.players[i].sprinting = sprinting
             w.players[i].changed = true

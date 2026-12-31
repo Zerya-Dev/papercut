@@ -40,6 +40,8 @@ pub struct Entities {
     /// Fields of a file that Papercut does not know, by the number of the mob that they belong to. The next file gets them back.
     pub extras: Map<i32, Vec<u8>> = Map.new(),
     pub rides: Rides = Rides {},
+    /// They have numbers among those of the mobs, but none of what only the living have.
+    pub vehicles: Vehicles = Vehicles {},
     /// Players who got off since the world looked.
     pub landed: Vec<Landed> = [],
     /// Players whose vehicle landed hard.
@@ -296,6 +298,8 @@ pub fn Entities.clear(mut e: Entities) {
     e.minds.clear()
     e.extras.clear()
     e.rides = Rides {}
+    for one in e.vehicles.list { e.events.push(.Gone { id: one.id }) }
+    e.vehicles.list.clear()
     e.waiting.clear()
     e.sections = Sections {}
     e.changed.clear()
@@ -527,7 +531,7 @@ fn Entities.go_on<T: Terrain>(mut e: Entities, s: Scene<T>, turn: Turn, mut rand
 fn Entities.depart<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
     e.lives[i].is_out = true
     e.has_gone = true
-    if !e.rides.is_empty() { e.leave_tower(s, i, mut events) }
+    if !e.rides.is_empty() { e.leave_tower(s, e.lives[i].id, mut events) }
     events.push(.Gone { id: e.lives[i].id })
 }
 
@@ -598,6 +602,7 @@ pub fn Entities.end_turns(mut e: Entities) { if e.has_gone { e.remove_gone() } }
 @inline
 fn Scene.wake<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, mut events: Vec<Event>) -> Surroundings {
     l.age += 1
+    body.wait_for_portals()
     l.health = std.num.min(l.health, l.value(.MaxHealth).to_f32())
     let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, l.eye_height(kind)) }
     s.drift(mut body, around)
@@ -634,8 +639,7 @@ fn Scene.let_act<T: Terrain>(
         m.jumps = false
     } else if saddle.driver is .Person(p) {
         l.follow_reins(mut body, mut m, p)
-        body.touched.clear()
-        s.touched_on(body.box(), Spot {}, false, mut body.touched)
+        s.touch_here(mut body)
         s.meet_blocks(mut l, mut body, kind, mut out.events)
         return .None
     } else if l.has_ai {
@@ -650,7 +654,7 @@ fn Scene.let_act<T: Terrain>(
         let from = body.at
         s.over_snow(body).travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut out.events)
         s.carry(mut body, from)
-    } else { body.touched.clear(); s.touched_on(body.box(), Spot {}, false, mut body.touched) }
+    } else { s.touch_here(mut body) }
     if l.is_alive() { s.meet_blocks(mut l, mut body, kind, mut out.events) }
     .None
 }
@@ -707,12 +711,15 @@ fn Entities.push_others<T: Terrain>(mut e: Entities, s: Scene<T>, kind: Kind, i:
     let people = s.everybody()
     let crowd = count
     for p in people { if p.is_pushed_in(box, own) { crowd += 1 } }
+    let boats: Vec<u64> = if e.vehicles.is_empty() { [] } else { e.vehicles_beside(i, box, own) }
+    crowd += boats.len()
     if crowd == 0 { return }
-    if crowd >= CRAMMED && e.lives[i].random.below(4) == 0 && (own == 0 || e.count_walkers(people, box, own) >= CRAMMED) {
+    if crowd >= CRAMMED && e.lives[i].random.below(4) == 0 && (own == 0 || e.count_walkers(people, box, own) + boats.len() >= CRAMMED) {
         let _ = e.lives[i].hurt(mut e.bodies[i], s.hit(.Cramming, CRAMMING_DAMAGE), kind, s.rules, s.shelf, mut events)
     }
     // The dead still push, but nothing pushes them.
     let is_moved = e.lives[i].is_alive() && !e.stands_firm(i)
+    for v in boats { if e.vehicles.list[v].is_hull { e.push_vehicle(v, i, true) } else { e.push_cart_by(v, i) } }
     for other in e.near {
         let .Some(push) = push_between(e.bodies[i].at, e.bodies[other.to_u64()].at) else { continue }
         if !e.stands_firm(other.to_u64()) { e.bodies[other.to_u64()].shove(push, true) }
@@ -773,6 +780,12 @@ pub fn Entities.push_from<T: Terrain>(mut e: Entities, s: Scene<T>, k: u64, mut 
             if !p.is_dead { drift = Spot { x: drift.x - push.x, y: drift.y, z: drift.z - push.z } }
             e.bodies[i].is_marked_next = true
         }
+    }
+    if e.vehicles.is_empty() { return }
+    for v in e.vehicles_in(box, if is_carried { p.root } else { 0 }) {
+        if e.vehicles.list[v].is_hull { continue }
+        if e.push_cart(v, body.at) is .Some(push) { if !p.is_dead { drift = drift.plus(push) } }
+        e.vehicles.list[v].body.is_marked_next = true
     }
 }
 
@@ -906,6 +919,7 @@ fn Body.digest(b: Body, mut d: Digest) {
     d.add(b.fall.to_bits())
     d.add(flag(b.on_ground, 0) | flag(b.hit_side, 1))
     if b.web.holds() { d.add_floats(b.web.side, b.web.up) }
+    if b.barred != 0 { d.add(b.barred.to_u64()) }
 }
 
 fn Mind.digest(m: Mind, mut d: Digest) {
