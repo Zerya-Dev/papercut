@@ -162,7 +162,7 @@ function bodyOf(watch: Watch, logs: string[]): string[] {
     const title = printable(entry.title)
     const verdict = watch.verdictOf(entry)
     const notes = (report.notes ?? []).map((note) => styleText("dim", `  note: ${note}`))
-    if (verdict === "known") lines.push(styleText("dim", `○ unsupported: ${title} ${place(file)}`), ...notes)
+    if (verdict === "known") lines.push(styleText("dim", `○ ${report.outcome}: ${title} ${place(file)}`), ...notes)
     else if (verdict === "good") lines.push(`${styleText("green", "✓")} ${title} ${styleText("dim", place(file))}`, ...notes)
     else lines.push(`${styleText("red", `✗ ${report.outcome}:`)} ${title} ${styleText("dim", place(file))}`, ...details(report), ...notes, "")
   }

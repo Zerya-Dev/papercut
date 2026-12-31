@@ -256,6 +256,15 @@ Two layers come last. `block-entities` has the data of chests, spawners, vaults,
 starts to flow. As long as a server does not have them, the comparison says so and exits with 1: choose the layers with
 `--layer`.
 
+The layers `mobs` and `structure-mobs` have a line for each mob that a new chunk gets, and for each entity that its
+features add. They are not recorded, and only `live` compares them. About one chunk in ten tries to make mobs, so with
+`--layer mobs` alone only such chunks are drawn:
+
+```sh
+just mpt worldgen live --layer mobs --time 300 --bugs 20
+just mpt worldgen live --layer structure-mobs --structures villages
+```
+
 The layer `features` has the trees, ores and everything else that is placed on the terrain. It takes much longer than
 the others, so it has worlds of its own, `features-...`, and is best compared alone:
 

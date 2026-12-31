@@ -21,6 +21,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.LevelData;
@@ -110,6 +111,16 @@ final class FakeLevel extends ServerLevel {
     @Override
     public Difficulty getDifficulty() {
         return Difficulty.NORMAL;
+    }
+
+    /** Mobs look at the light, unlike features. */
+    void lightWith(LevelLightEngine lit) {
+        light = lit;
+    }
+
+    @Override
+    public GameRules getGameRules() {
+        return new GameRules(FeatureFlags.DEFAULT_FLAGS);
     }
 
     @Override

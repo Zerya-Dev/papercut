@@ -1,22 +1,22 @@
 namespace entity
 
-/// What a goal wants to do, with the numbers of one kind of mob.
-pub enum Task {
-    Float, Panic, Breed, FollowParent, Stroll, LookAround,
-    /// Follows whoever holds one of these items, as places in `Rules.items`.
-    Tempt { items: Vec<u16> }
-    LookAtPlayer { range: f64 }
+/// A goal with a smaller `priority` takes what it needs from one with a larger.
+pub struct Goal { pub name: str, pub priority: i32, pub task: Task, priv needs: u8, priv acts_every_tick: bool }
+
+/// `Wants.running` has a bit for each.
+const MOST_GOALS: u64 = 32
+
+/// Full names of items in a file, and their places in `Rules.items` once `with_places` found them.
+pub struct Wares { names: Vec<str>, places: Vec<u16> = [] }
+
+impl std.Json for Wares {
+    fn to_json(x: Wares, mut out: [u8], mut at: u64) { std.Json.to_json(x.names, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Wares fails { std.json.Bad } { Wares { names: std.Json.from_json<Vec<str>>(bytes, mut at)? } }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Wares fails { std.json.Bad } { Wares { names: std.Json.from_json_at<Vec<str>>(bytes, mut at, depth)? } }
+    fn absent() -> Wares fails { std.json.Bad } { Wares { names: std.Json.absent<Vec<str>>()? } }
 }
 
-/// What only one goal at a time can use.
-const MOVE: u8 = 1
-const LOOK: u8 = 2
-const JUMP: u8 = 4
-
-/// A goal with a smaller `priority` takes what it needs from one with a larger.
-pub struct Goal { pub name: str, pub priority: i32, pub speed: f64, pub task: Task, priv needs: u8, priv acts_every_tick: bool }
-
-const MOST_GOALS: u64 = 12
+fn Wares.with_places(w: Wares, mut r: Rules) -> Wares { Wares { names: w.names.clone(), places: [place_in(mut r.items, name) for name in w.names] } }
 
 /// Places in `Rules.sounds`.
 @derive(Copy)
@@ -38,6 +38,9 @@ pub struct Kind {
     pub experience: (i32, i32),
     /// The item that makes one, as a place in `Rules.items`, or 0.
     pub spawn_egg: u16,
+    /// What it has beyond what every mob has.
+    pub parts: Vec<Part>,
+    pub habits: Vec<Habit>,
     pub goals: Vec<Goal>,
     /// What makes it fall in love or grow, as places in `Rules.items`.
     pub food: Vec<u16>,
@@ -50,6 +53,8 @@ pub struct Kind {
 
 @derive(Copy, Eq, Show)
 pub struct Traits { pub breathes_water: bool = false, pub never_freezes: bool = false, pub freezes_hard: bool = false }
+
+pub fn Kind.has(kind: Kind, part: Part) -> bool { kind.parts.contains(part) }
 
 /// Whether the same goals stand at the same places.
 fn Kind.has_goals_of(a: Kind, b: Kind) -> bool {
@@ -96,13 +101,16 @@ pub const HISS: u16 = 11
 pub const BURN_LOUDNESS: f32 = 0.4
 pub const HISS_LOUDNESS: f32 = 0.7
 
+/// The facts from Minecraft and our own file, joined by whoever reads them. See `docs/data-packs.md`.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 struct KindFile {
     entity: str,
     width: f32, height: f32, eye_height: f32, tracking_range: i32, update_interval: u32, attributes: Map<str, f64>, sounds: VoiceFile,
-    ambient_interval: i32, experience: Vec<i32>, path_costs: Map<str, f64>, goals: Vec<GoalFile>,
+    ambient_interval: i32, experience: Vec<i32>, path_costs: Map<str, f64>, @std.Json(raw) goals: str, @std.Json(raw) habits: str = "[]", parts: Vec<Part> = [],
     spawn_egg: Option<str> = .None, food: Vec<str> = [], young: Option<SmallFile> = .None,
+    /// Facts that nothing uses yet. The stage that spawns mobs needs the first two.
+    category: str = "", @std.Json(raw) spawn_placement: str = "null", fire_immune: bool = false, extracted_from_minecraft: str = "",
 }
 
 @derive(std.Json)
@@ -113,38 +121,38 @@ struct SmallFile { width: f32, height: f32, eye_height: f32 }
 @std.Json(deny_unknown_fields)
 struct VoiceFile { ambient: str, hurt: str, death: str, step: str, volume: f32, step_volume: f32 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-struct GoalFile { goal: str, priority: i32, speed: f64 = 1.0, items: Vec<str> = [], range: f64 = 0.0 }
-
+/// `field` is the one of the file that is wrong, if it is known.
 @derive(Eq, Show)
-pub struct BadKind { pub message: str }
+pub struct BadKind { pub field: str, pub message: str }
 
-/// Adds a kind of mob, from its file in a data pack.
+fn wrong(field: str, message: str) -> BadKind { BadKind { field: field.clone(), message: message.clone() } }
+
+/// Adds a kind of mob, from everything that data packs say about it.
 pub fn Rules.add_kind(mut r: Rules, text: [u8]) fails { BadKind } {
     let file: KindFile = try { std.json.decode_bytes<KindFile>(text)? } catch {
-        bad => fail BadKind { message: bad.format_in(text) }
+        bad => fail wrong(bad.field ?? "", bad.format_in(text))
     }
     let name = file.entity
     let base = [0.0f64; 14]
     for i in 0..MOB_VALUES { base[i] = ATTRIBUTES[i].1 }
     for key in file.attributes.keys_view() {
-        let place = (place_of_attribute(key) ?? MOB_VALUES.to_u8()).to_u64()
-        if place >= MOB_VALUES { fail BadKind { message: "$name: unknown attribute $key" } }
-        base[place] = file.attributes.get_str(key) ?? 0.0
+        let place = (place_of_attribute(key) ?? { fail wrong("attributes", "$name: unknown attribute $key") }).to_u64()
+        // The facts name all that the mob has, also those that nothing here uses yet.
+        if place < MOB_VALUES { base[place] = file.attributes.get_str(key) ?? 0.0 }
     }
     // Vanilla keeps the speeds of its mobs as floats.
     base[Attribute.MovementSpeed.index()] = base[Attribute.MovementSpeed.index()].to_f32().to_f64()
     let costs = default_costs()
     for key in file.path_costs.keys_view() {
-        let .Some(step) = STEPS.find_index({ s => s.0 == key }) else { fail BadKind { message: "$name: unknown path cost $key" } }
+        let .Some(step) = STEPS.find_index({ s => s.0 == key }) else { fail wrong("path_costs", "$name: unknown path cost $key") }
         costs[step] = (file.path_costs.get_str(key) ?? 0.0).to_f32()
     }
-    if file.experience.len() != 2 { fail BadKind { message: "$name: experience needs a lowest and a highest number" } }
-    if file.update_interval == 0 { fail BadKind { message: "$name: update_interval begins at 1" } }
-    if file.goals.len() > MOST_GOALS { fail BadKind { message: "$name has more than $MOST_GOALS goals" } }
-    let goals: Vec<Goal> = []
-    for goal in file.goals { goals.push(r.read_goal(name, goal)?) }
+    if file.experience.len() != 2 { fail wrong("experience", "$name: experience needs a lowest and a highest number") }
+    if file.update_interval == 0 { fail wrong("update_interval", "$name: update_interval begins at 1") }
+    let goals = r.read_goals(file.goals, file.parts)?
+    if goals.len() > MOST_GOALS { fail wrong("goals", "$name has more than $MOST_GOALS goals") }
+    let habits = read_habits(file.habits, file.parts)?
+    if !file.food.is_empty() && !file.parts.contains(.Growth) { fail wrong("food", "$name: food needs the part growth") }
     let s = file.sounds
     let voice = Voice {
         ambient: place_in(mut r.sounds, s.ambient), hurt: place_in(mut r.sounds, s.hurt), death: place_in(mut r.sounds, s.death),
@@ -160,27 +168,73 @@ pub fn Rules.add_kind(mut r: Rules, text: [u8]) fails { BadKind } {
     r.kinds.push(Kind {
         name: name.clone(), half: (file.width / 2.0).to_f64(), height: file.height.to_f64(), eye_height: file.eye_height.to_f64(),
         tracking_range: file.tracking_range.to_f64() * 16.0, update_interval: file.update_interval, base, voice,
-        ambient_interval: file.ambient_interval, experience: (file.experience[0], file.experience[1]), spawn_egg, goals, food, small, costs,
+        ambient_interval: file.ambient_interval, experience: (file.experience[0], file.experience[1]), spawn_egg, parts: file.parts.clone(), habits, goals, food, small, costs,
     })
 }
 
-fn Rules.read_goal(mut r: Rules, mob: str, g: GoalFile) -> Goal fails { BadKind } {
-    let (task, needs, acts_every_tick): (Task, u8, bool) = match g.goal {
-        "float" => (.Float, JUMP, true),
-        "panic" => (.Panic, MOVE, false),
-        "breed" => (.Breed, MOVE | LOOK, false),
-        "tempt" => {
-            let wanted: Vec<u16> = []
-            for name in g.items { wanted.push(place_in(mut r.items, name)) }
-            (.Tempt { items: wanted }, MOVE | LOOK, false)
-        },
-        "follow_parent" => (.FollowParent, 0, false),
-        "stroll" => (.Stroll, MOVE, false),
-        "look_at_player" => (.LookAtPlayer { range: g.range }, LOOK, false),
-        "look_around" => (.LookAround, MOVE | LOOK, true),
-        _ => fail BadKind { message: "$mob: unknown goal ${g.goal}" },
+fn Rules.read_goals(mut r: Rules, list: str, parts: Vec<Part>) -> Vec<Goal> fails { BadKind } {
+    let goals: Vec<Goal> = []
+    for entry in entries_of(list, "goal")? {
+        let name = entry.name
+        let task = entry.choose<Task>("goals")?
+        let Claims { needs, acts_every_tick, parts: wanted } = task.prepare(mut r)
+        check_parts("goals", name, wanted, parts)?
+        let priority = entry.priority ?? { fail wrong("goals", "$name: it has no priority") }
+        goals.push(Goal { name: name.clone(), priority, task, needs, acts_every_tick })
     }
-    Goal { name: g.goal.clone(), priority: g.priority, speed: g.speed, task, needs, acts_every_tick }
+    goals
+}
+
+fn read_habits(list: str, parts: Vec<Part>) -> Vec<Habit> fails { BadKind } {
+    let habits: Vec<Habit> = []
+    for entry in entries_of(list, "habit")? {
+        let habit = entry.choose<Habit>("habits")?
+        check_parts("habits", entry.name, habit.parts(), parts)?
+        habits.push(habit)
+    }
+    habits
+}
+
+fn check_parts(field: str, name: str, wanted: Vec<Part>, parts: Vec<Part>) fails { BadKind } {
+    for part in wanted { if !parts.contains(part) { fail wrong(field, "$name: it needs the part ${std.json.encode(part)}") } }
+}
+
+/// One of `goals` or `habits`. `rest` is the object without the fields that all of them have.
+struct Entry { name: str, priority: Option<i32>, rest: std.bytes.Bytes }
+
+fn Entry.choose<C: Choice>(e: Entry, field: str) -> C fails { BadKind } {
+    let found = try { Choice.read<C>(e.name, e.rest)? } catch { bad => fail wrong(field, "${e.name}: ${bad.format()}") }
+    found ?? { fail wrong(field, "${e.name}: there are only ${std.text.join(Choice.names<C>(), ", ")}") }
+}
+
+/// `key` is the field with the name. Only goals have a priority.
+fn entries_of(list: str, key: str) -> Vec<Entry> fails { BadKind } {
+    let field = "${key}s"
+    try {
+        let entries: Vec<Entry> = []
+        let bytes = std.bytes.of_str(list)
+        let all = std.json.Cursor.new(bytes)
+        while all.next_elem()? is .Some(one) {
+            let entry = Entry { name: "", priority: .None, rest: std.bytes.Bytes.new() }
+            let fields = one
+            while fields.next_field()? is .Some(part) {
+                let name = std.text.from_utf8_lossy(part.key_raw)
+                if name == key {
+                    entry.name = part.value.as_str()?
+                } else if name == "priority" && key == "goal" {
+                    entry.priority = .Some(part.value.decode<i32>()?)
+                } else {
+                    entry.rest.push_str(if entry.rest.is_empty() { "{\"" } else { ",\"" })
+                    entry.rest.push_bytes(part.key_raw)
+                    entry.rest.push_str("\":")
+                    entry.rest.push_bytes(part.value.raw()?)
+                }
+            }
+            entry.rest.push_str(if entry.rest.is_empty() { "{}" } else { "}" })
+            entries.push(entry)
+        }
+        entries
+    } catch { bad => fail wrong(field, "$field: ${bad.format()}") }
 }
 
 /// The place of the name in the list, where it is added if it is new.

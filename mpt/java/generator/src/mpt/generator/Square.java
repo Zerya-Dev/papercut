@@ -50,7 +50,7 @@ final class Square {
             var now = phase;
             var free = places(0).filter(pos -> Math.floorMod(pos.x(), 3) + 3 * Math.floorMod(pos.z(), 3) == now).toList();
             decoration += measure(pool, free, pos ->
-                Decoration.decorate(world, level, structures, chunks.get(pos), (x, z) -> holders.get(new ChunkPos(x, z)), null));
+                Decoration.decorate(world, level, structures, chunks.get(pos), (x, z) -> holders.get(new ChunkPos(x, z)), null, null));
         }
         return new Timing(terrain, decoration, hash());
     }

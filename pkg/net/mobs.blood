@@ -5,7 +5,6 @@ priv const FIELD_AIR: u8 = 1
 priv const FIELD_FROST: u8 = 7
 priv const FIELD_SILENT: u8 = 4
 priv const FIELD_MOB_FLAGS: u8 = 15
-priv const FIELD_YOUNG: u8 = 16
 priv const NO_AI: u8 = 1
 priv const DYING: i32 = 7
 priv const FULL_AIR: i32 = 300
@@ -47,12 +46,14 @@ fn load_mobs(rules: entity.Rules, static_ids: Map<str, Map<str, i32>>, synced: M
 @derive(Eq)
 struct Portrait {
     id: i32, kind: u16, uuid: Uuid, place: Place, motion: Motion, turn: Turn, head: u8, looks: Looks, has_ai: bool, is_silent: bool,
+    /// The fields of its parts that are not as clients assume.
+    parts: Vec<DataField>,
     tuned: Vec<entity.Tuned>,
 }
 
 /// The entity data that changes.
 @derive(Copy, Eq)
-struct Looks { health: f32, air: i32, frost: i32 = 0, is_alight: bool = false, is_dying: bool, is_young: bool, floats: bool }
+struct Looks { health: f32, air: i32, frost: i32 = 0, is_alight: bool = false, is_dying: bool, floats: bool }
 
 @derive(Eq)
 struct Move {
@@ -77,7 +78,7 @@ enum MobNews {
     Moved { step: Move, turn: Turn }
     Turned { id: i32, on_ground: bool, turn: Turn }
     HeadTurned { id: i32, yaw: u8 }
-    Changed { id: i32, looks: Looks, is_first: bool, before: Looks }
+    Changed { id: i32, looks: Looks, is_first: bool, before: Looks, parts: Vec<DataField> }
     Tuned { id: i32, tuned: Vec<entity.Tuned> }
     Hurt { id: i32, harm: u8, by: Option<i32> }
     Status { id: i32, code: u8 }
@@ -153,6 +154,8 @@ struct Tracked {
     is_gone: bool = false,
     /// How many changes of its attributes are told.
     told_tuning: u64 = 0,
+    /// All fields of its parts, as they were told.
+    parts: Vec<DataField>,
 }
 
 /// Who sees which mob, item, falling block and orb, and what they know about it. Only the thread of the world uses it.
@@ -163,6 +166,8 @@ struct Tracker {
     orbs: Vec<TrackedThing> = [],
     /// Of the frames before, because a large item takes long to write.
     looks: ItemLooks = ItemLooks {},
+    /// The fields of the parts of one mob at a time, here so that a tick needs no new memory for them.
+    parts: Vec<DataField> = [],
 }
 
 /// The client of this player has forgotten all entities. Returns which ones it saw.
@@ -203,19 +208,21 @@ priv fn Tracked.of(engine: world.Engine, i: u64) -> Tracked {
     let life = herd.lives[i]
     let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
     let head = angle(herd.minds[i].head)
+    let parts = part_fields(life.parts, kind)
     Tracked {
         id: life.id,
         portrait: Portrait {
             id: life.id, kind: life.kind, uuid: Uuid { high: life.uuid.0, low: life.uuid.1 }, place: place_at(body.at),
             motion: motion_of(body.velocity), turn: turn_of(Look { yaw: body.yaw, pitch: body.pitch }), head,
-            looks: looks_of(life), has_ai: life.has_ai, is_silent: life.is_silent, tuned: life.tuning.since(0),
+            looks: looks_of(life), has_ai: life.has_ai, is_silent: life.is_silent, parts: unusual(parts, kind), tuned: life.tuning.since(0),
         },
+        parts,
         told_tuning: life.tuning.changes,
         velocity: body.velocity, section: section_at(body.at), pause: kind.update_interval,
     }
 }
 
-priv fn looks_of(life: entity.Life) -> Looks { Looks { health: life.health, air: life.plight.air, frost: life.plight.frost, is_alight: life.plight.is_alight, is_dying: life.health <= 0.0, is_young: life.is_young(), floats: !life.has_gravity } }
+priv fn looks_of(life: entity.Life) -> Looks { Looks { health: life.health, air: life.plight.air, frost: life.plight.frost, is_alight: life.plight.is_alight, is_dying: life.health <= 0.0, floats: !life.has_gravity } }
 
 fn Seat.sees_mob(s: Seat, at: entity.Spot, range: f64) -> bool {
     if s.is_blind() { return false }
@@ -241,14 +248,16 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
         .Sound { .. } | .HardLanding { .. } | .Spark { .. } | .Cooled { .. } => { return },
         .Appeared { birth } => {
             let kind = engine.blocks.entities.kinds[birth.kind.to_u64()]
+            let parts = part_fields(birth.parts, kind)
             let mob = Tracked {
                 id: birth.id,
                 portrait: Portrait {
                     id: birth.id, kind: birth.kind, uuid: Uuid { high: birth.uuid.0, low: birth.uuid.1 }, place: place_at(birth.at),
                     motion: motion_of(birth.velocity), turn: turn_of(Look { yaw: birth.yaw, pitch: birth.pitch }), head: angle(birth.head),
-                    looks: Looks { health: birth.health, air: birth.plight.air, frost: birth.plight.frost, is_dying: false, is_young: birth.is_young, floats: !birth.has_gravity }, has_ai: birth.has_ai, is_silent: birth.is_silent,
-                    tuned: birth.tuning.since(0),
+                    looks: Looks { health: birth.health, air: birth.plight.air, frost: birth.plight.frost, is_dying: false, floats: !birth.has_gravity }, has_ai: birth.has_ai, is_silent: birth.is_silent,
+                    parts: unusual(parts, kind), tuned: birth.tuning.since(0),
                 },
+                parts,
                 told_tuning: birth.tuning.changes,
                 velocity: birth.velocity, section: section_at(birth.at), pause: kind.update_interval,
             }
@@ -278,12 +287,14 @@ fn Tracker.tick(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, mut news
         if i == t.mobs.len() || t.mobs[i].id != herd.lives[i].id { let _ = t.mobs.insert(i, Tracked.of(engine, i)) ?? () }
         let mob = t.mobs[i]
         let section = section_at(herd.bodies[i].at)
+        let kind = engine.blocks.entities.kinds[herd.lives[i].kind.to_u64()]
         if looks_anew || section != mob.section || mob.counter == 0 {
-            let range = engine.blocks.entities.kinds[herd.lives[i].kind.to_u64()].tracking_range
             t.mobs[i].section = section
-            t.mobs[i].choose_viewers(herd.bodies[i].at, range, seats, mut news)
+            t.mobs[i].choose_viewers(herd.bodies[i].at, kind.tracking_range, seats, mut news)
         }
-        t.mobs[i].send(herd.bodies[i], herd.lives[i], herd.minds[i], mut news)
+        t.parts.clear()
+        put_part_fields(herd.lives[i].parts, kind, mut t.parts)
+        t.mobs[i].send(herd.bodies[i], herd.lives[i], herd.minds[i], kind, t.parts, mut news)
     }
     t.mobs.truncate(herd.len())
 }
@@ -306,15 +317,15 @@ priv fn Tracked.choose_viewers(mut m: Tracked, at: entity.Spot, range: f64, seat
     m.viewers = viewers
 }
 
-priv fn Tracked.send(mut m: Tracked, body: entity.Body, life: entity.Life, mind: entity.Mind, mut news: HerdNews) {
+priv fn Tracked.send(mut m: Tracked, body: entity.Body, life: entity.Life, mind: entity.Mind, kind: entity.Kind, parts: [DataField], mut news: HerdNews) {
     let looks = looks_of(life)
     let is_first = m.counter == 0
     if body.has_bounced {
         m.corners.push(Corner { place: place_at(body.at), ticks: (m.counter - m.way_since).to_i32() })
         m.way_since = m.counter
     }
-    let is_due = m.counter % m.pause == 0 || body.is_marked || is_first || looks != m.portrait.looks
-    if is_due { m.send_changes(body, life, mind, looks, is_first, mut news) }
+    let is_due = m.counter % m.pause == 0 || body.is_marked || is_first || looks != m.portrait.looks || parts != m.parts
+    if is_due { m.send_changes(body, life, mind, kind, looks, parts, is_first, mut news) }
     if life.is_thrown { m.tell(.Pushed { id: m.id, motion: motion_of(body.velocity) }, mut news) }
     m.counter += 1
 }
@@ -326,7 +337,7 @@ priv fn Tracked.tell(m: Tracked, move what: MobNews, mut news: HerdNews) {
 }
 
 priv fn Tracked.send_changes(
-    mut m: Tracked, body: entity.Body, life: entity.Life, mind: entity.Mind, looks: Looks, is_first: bool, mut news: HerdNews,
+    mut m: Tracked, body: entity.Body, life: entity.Life, mind: entity.Mind, kind: entity.Kind, looks: Looks, parts: [DataField], is_first: bool, mut news: HerdNews,
 ) {
     let id = m.id
     let velocity = body.velocity
@@ -337,10 +348,15 @@ priv fn Tracked.send_changes(
         m.tell(.Pushed { id, motion: m.portrait.motion }, mut news)
     }
     m.send_way(body, mind, mut news)
-    if is_first || looks != m.portrait.looks {
+    if is_first || looks != m.portrait.looks || parts != m.parts {
         let before = m.portrait.looks
+        // Vanilla repeats in the first tick what is not as usual.
+        let told = if is_first { unusual(parts, kind) } else { [] }
+        for field in changed_fields(parts, m.parts) { if !told.contains(field) { told.push(field.clone()) } }
         m.portrait.looks = looks
-        m.tell(.Changed { id, looks, is_first, before }, mut news)
+        m.parts = parts.to_vec()
+        m.portrait.parts = unusual(parts, kind)
+        m.tell(.Changed { id, looks, is_first, before, parts: told }, mut news)
     }
     if is_first {
         // Vanilla's mobs have this attribute from their first tick on.
@@ -435,7 +451,7 @@ fn put_mob_news(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, news
         },
         .Turned { id, on_ground, turn } => c.put(mut out, .MoveEntityRot { entity: VarInt(id), on_ground, turn }),
         .HeadTurned { id, yaw } => c.put(mut out, .RotateHead { entity: VarInt(id), yaw }),
-        .Changed { id, looks, is_first, before } => {
+        .Changed { id, looks, is_first, before, parts } => {
             let fields: Vec<DataField> = []
             if looks.is_alight != before.is_alight { fields.push(flames_field(looks.is_alight)) }
             if looks.air != before.air { fields.push(air_field(looks.air)) }
@@ -443,7 +459,7 @@ fn put_mob_news(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, news
             if looks.frost != before.frost { fields.push(frost_field(looks.frost)) }
             if looks.is_dying != before.is_dying { fields.push(DataField { number: FIELD_POSE, value: .Pose { value: VarInt(DYING) } }) }
             if is_first || looks.health != before.health { fields.push(DataField { number: FIELD_HEALTH, value: .Float { value: looks.health } }) }
-            if looks.is_young != before.is_young || is_first && looks.is_young { fields.push(DataField { number: FIELD_YOUNG, value: .Bool { value: looks.is_young } }) }
+            for field in parts { fields.push(field.clone()) }
             c.put(mut out, .SetEntityData { entity: VarInt(id), data: EntityData { fields } })
         },
         .Tuned { id, tuned } => c.put(mut out, attributes_of(data, VarInt(id), tuned)),
@@ -506,7 +522,7 @@ priv fn put_portrait(mut out: std.bytes.Bytes, data: GameData, p: Portrait) {
     if p.looks.is_dying { fields.push(DataField { number: FIELD_POSE, value: .Pose { value: VarInt(DYING) } }) }
     if p.looks.health != UNTOLD_HEALTH { fields.push(DataField { number: FIELD_HEALTH, value: .Float { value: p.looks.health } }) }
     if !p.has_ai { fields.push(DataField { number: FIELD_MOB_FLAGS, value: .Byte { value: NO_AI } }) }
-    if p.looks.is_young { fields.push(DataField { number: FIELD_YOUNG, value: .Bool { value: true } }) }
+    for field in p.parts { fields.push(field.clone()) }
     c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } })
     if !p.tuned.is_empty() { c.put(mut out, attributes_of(data, id, p.tuned)) }
     c.put(mut out, .BundleDelimiter)

@@ -8,6 +8,7 @@ import dev.papercut.extractor.pack.BlockFacts;
 import dev.papercut.extractor.pack.BlockItems;
 import dev.papercut.extractor.pack.BlockShapes;
 import dev.papercut.extractor.pack.EffectColors;
+import dev.papercut.extractor.pack.EntityFacts;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,7 +16,9 @@ import java.util.List;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.packs.PackType;
 import net.minecraft.server.packs.repository.ServerPacksSource;
@@ -30,6 +33,7 @@ public final class Main {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         loadTags();
+        bindItemComponents();
         var folder = Path.of(args[0]);
         for (var extractor : EXTRACTORS) {
             var output = marked();
@@ -38,7 +42,8 @@ public final class Main {
         }
         Files.writeString(folder.resolve("pack.mcmeta"), JsonText.of(packMetadata()));
         var shapes = new BlockShapes();
-        for (var kind : List.of(shapes, new BlockFacts(shapes), new BlockItems(), new BiomeLists(), new EffectColors())) {
+        for (var kind : List.of(shapes, new BlockFacts(shapes), new BlockItems(), new BiomeLists(), new EffectColors(),
+                new EntityFacts())) {
             for (var entry : kind.extract().entrySet()) {
                 var path = folder.resolve("data/minecraft/papercut").resolve(entry.getKey() + ".json");
                 var output = marked();
@@ -56,6 +61,12 @@ public final class Main {
             var registries = RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
             TagLoader.loadTagsForExistingRegistries(resources, registries).forEach(Registry.PendingTags::apply);
         }
+    }
+
+    /** Which mob a spawn egg makes is a component of the item, and items start without any. */
+    private static void bindItemComponents() {
+        BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(VanillaRegistries.createWorldLookup())
+            .forEach(DataComponentInitializers.PendingComponents::apply);
     }
 
     /** `just guard` finds the files by this key, and the server compares the version. */

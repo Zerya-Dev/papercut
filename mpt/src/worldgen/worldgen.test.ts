@@ -210,6 +210,33 @@ test("what happens once the chunks are ready is a layer of its own", async () =>
   expect(output).toMatch(/updates: line 1 of 1 differs\n +vanilla .*fluid minecraft:water 0\n +papercut .*mark\n/)
 })
 
+test("mobs that are the same pass, and only chunks with mobs are drawn", async () => {
+  expect(await run(["--layers", "terrain,features,structure-mobs,mobs"], "live", "--count", "30")).toBe(0)
+  expect(output).toMatch(/30 chunks in \d+ worlds, all the same/)
+  await run(["--layers", "terrain,features,mobs", "--wrong", "mobs"], "live", "--layer", "mobs", "--random", "5", "--bugs", "5")
+  const drawn = [...output.matchAll(/^chunk (-?\d+) -?\d+, mobs/gm)].map(([, x]) => Math.abs(Number(x) % 3))
+  expect(drawn).toEqual([0, 0, 0, 0, 0])
+})
+
+test("says which mob is missing", async () => {
+  expect(await run(["--layers", "terrain,features,mobs", "--fewer"], "live", "--chunk", "3,7")).toBe(1)
+  expect(output).toMatch(/mobs: line 2 of 3 differs\n +vanilla +pig .*\n +papercut +sheep .*\n +papercut lacks this pig\n/)
+})
+
+test("says in which fields a mob differs", async () => {
+  expect(await run(["--layers", "terrain,features,mobs", "--wrong", "mobs"], "live", "--chunk", "3,7")).toBe(1)
+  expect(output).toContain("the pig differs in yaw, variant")
+})
+
+test("a side without mobs fails only if they were asked for", async () => {
+  const layers = ["--layers", "terrain,features,mobs", "--without", "mobs"]
+  expect(await run(layers, "live", "--count", "6")).toBe(0)
+  expect(output).toContain("layers terrain, features, not compared: mobs\n")
+  await expect(run(layers, "live", "--layer", "mobs")).rejects.toThrow("papercut makes none of these layers: mobs")
+  expect(await run(layers, "live", "--layer", "features", "--layer", "mobs", "--count", "6")).toBe(1)
+  await expect(run(layers, "--layer", "mobs")).rejects.toThrow("mpt worldgen live --layer mobs")
+})
+
 test("a generator that ends at once is an error with its last words", async () => {
   await run([], "record")
   await expect(run(["--broken"])).rejects.toThrow("the generator of papercut ended (3): no blocks here")

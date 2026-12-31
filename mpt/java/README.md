@@ -88,6 +88,7 @@ They serve `mpt driver` and debugging, and are not part of the protocol.
 | generator | `vanilla:traits` `{chunks, threads}` | what is special about each chunk: biomes, blocks, heights, how much is carved |
 | generator | `vanilla:structures` `{chunk, radius}` | the structures that start in a square of chunks, each with the chunks that its pieces touch |
 | generator | `vanilla:ties` `{chunks, threads}` | the places in and around each chunk where two biomes fit equally well |
+| generator | `vanilla:spawning` `{chunks, threads}` | for each chunk, whether the stage for mobs tries at least one group there |
 | player | `debug:chat` `{player, text}` | types a line into the chat |
 | player | `debug:blocks` `{player}` | the blocks this player knows |
 | player | `player:inventory` `{player}` | the selected hotbar slot and every item the server told this player about |

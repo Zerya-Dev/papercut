@@ -264,9 +264,43 @@ and times are in ticks. `food` lists the items that make it fall in love or grow
 and a kind without it has none. `attributes` that are missing have vanilla's default. `path_costs` names kinds of ground from
 `pkg/entity/step.blood`; below 0 the mob never goes there.
 
-`goals` are what it can want. The lowest `priority` wins when two need the same: the legs, the head or a jump. The goals
-are `float`, `panic`, `breed`, `tempt` (with `items`), `follow_parent`, `stroll`, `look_at_player` (with `range`) and
-`look_around`. A new goal needs code in `pkg/entity/mind.blood`.
+What Minecraft knows about the kind can stand in `entity/<name>.json`, with the name from `entity`. Its fields lie under those of
+`mob/`, whichever pack they are in, and of `attributes` each one counts for itself. A kind can also have everything in `mob/`.
+
+`parts` lists what it has beyond other mobs: `growth` (it can be young), `love` and `wool`. `habits` are what it does by itself, in
+this order: `grow_up` (needs `growth`), `calm_down` (love goes by, needs `love`) and `fall_slowly` (`share` is how much of its
+speed downwards it keeps in each tick).
+
+`goals` are what it can want, up to 32. The lowest `priority` wins when two need the same: the legs, the head or a jump. The
+goals are `float`, `panic`, `breed` (needs `growth` and `love`), `tempt` (with `items`), `follow_parent` (needs `growth`),
+`stroll`, `look_at_player` (with `range`) and `look_around`. Those that walk have a `speed`, 1 if it is missing.
+
+```json
+{
+  "parts": ["wool"],
+  "habits": [{ "habit": "fall_slowly", "share": 0.6 }],
+  "goals": [{ "goal": "stroll", "priority": 5, "speed": 1.0 }]
+}
+```
+
+New ones need code, see [entities.md](entities.md).
+
+## `entity/<name>.json`
+
+What all mobs of a kind share, one file for each living entity type except the player. `just build` writes them for
+vanilla; the server does not read them yet. A field without a value is left out.
+
+| field | meaning |
+| --- | --- |
+| `entity` | the name without `minecraft:` |
+| `category` | the spawn category, as in the biome files |
+| `width`, `height`, `eye_height` | of an adult, in blocks |
+| `young` | the same three for a young one, if the kind has a size of its own for it |
+| `tracking_range`, `update_interval` | in chunks and in ticks |
+| `attributes` | the base value of every attribute that the kind has, by name |
+| `fire_immune` | only if true |
+| `spawn_placement` | `type` and `heightmap` |
+| `spawn_egg` | the item that makes one |
 
 ## `biome_list/<name>.json`
 

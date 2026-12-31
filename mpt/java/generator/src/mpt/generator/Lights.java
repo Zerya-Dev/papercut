@@ -78,6 +78,10 @@ final class Lights implements LightChunkGetter {
         return level;
     }
 
+    LevelLightEngine engine() {
+        return engine;
+    }
+
     /** One number for each block: the light of blocks, plus 16 times the light of the sky. */
     Box levels() {
         var lamps = engine.getLayerListener(LightLayer.BLOCK);

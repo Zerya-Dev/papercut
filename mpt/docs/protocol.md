@@ -282,19 +282,34 @@ In a world with structures there are two more layers, before the others. They ar
   - `ground <delta> <projection>` and `junction <x> <ground y> <z>` for each junction follow a piece of a jigsaw.
 - `references` has the starts that touch this chunk, sorted by name, x and z: `<structure> <chunk x> <chunk z>`.
 
-The last two layers are text, too, and also there without structures. `block-entities` is for the same 3 x 3 chunks as `features`. It
+The other layers of text are also there without structures. `block-entities` is for the same 3 x 3 chunks as `features`. It
 has a line for each block entity, sorted by x, z and y: `<x> <y> <z> <type> <data>`. The data is what a server would save, also
 for a block that nobody has touched yet, without `id`, `x`, `y`, `z` and an empty `components`. It is written like vanilla's text of
 NBT: fields sorted by name, no spaces, numbers with the letter of their type, such as
-`{LootTable:"minecraft:chests/simple_dungeon",LootTableSeed:-5L}`. Nothing is rolled: a chest has its table and its seed. Mobs are
-not compared.
+`{LootTable:"minecraft:chests/simple_dungeon",LootTableSeed:-5L}`. Nothing is rolled: a chest has its table and its seed.
 
 `updates` is what waits in the same chunks until they are ready, sorted by x, z and y, and then by the text after them:
 `<x> <y> <z> mark` for a block that then looks at its neighbours, once for each time it was marked, and
 `<x> <y> <z> <block or fluid> <name> <priority>` for a scheduled tick. Vanilla forgets the delay of these ticks. The order in
 which they were scheduled is not compared.
 
-A server that cannot make one of these two yet leaves it out of `hello`.
+`structure-mobs` and `mobs` have a line for each entity, in the order in which it is added: `structure-mobs` what the features
+of this chunk add, `mobs` what vanilla's stage for mobs adds after the features and the light of the 3 x 3 chunks, with
+`spawn_mobs` on. A line is `<kind> <x> <y> <z> <yaw> <bonus> <right|left> age=<n> <name>=<value>...`, such as
+`cow -7790.0 69.0 7475.0 65.31372 -0.07242604176186038 right age=0 sound_variant=moody variant=temperate`.
+
+- Numbers are the shortest that read back as the same 32-bit float (yaw) or 64-bit double, without an exponent and with at
+  least one digit after the point. Names are without `minecraft:`.
+- `<bonus>` is the amount of the modifier `random_spawn_bonus` of `follow_range`, `-` for a mob without it. An entity that
+  is not a mob has neither it nor the hand, and one without the saved field `Age` has no `age`.
+- The other fields are saved ones and go in byte order of their names: `Color`, `Facing`, `HiddenGene`, `Item`, `LootTable`,
+  `LootTableSeed`, `MainGene`, `RabbitType`, `Strength`, `Type`, `Variant`, `VillagerData`, `color`, `equipment`,
+  `sound_variant`, `variant`, `HasLeftHorn`, `HasRightHorn`, `IsScreamingGoat`, and `IsChickenJockey` only if true. Flags are
+  `true` or `false`, compounds are vanilla's text of NBT.
+- A zombie of any sort also has `CanBreakDoors`, `CanPickUpLoot` and `IsBaby`. A horse also has `jump_strength`,
+  `max_health` and `movement_speed`, the bases of these attributes; donkeys, mules and llamas have `max_health`.
+
+A server that cannot make one of these four yet leaves it out of `hello`.
 
 The other layers are boxes of values. They come in the order x, then z, then y from the bottom, with y changing fastest.
 `step` is 4 for `noise-biomes`, where one value stands for 4 x 4 x 4 blocks. These are the layers, in the order in which

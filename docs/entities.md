@@ -7,11 +7,22 @@ them.
 
 ## A new mob
 
-A kind of mob is a file in a data pack: its size, attributes, sounds, food, young and goals. Start from
-[cow.json](../packs/papercut/data/papercut/papercut/mob/cow.json), the fields are in [data-packs.md](data-packs.md).
+A kind of mob is a file in a data pack that names its sounds and food and puts together parts, habits and goals. Start
+from [cow.json](../packs/papercut/data/papercut/papercut/mob/cow.json), the fields are in [data-packs.md](data-packs.md).
+Only what no kind does yet needs code:
 
-A goal that does not exist yet needs code: a variant of `Task` and its file in `kinds.blood`, and an arm in `can_start`,
-`goes_on`, `start` and `act` in `mind.blood`. Goals of company with others of the kind are in `young.blood`.
+- **Parts** are what only some kinds have, like wool. A field is one line in the struct of its part in
+  `pkg/entity/parts.blood`. `@Saved(name: "Color")` is its name in saved worlds, and a field without it begins anew when
+  the mob is loaded. A new part is a struct there, a variant of `Part` and a field of `Parts`. `pkg/net/parts.blood` says
+  what clients see of it, the compiler asks for that. Its defaults have to be what clients assume.
+- **Habits** are what a mob does by itself, like growing up. A new one is a file in `pkg/entity/habits/` with a struct for its
+  numbers in JSON, a variant of `Habit`, and its arms in `habits.blood`. Now all of them act at the end of the turn. One that
+  acts at another point of the tick, or at birth, needs a function like `Habit.end_turn` that is called there.
+- **Goals** are what a mob decides. A new one is a file in `pkg/entity/goals/` with a struct for its numbers, `wants` (does it
+  begin, does it go on) and `does` (start, act, stop), a variant of `Task`, and its arms in `goals.blood`. `Memo` is what
+  it remembers, also while it does not run.
+
+In JSON a part, a habit and a goal have the name of their variant in small letters: `FollowParent` is `follow_parent`.
 
 Two rules keep a mob equal to vanilla:
 
