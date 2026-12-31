@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
+import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
@@ -89,6 +90,10 @@ final class Probes {
         }
     }
 
+    private static String particleName(ParticleOptions particle) {
+        return BuiltInRegistries.PARTICLE_TYPE.getKey(particle.getType()).toShortString();
+    }
+
     void handle(Packet<?> packet) {
         if (entities.handle(packet) || inventory.handle(packet) || recipes.handle(packet)) {
             return;
@@ -122,6 +127,14 @@ final class Probes {
                 JsonObject effect = add("effect");
                 effect.addProperty("effect", "explosion");
                 effect.add("pos", Entities.place(p.center()));
+                effect.addProperty("power", p.radius());
+                effect.addProperty("cells", p.blockCount());
+                p.explosionParticle().ifPresent(particle -> effect.addProperty("particle", particleName(particle)));
+                p.explosionSound().ifPresent(sound -> effect.addProperty("sound", sound.value().location().toShortString()));
+                var blockParticles = new JsonArray();
+                p.blockParticles().unwrap().forEach(entry -> blockParticles.add("%s %s %s %d".formatted(
+                    particleName(entry.value().particle()), entry.value().scaling(), entry.value().speed(), entry.weight())));
+                effect.add("blockParticles", blockParticles);
             }
             case ClientboundLevelParticlesPacket p -> {
                 JsonObject particles = add("particles");

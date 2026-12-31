@@ -14,6 +14,12 @@ source is loaded everywhere, and that is what most tests and MPT use.
    Without a folder, only its changed sections and what waits in it stay, and the rest comes from the source again. Many
    chunks change without a player, because leaves decay.
 
+An entity that comes to a place that no player is near leaves the world at the end of its turn (`pkg/world/strays.blood`):
+nothing finds it any more, and clients are told that it is gone. It rests for the chunk that it came to, in memory and with
+the next save in the file of that chunk, and comes back with the chunk, after everybody else there. That chunk may never
+have been made. Its record then says `papercut:strays`, and the mobs of the new chunk come beside those of the record.
+The world for tests has every chunk. It gets the distances of the vanilla server beside it (`Engine.set_distances`), and only entities heed them.
+
 Until a chunk is there, its blocks read as air and cannot change. That happens only in the outermost ring, which no player
 sees. `papercut status` counts the changes that got lost there.
 

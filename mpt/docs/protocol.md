@@ -51,6 +51,9 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - `move` with `ground` says that the player stands on something. A server believes it when it works out the damage of a
   fall. Without it the player says that it is in the air.
 - `pick` asks for the item of a block, like a click with the middle button, without the contents of the block.
+- `drive` is what a client says about the vehicle that it steers itself, such as a saddled pig under a player with a carrot
+  on a stick: where the vehicle is now (`to`, its feet), where it looks and whether it stands. The player has no physics,
+  so the test says the way. A player turns in the saddle with `move` and `yaw`; its place in that `move` counts for nothing.
 - `write` sends the four `lines` of a sign, for its front or, with `back: true`, its back.
 - `press` presses a button of a window by its number, `choose` picks one item of the bundle in `slot`, `shut` closes a slot
   of a crafter.
@@ -150,10 +153,21 @@ natural spawning that is about one chunk and one category of mobs, so that the s
 - It answers `{ mobs, random }`. `mobs` are in the order in which they are added, with those that another one brings:
   `time` (from 0), `kind` without `minecraft:`, `pos` as a text such as `"4.5 1 9.5"` from the origin of the tests, `yaw`
   (the 32-bit float widened to a double) and `is_baby`, what it was born with: `can_pick_up_loot` and `equipment` and `drop_chances` as vanilla's text of NBT (fields sorted by name, no spaces, numbers
-  with the letter of their type), left out when the saved mob has no such field. `random` is the state of the world's source at the end, as
+  with the letter of their type), left out when the saved mob has no such field. `vehicle`, only of one that rides, is the place in
+  `mobs` of the one it sits on, or -1 for one that was in the world before. `random` is the state of the world's source at the end, as
   `entities` tells it for mobs.
 - A server that lacks a kind lists it all the same and draws its birth, but the mob does not come into the world.
 - No tick passes, and nothing changes but the mobs.
+
+## The world's source
+
+With the capability `world-random` a driver knows the request `world_random`, between two ticks. It answers
+`{ random }`, the state of 48 bits of the world's source in decimal, as in "Inside entities". With `seed`, a signed 64-bit
+integer in decimal, the source gets that seed first, as `setSeed` of Java's `Random` does.
+
+While mobs do not spawn and `random_tick_speed` is 0, nothing but the doings of blocks and entities may draw from the
+world's source in a tick, so that a test can say what it gives later. Vanilla draws the order of its chunks from it, and
+its driver leaves that out then.
 
 ## Probes
 
@@ -181,6 +195,18 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - `state` tells health, age, variant, `air`, `frost`, the points of an experience orb and what else decides the look, such as
   the size of a slime, when they change. What nobody told has its usual value.
   `aggressive` is the raised arms of a mob. It is only told once it was true.
+- `passengers` of an entity are the names of those who sit on it, the first first, told when they are others than before.
+  The player itself has its name there.
+- `put-back` of a vehicle: the server did not take a `drive` and says where the vehicle is. The test goes on.
+- `fly` is what a client sends when its player starts or ends a flight.
+- `push` is `add_entity_motion`: what the client is to add to the velocity of the entity, also of the player itself.
+- The effect `explosion` is the `explode` packet: `pos` is its centre, `power` and `cells` its float and its number of
+  taken cells, `particle` and `sound` are there if the packet has them, and `blockParticles` are lines of
+  `<particle> <scaling> <speed> <weight>`.
+- `fuse` in `state` is the ticks until primed TNT explodes, when the client is told.
+- `swelling`, `charged` and `lit` in `state` are of a creeper: the way it swells (1 or -1), and whether it is charged or
+  has been lit. They are told when they are others than before, at first when they are not -1 and false.
+- `boost` in `state` is the ticks that the boost of a ridden pig takes, 0 when it is over.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.
 
@@ -188,8 +214,10 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 
 - `spawn` adds an entity between two ticks, with nothing random: like `summon` with data, so a zombie is an adult without
   equipment. `data` is written as in that command.
+- A client may learn of what `spawn` added only with the next `step`.
 - With the capability `seeded-mobs`, `spawn` takes `seed`, a signed 64-bit integer in decimal. It is set as the last thing
-  of the birth, on the entity's own random numbers, like `setSeed` of Java's `Random`. What it does afterwards is then the
+  of the birth, on the entity's own random numbers, like `setSeed` of Java's `Random`. Every entity that the `spawn` adds,
+  passengers too, gets this same seed. What it does afterwards is then the
   same on every server that draws the same numbers in the same order. The random numbers of the world stay as they are.
 - A mob that is born during a `step`, such as a baby, gets a seed too, once a `spawn` had one since the last `reset`: 1 for
   the first mob born since then, 2 for the next one, and so on. It is set before the first draw of the birth, so the draw
@@ -227,7 +255,8 @@ another way, and why.
 - `random` is the state of 48 bits after the last draw, not the seed that would lead to it.
 - The names of `goals` are those of vanilla in small letters, with `stroll` for every walk without an aim and
   `look_around` for looking at nothing. Others: `float`, `panic`, `breed`, `tempt` (twice for a pig), `follow_parent`,
-  `eat`, `look_at_player`, `attack`, `break_door`, `through_village`, `trample_turtle_egg`, `spear`.
+  `eat`, `look_at_player`, `attack`, `break_door`, `through_village`, `trample_turtle_egg`, `spear`, `swell`, `avoid`.
+- `swell` as a number is how far a creeper has swelled, its ticks towards the explosion. A client is never told it.
 - `targets` are the running goals of the second list, with which a mob looks for someone to fight: `hurt_by_target`, and
   for the nearest of a kind `player`, `villager`, `iron_golem`, `turtle`. `target` is the `id` of whom it fights, or 0.
   `aggressive` is what a client learns as raised arms.

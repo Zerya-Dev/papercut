@@ -9,19 +9,23 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 import net.minecraft.core.HolderLookup;
+import net.minecraft.core.PositionAndRotation;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundAddEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundDamageEventPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityEventPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.network.protocol.game.ClientboundMoveEntityPacket;
+import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.network.protocol.game.ClientboundSwingAnimationPacket;
 import net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
@@ -61,6 +65,7 @@ final class Entities {
         int flags;
         Pose pose = Pose.STANDING;
         final Map<String, ItemStack> items = new HashMap<>();
+        String passengers = "[]";
 
         Known(String name, EntityType<?> type) {
             this.name = name;
@@ -74,6 +79,7 @@ final class Entities {
     private final Map<Integer, Known> known = new HashMap<>();
     private final Map<UUID, String> players = new HashMap<>();
     private final Map<String, Integer> counts = new HashMap<>();
+    private int selfId;
 
     Entities(Consumer<JsonObject> probes, Faults faults, HolderLookup.Provider registries) {
         this.faults = faults;
@@ -82,6 +88,7 @@ final class Entities {
     }
 
     void self(int id, String name) {
+        selfId = id;
         known.put(id, new Known(name, EntityTypes.PLAYER));
     }
 
@@ -181,6 +188,9 @@ final class Entities {
             case ClientboundEntityEventPacket p ->
                 change(hiddenId(p), "event").addProperty("event", Names.entityEvent(p.getEventId()));
             case ClientboundSwingAnimationPacket p -> change(p.entityId(), "swing");
+            case ClientboundAddEntityMotionPacket p -> change(nameOf(p.id()), "push").add("impulse", place(p.impulse()));
+            case ClientboundSetPassengersPacket p -> ride(p);
+            case ClientboundMoveVehiclePacket p -> putBack(p.movingTo());
             case ClientboundTakeItemEntityPacket p -> {
                 JsonObject taken = change(p.itemId(), "taken");
                 taken.addProperty("by", nameOf(p.playerId()));
@@ -199,6 +209,35 @@ final class Entities {
             }
         }
         return true;
+    }
+
+    /** Only when they are others now. */
+    private void ride(ClientboundSetPassengersPacket packet) {
+        Known vehicle = known.get(packet.getVehicle());
+        if (vehicle == null) {
+            faults.add("passengers of entity " + packet.getVehicle() + " that was never sent");
+            return;
+        }
+        var passengers = new JsonArray();
+        for (int id : packet.getPassengers()) {
+            passengers.add(nameOf(id));
+        }
+        if (!passengers.toString().equals(vehicle.passengers)) {
+            vehicle.passengers = passengers.toString();
+            change(vehicle.name, "passengers").add("passengers", passengers);
+        }
+    }
+
+    /** The server put the vehicle that this player steers somewhere else than the player said. */
+    private void putBack(PositionAndRotation to) {
+        Known vehicle = known.values().stream()
+            .filter(entity -> entity.passengers.contains("\"" + nameOf(selfId) + "\""))
+            .findFirst()
+            .orElse(null);
+        JsonObject put = change(vehicle == null ? "unknown" : vehicle.name, "put-back");
+        put.add("pos", place(to.position()));
+        put.addProperty("yaw", rounded(to.yRot()));
+        put.addProperty("pitch", rounded(to.xRot()));
     }
 
     private void appear(ClientboundAddEntityPacket p) {

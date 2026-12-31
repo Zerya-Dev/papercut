@@ -61,6 +61,8 @@ pub struct Drops {
     priv kin: Kin = Kin {},
     priv solids: Vec<Box> = [],
     priv near: Vec<u32> = [],
+    /// Who left the world since somebody asked, as they were.
+    pub strays: Vec<Drop> = [],
     priv has_gone: bool = false,
     priv next_turn: u64 = 0,
     priv turns: u64 = 0,
@@ -97,7 +99,7 @@ pub fn Drops.add(mut d: Drops, id: i32, fall: Fall) {
         Spot { x, y: 0.2, z: random.double() * 0.2 - 0.1 }
     }
     if fall.first_draw is .Some(seed) { random = Random.new(seed) }
-    let body = Body { at: fall.at, velocity, yaw: fall.yaw ?? yaw, half: DROP_HALF, height: DROP_HEIGHT, is_thing: true }
+    let body = Body { at: fall.at, velocity, yaw: fall.yaw ?? yaw, half: DROP_HALF, height: DROP_HEIGHT, is_thing: true, braking_depth: THING_BRAKING_DEPTH }
     d.sections.add(d.list.len().to_u32(), fall.at)
     d.kin.add(d.list.len().to_u32(), fall.stack, fall.at)
     d.sections.widen(DROP_HALF, DROP_HEIGHT)
@@ -127,8 +129,12 @@ pub fn Drops.act_before<T: Terrain>(mut d: Drops, s: Scene<T>, id: i32, mut even
         let i = d.next_turn
         d.next_turn += 1
         let (at, was_stuck) = (d.list[i].body.at, d.list[i].is_stuck)
-        if d.list[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
-        d.list[i].body.is_marked = false
+        if d.list[i].is_out { continue }
+        if !s.is_active(whole(at.x), whole(at.z)) {
+            if !s.holds(at) { d.stray(i) }
+            continue
+        }
+        d.list[i].body.take_mark()
         d.list[i].body.has_bounced = false
         d.list[i].ticks += 1
         s.move_drop(mut d.list[i], mut d.solids, mut events)
@@ -150,7 +156,14 @@ pub fn Drops.act_before<T: Terrain>(mut d: Drops, s: Scene<T>, id: i32, mut even
         }
         if d.list[i].age != STAYS_FOREVER { d.list[i].age += 1 }
         if d.list[i].age >= DROP_LIFE || d.list[i].body.at.y < lowest.to_f64() - VOID_DEPTH { d.end(i) }
+        if d.sections.take_moved() && !d.list[i].is_out && s.loses(at, d.list[i].body.at) { d.stray(i) }
     }
+}
+
+/// It leaves the world, and somebody keeps it with its chunk.
+fn Drops.stray(mut d: Drops, i: u64) {
+    d.strays.push(d.list[i].clone())
+    d.end(i)
 }
 
 /// The place stays in the list until `sweep`.
@@ -174,10 +187,11 @@ pub fn Drops.sweep(mut d: Drops) {
     d.kin.compact(places)
 }
 
-fn Scene.splash_honey<T: Terrain>(s: Scene<T>, d: Drop, mut events: Vec<Event>) {
-    if !s.facts_at(s.cell_below(d.body, LANDING_DEPTH)).matter.is_sticky { return }
-    events.push(.Sound { sound: HONEY, from: .Neutral, at: d.body.at, volume: 1.0, pitch: 1.0 })
-    events.push(.Status { id: d.id, code: SPLASHES_HONEY })
+/// Something that is not alive lands on honey.
+fn Scene.splash_honey<T: Terrain>(s: Scene<T>, body: Body, id: i32, mut events: Vec<Event>) {
+    if !s.facts_at(s.cell_below(body, LANDING_DEPTH)).matter.is_sticky { return }
+    events.push(.Sound { sound: HONEY, from: .Neutral, at: body.at, volume: 1.0, pitch: 1.0 })
+    events.push(.Status { id, code: SPLASHES_HONEY })
 }
 
 fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, mut events: Vec<Event>) {
@@ -209,7 +223,7 @@ fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, m
             let landing = s.move_body(mut d.body, gravity, mut solids)
             s.carry(mut d.body, from)
             d.way_down = -landing.found.y
-            if landing.landed_from.is_some() { s.splash_honey(d, mut events) }
+            if landing.landed_from.is_some() { s.splash_honey(d.body, d.id, mut events) }
         }
         let side = if d.body.on_ground { (s.facts_at(s.cell_below(d.body, THING_BRAKING_DEPTH)).matter.friction * 0.98).to_f64() } else { DROP_DRAG }
         let after = d.body.velocity
@@ -221,7 +235,7 @@ fn Scene.move_drop<T: Terrain>(s: Scene<T>, mut d: Drop, mut solids: Vec<Box>, m
         d.body.touched.clear()
         s.touched_on(own, Spot {}, false, mut d.body.touched)
         // In vanilla the blocks see the last move again while it rests.
-        if d.way_down > 0.0 { s.splash_honey(d, mut events) }
+        if d.way_down > 0.0 { s.splash_honey(d.body, d.id, mut events) }
     }
     let now = if d.body.at == at { around } else { s.surroundings(d.body, DROP_HEIGHT * 0.85) }
     // No block has a hold on what comes out of another one.
@@ -248,8 +262,16 @@ fn Scene.scorch<T: Terrain>(s: Scene<T>, mut d: Drop, start: Box, from: Spot, mu
     }
 }
 
+pub fn Drops.hurt(mut d: Drops, i: u64, damage: f32) {
+    d.list[i].suffer(damage)
+    if d.list[i].is_out {
+        d.list[i].is_out = false
+        d.end(i)
+    }
+}
+
 fn Drop.suffer(mut d: Drop, damage: f32) {
-    let points = damage.to_i32().to_u8()
+    let points = std.num.min(damage, DROP_HEALTH.to_f32()).to_u8()
     d.is_out = d.health <= points
     if !d.is_out { d.health -= points }
 }

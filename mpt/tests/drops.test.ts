@@ -168,3 +168,15 @@ for (const family of FAMILY_NAMES) {
     check("drops", tableOf(cells.map(({ sample }) => sample.label), dropsOf(context, cells)))
   })
 }
+
+for (const block of ["redstone_wire", "repeater", "comparator", "lever[face=floor]"]) {
+  test(`drops: what stands on a block that somebody breaks (${block.replace(/\[.*/, "")})`, async ({ scene, player, step, check }) => {
+    await scene.place({ "0 0 0": "stone", "2 0 0": "stone", "2 1 0": block })
+    await player.command("gamerule block_drops true")
+    await step(1)
+    await player.break("2 0 0", "start")
+    await step(1)
+    check("the items", player.entities("item").map(({ equipment }) => equipment.item))
+    check("the place", player.block("2 1 0"))
+  })
+}

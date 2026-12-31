@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 import net.minecraft.commands.arguments.item.ItemParser;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.PositionAndRotation;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.UUIDUtil;
@@ -94,7 +95,9 @@ import net.minecraft.network.protocol.game.ServerboundInteractPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerAbilitiesPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket;
 import net.minecraft.network.protocol.game.ServerboundPunchPacket;
@@ -120,6 +123,7 @@ import net.minecraft.server.network.EventLoopGroupHolder;
 import net.minecraft.server.packs.repository.KnownPack;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.PositionMoveRotation;
+import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
@@ -342,6 +346,7 @@ final class TestPlayer {
         String kind = action.get("kind").getAsString();
         switch (kind) {
             case "move" -> move(action);
+            case "drive" -> drive(action);
             case "use" -> use(blockPos(action), face(action.get("face").getAsString()), action.getAsJsonArray("at"));
             case "attack" -> {
                 play(new ServerboundAttackPacket(entity(action)));
@@ -364,6 +369,11 @@ final class TestPlayer {
             case "sneak" -> {
                 sneaking = action.get("on").getAsBoolean();
                 sendInput();
+            }
+            case "fly" -> {
+                var abilities = new Abilities();
+                abilities.flying = action.get("on").getAsBoolean();
+                play(new ServerboundPlayerAbilitiesPacket(abilities));
             }
             case "sprint" -> sprint(action.get("on").getAsBoolean());
             case "break" -> destroy(blockPos(action), phase(action));
@@ -398,6 +408,16 @@ final class TestPlayer {
         position = new PositionMoveRotation(target, Vec3.ZERO, yaw, pitch);
         boolean ground = action.has("ground") && action.get("ground").getAsBoolean();
         play(new ServerboundMovePlayerPacket.PosRot(target, yaw, pitch, ground, false));
+    }
+
+    /** What a client says each tick about the vehicle that it steers itself. */
+    private void drive(JsonObject action) {
+        JsonArray to = action.getAsJsonArray("to");
+        var target = new Vec3(to.get(0).getAsDouble(), to.get(1).getAsDouble(), to.get(2).getAsDouble());
+        float yaw = action.has("yaw") ? action.get("yaw").getAsFloat() : position.yRot();
+        float pitch = action.has("pitch") ? action.get("pitch").getAsFloat() : position.xRot();
+        boolean ground = action.has("ground") && action.get("ground").getAsBoolean();
+        play(new ServerboundMoveVehiclePacket(PositionAndRotation.of(target, yaw, pitch), ground));
     }
 
     private void say(String text) {

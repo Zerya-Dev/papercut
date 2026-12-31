@@ -57,8 +57,14 @@ public final class Spawning {
             } finally {
                 added = null;
             }
+            int first = mobs.size();
             for (Entity entity : born) {
-                mobs.add(describe(time, entity));
+                Map<String, Object> described = describe(time, entity);
+                if (entity.getVehicle() != null) {
+                    int vehicle = born.indexOf(entity.getVehicle());
+                    described.put("vehicle", vehicle < 0 ? -1 : first + vehicle);
+                }
+                mobs.add(described);
             }
             if (!keep) {
                 born.forEach(Entity::discard);

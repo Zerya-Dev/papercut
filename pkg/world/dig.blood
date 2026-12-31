@@ -197,48 +197,54 @@ fn World.dig_out(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) {
     let block = blocks.block_of(state)
     let tool = w.players[i].bag.held()
     let is_right = w.gives_to(blocks, tool, block)
+    if kind.behavior == .Tnt && blocks.property(state, "unstable") == .Some("true") { let _ = w.prime(blocks, pos, state) }
     // Before it goes, because the table may ask about the other half.
-    w.let_out(blocks, pos)
-    let left = if is_right { w.loot_of(blocks, pos, w.shattered(blocks, state, tool), tool, true) } else { [] }
+    let left = if is_right { w.roll_loot(blocks, pos, w.shattered(blocks, state, tool), tool, true) } else { [] }
     if kind.behavior == .Door && !is_right { w.break_main_part(blocks, i, pos, state) }
     w.outputs.push(.BlockBroken { player: .Some(w.players[i].id), pos, state })
     if w.chunks.get(pos) == state { w.remove(blocks, pos) }
     if w.rouses_bees(blocks, state, tool) { w.tell_readers(blocks, pos) }
     if is_right { w.players[i].tire(DIG_COST) }
     if blocks.shelf(w.variants).get(tool).tool is .Some(used) && blocks.matter(block).hardness != 0.0 { w.wear(blocks, i, item.MAIN_HAND, used.wear.to_u32()) }
-    for stack in left { w.drop_at_block(blocks, pos, stack) }
+    for stack in left { w.leave_at_block(blocks, pos, stack) }
     if is_right { w.yield_points(blocks, pos, state, tool) }
 }
 
-fn World.loot_of(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, tool: item.Stack, by_somebody: bool) -> Vec<item.Stack> {
-    if w.drops_items { w.roll_loot(blocks, pos, state, tool, by_somebody) } else { [] }
-}
-
-fn World.roll_loot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, tool: item.Stack, by_somebody: bool) -> Vec<item.Stack> {
+/// `blast` is the power of an explosion that leaves less than there was.
+fn World.roll_loot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, tool: item.Stack, by_somebody: bool, blast: Option<f32> = .None) -> Vec<item.Stack> {
     let number = blocks.loot.of_block[blocks.block_of(state).to_u64()]
     if number == 0 { return [] }
-    let remains = Remains { chunks: w.chunks, blocks, variants: w.variants, pos, spot: middle_of(pos), state, tool, by_somebody }
+    let remains = Remains { chunks: w.chunks, blocks, variants: w.variants, pos, spot: middle_of(pos), state, tool, by_somebody, blast }
     let left = blocks.loot.tables.roll(number, blocks.items, remains, w.seed, mut w.loot)
     let stacks: Vec<item.Stack> = []
     for one in left { stacks.append_move(w.with_data(blocks, pos, state, one)) }
     stacks
 }
 
-/// What a block leaves that breaks without a player. Its contents fall last here, and first under the hand of a player.
+/// What a block leaves that breaks without a player.
 fn World.drop_loot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
-    for stack in w.loot_of(blocks, pos, state, item.Stack {}, false) { w.drop_at_block(blocks, pos, stack) }
-    w.let_out(blocks, pos)
+    for stack in w.roll_loot(blocks, pos, state, item.Stack {}, false) { w.leave_at_block(blocks, pos, stack) }
     w.yield_points(blocks, pos, state, item.Stack {})
 }
 
-/// Somewhere around the middle of a block.
-fn spread_out(share: f64) -> f64 { 0.5 - DROP_SPREAD + share * 2.0 * DROP_SPREAD }
+/// Somewhere around the middle of the cell that begins here. The order of the sums decides the last digit.
+fn spread_out(from: i32, share: f64) -> f64 { from.to_f64() + 0.5 + (share * 2.0 * DROP_SPREAD - DROP_SPREAD) }
 
 fn World.drop_at_block(mut w: World, blocks: Blocks, pos: BlockPos, stack: item.Stack) {
-    let x = pos.x.to_f64() + spread_out(w.random.double())
-    let y = pos.y.to_f64() + spread_out(w.random.double()) - 0.125
-    let at = entity.Spot { x, y, z: pos.z.to_f64() + spread_out(w.random.double()) }
+    let at = w.somewhere_in(pos)
     w.drop(blocks, at, stack, DROP_WAIT, .None)
+}
+
+/// What a block leaves, if the rule `block_drops` lets it. Its place is drawn in any case.
+fn World.leave_at_block(mut w: World, blocks: Blocks, pos: BlockPos, stack: item.Stack) {
+    let at = w.somewhere_in(pos)
+    if w.drops_items { w.drop(blocks, at, stack, DROP_WAIT, .None) }
+}
+
+fn World.somewhere_in(mut w: World, pos: BlockPos) -> entity.Spot {
+    let x = spread_out(pos.x, w.random.double())
+    let y = spread_out(pos.y, w.random.double()) - 0.125
+    entity.Spot { x, y, z: spread_out(pos.z, w.random.double()) }
 }
 
 fn World.drop(mut w: World, blocks: Blocks, at: entity.Spot, stack: item.Stack, wait: i32, velocity: Option<entity.Spot>) {
@@ -253,13 +259,18 @@ fn World.drop(mut w: World, blocks: Blocks, at: entity.Spot, stack: item.Stack, 
 fn World.drop_mobs(mut w: World, blocks: Blocks, by: Culprit) {
     for gift in move std.mem.take(mut w.herd.gifts) { w.add_orb(gift.id, gift.at, gift.points, .None) }
     if !w.herd.has_loot || w.herd.events.is_empty() { return }
-    let dead: Vec<i32> = []
-    for event in w.herd.events { if event.dead() is .Some(id) { dead.push(id) } }
-    for id in dead { w.drop_mob_loot(blocks, id, by) }
+    // As in vanilla, players hear of what somebody leaves before they hear that he dies.
+    for event in move std.mem.take(mut w.herd.events) {
+        let before = w.drops.list.len()
+        if event.dead() is .Some(id) { w.drop_mob_loot(blocks, id, by) }
+        for drop in w.drops.list[before..] { w.herd.events.push(.Dropped { id: drop.id }) }
+        w.herd.events.push(event)
+    }
 }
 
 fn World.drop_mob_loot(mut w: World, blocks: Blocks, id: i32, by: Culprit) {
     let .Some(i) = w.herd.find(id) else { return }
+    w.drop_trophy(blocks, i, by)
     let kind = w.herd.lives[i].kind.to_u64()
     if !blocks.entities.kinds[kind].leaves_something(w.herd.lives[i].is_young()) { return }
     let number = blocks.loot.of_mob[kind]
@@ -270,6 +281,20 @@ fn World.drop_mob_loot(mut w: World, blocks: Blocks, id: i32, by: Culprit) {
     for gear in mut w.herd.lives[i].gear { fallen = std.mem.take(mut gear.fallen) }
     for stack in fallen { w.drop(blocks, at, stack, DROP_WAIT, .None) }
     w.give_orbs(blocks, at, points)
+}
+
+/// What a charged creeper brings from one victim in its life. A victim that leaves nothing does not count.
+fn World.drop_trophy(mut w: World, blocks: Blocks, victim: u64, by: Culprit) {
+    let .Some(.Mob { id }) = by.by else { return }
+    let .Some(killer) = w.herd.find(id) else { return }
+    let creeper = w.herd.lives[killer].parts.creeper
+    let .Some(table) = blocks.entities.kinds[w.herd.lives[killer].kind.to_u64()].trophies else { return }
+    if !creeper.is_charged || creeper.has_trophy { return }
+    let left = w.roll_for(blocks, table, victim, item.Stack {})
+    if left.is_empty() { return }
+    w.herd.lives[killer].parts.creeper.has_trophy = true
+    let at = w.herd.bodies[victim].at
+    for stack in left { w.drop(blocks, at, stack, DROP_WAIT, .None) }
 }
 
 fn World.drop_from_table(mut w: World, blocks: Blocks, number: u32, at: entity.Spot, dead: About) {
@@ -326,13 +351,13 @@ fn World.way_out(mut w: World, blocks: Blocks, i: u64) -> entity.Spot {
     let circle = blocks.entities.circle
     let (yaw, pitch) = (w.players[i].yaw * RADIANS, w.players[i].pitch * RADIANS)
     let level = circle.cos(pitch) * 0.3
-    let turn = w.random.float() * FULL_TURN
+    let (sine, cosine) = entity.sine_cosine((w.random.float() * FULL_TURN).to_f64())
     let length = (w.random.float() * 0.02).to_f64()
     let rise = (w.random.float() - w.random.float()) * 0.1
     entity.Spot {
-        x: (-circle.sin(yaw) * level).to_f64() + turn.to_f64().cos() * length,
+        x: (-circle.sin(yaw) * level).to_f64() + cosine * length,
         y: (-circle.sin(pitch) * 0.3 + 0.1 + rise).to_f64(),
-        z: (circle.cos(yaw) * level).to_f64() + turn.to_f64().sin() * length,
+        z: (circle.cos(yaw) * level).to_f64() + sine * length,
     }
 }
 

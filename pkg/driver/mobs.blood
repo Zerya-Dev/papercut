@@ -24,6 +24,8 @@ pub struct EntityView {
     pub idle: i32,
     pub growth: Option<i32> = .None,
     pub love: Option<i32> = .None,
+    /// How far a creeper has swollen.
+    pub swell: Option<i32> = .None,
     pub goals: Vec<str>,
     pub targets: Vec<str> = [],
     /// Whom it wants to attack, or 0.
@@ -67,6 +69,37 @@ pub struct FallingView {
     pub age: i32,
 }
 
+/// The same for TNT that burns.
+@derive(std.Json)
+pub struct TntView {
+    pub id: i32,
+    @std.Json(rename: "type") pub kind: str,
+    pub pos: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub ground: bool,
+    pub fall: f64,
+    pub age: i32,
+    /// Ticks until it explodes.
+    pub fuse: i32,
+    pub random: str,
+}
+
+@derive(std.Json)
+struct SeedRequest { seed: Option<str> = .None }
+
+@derive(std.Json)
+struct WorldRandom { random: str }
+
+/// Where the random source of the world stands, after it began anew if somebody wants that.
+fn world_random(mut engine: world.Engine, params: std.json.Cursor) -> str needs { world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError } {
+    if params.decode<SeedRequest>()?.seed is .Some(text) {
+        engine.reseed(std.num.parse_i64(text) ?? { fail Refusal { code: .Invalid, message: "seed is not a signed 64-bit integer: $text" } })?
+    }
+    std.json.encode(WorldRandom { random: "${engine.world.random_state()}" })
+}
+
 /// The answer to `entities`: everything but players by rising id.
 fn entity_list(engine: world.Engine) -> str {
     let herd = engine.world.herd
@@ -75,6 +108,7 @@ fn entity_list(engine: world.Engine) -> str {
     for drop in engine.world.drops.list { found.push((drop.id, std.json.encode(item_view(drop)))) }
     for orb in engine.world.orbs.list { found.push((orb.id, std.json.encode(orb_view(orb)))) }
     for block in engine.world.falling.list { found.push((block.id, std.json.encode(falling_view(engine, block)))) }
+    for tnt in engine.world.tnt.list { found.push((tnt.id, std.json.encode(tnt_view(tnt)))) }
     found.sort_by_key { one => one.0 }
     "{\"entities\":[${std.text.join([one.1.clone() for one in found], ",")}]}"
 }
@@ -84,6 +118,14 @@ fn falling_view(engine: world.Engine, block: entity.FallingBlock) -> FallingView
     FallingView {
         id: block.id, kind: "falling_block", block: engine.blocks.format(world.BlockState { id: block.state }), pos: numbers(body.at),
         velocity: numbers(body.velocity), ground: body.on_ground, fall: body.fall, age: block.ticks,
+    }
+}
+
+fn tnt_view(tnt: entity.PrimedTnt) -> TntView {
+    let body = tnt.body
+    TntView {
+        id: tnt.id, kind: "tnt", pos: numbers(body.at), velocity: numbers(body.velocity), yaw: body.yaw.to_f64(), pitch: body.pitch.to_f64(),
+        ground: body.on_ground, fall: body.fall, age: tnt.ticks, fuse: tnt.charge.fuse, random: "${tnt.random_state()}",
     }
 }
 
@@ -103,8 +145,8 @@ fn orb_view(orb: entity.Orb) -> ItemView {
     }
 }
 
-/// A mob without growth, love or vehicle has no such field, and `std.Json` cannot leave one out.
-fn without_missing_parts(move view: str) -> str { view.replace("\"growth\":null,", "").replace("\"love\":null,", "").replace("\"vehicle\":null,", "") }
+/// A mob without growth, love, swelling or vehicle has no such field, and `std.Json` cannot leave one out.
+fn without_missing_parts(move view: str) -> str { view.replace("\"growth\":null,", "").replace("\"love\":null,", "").replace("\"swell\":null,", "").replace("\"vehicle\":null,", "") }
 
 fn mob_view(engine: world.Engine, i: u64) -> EntityView {
     let herd = engine.world.herd
@@ -121,7 +163,7 @@ fn mob_view(engine: world.Engine, i: u64) -> EntityView {
         pitch: body.pitch.to_f64(), head: mind.head.to_f64(), body: mind.body.to_f64(), ground: body.on_ground, fall: body.fall,
         age: life.age, health: life.health.to_f64(), hurt_time: life.hurt_time, cooldown: life.cooldown,
         death_time: life.death_time, idle: life.idle, growth: if kind.has(.Growth) { .Some(life.parts.growth.ticks) } else { .None },
-        love: if kind.has(.Love) { .Some(life.parts.love.ticks) } else { .None }, goals: mind.goal_names(kind),
+        love: if kind.has(.Love) { .Some(life.parts.love.ticks) } else { .None }, swell: if kind.has(.Creeper) { .Some(life.parts.creeper.swollen) } else { .None }, goals: mind.goal_names(kind),
         targets: mind.target_names(kind), target: life.target, aggressive: mind.is_aggressive, path, vehicle: herd.rides.vehicle_of(life.id), random: "${life.random.state()}",
     }
 }
@@ -134,6 +176,7 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
     let kind = if wanted.kind.starts_with("minecraft:") { wanted.kind[10..].clone() } else { wanted.kind.clone() }
     let mob = world.Spawn { kind: kind.clone(), x: wanted.pos[0], y: wanted.pos[1], z: wanted.pos[2] }
     if kind == "falling_block" { mob.state = engine.blocks.parse("sand") ?? world.BlockState.AIR }
+    if kind == "tnt" { take_tnt(engine.blocks, mut mob, nbt.Compound.new())? }
     if wanted.data is .Some(text) {
         let data = try { nbt.Value.parse(text)? } catch { nbt.BadText { at, why } => fail Refusal { code: .Invalid, message: "data: $why at $at" } }
         let .Compound(data) = data else { fail Refusal { code: .Invalid, message: "data is not {...}" } }
@@ -141,6 +184,7 @@ fn spawn(mut engine: world.Engine, params: std.json.Cursor) needs { world.Journa
             "item" => take_item(engine.blocks, mut mob, data)?,
             "experience_orb" => take_orb(mut mob, data)?,
             "falling_block" => take_falling_block(engine.blocks, mut mob, data)?,
+            "tnt" => take_tnt(engine.blocks, mut mob, data)?,
             _ => {
                 if engine.blocks.entities.find_kind(kind).is_none() { fail Refusal { code: .Unsupported, message: "Papercut has no ${wanted.kind}" } }
                 take_data(mut mob, data, engine.blocks)?
@@ -188,6 +232,10 @@ fn take_item(blocks: world.Blocks, mut thing: world.Spawn, data: nbt.Compound) f
             _ => fail Refusal { code: .Unsupported, message: "Papercut does not know $name in the data of an item" },
         }
     }
+}
+
+fn take_tnt(blocks: world.Blocks, mut thing: world.Spawn, data: nbt.Compound) fails { Refusal } {
+    try { blocks.read_tnt(mut thing, data)? } catch { world.Missing { what } => fail Refusal { code: .Unsupported, message: "Papercut has no $what" } }
 }
 
 fn take_orb(mut thing: world.Spawn, data: nbt.Compound) fails { Refusal } {

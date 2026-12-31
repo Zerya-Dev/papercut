@@ -21,6 +21,7 @@ export type DriverRequest =
   | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string } }
   | { id: number; method: "entities"; params: Record<string, never> }
   | { id: number; method: "spawn_in_chunk"; params: SpawnInChunk }
+  | { id: number; method: "world_random"; params: { seed?: string } }
   | { id: number; method: "give"; params: { player: string; slot: string; item: string; count: number } }
   | { id: number; method: "connect"; params: Record<string, never> }
   | { id: number; method: "stop"; params: Record<string, never> }
@@ -37,7 +38,7 @@ export interface Hello {
   engineVersion: string
   minecraft: string
   /**
-   * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `spawn-in-chunk`,
+   * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `spawn-in-chunk`, `world-random`,
    * `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
    * does not know.
    */
@@ -114,6 +115,10 @@ export type Action =
   | { kind: "drop"; all: boolean }
   | { kind: "swing" }
   | { kind: "sneak" | "sprint"; on: boolean }
+  /** Starts or ends the flight of a player who may fly. */
+  | { kind: "fly"; on: boolean }
+  /** Where the client has brought the vehicle that the player steers. */
+  | { kind: "drive"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean }
   /** Types a line into the chat. */
   | { kind: "say"; text: string }
   /** Asks for the item of a block, as a click with the middle button does. */
@@ -215,8 +220,11 @@ export type Probe =
   | ({ tick: number; kind: "entity"; entity: string } & EntityChange)
   /** Exactly one of `pos` and `entity`: a place, or whatever makes the sound. */
   | { tick: number; kind: "sound"; sound: string; source: string; volume: number; pitch: number; pos?: Place; entity?: string }
-  /** What the client turns into sound and particles itself, by its name in the game, such as `particles_destroy_block`. */
-  | { tick: number; kind: "effect"; effect: string; pos: Place; data?: number | string }
+  /**
+   * What the client turns into sound and particles itself, by its name in the game, such as `particles_destroy_block`.
+   * `explosion` is the `explode` packet, and only it has the fields after `data`. `cells` is how many cells it takes.
+   */
+  | { tick: number; kind: "effect"; effect: string; pos: Place; data?: number | string; power?: number; cells?: number; particle?: string; sound?: string; blockParticles?: string[] }
   | { tick: number; kind: "particles"; particle: string; pos: Place; count: number; spread: Place; speed: Place }
   /** How far `entity` has broken a block, from 0 to 9. Without a stage the cracks go away. */
   | { tick: number; kind: "cracks"; entity: string; pos: Pos; stage?: number }
@@ -253,6 +261,12 @@ export type EntityChange =
    */
   | { change: "move"; pos?: Place; yaw?: number; pitch?: number; head?: number; ground?: boolean; steps?: MoveStep[] }
   | { change: "velocity"; velocity: Place }
+  /** Who sits on this entity now, the first first. */
+  | { change: "passengers"; passengers: string[] }
+  /** `add_entity_motion`: the client is to add this to the velocity of the entity. */
+  | { change: "push"; impulse: Place }
+  /** The server did not take a `drive`, and put the vehicle here. */
+  | { change: "put-back"; pos: Place; yaw: number; pitch: number }
   /**
    * Only what changed. Without a word about it, an entity is grown up, has full air and no frost, and its variant and health
    * are not known.
@@ -285,8 +299,18 @@ export interface EntityState {
   level?: number
   air?: number
   frost?: number
+  /** Of a ridden pig: how many ticks the boost takes that the carrot on a stick has given it. */
+  boost?: number
   /** What an experience orb is worth. */
   points?: number
+  /** The ticks until primed TNT explodes. */
+  fuse?: number
+  /** Which way a creeper swells: 1 or -1. */
+  swelling?: number
+  /** A creeper that lightning or a command has charged. */
+  charged?: boolean
+  /** A creeper that somebody has lit. */
+  lit?: boolean
 }
 
 export interface MoveStep {
@@ -319,6 +343,8 @@ export interface SpawnedInChunk {
     equipment?: string
     drop_chances?: string
     can_pick_up_loot?: boolean
+    /** The place in this list of the one that it rides, or -1 for one that was there before. */
+    vehicle?: number
   }[]
   /** The state of the world's source after the last time. */
   random: string
@@ -335,10 +361,16 @@ export interface InnerEntity {
   head?: number
   body?: number
   ground?: boolean
+  /** The number of the entity that it sits on. */
+  vehicle?: number
   /** The way it has fallen. */
   fall?: number
   /** Its ticks until now. */
   age?: number
+  /** The ticks until primed TNT explodes. */
+  fuse?: number
+  /** How far a creeper has swelled: its ticks towards the explosion. */
+  swell?: number
   health?: number
   hurtTime?: number
   cooldown?: number
@@ -429,6 +461,7 @@ export type Operation = { source?: Source } & (
   | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string }
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   | ({ tick: number; kind: "spawn-in-chunk" } & SpawnInChunk)
+  | { tick: number; kind: "world-random"; seed?: string }
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
   /** The same in two parts, so that the test could look into the world in between. A killed server could not save. */

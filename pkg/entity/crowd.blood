@@ -1,0 +1,139 @@
+namespace entity
+
+const NO_CROWD: u32 = 0xffffffff
+
+/// TNT in one place that is equally fast stays so for as long as only explosions throw it, however many there are. So each
+/// explosion works out one throw for all of it.
+@derive(Copy)
+struct Crowd {
+    at: Spot,
+    velocity: Spot,
+    count: u32 = 1,
+    blows: u32 = 0,
+    /// The last throw, or nothing if it was out of reach, and the aim that it belongs to.
+    push: Option<Spot> = .None,
+    aim: u64 = 0,
+    /// Its place in the list of its section.
+    slot: u32 = 0,
+}
+
+/// The crowds of all TNT, from the first explosion that counts by them until `PrimedTnts.settle`.
+struct Crowds {
+    is_on: bool = false,
+    all: Vec<Crowd> = [],
+    /// Places in `all` without anybody.
+    free: Vec<u32> = [],
+    /// Places in `all` by section, so that explosions find those around them.
+    near: Map<(i32, i32, i32), Vec<u32>> = Map.new(),
+    /// The one that TNT joined last.
+    last: u32 = NO_CROWD,
+}
+
+/// Equal to the last bit, so not even a zero with another sign.
+fn Spot.is_same(a: Spot, b: Spot) -> bool { a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits() }
+
+@overflow(wrap)
+fn crowd_key(at: Spot, velocity: Spot) -> u64 {
+    let key: u64 = 0
+    for part in [at.x, at.y, at.z, velocity.x, velocity.y, velocity.z] { key = (key.rotate_left(23) ^ part.to_bits()) * 0x9e3779b97f4a7c15 }
+    key ^ (key >> 32)
+}
+
+/// Throws everybody not further than `reach`. Another `aim` means that throws may differ from the last ones. `throw_at` gives
+/// the throw for a place and the box there.
+pub fn PrimedTnts.throw_crowds(mut p: PrimedTnts, center: Spot, reach: f64, aim: u64, throw_at: (Spot, Box) -> Spot) {
+    if !p.crowds.is_on { p.gather() }
+    let edge = Spot { x: reach, y: reach, z: reach }
+    let (low, high) = (section_of(center.minus(edge)), section_of(center.plus(edge)))
+    for x in low.0..=high.0 { for y in low.1..=high.1 { for z in low.2..=high.2 {
+        let .Some(places) = p.crowds.near.get_cloned((x, y, z)) else { continue }
+        for place in places { p.crowds.all[place.to_u64()].be_thrown(center, reach, aim, throw_at) }
+    } } }
+}
+
+fn Crowd.be_thrown(mut c: Crowd, center: Spot, reach: f64, aim: u64, throw_at: (Spot, Box) -> Spot) {
+    if c.aim != aim {
+        c.aim = aim
+        c.push = if c.at.minus(center).square() <= reach * reach { .Some(throw_at(c.at, Box.around(c.at, TNT_HALF, TNT_HEIGHT))) } else { .None }
+    }
+    let .Some(push) = c.push else { return }
+    c.velocity = c.velocity.plus(push)
+    c.blows += 1
+}
+
+fn section_of(at: Spot) -> (i32, i32, i32) { (at.x.floor().to_i32() >> 4, at.y.floor().to_i32() >> 4, at.z.floor().to_i32() >> 4) }
+
+fn PrimedTnts.gather(mut p: PrimedTnts) {
+    p.crowds.is_on = true
+    let places: Map<u64, u32> = Map.new()
+    for i in 0..p.list.len() {
+        if p.list[i].is_out { continue }
+        let (at, velocity) = (p.list[i].body.at, p.list[i].body.velocity)
+        let key = crowd_key(at, velocity)
+        let known = places.lookup(key)
+        if known is .Some(c) && p.enter(i, c) { continue }
+        p.join(i)
+        if known.is_none() { places.insert(key, p.list[i].crowd) }
+    }
+}
+
+/// False if the TNT differs from those in there.
+fn PrimedTnts.enter(mut p: PrimedTnts, i: u64, crowd: u32) -> bool {
+    let c = p.crowds.all[crowd.to_u64()]
+    if c.count == 0 || !c.at.is_same(p.list[i].body.at) || !c.velocity.is_same(p.list[i].body.velocity) { return false }
+    p.crowds.all[crowd.to_u64()].count += 1
+    p.list[i].crowd = crowd
+    p.list[i].blows = c.blows
+    true
+}
+
+/// TNT that begins to burn or has had its turn counts with the crowds again, if there are any.
+pub fn PrimedTnts.join(mut p: PrimedTnts, i: u64) {
+    if !p.crowds.is_on { return }
+    if p.crowds.last != NO_CROWD && p.enter(i, p.crowds.last) { return }
+    let own = Crowd { at: p.list[i].body.at, velocity: p.list[i].body.velocity }
+    let place = p.crowds.free.pop() ?? {
+        p.crowds.all.push(own)
+        (p.crowds.all.len() - 1).to_u32()
+    }
+    let list = p.crowds.near.remove(section_of(own.at)) ?? []
+    p.crowds.all[place.to_u64()] = Crowd { slot: list.len().to_u32(), ..own }
+    list.push(place)
+    p.crowds.near.insert(section_of(own.at), move list)
+    p.crowds.last = place
+    p.list[i].crowd = place
+    p.list[i].blows = 0
+}
+
+/// Before anything but an explosion touches it, it gets its velocity.
+pub fn PrimedTnts.leave(mut p: PrimedTnts, i: u64) {
+    let place = p.list[i].crowd
+    if place == NO_CROWD { return }
+    let crowd = p.crowds.all[place.to_u64()]
+    p.list[i].crowd = NO_CROWD
+    p.list[i].body.velocity = crowd.velocity
+    if crowd.blows != p.list[i].blows { p.list[i].body.is_marked = true }
+    p.crowds.all[place.to_u64()].count = crowd.count - 1
+    if crowd.count > 1 { return }
+    p.crowds.free.push(place)
+    let list = p.crowds.near.remove(section_of(crowd.at)) ?? []
+    let last = list.pop() ?? place
+    if last != place {
+        list[crowd.slot.to_u64()] = last
+        p.crowds.all[last.to_u64()].slot = crowd.slot
+    }
+    if !list.is_empty() { p.crowds.near.insert(section_of(crowd.at), move list) }
+}
+
+/// Ends all crowds. Until then the velocities in the list may be old ones.
+pub fn PrimedTnts.settle(mut p: PrimedTnts) {
+    if !p.crowds.is_on { return }
+    for i in 0..p.list.len() { if !p.list[i].is_out { p.leave(i) } }
+    p.crowds.is_on = false
+    p.crowds.last = NO_CROWD
+    p.crowds.all.clear()
+    p.crowds.free.clear()
+    p.crowds.near.clear()
+}
+
+pub fn PrimedTnts.has_crowds(p: PrimedTnts) -> bool { p.crowds.is_on }

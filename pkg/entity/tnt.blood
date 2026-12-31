@@ -1,0 +1,155 @@
+namespace entity
+
+pub const TNT_FUSE: i32 = 80
+pub const TNT_POWER: f32 = 4.0
+const TNT_HALF: f64 = 0.49000000953674316
+const TNT_HEIGHT: f64 = 0.9800000190734863
+const TNT_GRAVITY: f64 = 0.04
+/// What is left of the speed after a tick.
+const TNT_DRAG: f64 = 0.9800000190734863
+const TNT_SLIDE: f64 = 0.7
+const TNT_REBOUND: f64 = -0.5
+
+/// What makes one TNT different from another one.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Charge {
+    /// It ends in so many ticks.
+    pub fuse: i32 = TNT_FUSE,
+    pub power: f32 = TNT_POWER,
+    /// What it looks like, as a number that `Ground` uses.
+    pub state: u16 = 0,
+    /// The UUID of whoever lit it, or `NO_OWNER`.
+    pub owner: (u64, u64) = NO_OWNER,
+    pub has_gravity: bool = true,
+    pub is_silent: bool = false,
+}
+
+/// TNT that burns.
+pub struct PrimedTnt {
+    pub id: i32,
+    pub uuid: (u64, u64),
+    pub body: Body,
+    pub charge: Charge,
+    /// Ticks in which it has moved.
+    pub ticks: i32 = 0,
+    /// Where it began and how fast, which is what players see first.
+    pub born: (Spot, Spot),
+    pub born_fuse: i32,
+    /// For so long it was in powder snow.
+    pub frost: i32 = 0,
+    pub is_out: bool = false,
+    /// Vanilla gives it a source of its own, from which it only draws its UUID.
+    pub seed: i64 = 0,
+    /// What only a file knows about it.
+    extra: Vec<u8> = [],
+    /// Its place in `Crowds.all`, and how many blows that crowd had when it came.
+    crowd: u32 = NO_CROWD,
+    blows: u32 = 0,
+}
+
+pub fn PrimedTnt.new(id: i32, uuid: (u64, u64), charge: Charge, at: Spot, velocity: Spot) -> PrimedTnt {
+    PrimedTnt { id, uuid, body: Body { at, velocity, half: TNT_HALF, height: TNT_HEIGHT, is_thing: true }, charge, born: (at, velocity), born_fuse: charge.fuse }
+}
+
+/// Where its own source stands.
+pub fn PrimedTnt.random_state(t: PrimedTnt) -> u64 {
+    let random = Random.new(t.seed)
+    skip_uuid(mut random)
+    random.state()
+}
+
+/// They are in the order of their numbers.
+pub struct PrimedTnts {
+    pub list: Vec<PrimedTnt> = [],
+    priv solids: Vec<Box> = [],
+    /// Who left the world since somebody asked, as they were.
+    pub strays: Vec<KeptTnt> = [],
+    priv has_gone: bool = false,
+    priv crowds: Crowds = Crowds {},
+}
+
+pub fn PrimedTnts.new() -> PrimedTnts { PrimedTnts {} }
+
+pub fn PrimedTnts.is_empty(p: PrimedTnts) -> bool { p.list.is_empty() }
+
+pub fn PrimedTnts.len(p: PrimedTnts) -> u64 { p.list.len() }
+
+/// The place in the list of the one with this number.
+pub fn PrimedTnts.find(p: PrimedTnts, id: i32) -> Option<u64> {
+    let (low, high) = (0u64, p.list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if p.list[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < p.list.len() && p.list[low].id == id && !p.list[low].is_out { .Some(low) } else { .None }
+}
+
+/// `id` has to be higher than all others.
+pub fn PrimedTnts.add(mut p: PrimedTnts, id: i32, uuid: (u64, u64), charge: Charge, at: Spot, velocity: Spot) {
+    p.list.push(PrimedTnt.new(id, uuid, charge, at, velocity))
+    p.join(p.list.len() - 1)
+}
+
+/// Moves it by one tick. Returns whether its fuse has burned down.
+pub fn PrimedTnts.advance<T: Terrain>(mut p: PrimedTnts, s: Scene<T>, i: u64, mut random: Random, mut events: Vec<Event>) -> bool {
+    p.list[i].ticks += 1
+    p.list[i].body.is_marked = false
+    let gravity = if p.list[i].charge.has_gravity { TNT_GRAVITY } else { 0.0 }
+    p.list[i].body.velocity.y -= gravity
+    let from = p.list[i].body.at
+    let start = p.list[i].body.box()
+    let landing = s.over_snow(p.list[i].body).move_body(mut p.list[i].body, gravity, mut p.solids)
+    if landing.landed_from.is_some() { s.splash_honey(p.list[i].body, p.list[i].id, mut events) }
+    s.carry(mut p.list[i].body, from)
+    s.slide_on_honey(mut p.list[i].body, start, landing.found, p.list[i].id, mut random, mut events)
+    p.list[i].frost = if p.list[i].body.is_in_snow() { std.num.min(p.list[i].frost + 1, FULL_FROST) } else { std.num.max(p.list[i].frost - THAW, 0) }
+    let v = p.list[i].body.velocity.times(TNT_DRAG)
+    if p.list[i].body.on_ground { v = Spot { x: v.x * TNT_SLIDE, y: v.y * TNT_REBOUND, z: v.z * TNT_SLIDE } }
+    p.list[i].body.velocity = v
+    p.list[i].charge.fuse -= 1
+    if p.list[i].charge.fuse <= 0 { return true }
+    p.list[i].body.velocity = v.plus(s.push(p.list[i].body.box(), v))
+    false
+}
+
+/// Takes along everybody whom `solid`, a part of a block that a piston moves, meets in its next half step.
+pub fn PrimedTnts.push<T: Terrain>(mut p: PrimedTnts, s: Scene<T>, solid: Box, push: Push) {
+    for i in 0..p.list.len() { if !p.list[i].is_out { s.take_along(mut p.list[i].body, solid, push, mut p.solids) } }
+}
+
+/// Takes along everybody who stands on honey that a piston moves aside, for its next half step.
+pub fn PrimedTnts.ride_honey<T: Terrain>(mut p: PrimedTnts, s: Scene<T>, honey: Mover, others: [Mover], toward: Spot) {
+    for i in 0..p.list.len() { if !p.list[i].is_out { s.stick_to(mut p.list[i].body, honey, others, toward, mut p.solids) } }
+}
+
+/// The place stays in the list until `sweep`.
+pub fn PrimedTnts.end(mut p: PrimedTnts, i: u64) {
+    p.list[i].is_out = true
+    p.has_gone = true
+}
+
+/// It leaves the world, and somebody keeps it with its chunk.
+pub fn PrimedTnts.stray(mut p: PrimedTnts, i: u64) {
+    p.strays.push(p.list[i].kept())
+    p.end(i)
+}
+
+pub fn PrimedTnts.sweep(mut p: PrimedTnts) {
+    if !std.mem.replace(mut p.has_gone, false) { return }
+    p.list.retain { t => !t.is_out }
+}
+
+pub fn PrimedTnts.hash(p: PrimedTnts) -> u64 {
+    let sum = Digest { sum: p.list.len() }
+    for t in p.list {
+        sum.add_two(t.id, t.charge.fuse)
+        t.body.digest(mut sum)
+        if t.frost > 0 { sum.add(t.frost.to_u64()) }
+        sum.add(t.charge.power.to_bits().to_u64() << 32 | t.charge.state.to_u64() << 2 | flag(t.charge.has_gravity, 0) | flag(t.charge.is_silent, 1))
+        if t.charge.owner != NO_OWNER {
+            sum.add(t.charge.owner.0)
+            sum.add(t.charge.owner.1)
+        }
+    }
+    sum.sum
+}

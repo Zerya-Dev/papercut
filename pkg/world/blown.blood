@@ -1,0 +1,145 @@
+namespace world
+
+/// Somebody or something in reach of an explosion, by its number.
+@derive(Copy)
+enum Blown { Player { id: PlayerId }, Mob, Item, Orb, Falling, Tnt }
+
+/// Where explosions take ways that give the same with less work. Tests turn them off.
+@derive(Copy)
+struct ShortWays {
+    /// Up to this power cells are kept for the next explosion.
+    power: f32 = QUICK_POWER,
+    /// From so much TNT on it is thrown by crowds.
+    tnt: u64 = 4,
+}
+
+/// All that decides how somebody in a certain place is thrown. `number` is another one for each other aim.
+@derive(Copy)
+struct BlastAim { center: entity.Spot = entity.Spot {}, power: f32 = 0.0, push: f64 = 0.0, version: u64 = 0, number: u64 = 0 }
+
+fn World.aim_at_tnt(mut w: World, blast: Blast) -> u64 {
+    let last = w.last_aim
+    if last.center != blast.center || last.power != blast.power || last.push != blast.push || last.version != w.shapes_version {
+        w.last_aim = BlastAim { center: blast.center, power: blast.power, push: blast.push, version: w.shapes_version, number: last.number + 1 }
+    }
+    w.last_aim.number
+}
+
+fn World.throw_crowds(mut w: World, blocks: Blocks, blast: Blast, reach: f64) {
+    let aim = w.aim_at_tnt(blast)
+    let tnt = std.mem.replace(mut w.tnt, entity.PrimedTnts.new())
+    tnt.throw_crowds(blast.center, reach, aim, { at, box => blast.throw(w.share_of(blocks, box, at, blast, reach), at, 0.0) })
+    w.tnt = tnt
+}
+
+/// Hurts and throws all around while the blocks still stand.
+fn World.strike_around(mut w: World, blocks: Blocks, blast: Blast) {
+    let reach = blast.power.to_f64() * 2.0
+    if w.tnt.has_crowds() || w.tnt.len() >= w.short_ways.tnt { w.throw_crowds(blocks, blast, reach) }
+    let harm = blocks.entities.find_harm(if blast.by.by.is_some() && blast.by.direct.is_some() { "player_explosion" } else { "explosion" }) ?? .Generic
+    let source = if blast.by.direct is .Some(direct) { direct.number() } else { std.i32.MIN }
+    for (id, what) in w.around_blast(blast.center, reach, source) {
+        let acts_later = id > source
+        match what {
+            .Player { id: player } => if w.find_player(player) is .Some(i) { w.blow_player(blocks, i, blast, harm, reach) },
+            .Mob => if w.herd.find(id) is .Some(i) { w.blow_mob(blocks, i, blast, harm, reach) },
+            .Item => if w.drops.find(id) is .Some(i) {
+                let body = w.drops.list[i].body.clone()
+                let share = w.share_of(blocks, body.box(), body.at, blast, reach)
+                let is_spared = blocks.shelf(w.variants).withstands(w.drops.list[i].stack, "explosion")
+                if !is_spared { w.drops.hurt(i, damage_of(share, reach)) }
+                w.drops.list[i].body.blow(blast.throw(share, body.at, ITEM_EYES), acts_later)
+            },
+            .Orb => if w.orbs.find(id) is .Some(i) {
+                let body = w.orbs.list[i].body.clone()
+                let share = w.share_of(blocks, body.box(), body.at, blast, reach)
+                w.orbs.hurt(i, damage_of(share, reach))
+                w.orbs.list[i].body.blow(blast.throw(share, body.at, ORB_EYES), acts_later)
+            },
+            .Falling => if w.falling.find(id) is .Some(i) {
+                let body = w.falling.list[i].body
+                w.falling.list[i].body.blow(blast.throw(w.share_of(blocks, body.box(), body.at, blast, reach), body.at, FALLING_BLOCK_EYES), acts_later)
+            },
+            .Tnt => if w.tnt.find(id) is .Some(i) {
+                let body = w.tnt.list[i].body
+                w.tnt.list[i].body.blow(blast.throw(w.share_of(blocks, body.box(), body.at, blast, reach), body.at, 0.0), acts_later)
+            },
+        }
+    }
+}
+
+/// `turn` says when it came into its section.
+struct Struck { section: u64, turn: i64, id: i32, what: Blown }
+
+struct BlastCircle { center: entity.Spot, square: f64, source: i32, found: Vec<Struck> = [] }
+
+fn BlastCircle.note(mut r: BlastCircle, at: entity.Spot, id: i32, what: Blown) { r.note_at(at, id.to_i64() * 2, id, what) }
+
+fn BlastCircle.note_at(mut r: BlastCircle, at: entity.Spot, turn: i64, id: i32, what: Blown) {
+    if id != r.source && at.minus(r.center).square() <= r.square { r.found.push(Struck { section: turn_of_section(at), turn, id, what }) }
+}
+
+/// Everybody whose feet are not further than `reach`, in vanilla's order: by sections, where z and y count from 0 up and
+/// then the negative ones. Inside a section goes first who came into it first. TODO: only players count anew when they change
+/// their section.
+fn World.around_blast(w: World, center: entity.Spot, reach: f64, source: i32) -> Vec<(i32, Blown)> {
+    let near = BlastCircle { center, square: reach * reach, source }
+    for p in w.players { if p.mode != .Spectator && p.loading == 0 { near.note_at(entity.Spot { x: p.x, y: p.y, z: p.z }, p.came.to_i64() * 2 + 1, p.id.number(), .Player { id: p.id }) } }
+    for i in 0..w.herd.len() { near.note(w.herd.bodies[i].at, w.herd.lives[i].id, .Mob) }
+    for one in w.drops.list { if !one.is_out { near.note(one.body.at, one.id, .Item) } }
+    for one in w.orbs.list { if !one.is_out { near.note(one.body.at, one.id, .Orb) } }
+    for one in w.falling.list { if !one.is_out { near.note(one.body.at, one.id, .Falling) } }
+    if !w.tnt.has_crowds() { for one in w.tnt.list { if !one.is_out { near.note(one.body.at, one.id, .Tnt) } } }
+    near.found.sort_by { a, b => if a.section != b.section { a.section.cmp(b.section) } else if a.turn != b.turn { a.turn.cmp(b.turn) } else { a.id.cmp(b.id) } }
+    [(one.id, one.what) for one in near.found]
+}
+
+fn turn_of_section(at: entity.Spot) -> u64 {
+    let pos = BlockPos.under(at)
+    let x = ((pos.x >> 4) + (1 << 21)).to_u64()
+    let z = (pos.z >> 4).to_i64().to_u64() & 0x3fffff
+    let y = (pos.y >> 4).to_i64().to_u64() & 0xfffff
+    x << 42 | z << 20 | y
+}
+
+/// How strongly it hits a body: less with the distance, and only as far as nothing stands between.
+fn World.share_of(mut w: World, blocks: Blocks, box: entity.Box, at: entity.Spot, blast: Blast, reach: f64) -> f64 {
+    let near = 1.0 - at.minus(blast.center).square().sqrt() / reach
+    if w.blast_cells.is_clear(blocks.shelter.tolls, w.chunks, box, blast.center) { return near }
+    let scene = blocks.scene(w.chunks, w.people, w.pistons.solids, w.moment())
+    near * scene.exposure(box, blast.center).to_f64()
+}
+
+/// Even whoever is covered loses a point.
+fn damage_of(share: f64, reach: f64) -> f32 { ((share * share + share) / 2.0 * 7.0 * reach + 1.0).to_f32() }
+
+/// The throw of somebody who stands at `at`, with his eyes so far above.
+fn Blast.throw(b: Blast, share: f64, at: entity.Spot, eyes: f64) -> entity.Spot {
+    entity.Spot { y: at.y + eyes, ..at }.minus(b.center).normalized().times(share * b.push)
+}
+
+fn World.blow_mob(mut w: World, blocks: Blocks, i: u64, blast: Blast, harm: entity.Harm, reach: f64) {
+    let (box, at) = (w.herd.bodies[i].box(), w.herd.bodies[i].at)
+    let share = w.share_of(blocks, box, at, blast, reach)
+    let _ = w.hurt(blocks, .Mob { i }, harm, damage_of(share, reach), blast.by)
+    if w.herd.rides.vehicle_of(w.herd.lives[i].id).is_none() {
+        let kind = blocks.entities.kinds[w.herd.lives[i].kind.to_u64()]
+        let kept = 1.0 - w.herd.lives[i].tuning.value_at(entity.BLAST_RESISTANCE, kind.usual(entity.BLAST_RESISTANCE))
+        w.herd.throw(i, blast.throw(share * kept, at, w.herd.lives[i].eye_height(kind)))
+    }
+    w.leave_loot(blocks, blast.by)
+}
+
+/// His client moves him, so it hears of the throw at once.
+fn World.blow_player(mut w: World, blocks: Blocks, i: u64, blast: Blast, harm: entity.Harm, reach: f64) {
+    let person = w.players[i].person()
+    let share = w.share_of(blocks, person.box(), person.at, blast, reach)
+    if w.hurt_player_by(blocks, i, harm, damage_of(share, reach), blast.by) { w.hurt_by_blast.push(w.players[i].id) }
+    let p = w.players[i]
+    if p.mode == .Creative && p.flying || w.vehicle_of(p.id).is_some() { return }
+    let kept = 1.0 - p.tuning.value_at(entity.BLAST_RESISTANCE, entity.usual_of_player(entity.BLAST_RESISTANCE))
+    let push = blast.throw(share * kept, person.at, person.eye_height)
+    w.players[i].drift = entity.Spot { y: p.falling(), ..p.drift }.plus(push)
+    w.players[i].changed = true
+    w.outputs.push(.PlayerBlown { player: w.players[i].id, push })
+}
