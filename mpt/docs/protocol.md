@@ -219,8 +219,8 @@ Everything here is optional. A player or driver that cannot do it says so, and a
   of the birth, on the entity's own random numbers, like `setSeed` of Java's `Random`. Every entity that the `spawn` adds,
   passengers too, gets this same seed. What it does afterwards is then the
   same on every server that draws the same numbers in the same order. The random numbers of the world stay as they are.
-- A mob that is born during a `step`, such as a baby, gets a seed too, once a `spawn` had one since the last `reset`: 1 for
-  the first mob born since then, 2 for the next one, and so on. It is set before the first draw of the birth, so the draw
+- A mob or projectile that is born during a `step`, such as a baby or an arrow of a dispenser, gets a seed too, once a `spawn` had one since the last `reset`: 1 for
+  the first one born since then, 2 for the next one, and so on. It is set before the first draw of the birth, so the draw
   of the UUID comes from it.
 - `give` puts items into a slot of the player, without a sound or a message, as the command `item replace` does.
 - `connect` handles logins and sends a new player the world without a tick of the game. The runner repeats it until `join`

@@ -178,6 +178,7 @@ Our own families are in `packs/papercut/`.
 | `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
 | `picked` | `[]` | components and properties that the item has when a player picks the block, `*` for all components |
 | `left_in_creative` | `[]` | the same for a block that breaks in creative mode. Without any of it nothing falls out |
+| `when_shot` | `""` | what it does when a projectile hits it: `ring`, `tilt`, `signal`, `break`, `light` (a burning one lights it) or `press` (only one that sticks) |
 | `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
 A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
@@ -338,6 +339,36 @@ New ones need code, see [entities.md](entities.md).
 A file with `"is_sketch": true` is a kind that new chunks have in Minecraft and Papercut has not: nobody can summon or meet it, but the
 generator looks for its places and draws its birth, because all mobs after it depend on that. It only needs `parts`, `appears` and
 `births`. Take the line out and add the rest, and the server has the kind. One without any file counts as a sketch with `basics`.
+
+## `projectile/<name>.json`
+
+A kind of projectile, see [entities.md](entities.md).
+
+| field | default | meaning |
+| --- | --- | --- |
+| `entity` | | the name without `minecraft:` |
+| `width`, `height`, `eye_height` | | in blocks |
+| `tracking_range`, `update_interval` | | in chunks and in ticks |
+| `item` | | what it is made of, and what clients see |
+| `other_items` | `[]` | more items that make one, like the coloured eggs |
+| `throw` | | only for items that a hand throws: `speed`, `spread` and `sound`. `by_player` hurts in the name of the thrower |
+| `flight` | | `gravity`, `drag`, `drag_in_water`. With `moves_first` it moves before drag and gravity, as arrows do |
+| `signal_ticks` | 8 | how long a target gives a signal after it |
+| `hits` | `[]` | what happens when it hits, in this order |
+
+| piece of `hits` | fields |
+| --- | --- |
+| `strike` | hurts by its speed: `harm`, a kind of damage, `damage` per block and tick, `sound` |
+| `hurt` | hurts by a fixed number: `harm`, `damage`, and `against` with other numbers for kinds of mobs |
+| `stick` | stays in a block: `life` in ticks, `shake`, `sound` |
+| `hatch` | brings young of `mob`: one time in `one_in`, and then `many` instead of one in `many_in` |
+| `teleport` | takes its owner there: `harm`, `damage`, `sound`, and with `guest_chance` a `guest` |
+| `burst` | shows its pieces and is gone |
+
+## `launcher/<name>.json`
+
+An item that is drawn and let go: `item`, `ammunition` (a tag), `usual` (what flies when a creative player has none), `speed`, `spread`,
+`ticks` until it is drawn, `least` (the pull below which nothing flies) and `sound`.
 
 ## `entity/<name>.json`
 

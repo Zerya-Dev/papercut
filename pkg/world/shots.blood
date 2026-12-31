@@ -1,0 +1,177 @@
+/// How projectiles begin: thrown from the hand, shot by something that one draws like a bow, or sent out by a dispenser.
+namespace world
+
+const LAUNCHERS: str = "papercut/launcher"
+const UNDER_EYES: f64 = 0.10000000149011612
+const THROW_VOLUME: f32 = 0.5
+const SHOT_VOLUME: f32 = 1.0
+const TICKS_OF_SECOND: f32 = 20.0
+/// Nobody holds a bow longer than an hour.
+const LONGEST_DRAW: u32 = 72000
+
+/// What one draws, and the longer, the faster it shoots, up to `ticks`.
+@derive(Copy)
+struct Launcher {
+    item: u16,
+    /// Where its ammunition is in `Blocks.ammunition`, and what somebody in creative mode shoots without any.
+    ammunition: u64, usual: u16,
+    speed: f64, spread: f64,
+    ticks: f32,
+    /// With less of its power it shoots nothing.
+    least: f32,
+    sound: u16,
+}
+
+/// Until this tick things of the group are not used again.
+@derive(Eq)
+struct Rest { group: str, until: u64 }
+
+fn Blocks.read_launchers(mut blocks: Blocks, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    for id in packs.list(LAUNCHERS) {
+        let sheet = Sheet.read(packs, LAUNCHERS, id)?
+        blocks.sign(sheet)
+        // A small pack for tests does not have every item.
+        let thing = blocks.items.find(pack.full_id(sheet.text("item", "")?)) ?? continue
+        let usual = blocks.items.find(pack.full_id(sheet.text("usual", "")?)) ?? continue
+        let takes = blocks.items.components.registries.called("item", sheet.text("ammunition", "")?)
+        blocks.launchers.push(Launcher {
+            item: thing, ammunition: blocks.ammunition.len(), usual, speed: sheet.number("speed", 0.0)?, spread: sheet.number("spread", 0.0)?,
+            ticks: sheet.number("ticks", 1.0)?.to_f32(), least: sheet.number("least", 0.0)?.to_f32(), sound: blocks.entities.add_sound(sheet.text("sound", "")?),
+        })
+        blocks.ammunition.push(takes)
+    }
+}
+
+fn Blocks.launcher(blocks: Blocks, stack: item.Stack) -> Option<Launcher> {
+    for one in blocks.launchers { if one.item == stack.item { return .Some(one) } }
+    .None
+}
+
+/// Whether a use before did not leave it to rest.
+fn World.is_rested(w: World, blocks: Blocks, i: u64, stack: item.Stack) -> bool {
+    if w.players[i].rests.is_empty() { return true }
+    let facts = blocks.shelf(w.variants).get(stack)
+    let group = if facts.rest_group == "" { facts.name } else { facts.rest_group }
+    !w.players[i].rests.any({ rest => rest.group == group && w.tick < rest.until })
+}
+
+fn World.lay_to_rest(mut w: World, blocks: Blocks, i: u64, stack: item.Stack) {
+    let facts = blocks.shelf(w.variants).get(stack)
+    let (ticks, group) = (facts.rest, facts.rest_group.clone())
+    if ticks == 0 { return }
+    let now = w.tick
+    w.players[i].rests.retain { rest => rest.group != group && now < rest.until }
+    w.players[i].rests.push(Rest { group, until: now + ticks.to_u64() })
+    w.players[i].changed = true
+}
+
+fn Player.feet(p: Player) -> entity.Spot { entity.Spot { x: p.x, y: p.y, z: p.z } }
+
+/// Sends it from the eyes of a player where he looks, and along with him.
+fn World.shoot(mut w: World, blocks: Blocks, i: u64, move shot: entity.KeptProjectile, speed: f64, spread: f64) {
+    let p = w.players[i]
+    shot.at = entity.Spot { x: p.x, y: p.y + p.eye_height() - UNDER_EYES, z: p.z }
+    shot.shot.owner = p.uuid()
+    let carried = if p.on_ground { entity.Spot { y: 0.0, ..p.way } } else { p.way }
+    let circle = blocks.entities.circle
+    let way = circle.look(p.yaw, p.pitch)
+    let k = w.launch(blocks, shot)
+    w.projectiles.list[k].aim(circle, way, speed, spread, carried)
+}
+
+/// Whether the item is one that is thrown.
+fn World.hurl(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) -> bool {
+    let stack = w.players[i].bag.slots[w.players[i].slot_of(is_off_hand)]
+    let .Some(kind) = blocks.entities.projectile_of(stack.item) else { return false }
+    let facts = blocks.entities.projectiles[kind.to_u64()]
+    let .Some(throw) = facts.throw else { return false }
+    let pitch = 0.4f32 / (w.random.float() * 0.4 + 0.8)
+    w.herd.note(.Sound { sound: throw.sound.at, from: if throw.by_player { .Player } else { .Neutral }, at: w.players[i].feet(), volume: THROW_VOLUME, pitch })
+    w.collect_events()
+    let shot = entity.Shot { kind, damage: facts.damage }
+    w.shoot(blocks, i, entity.KeptProjectile { shot, stack: blocks.shelf(w.variants).kept(stack.of(1)) }, throw.speed, throw.spread)
+    w.lay_to_rest(blocks, i, stack)
+    w.use_up(blocks, i, is_off_hand)
+    true
+}
+
+/// The slot with something that it can shoot: first the hands, the other one before the main one.
+fn World.ammunition_of(w: World, blocks: Blocks, i: u64, launcher: Launcher) -> Option<u64> {
+    let bag = w.players[i].bag
+    let takes = blocks.ammunition[launcher.ammunition]
+    for slot in [item.OFF_HAND.to_u64(), bag.chosen.to_u64()] {
+        if !bag.slots[slot].is_empty() && takes.contains(bag.slots[slot].item.to_u32()) { return .Some(slot) }
+    }
+    for slot in 0..item.OFF_HAND.to_u64() { if !bag.slots[slot].is_empty() && takes.contains(bag.slots[slot].item.to_u32()) { return .Some(slot) } }
+    .None
+}
+
+fn World.begin_draw(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool, launcher: Launcher) {
+    if w.players[i].mode != .Creative && w.ammunition_of(blocks, i, launcher).is_none() { return }
+    w.players[i].meal = .Some(Meal { item: launcher.item, is_off_hand, left: LONGEST_DRAW })
+    w.players[i].changed = true
+}
+
+/// He lets go of what he uses. Something that he has drawn shoots.
+fn World.let_hand_go(mut w: World, blocks: Blocks, i: u64) {
+    if w.players[i].meal is .Some(meal) {
+        let stack = w.players[i].bag.slots[w.players[i].slot_of(meal.is_off_hand)]
+        if stack.item == meal.item && blocks.launcher(stack) is .Some(launcher) { w.loose(blocks, i, meal, launcher, stack) }
+    }
+    w.stop_meal(i)
+}
+
+fn World.loose(mut w: World, blocks: Blocks, i: u64, meal: Meal, launcher: Launcher, weapon: item.Stack) {
+    let is_free = w.players[i].mode == .Creative
+    let slot = w.ammunition_of(blocks, i, launcher)
+    let ammo = if slot is .Some(slot) { w.players[i].bag.slots[slot].of(1) } else if is_free { item.Stack { item: launcher.usual, count: 1 } } else { return }
+    let part = (LONGEST_DRAW - meal.left).to_f32() / launcher.ticks
+    let power = std.num.min((part * part + part * 2.0) / 3.0, 1.0)
+    if power < launcher.least { return }
+    let .Some(kind) = blocks.entities.projectile_of(ammo.item) else {
+        w.lack("${blocks.items.get(ammo.item).name} as ammunition")
+        return
+    }
+    let shelf = blocks.shelf(w.variants)
+    let around = item.Blow { shelf, tool: ammo }
+    let used = if is_free { 0 } else { shelf.enchant(weapon, .Ammo, .None, 1.0, around, mut w.random.source).to_i32() }
+    let shot = entity.Shot { kind, damage: blocks.entities.projectiles[kind.to_u64()].damage, is_critical: power == 1.0, pickup: if used > 0 { .Anybody } else { .Creative } }
+    let seconds = shelf.fire_of_shot(weapon, around, mut w.random.source)
+    if seconds > 0.0 { shot.plight.fire = (seconds * TICKS_OF_SECOND).to_i32() }
+    let kept = entity.KeptProjectile { shot, stack: shelf.kept(ammo), weapon: shelf.kept(weapon) }
+    if used > 0 && slot is .Some(slot) {
+        let _ = w.players[i].bag.take(slot, false)
+        w.bag_changed(blocks, i)
+    }
+    w.shoot(blocks, i, kept, (power * launcher.speed.to_f32()).to_f64(), launcher.spread)
+    w.wear(blocks, i, if meal.is_off_hand { item.SECOND_HAND } else { item.MAIN_HAND }, 1)
+    let pitch = 1.0f32 / (w.random.float() * 0.4 + 1.2) + power * 0.5
+    w.herd.note(.Sound { sound: launcher.sound, from: .Player, at: w.players[i].feet(), volume: SHOT_VOLUME, pitch })
+    w.collect_events()
+}
+
+/// How a dispenser shoots: `scale` in front of its middle and off by `offset`.
+@derive(Copy, Eq, Show)
+struct Launch { offset: entity.Spot, power: f64, scale: f64, spread: f64 }
+
+const LAUNCH_PITCH: f32 = 1.2
+
+/// Whether it is something that flies.
+fn World.send_shot(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack, launch: Launch) -> bool {
+    let .Some(kind) = blocks.entities.projectile_of(one.item) else {
+        w.lack("dispensers that shoot ${blocks.items.get(one.item).name}")
+        return false
+    }
+    let step = BlockPos { x: 0, y: 0, z: 0 }.step(facing)
+    let way = entity.Spot { x: step.x.to_f64(), y: step.y.to_f64(), z: step.z.to_f64() }
+    let at = entity.Spot {
+        x: pos.x.to_f64() + 0.5 + way.x * launch.scale + launch.offset.x, y: pos.y.to_f64() + 0.5 + way.y * launch.scale + launch.offset.y,
+        z: pos.z.to_f64() + 0.5 + way.z * launch.scale + launch.offset.z,
+    }
+    let facts = blocks.entities.projectiles[kind.to_u64()]
+    let shot = entity.Shot { kind, damage: facts.damage, pickup: if facts.stick.is_some() { .Anybody } else { .Nobody } }
+    let k = w.launch(blocks, entity.KeptProjectile { at, shot, stack: blocks.shelf(w.variants).kept(one) })
+    w.projectiles.list[k].aim(blocks.entities.circle, way, launch.power, launch.spread, entity.Spot {})
+    w.outputs.push(.BlockHeard { pos, sound: "block.dispenser.launch", volume: 1.0, pitch: LAUNCH_PITCH, toward: .Some(facing) })
+    true
+}

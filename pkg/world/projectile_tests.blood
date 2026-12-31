@@ -1,0 +1,136 @@
+namespace world
+
+fn thrown(e: Engine, name: str, at: entity.Spot, velocity: entity.Spot) -> Option<Spawn> {
+    let kind = e.blocks.entities.find_projectile(name)?
+    let rules = e.blocks.entities.projectiles[kind.to_u64()].clone()
+    let kept = entity.KeptProjectile { velocity, shot: entity.Shot { kind, damage: rules.damage }, stack: item.Kept { item: rules.item, count: 1 } }
+    .Some(Spawn { kind: name.clone(), x: at.x, y: at.y, z: at.z, projectile: .Some(kept) })
+}
+
+const DOWN: entity.Spot = entity.Spot { x: 0.0, y: -0.5, z: 0.0 }
+
+test "a new kind of projectile only needs a file" {
+    provide { Journal.Off } {
+        let (blocks, notes) = Blocks.after_sample(Numbering {}, [
+            ("names/entity_type", "{\"values\":[\"minecraft:cow\",\"minecraft:player\",\"minecraft:cow_bottle\"]}"),
+            ("names/item", "{\"values\":[\"minecraft:air\",\"minecraft:redstone_torch\"]}"),
+            ("projectile/cow_bottle", "{\"entity\":\"cow_bottle\",\"width\":0.25,\"height\":0.25,\"eye_height\":0.2,\"tracking_range\":4,\"update_interval\":10,\"item\":\"minecraft:redstone_torch\",\"flight\":{\"gravity\":0.03,\"drag\":0.99,\"drag_in_water\":0.8},\"hits\":[{\"hit\":\"burst\"}]}"),
+        ])?
+        assert notes.is_empty()
+        let e = Engine.new(blocks, 5)?
+        e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }])?
+        for x in -2..=2i32 { e.place([(at(x, 63, z), e.blocks.parse("stone")?) for z in -2..=2i32])? }
+        let _ = e.spawn(thrown(e, "cow_bottle", entity.Spot { x: 0.5, y: 65.0, z: 0.5 }, DOWN).get()?)?
+        e.tick([])?
+        assert !e.world.projectiles.is_empty()
+        for _ in 0..4 { e.tick([])? }
+        assert e.world.projectiles.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "a pearl whose owner has left the game brings nobody and is gone" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene([])?
+        let spawn = thrown(e, "ender_pearl", entity.Spot { x: 3.5, y: 65.0, z: 3.5 }, DOWN).get()?
+        let kept = spawn.projectile.get()?
+        kept.shot.owner = (1, 2)
+        spawn.projectile = .Some(kept)
+        let _ = e.spawn(spawn)?
+        e.tick([.Leave { player: CLICKER }])?
+        for _ in 0..5 { e.tick([])? }
+        assert e.world.projectiles.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "of two arrows that hit a target in one tick the first one sets the signal, and it ends once" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene([(at(0, 64, 0), "target")])?
+        for x in [0.02f64, 0.5] { let _ = e.spawn(thrown(e, "arrow", entity.Spot { x, y: 65.3, z: 0.5 }, DOWN).get()?)? }
+        e.tick([])?
+        assert text_at(e, at(0, 64, 0)) == "target[power=1]"
+        for _ in 0..19 { e.tick([])? }
+        assert text_at(e, at(0, 64, 0)) == "target[power=1]"
+        for _ in 0..2 { e.tick([])? }
+        assert text_at(e, at(0, 64, 0)) == "target[power=0]" || text_at(e, at(0, 64, 0)) == "target"
+    }
+}
+
+@tag("minecraft")
+test "every kind of projectile comes back from its fields as it was, in the middle of its flight" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene([])?
+        for kind in e.blocks.entities.projectiles.clone() {
+            let _ = e.spawn(thrown(e, kind.name, entity.Spot { x: 0.5, y: 80.0, z: 0.5 }, DOWN).get()?)?
+        }
+        for _ in 0..3 { e.tick([])? }
+        let kept = e.world.projectiles.keep(e.blocks.shelf(e.world.variants))
+        assert kept.len() == e.blocks.entities.projectiles.len()
+        for one in kept {
+            let back = read_saved_projectile(e.blocks, projectile_fields(e.blocks, one)).get()?
+            back.extra = []
+            assert back == one
+        }
+    }
+}
+
+fn course(p: entity.Projectile) -> (entity.Spot, entity.Spot, f32) {
+    (p.body.at, p.body.velocity, p.body.pitch)
+}
+
+@tag("minecraft")
+test "one that was saved half way flies on as if nothing had been" {
+    provide { std.sys.Host, Journal.Off } {
+        for name in ["arrow", "egg"] {
+            let (whole, halved) = (floor_scene([])?, floor_scene([])?)
+            let start = thrown(whole, name, entity.Spot { x: 0.5, y: 90.0, z: 0.5 }, entity.Spot { x: 0.4, y: 0.6, z: 0.01 }).get()?
+            let _ = whole.spawn(start.clone())?
+            for _ in 0..4 { whole.tick([])? }
+            let kept = whole.world.projectiles.keep(whole.blocks.shelf(whole.world.variants))[0].clone()
+            let back = read_saved_projectile(halved.blocks, projectile_fields(halved.blocks, kept)).get()?
+            let _ = halved.spawn(Spawn { kind: name.clone(), x: back.at.x, y: back.at.y, z: back.at.z, projectile: .Some(back) })?
+            for _ in 0..6 {
+                whole.tick([])?
+                halved.tick([])?
+            }
+            assert course(whole.world.projectiles.list[0]) == course(halved.world.projectiles.list[0])
+        }
+    }
+}
+
+/// An arrow high over the floor, next to nobody, that is made to strike the player.
+fn shot_at_player(fields: str) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = floor_scene([])?
+    e.tick([.Command { player: CLICKER, text: "gamemode survival" }, .Command { player: CLICKER, text: "summon arrow 0.5 90 0.5 {damage:2d,$fields}" }])?
+    e
+}
+
+fn Engine.strike_player(mut e: Engine, id: i32) -> bool {
+    for hit in e.blocks.entities.projectiles[e.world.projectiles.list[0].shot.kind.to_u64()].hits {
+        if hit is .Strike(strike) { return e.world.strike_with(e.blocks, 0, id, .Player { i: 0 }, strike, .None) }
+    }
+    false
+}
+
+@tag("minecraft")
+test "an arrow goes through as many as it pierces, and a blow without effect throws it back and puts out its fire" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = shot_at_player("PierceLevel:1b,Motion:[1d,0d,0d]")?
+        let health = e.world.players[0].health
+        assert e.strike_player(5) && e.world.players[0].health < health && !e.world.projectiles.list[0].is_out
+        e.world.projectiles.list[0].passed.push(6)
+        assert !e.strike_player(7) && e.world.projectiles.list[0].is_out
+
+        for (pickup, motion, is_gone, drops) in [(1i32, "1d", false, 0u64), (1, "0.0001d", true, 1), (0, "0.0001d", true, 0)] {
+            let safe = shot_at_player("Fire:100s,pickup:${pickup}b,Motion:[$motion,0d,0d]")?
+            safe.world.projectiles.list[0].body.velocity.y = 0.0
+            safe.world.players[0].mode = .Creative
+            let (fire, yaw) = (safe.world.fire_of(.Player { i: 0 }), safe.world.projectiles.list[0].body.yaw)
+            assert !safe.strike_player(5) && safe.world.fire_of(.Player { i: 0 }) == fire
+            let arrow = safe.world.projectiles.list[0].body
+            assert arrow.velocity.x < 0.0 && arrow.yaw >= yaw + 170.0 && arrow.yaw < yaw + 190.0
+            assert (safe.world.projectiles.list[0].is_out, safe.world.drops.list.len()) == (is_gone, drops)
+        }
+    }
+}

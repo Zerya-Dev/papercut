@@ -126,6 +126,18 @@ hears from a neighbour, so sand that hangs in the air of a generated world stays
 block that goes, `prime` for a cell where none is any more. Falling blocks and TNT take turns by their numbers in `run_loose_blocks`,
 and mobs, items and orbs act in between.
 
+## Projectiles
+
+A kind is a file in a data pack: its numbers, how it is thrown, and `hits`, the pieces that run in order when it hits. The fields are in
+[data-packs.md](data-packs.md). A bow is a file in `launcher`. Code is only needed for a hit that no piece does yet: a struct in
+`pkg/entity/projectile.blood`, a variant of `Impact`, and its arm in `pkg/world/projectile_hits.blood`.
+
+- `pkg/entity/flight.blood` flies one tick and says what is in the way. It changes nothing else, and it has vanilla's digits.
+- `pkg/world/projectiles.blood` gives turns, by number among falling blocks and TNT, and knows owners.
+- `pkg/world/shots.blood` has all who shoot: hands, bows and dispensers.
+- `pkg/world/shot_blocks.blood` is what blocks do when they are hit. `when_shot` in the block's family names it, so a projectile never
+  asks which block it hit.
+
 ## Explosions
 
 `World.explode` in `pkg/world/blast.blood` takes a `Blast`: where, how strong, whether TNT, a mob or a block explodes, and who did it.

@@ -12,20 +12,29 @@ priv const FIELD_FLOATS: u8 = 5
 priv const FIELD_ITEM: u8 = 8
 priv const FIELD_FROM: u8 = 8
 priv const FIELD_POINTS: u8 = 8
+priv const FIELD_CRITICAL: u8 = 8
+priv const FIELD_PIERCES: u8 = 9
+priv const FIELD_IN_GROUND: u8 = 10
 priv const PICKUP_VOLUME: f32 = 0.2
 
 /// Something without a life, as somebody sees it who did not see it before.
 @derive(Copy, Eq)
-struct ThingPortrait { id: i32, uuid: Uuid, place: Place, motion: Motion, turn: Turn, looks: ThingLooks, floats: bool = false }
+struct ThingPortrait { id: i32, uuid: Uuid, place: Place, motion: Motion, turn: Turn, looks: ThingLooks, floats: bool = false, shot: Option<ShotNumbers> = .None }
+
+/// The type of a projectile, and who shot it or 0.
+@derive(Copy, Eq)
+struct ShotNumbers { type: u16, owner: i32 }
 
 @derive(Copy, Eq)
-enum ThingLooks { Item { stack: item.Stack, is_alight: bool }, Block { state: u16, from: world.BlockPos }, Orb { points: i32, is_alight: bool }, Tnt { fuse: i32, state: u16, frost: i32 } }
+enum ThingLooks { Item { stack: item.Stack, is_alight: bool }, Block { state: u16, from: world.BlockPos }, Orb { points: i32, is_alight: bool }, Tnt { fuse: i32, state: u16, frost: i32 }, Arrow { is_alight: bool, is_critical: bool, pierces: u8, in_ground: bool } }
 
 /// What lies around or falls, for those who tell players about it.
 trait Thing {
     fn id(t: Self) -> i32;
     fn uuid(t: Self) -> (u64, u64);
     fn body(t: Self) -> view entity.Body;
+    /// Where it is for the choice of who sees it.
+    fn seen_at(t: Self) -> entity.Spot { Self.body(t).at }
     /// Its place and velocity when it came into the world.
     fn born(t: Self) -> (entity.Spot, entity.Spot);
     fn looks(t: Self) -> ThingLooks;
@@ -35,6 +44,8 @@ trait Thing {
     fn range(t: Self) -> f64;
     /// Ticks from one word about it to the next.
     fn pause(_t: Self) -> u32 { DROP_PAUSE }
+    fn born_pitch(_t: Self) -> f32 { 0.0 }
+    fn shot(_t: Self) -> Option<ShotNumbers> { .None }
     /// Whether players hear in every tick where it is on the ground, as recorded on vanilla: of TNT, not of items.
     fn tells_rest(_t: Self) -> bool { false }
 }
@@ -85,6 +96,24 @@ impl Thing for entity.PrimedTnt {
     fn tells_rest(_t: entity.PrimedTnt) -> bool { true }
 }
 
+impl Thing for entity.Projectile {
+    fn id(p: entity.Projectile) -> i32 { p.id }
+    fn uuid(p: entity.Projectile) -> (u64, u64) { p.uuid }
+    fn body(p: entity.Projectile) -> view entity.Body { p.body }
+    /// As recorded on vanilla, its own way counts one tick later, and that of a command at once.
+    fn seen_at(p: entity.Projectile) -> entity.Spot { p.before }
+    fn born(p: entity.Projectile) -> (entity.Spot, entity.Spot) { p.born }
+    fn born_pitch(p: entity.Projectile) -> f32 { p.born_turn.1 }
+    fn looks(p: entity.Projectile) -> ThingLooks {
+        if p.sight.shows_item { return .Item { stack: p.stack, is_alight: p.shot.plight.is_alight } }
+        .Arrow { is_alight: p.shot.plight.is_alight, is_critical: p.shot.is_critical, pierces: p.shot.pierces, in_ground: p.shot.in_ground }
+    }
+    fn has_gravity(p: entity.Projectile) -> bool { p.shot.has_gravity }
+    fn range(p: entity.Projectile) -> f64 { p.sight.range }
+    fn pause(p: entity.Projectile) -> u32 { p.sight.pause }
+    fn shot(p: entity.Projectile) -> Option<ShotNumbers> { .Some(ShotNumbers { type: p.sight.type, owner: p.owner_id }) }
+}
+
 /// What was sent about it, and to whom.
 struct TrackedThing {
     portrait: ThingPortrait,
@@ -104,9 +133,9 @@ fn TrackedThing.of<T: Thing>(thing: T) -> TrackedThing {
     TrackedThing {
         portrait: ThingPortrait {
             id, uuid: Uuid { high: uuid.0, low: uuid.1 }, place: place_at(place), motion: motion_of(velocity),
-            turn: turn_of(Look { yaw: T.body(thing).yaw, pitch: 0.0 }), looks: T.looks_at_birth(thing), floats: !T.has_gravity(thing),
+            turn: turn_of(Look { yaw: T.body(thing).yaw, pitch: T.born_pitch(thing) }), looks: T.looks_at_birth(thing), floats: !T.has_gravity(thing), shot: T.shot(thing),
         },
-        velocity, section: section_at(T.body(thing).at),
+        velocity, section: section_at(T.seen_at(thing)),
     }
 }
 
@@ -116,8 +145,9 @@ fn Tracker.tick_things(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, m
     meet(mut t.falling, engine.world.falling.list, seats, mut news)
     meet(mut t.orbs, engine.world.orbs.list, seats, mut news)
     meet(mut t.tnt, engine.world.tnt.list, seats, mut news)
+    meet(mut t.projectiles, engine.world.projectiles.list, seats, mut news)
     // Whatever they are, players hear of them in the order of their numbers.
-    if !t.falling.is_empty() || !t.orbs.is_empty() || !t.tnt.is_empty() { news.notices.sort_by { a, b => a.news.about().cmp(b.news.about()) } }
+    if !t.falling.is_empty() || !t.orbs.is_empty() || !t.tnt.is_empty() || !t.projectiles.is_empty() { news.notices.sort_by { a, b => a.news.about().cmp(b.news.about()) } }
     notices.append_move(std.mem.take(mut news.notices))
     news.notices = notices
     // As in vanilla, players learn about all newcomers before anything moves.
@@ -125,6 +155,7 @@ fn Tracker.tick_things(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, m
     for i in 0..t.falling.len() { t.falling[i].send(engine.world.falling.list[i], mut news) }
     for i in 0..t.orbs.len() { t.orbs[i].send(engine.world.orbs.list[i], mut news) }
     for i in 0..t.tnt.len() { t.tnt[i].send(engine.world.tnt.list[i], mut news) }
+    for i in 0..t.projectiles.len() { t.projectiles[i].send(engine.world.projectiles.list[i], mut news) }
 }
 
 priv fn MobNews.about(news: MobNews) -> i32 {
@@ -143,10 +174,10 @@ priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], seats: Vec<Sea
         }
         if next == known.len() || known[next].portrait.id != T.id(thing) { let _ = known.insert(next, TrackedThing.of(thing)) ?? () }
         if kept != next { known.swap(kept, next) }
-        let section = section_at(T.body(thing).at)
+        let section = section_at(T.seen_at(thing))
         if looks_anew || section != known[kept].section || known[kept].counter == 0 {
             known[kept].section = section
-            known[kept].choose_viewers(T.body(thing).at, T.range(thing), seats, mut news)
+            known[kept].choose_viewers(T.seen_at(thing), T.range(thing), seats, mut news)
         }
         kept += 1
         next += 1
@@ -163,7 +194,7 @@ fn forget_viewer(mut things: Vec<TrackedThing>, player: world.PlayerId, mut seen
 }
 
 /// Who sees a falling block that lands now, or TNT that ends. They hear nothing more about it.
-fn Tracker.lose_thing(mut t: Tracker, id: i32) -> Vec<u32> { lose(mut t.falling, id) ?? lose(mut t.tnt, id) ?? [] }
+fn Tracker.lose_thing(mut t: Tracker, id: i32) -> Vec<u32> { lose(mut t.falling, id) ?? lose(mut t.tnt, id) ?? lose(mut t.projectiles, id) ?? [] }
 
 /// Who hears of an item at once. One that is gone within its tick stays unknown.
 fn Tracker.hear_drop(mut t: Tracker, engine: world.Engine, id: i32, seats: Vec<Seat>, mut news: HerdNews) {
@@ -214,6 +245,7 @@ priv fn lose(mut things: Vec<TrackedThing>, id: i32) -> Option<Vec<u32>> {
 fn Tracker.viewers_of_drop(t: Tracker, id: i32) -> Vec<u32> {
     for d in t.drops { if d.portrait.id == id { return d.viewers.clone() } }
     for p in t.tnt { if p.portrait.id == id { return p.viewers.clone() } }
+    for p in t.projectiles { if p.portrait.id == id { return p.viewers.clone() } }
     for o in t.orbs { if o.portrait.id == id { return o.viewers.clone() } }
     []
 }
@@ -277,17 +309,23 @@ priv fn TrackedThing.send_way(mut t: TrackedThing, body: entity.Body, tells_rest
     let (moves_x, moves_z) = (steps(from.x) != steps(to.x), steps(from.z) != steps(to.z))
     let is_inexact = body.hit_level && (moves_x && is_between(to.x) || moves_z && is_between(to.z))
         || body.hit_side && (moves_x && is_between(to.z) || moves_z && is_between(to.x)) || body.on_ground && tells_rest
+    let look = Look { yaw: body.yaw, pitch: if t.portrait.shot is .Some(_) { body.pitch } else { 0.0 } }
+    let turn = if t.portrait.shot is .Some(_) { turn_of(look) } else { t.portrait.turn }
+    let has_turned = turn != t.portrait.turn
+    t.portrait.turn = turn
     let has_moved = is_inexact && tells_rest || x * x + y * y + z * z >= SMALL_WAY || t.counter % SIGN_OF_LIFE == 0
     t.differences += 1
-    let step = Move { id, corners: [], from, to, ticks: 0, starts_now: false, on_ground: body.on_ground, has_turned: false }
+    let step = Move { id, corners: [], from, to, ticks: 0, starts_now: false, on_ground: body.on_ground, has_turned }
     if body.on_ground != t.on_ground || t.differences > MOST_DIFFERENCES || has_moved && (is_inexact || !(fits_way(from.x, to.x) && fits_way(from.y, to.y) && fits_way(from.z, to.z))) {
         t.on_ground = body.on_ground
         t.differences = 0
         t.portrait.place = to
-        t.tell(.Placed { step, look: Look { yaw: body.yaw, pitch: 0.0 }, head: 0.0 }, mut news)
+        t.tell(.Placed { step, look, head: 0.0 }, mut news)
     } else if has_moved {
         t.portrait.place = to
-        t.tell(.Moved { step, turn: t.portrait.turn }, mut news)
+        t.tell(.Moved { step, turn }, mut news)
+    } else if has_turned {
+        t.tell(.Turned { id, on_ground: body.on_ground, turn }, mut news)
     }
 }
 
@@ -301,10 +339,13 @@ fn put_thing(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, t: Thin
         .Orb { .. } => (data.orb_type, 0),
         .Block { state, .. } => (data.falling_block_type, data.blocks.shown(state)),
         .Tnt { .. } => (data.tnt_type, 0),
+        .Arrow { .. } => (0, 0),
     }
+    if t.shot is .Some(shot) { kind = shot.type.to_i32()
+        detail = shot.owner }
     c.put(mut out, .BundleDelimiter)
     c.put(mut out, .AddEntity {
-        entity: VarInt(t.id), uuid: t.uuid, kind: VarInt(kind), place: t.place, motion: t.motion, pitch: 0, yaw: t.turn.yaw,
+        entity: VarInt(t.id), uuid: t.uuid, kind: VarInt(kind), place: t.place, motion: t.motion, pitch: t.turn.pitch, yaw: t.turn.yaw,
         head_yaw: 0, detail: VarInt(detail),
     })
     put_looks(mut out, data, items, t.id, t.looks, .None, t.floats)
@@ -337,6 +378,13 @@ fn put_looks(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, id: i32
             if frost != old_frost { fields.push(frost_field(frost)) }
             if fuse != old_fuse { fields.push(DataField { number: FIELD_FUSE, value: .Int { value: VarInt(fuse) } }) }
             if before.is_none() && state != data.usual_tnt { fields.push(DataField { number: FIELD_LOOKS_LIKE, value: .BlockState { value: VarInt(data.blocks.shown(state)) } }) }
+        },
+        .Arrow { is_alight, is_critical, pierces, in_ground } => {
+            let (was_alight, was_critical, old_pierces, was_in_ground): (bool, bool, u8, bool) = if before is .Some(.Arrow { is_alight: a, is_critical: c, pierces: p, in_ground: g }) { (a, c, p, g) } else { (false, false, 0, false) }
+            if is_alight != was_alight { fields.push(flames_field(is_alight)) }
+            if is_critical != was_critical { fields.push(DataField { number: FIELD_CRITICAL, value: .Byte { value: if is_critical { 1 } else { 0 } } }) }
+            if pierces != old_pierces { fields.push(DataField { number: FIELD_PIERCES, value: .Byte { value: pierces } }) }
+            if in_ground != was_in_ground { fields.push(DataField { number: FIELD_IN_GROUND, value: .Bool { value: in_ground } }) }
         },
         .Block { from, .. } => fields.push(DataField { number: FIELD_FROM, value: .Pos { value: from } }),
     }

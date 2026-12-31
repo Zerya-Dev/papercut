@@ -1,0 +1,202 @@
+/// What the hit of a projectile does, piece by piece as its file says.
+namespace world
+
+/// It meets a block.
+fn World.dent(mut w: World, blocks: Blocks, i: u64, dent: entity.Dent, owner: Option<Entity>) {
+    let state = w.chunks.get(BlockPos { x: dent.cell.x, y: dent.cell.y, z: dent.cell.z })
+    w.answer_shot(blocks, i, dent, state, owner)
+    for impact in blocks.entities.projectiles[w.projectiles.list[i].shot.kind.to_u64()].hits {
+        match impact {
+            .Stick(stick) => {
+                w.projectiles.list[i].stick(dent, state.id, stick.shake)
+                w.sound_of_hit(i, stick.sound)
+            },
+            .Burst(_) => w.burst(i),
+            .Hatch(hatch) => w.hatch_out(blocks, i, hatch),
+            .Teleport(teleport) => w.bring_owner(blocks, i, teleport, owner),
+            .Strike(_) | .Hurt(_) => {},
+        }
+    }
+}
+
+/// It meets somebody. Whether it flies on through him.
+fn World.strike_down(mut w: World, blocks: Blocks, i: u64, id: i32, who: Being, owner: Option<Entity>) -> bool {
+    let goes_on = false
+    for impact in blocks.entities.projectiles[w.projectiles.list[i].shot.kind.to_u64()].hits {
+        match impact {
+            .Strike(strike) => goes_on = w.strike_with(blocks, i, id, who, strike, owner),
+            .Hurt(hurt) => {
+                let amount = if w.name_of_kind(blocks, who) is .Some(name) { hurt.against.get(name) ?? hurt.damage } else { hurt.damage }
+                let _ = w.hurt(blocks, who, blocks.entities.find_harm(hurt.harm) ?? { continue }, amount, w.culprit_of_shot(i, owner))
+            },
+            .Burst(_) => w.burst(i),
+            .Hatch(hatch) => w.hatch_out(blocks, i, hatch),
+            .Teleport(teleport) => w.bring_owner(blocks, i, teleport, owner),
+            .Stick(_) => {},
+        }
+    }
+    goes_on
+}
+
+fn World.name_of_kind(w: World, blocks: Blocks, who: Being) -> Option<str> {
+    match who { .Mob { i } => .Some(pack.full_id(blocks.entities.kinds[w.herd.lives[i].kind.to_u64()].name)), .Player { .. } => .None }
+}
+
+fn World.culprit_of_shot(w: World, i: u64, owner: Option<Entity>) -> Culprit {
+    Culprit { by: owner, direct: .Some(.Projectile { id: w.projectiles.list[i].id }), from: .Some(w.projectiles.list[i].body.at), way: .Some(w.projectiles.list[i].body.velocity) }
+}
+
+const FIRE_OF_HIT: i32 = 100
+
+/// What a strike does to somebody if nothing holds it off.
+@derive(Copy)
+struct Force { amount: f32, punch: f64, way: entity.Spot, goes_on: bool }
+
+/// Nothing if it has gone through as many as it can.
+fn World.force_of(mut w: World, blocks: Blocks, i: u64, id: i32, who: Being, harm: entity.Harm) -> Option<Force> {
+    let shot = w.projectiles.list[i].shot
+    let (damage, punch) = w.sharpened(blocks, i, who, harm)
+    let way = w.projectiles.list[i].body.velocity
+    let whole = (way.square().sqrt().to_f32().to_f64() * damage).ceil().to_i32()
+    let extra = if shot.is_critical { w.projectiles.list[i].random.below(whole / 2 + 2) } else { 0 }
+    let goes_on = shot.pierces > 0
+    if goes_on && !w.projectiles.list[i].pass(id) { return .None }
+    .Some(Force { amount: (whole + extra).to_f32(), punch: punch.to_f64() * PUNCH, way, goes_on })
+}
+
+/// Its damage and its knockback, with the enchantments of the weapon that shot it.
+fn World.sharpened(mut w: World, blocks: Blocks, i: u64, who: Being, harm: entity.Harm) -> (f64, f32) {
+    let (shot, weapon) = (w.projectiles.list[i].shot, w.projectiles.list[i].weapon)
+    if weapon.is_empty() { return (shot.damage, 0.0) }
+    let types = (blocks.entities.projectiles[shot.kind.to_u64()].sight.type.to_u32(), w.type_of(blocks, who))
+    let (shelf, blow) = (blocks.shelf(w.variants), blocks.blow(w.variants, weapon, harm, types))
+    let damage = shelf.enchant(weapon, .Damage, .None, shot.damage.to_f32(), blow, mut w.random.source).to_f64()
+    (damage, shelf.enchant(weapon, .Knockback, .None, 0.0, blow, mut w.random.source))
+}
+
+/// Whether it flies on through him.
+fn World.strike_with(mut w: World, blocks: Blocks, i: u64, id: i32, who: Being, strike: entity.ImpactStrike, owner: Option<Entity>) -> bool {
+    let harm = blocks.entities.find_harm(strike.harm) ?? { return false }
+    let .Some(force) = w.force_of(blocks, i, id, who, harm) else {
+        w.projectiles.end(i)
+        return false
+    }
+    let fire = w.fire_of(who)
+    if w.projectiles.list[i].shot.plight.is_alight { w.ignite(blocks, who, FIRE_OF_HIT) }
+    // With nobody to blame, an arrow or a trident blames itself.
+    let blamed = owner ?? .Projectile { id: w.projectiles.list[i].id }
+    if w.hurt(blocks, who, harm, force.amount, w.culprit_of_shot(i, .Some(blamed))) {
+        w.land_shot(blocks, i, who, force, strike.sound, owner)
+        return force.goes_on
+    }
+    w.set_fire_of(who, fire)
+    w.bounce_off(blocks, i)
+    false
+}
+
+fn World.land_shot(mut w: World, blocks: Blocks, i: u64, who: Being, force: Force, sound: entity.Label, owner: Option<Entity>) {
+    if force.punch > 0.0 { w.punch(blocks, who, force.way, force.punch) }
+    if owner is .Some(.Player { id }) && who is .Player { i: hurt } && w.players[hurt].id != id { w.outputs.push(.ShotLanded { player: id }) }
+    w.sound_of_hit(i, sound)
+    if !force.goes_on { w.projectiles.end(i) }
+}
+
+fn World.bounce_off(mut w: World, blocks: Blocks, i: u64) {
+    w.projectiles.list[i].bounce()
+    let one = w.projectiles.list[i]
+    if one.body.velocity.square() >= SLOWEST_BOUNCE { return }
+    if one.shot.pickup == .Anybody { w.drop(blocks, one.body.at, one.stack, DROP_WAIT, .None) }
+    w.projectiles.end(i)
+}
+
+/// One that is thrown back slower than this stays there as an item.
+const SLOWEST_BOUNCE: f64 = 1e-7
+const PUNCH: f64 = 0.6
+const PUNCH_LIFT: f64 = 0.1
+
+/// Pushes him the way that the projectile flew.
+fn World.punch(mut w: World, blocks: Blocks, who: Being, way: entity.Spot, strength: f64) {
+    let length = way.flat_square().sqrt()
+    if length < 0.0001 { return }
+    let resistance = match who {
+        .Player { i } => w.players[i].value(.KnockbackResistance),
+        .Mob { i } => w.herd.lives[i].value(.KnockbackResistance),
+    }
+    let share = strength * std.num.max(1.0 - resistance, 0.0)
+    if share <= 0.0 { return }
+    let push = entity.Spot { x: way.x / length * share, y: PUNCH_LIFT, z: way.z / length * share }
+    match who {
+        .Mob { i } => w.herd.throw(i, push),
+        .Player { i } => {
+            w.players[i].drift = entity.Spot { y: w.players[i].falling(), ..w.players[i].drift }.plus(push)
+            w.players[i].changed = true
+            w.tell_way(w.players[i].id)
+        },
+    }
+}
+
+fn World.fire_of(w: World, who: Being) -> i32 { match who { .Player { i } => w.players[i].plight.fire, .Mob { i } => w.herd.lives[i].plight.fire } }
+
+fn World.set_fire_of(mut w: World, who: Being, fire: i32) { match who { .Player { i } => w.players[i].plight.fire = fire, .Mob { i } => w.herd.lives[i].plight.fire = fire } }
+
+const HIT_VOLUME: f32 = 1.0
+
+fn World.sound_of_hit(mut w: World, i: u64, sound: entity.Label) {
+    let pitch = 1.2f32 / (w.projectiles.list[i].random.float() * 0.2 + 0.9)
+    w.herd.note(.Sound { sound: sound.at, from: .Neutral, at: w.projectiles.list[i].body.at, volume: HIT_VOLUME, pitch })
+}
+
+const BURST: u8 = 3
+
+fn World.burst(mut w: World, i: u64) {
+    w.herd.note(.Status { id: w.projectiles.list[i].id, code: BURST })
+    w.projectiles.end(i)
+}
+
+/// The young ones come to the place that is nearest to the middle of the egg and has room for them.
+fn World.hatch_out(mut w: World, blocks: Blocks, i: u64, hatch: entity.ImpactHatch) {
+    if w.projectiles.list[i].random.below(hatch.one_in) != 0 { return }
+    let count = if w.projectiles.list[i].random.below(hatch.many_in) == 0 { hatch.many } else { 1 }
+    let .Some(kind) = blocks.entities.find_kind(hatch.mob) else {
+        w.lack("young ones of ${hatch.mob}")
+        return
+    }
+    let parts = entity.Parts.newborn(blocks.entities.kinds[kind.to_u64()])
+    let (at, yaw, stack) = (w.projectiles.list[i].body.at, w.projectiles.list[i].body.yaw, w.projectiles.list[i].stack)
+    let now = w.moment()
+    let .Some(place) = blocks.scene(w.chunks, w.people, w.pistons.solids, now).room_near(kind, parts, at) else { return }
+    for _ in 0..count {
+        let _ = w.spawn(blocks, Spawn { kind: hatch.mob.clone(), x: place.x, y: place.y, z: place.z, yaw, parts, way: .Some(.Breeding) }, .Some(Egg { own: kind, kind: .Some(kind.to_u64()), stack, data: nbt.Compound.new() }))
+    }
+}
+
+const TELEPORT_VOLUME: f32 = 1.0
+
+/// It ends even where nobody comes.
+fn World.bring_owner(mut w: World, blocks: Blocks, i: u64, teleport: entity.ImpactTeleport, owner: Option<Entity>) {
+    w.projectiles.end(i)
+    let .Some(owner) = owner else { return }
+    let to = w.projectiles.list[i].before
+    let goal = Spot { x: to.x, y: to.y, z: to.z }
+    let .Some(p) = w.player_of(owner) else {
+        if w.herd.find(owner.number()).is_none() { return }
+        w.let_off(blocks, owner.number())
+        w.put_mob(blocks, owner.number(), goal, .None)
+        w.herd.note(.Sound { sound: teleport.sound.at, from: .Neutral, at: to, volume: TELEPORT_VOLUME, pitch: 1.0 })
+        return
+    }
+    if w.players[p].health <= 0.0 { return }
+    if w.projectiles.list[i].random.float() < teleport.guest_chance && w.brings_mobs { w.bring_guest(blocks, p, teleport.guest) }
+    w.slip_off(p)
+    w.put_player(p, goal)
+    w.players[p].fall = 0.0
+    let harm = blocks.entities.find_harm(teleport.harm) ?? { return }
+    let _ = w.hurt(blocks, .Player { i: p }, harm, teleport.damage, Culprit {})
+    w.herd.note(.Sound { sound: teleport.sound.at, from: .Player, at: to, volume: TELEPORT_VOLUME, pitch: 1.0 })
+}
+
+/// It comes to where the player was.
+fn World.bring_guest(mut w: World, blocks: Blocks, p: u64, guest: str) {
+    let (x, y, z, yaw) = (w.players[p].x, w.players[p].y, w.players[p].z, w.players[p].yaw)
+    if w.spawn(blocks, Spawn { kind: guest.clone(), x, y, z, yaw, way: .Some(.Breeding) }).is_none() { w.lack("the mob $guest, which comes with an ender pearl") }
+}

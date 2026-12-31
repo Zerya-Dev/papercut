@@ -12,13 +12,13 @@ const left = ({ player }: Context, known: Set<string>) =>
 type Killer = "a skeleton" | "a zombie" | "a player" | "a player with Looting 3" | "a command"
 
 /** Six creepers die one after another from the same sequence of loot. */
-async function die(context: Context, killer: Killer, seed: number): Promise<void> {
+async function die(context: Context, killer: Killer, seed: number, world: string): Promise<void> {
   const { scene, player, step, check } = context
   await field(context)
   await night(context)
   await player.command("gamemode survival")
   await player.command(`random reset minecraft:entities/creeper ${seed}`)
-  await context.server.worldRandom("21")
+  await context.server.worldRandom(world)
   await player.moveTo("-4.5 1 0.5", { yaw: -90, pitch: 0, ground: true })
   if (killer === "a player with Looting 3") await player.give("wooden_sword[enchantments={looting:3}]", 1, { slot: "weapon.mainhand" })
   const other = killer === "a skeleton" ? "skeleton" : killer === "a zombie" ? "zombie" : undefined
@@ -44,8 +44,9 @@ async function die(context: Context, killer: Killer, seed: number): Promise<void
   check("left", all)
 }
 
-for (const [killer, seed] of [
-  ["a skeleton", 1], ["a skeleton", 2], ["a zombie", 1], ["a player", 1], ["a player with Looting 3", 1], ["a command", 1],
+// Orbs of one size may merge by entity id, which no two servers share: the player's world seeds avoid that.
+for (const [killer, seed, world] of [
+  ["a skeleton", 1, "21"], ["a skeleton", 2, "21"], ["a zombie", 1, "21"], ["a player", 1, "22"], ["a player with Looting 3", 1, "22"], ["a command", 1, "21"],
 ] as const) {
-  test(`creeper: drops when ${killer} kills it, sequence ${seed}`, (context) => die(context, killer, seed))
+  test(`creeper: drops when ${killer} kills it, sequence ${seed}`, (context) => die(context, killer, seed, world))
 }

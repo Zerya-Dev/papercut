@@ -23,6 +23,7 @@ const PUFF_SPREAD: f64 = 0.103365
 enum Deed {
     IntoContainer, Thrown, Placed, Hatched, Sheared, Worn, Lit, Primed, Charged, FillsBottle, FillsBucket, EmptiesBucket, MakesMud,
     Transformed { by: str },
+    Shot { launch: Launch },
     /// It would work, but Papercut has not got it.
     Lacking { what: str },
     /// It is for something that Papercut has not got, such as a golem, so it never works.
@@ -37,7 +38,7 @@ enum Sign { Nothing, Smoke, SmokeAndFlint { pitch: f32 }, SmokeAndSound, SmokeAn
 @derive(Copy)
 struct Outcome { sign: Sign, is_used: bool = false, left: item.Stack = item.Stack {} }
 
-fn read_way(id: str, transformer: str) -> Deed {
+fn read_way(id: str, transformer: str, launch: Launch) -> Deed {
     match pack.short_id(id) {
         "insert_into_container" => .IntoContainer,
         "drop_item" => .Thrown,
@@ -50,7 +51,7 @@ fn read_way(id: str, transformer: str) -> Deed {
         "fill_bottle" => .FillsBottle,
         "convert_to_mud" => .MakesMud,
         "transform_block" => .Transformed { by: pack.full_id(transformer) },
-        "shoot_projectile" => .Lacking { what: "dispensers that shoot" },
+        "shoot_projectile" => .Shot { launch },
         "spawn_tnt" => .Primed,
         "place_minecart" => .Lacking { what: "minecarts" },
         "place_boat" => .Lacking { what: "boats" },
@@ -68,9 +69,28 @@ fn Blocks.read_ways(mut blocks: Blocks, packs: pack.Packs) needs { std.sys.Fs } 
         blocks.sign_text(file.text)
         let .List { items } = file.json()?.root().to_value() else { continue }
         let ways: Vec<Deed> = []
-        for i in 0..items.len() { ways.push(read_way(json_text(items[i], "type"), json_text(items[i], "transformer"))) }
+        for i in 0..items.len() { ways.push(read_way(json_text(items[i], "type"), json_text(items[i], "transformer"), json_launch(items[i]))) }
         blocks.ways.insert(pack.full_id(id), ways)
     }
+}
+
+fn launch_of(power: Option<f64>, scale: Option<f64>, spread: Option<f64>, offset: Vec<f64>) -> Launch {
+    Launch {
+        offset: if offset.len() == 3 { entity.Spot { x: offset[0], y: offset[1], z: offset[2] } } else { entity.Spot {} },
+        power: (power ?? 1.1).to_f32().to_f64(), scale: scale ?? 0.7, spread: spread ?? 6.0,
+    }
+}
+
+fn json_number(value: std.json.Value, name: str) -> Option<f64> { match value.get_view(name) { .Some(field) => field.as_f64(), .None => .None } }
+
+fn json_launch(way: std.json.Value) -> Launch {
+    let offset: Vec<f64> = []
+    if way.get_view("offset") is .Some(.List { items }) { for i in 0..items.len() { offset.push(items[i].as_f64() ?? 0.0) } }
+    launch_of(json_number(way, "power"), json_number(way, "scale"), json_number(way, "uncertainty"), offset)
+}
+
+fn saved_offset(fields: nbt.Compound) -> Vec<f64> {
+    match fields.get("offset") { .Some(.List(parts)) => [one.number() ?? 0.0 for one in parts.items()], _ => [] }
 }
 
 fn json_text(value: std.json.Value, name: str) -> str { match value.get_view(name) { .Some(field) => field.as_str() ?? "", .None => "" } }
@@ -80,7 +100,7 @@ fn World.ways_for(w: World, blocks: Blocks, stack: item.Stack) -> Vec<Deed> {
     match blocks.shelf(w.variants).component(stack, WAY_OF_ITEM) {
         .Some(.List(ways)) => {
             let own: Vec<Deed> = []
-            for way in ways.items() { if way is .Compound(fields) { own.push(read_way(fields.text("type") ?? "", fields.text("transformer") ?? "")) } }
+            for way in ways.items() { if way is .Compound(fields) { own.push(read_way(fields.text("type") ?? "", fields.text("transformer") ?? "", launch_of(fields.number("power"), fields.number("scale"), fields.number("uncertainty"), saved_offset(fields)))) } }
             own
         },
         .Some(.Text(name)) => blocks.ways.get_cloned(pack.full_id(name.to_str())) ?? [],
@@ -142,7 +162,7 @@ fn World.put_back(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, slo
 /// Nothing if this way does not work here.
 fn World.send_out(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack, way: Deed) -> Option<Outcome> {
     let front = pos.step(facing)
-    let there = if w.chunks.holds(front) { w.chunks.get(front) } else if way is .Thrown | .Hatched { BlockState.AIR } else { return .None }
+    let there = if w.chunks.holds(front) { w.chunks.get(front) } else if way is .Thrown | .Hatched | .Shot { .. } { BlockState.AIR } else { return .None }
     let done = Outcome { sign: .SmokeAndSound, is_used: true }
     match way {
         .Unknown => .None,
@@ -150,6 +170,7 @@ fn World.send_out(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one
             w.lack(what)
             .Some(Outcome { sign: .Nothing })
         },
+        .Shot { launch } => if w.send_shot(blocks, pos, facing, one, launch) { .Some(Outcome { sign: .Smoke, is_used: true }) } else { .Some(Outcome { sign: .Nothing }) },
         .Thrown => {
             w.throw_out(blocks, pos, facing, one)
             .Some(done)

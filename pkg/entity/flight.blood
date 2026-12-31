@@ -1,0 +1,403 @@
+/// How projectiles move, and what they meet on the way.
+namespace entity
+
+/// How far one turns towards where it flies, in a tick.
+const TURN: f32 = 0.2
+/// The world lets go of it so far under its lowest block.
+const FLIGHT_DEPTH: f64 = 64.0
+/// How much wider everybody is for a projectile that has flown for a while.
+const WIDEST_MARGIN: f32 = 0.3
+/// Around somebody, where projectiles look for him.
+const SEARCH_MARGIN: f64 = 1.0
+/// A projectile that nothing within this distance holds falls out of its block.
+const HOLD: f64 = 0.06
+const FALL_SHARE: f32 = 0.2
+/// So far it stands before the block that holds it.
+const STICK_OUT: f32 = 0.05
+
+/// Which side of a block, from 0 to 5: down, up, north, south, west and east.
+@derive(Copy, Eq, Show)
+pub struct Dent { pub cell: Cell, pub side: u8, pub at: Spot }
+
+/// The rest of the way in this tick.
+@derive(Copy)
+pub struct Stretch { to: Spot, dent: Option<Dent> = .None }
+
+/// Whom it met in one place, in their order. Without anybody it is where the way ends, and maybe in a block.
+pub struct Stop { pub ids: Vec<i32> = [], pub dent: Option<Dent> = .None }
+
+/// The first half of a tick. Without a way it stays where it is.
+pub fn Projectiles.fly<T: Terrain>(mut p: Projectiles, s: Scene<T>, i: u64, herd: Entities, owner: Option<i32>) -> Option<Stretch> {
+    let kind = s.rules.projectiles[p.list[i].shot.kind.to_u64()]
+    p.list[i].ticks += 1
+    p.list[i].before = p.list[i].body.at
+    p.list[i].shot.has_been_shot = true
+    if kind.stick is .Some(stick) {
+        let hold = s.hold_on(p.list[i], mut p.solids)
+        p.list[i].hang(hold)
+        if p.list[i].shot.shake > 0 { p.list[i].shot.shake -= 1 }
+        if hold != .Free {
+            if p.list[i].shot.life >= stick.life { p.end(i) }
+            return .None
+        }
+    }
+    p.list[i].slow_down_first(kind.flight, s.rules.circle)
+    let there = s.hold_up(p.list[i].body.box(), p.list[i].body.velocity)
+    if there.catches || there.web.holds() || there.snow_web.holds() { p.list[i].body.fall = 0.0 }
+    if kind.flight.moves_first { p.leave_owner(s, i, herd, owner) }
+    .Some(s.leg(p.list[i].body.at, p.list[i].body.velocity))
+}
+
+/// A way that passes this close to a side still meets it.
+const GRAZE: f64 = 0.0000001
+
+/// Goes on to the next one whom it meets, or to the end of the way.
+pub fn Projectiles.advance<T: Terrain>(mut p: Projectiles, s: Scene<T>, i: u64, leg: Stretch, herd: Entities, owner: Option<i32>) -> Stop {
+    let from = p.list[i].body.at
+    let way = leg.to.minus(from)
+    let area = p.list[i].body.box().stretched(p.list[i].body.velocity).grown(SEARCH_MARGIN)
+    let margin = std.num.clamp((p.list[i].ticks - 2).to_f32() / 20.0, 0.0, WIDEST_MARGIN).to_f64()
+    let own_root: Option<i32> = if !p.list[i].shot.has_left_owner && owner is .Some(id) { .Some(herd.rides.root_of(id)) } else { .None }
+    let sticks = s.rules.projectiles[p.list[i].shot.kind.to_u64()].stick is .Some(_)
+    let met: Vec<(f64, i32, Spot)> = []
+    p.near.clear()
+    herd.sections.gather(area, mut p.near)
+    let others = [(herd.lives[j.to_u64()].id, herd.bodies[j.to_u64()].box()) for j in p.near if herd.lives[j.to_u64()].is_alive()]
+    for person in s.everybody() { if !person.is_dead && !person.is_spectator { others.push((person.id, person.box())) } }
+    for (id, box) in others {
+        if !box.touches(area) || p.list[i].passed.contains(id) { continue }
+        if own_root is .Some(root) && herd.rides.root_of(id) == root { continue }
+        let at = (if sticks { s.reach(box, margin, from, way) } else { box.grown(margin).entry(from, way) }) ?? { continue }
+        let order = if sticks { box.feet().minus(from).square() } else { at.minus(from).square() }
+        met.push((order, id, at))
+    }
+    if met.is_empty() {
+        p.list[i].fly_to(leg.to)
+        return Stop { dent: leg.dent }
+    }
+    met.sort_by_key({ m => m.0 })
+    p.list[i].fly_to(met[0].2)
+    if !sticks || p.list[i].shot.pierces == 0 { met.truncate(1) }
+    Stop { ids: [m.1 for m in met] }
+}
+
+fn Projectile.fly_to(mut one: Projectile, at: Spot) {
+    one.body.fall += std.num.max(one.body.at.y - at.y, 0.0)
+    one.body.at = at
+}
+
+/// The second half of a tick, for one that is still there.
+pub fn Projectiles.settle<T: Terrain>(mut p: Projectiles, s: Scene<T>, i: u64, has_flown: bool, herd: Entities, owner: Option<i32>) {
+    let kind = s.rules.projectiles[p.list[i].shot.kind.to_u64()]
+    let start = Box.around(p.list[i].before, kind.half, kind.height)
+    if kind.flight.moves_first {
+        if has_flown { p.list[i].slow_down_last(kind.flight) }
+    } else {
+        p.list[i].turn(s.rules.circle)
+    }
+    s.wash(mut p.list[i], kind.eye_height, mut p.events)
+    if has_flown { s.damp_fall(mut p.list[i], kind.eye_height) }
+    if !kind.flight.moves_first { p.leave_owner(s, i, herd, owner) }
+    s.feel(mut p.list[i], start, mut p.events)
+    let (lowest, _) = s.heights()
+    if p.list[i].body.at.y < lowest.to_f64() - FLIGHT_DEPTH { p.end(i) }
+}
+
+/// Lava counts where the tick began, water where it ended.
+fn Scene.damp_fall<T: Terrain>(s: Scene<T>, mut one: Projectile, eye_height: f64) {
+    if s.surroundings(Body { at: one.before, half: one.body.half, height: one.body.height }, eye_height).lava > 0.0 { one.body.fall *= 0.5 }
+    if one.was_in_water { one.body.fall = 0.0 }
+}
+
+fn Scene.feel<T: Terrain>(s: Scene<T>, mut one: Projectile, start: Box, mut events: Vec<Event>) {
+    one.body.touched.clear()
+    s.touched_on(start, one.body.at.minus(one.before), false, mut one.body.touched)
+    if one.body.touched.is_empty() && one.shot.plight.code() == 0 { return }
+    let _ = one.shot.plight.feel_as_thing(one.body, mut one.random, mut events)
+}
+
+fn Projectile.slow_down_first(mut one: Projectile, flight: Flight, circle: Circle) {
+    let drag = (if one.was_in_water { flight.drag_in_water } else { flight.drag }).to_f64()
+    if flight.moves_first {
+        one.turn(circle)
+    } else {
+        if one.shot.has_gravity { one.body.velocity.y -= flight.gravity }
+        one.body.velocity = one.body.velocity.times(drag)
+    }
+}
+
+fn Projectile.slow_down_last(mut one: Projectile, flight: Flight) {
+    one.body.velocity = one.body.velocity.times((if one.was_in_water { flight.drag_in_water } else { flight.drag }).to_f64())
+    if one.shot.has_gravity && !one.shot.in_ground { one.body.velocity.y -= flight.gravity }
+}
+
+/// Stands in the block that it met.
+pub fn Projectiles.push<T: Terrain>(mut p: Projectiles, s: Scene<T>, solid: Box, push: Push) {
+    for i in 0..p.list.len() {
+        if p.list[i].is_out { continue }
+        let before = p.list[i].body.at
+        s.take_along(mut p.list[i].body, solid, push, mut p.solids)
+        // As recorded on vanilla, one that is pushed out of its block lets go at once and not in its own turn.
+        if p.list[i].body.at != before && s.hold_on(p.list[i], mut p.solids) == .Lost { p.list[i].hang(.Lost) }
+    }
+}
+
+pub fn Projectile.stick(mut one: Projectile, dent: Dent, state: u16, shake: u8) {
+    let v = one.body.velocity
+    one.body.at = dent.at.minus(Spot { x: sign(v.x), y: sign(v.y), z: sign(v.z) }.times(STICK_OUT.to_f64()))
+    one.hang(.Struck { state, shake })
+}
+
+/// Whoever took no harm throws it back.
+pub fn Projectile.bounce(mut one: Projectile) {
+    one.body.velocity = one.body.velocity.times(-0.1)
+    one.body.yaw += 170.0 + one.random.float() * 20.0
+}
+
+/// Goes on through this one, and never meets him again. Whether it can: the last one stops it only when it meets another.
+pub fn Projectile.pass(mut one: Projectile, id: i32) -> bool {
+    if one.passed.len() > one.shot.pierces.to_u64() { return false }
+    one.passed.push(id)
+    true
+}
+
+fn sign(value: f64) -> f64 { if value > 0.0 { 1.0 } else if value < 0.0 { -1.0 } else { 0.0 } }
+
+/// The yaw and the pitch of something that flies so.
+fn Circle.turn_of(circle: Circle, v: Spot) -> (f32, f32) {
+    ((circle.angle(v.x, v.z) * DEGREES.to_f64()).to_f32(), (circle.angle(v.y, v.flat_square().sqrt()) * DEGREES.to_f64()).to_f32())
+}
+
+/// Where somebody with this yaw and pitch looks.
+pub fn Circle.look(circle: Circle, yaw: f32, pitch: f32) -> Spot {
+    let (turn, tilt) = (yaw * RADIANS, pitch * RADIANS)
+    Spot { x: (-circle.sin(turn) * circle.cos(tilt)).to_f64(), y: (-circle.sin(tilt)).to_f64(), z: (circle.cos(turn) * circle.cos(tilt)).to_f64() }
+}
+
+const SPREAD: f64 = 0.0172275
+
+/// Sends it off this way, a bit to the side by its own chance. `carried` is the way of whoever shoots.
+pub fn Projectile.aim(mut one: Projectile, circle: Circle, way: Spot, speed: f64, spread: f64, carried: Spot) {
+    let length = way.square().sqrt()
+    let x = (way.x / length + SPREAD * spread * (one.random.double() - one.random.double())) * speed
+    let y = (way.y / length + SPREAD * spread * (one.random.double() - one.random.double())) * speed
+    let z = (way.z / length + SPREAD * spread * (one.random.double() - one.random.double())) * speed
+    let (yaw, pitch) = circle.turn_of(Spot { x, y, z })
+    one.body.velocity = Spot { x, y, z }.plus(carried)
+    one.body.yaw = yaw
+    one.body.pitch = pitch
+    one.born = (one.body.at, one.body.velocity)
+    one.born_turn = (yaw, pitch)
+}
+
+/// Turns a part of the way towards where it flies.
+fn Projectile.turn(mut one: Projectile, circle: Circle) {
+    let (yaw, pitch) = circle.turn_of(one.body.velocity)
+    one.body.yaw = part_of_turn(one.body.yaw, yaw)
+    one.body.pitch = part_of_turn(one.body.pitch, pitch)
+}
+
+fn part_of_turn(before: f32, goal: f32) -> f32 {
+    let near = unwound(before, goal)
+    near + TURN * (goal - near)
+}
+
+fn Projectiles.leave_owner<T: Terrain>(mut p: Projectiles, s: Scene<T>, i: u64, herd: Entities, owner: Option<i32>) {
+    if p.list[i].shot.has_left_owner { return }
+    p.list[i].shot.has_left_owner = p.is_away(s, i, herd, owner)
+}
+
+/// Whether neither its owner nor anybody whom he rides or carries is near.
+fn Projectiles.is_away<T: Terrain>(mut p: Projectiles, s: Scene<T>, i: u64, herd: Entities, owner: Option<i32>) -> bool {
+    let .Some(owner) = owner else { return true }
+    let area = p.list[i].body.box().stretched(p.list[i].body.velocity).grown(SEARCH_MARGIN)
+    let root = herd.rides.root_of(owner)
+    for person in s.everybody() { if person.is_in(area) && herd.rides.root_of(person.id) == root { return false } }
+    p.near.clear()
+    herd.sections.gather(area, mut p.near)
+    for j in p.near {
+        let id = herd.lives[j.to_u64()].id
+        if herd.lives[j.to_u64()].is_alive() && herd.bodies[j.to_u64()].box().touches(area) && herd.rides.root_of(id) == root { return false }
+    }
+    true
+}
+
+/// Water slows it from the next tick on, and what flows takes it along.
+fn Scene.wash<T: Terrain>(s: Scene<T>, mut one: Projectile, eye_height: f64, mut events: Vec<Event>) {
+    let around = s.surroundings(one.body, eye_height)
+    let is_in_water = around.water > 0.0
+    if is_in_water {
+        if one.shot.plight.fire > 0 { events.push(.Sound { sound: HISS, from: .Neutral, at: one.body.at, volume: HISS_LOUDNESS, pitch: hiss_pitch(mut one.random) }) }
+        one.shot.plight.fire = std.num.min(one.shot.plight.fire, 0)
+        if !one.was_in_water && one.ticks > 1 { one.splash(mut events) }
+        if !one.shot.in_ground { s.drift(mut one.body, around) }
+    }
+    one.was_in_water = is_in_water
+    let _ = one.shot.plight.burn(around.lava > 0.0)
+    one.shot.plight.is_alight = one.shot.plight.fire > 0
+}
+
+fn Projectile.splash(mut one: Projectile, mut events: Vec<Event>) {
+    let pitch = 1.0f32 + (one.random.float() - one.random.float()) * 0.4
+    events.push(.Sound { sound: SPLASH, from: .Neutral, at: one.body.at, volume: one.body.loudness(SPLASH_LOUDNESS), pitch })
+    let drops = 1.0f32 + (one.body.half * 2.0).to_f32() * DROPS
+    let i: f32 = 0.0
+    while i < drops {
+        for _ in 0..5u8 { let _ = one.random.double() }
+        i += 1.0
+    }
+}
+
+/// How a block holds a projectile.
+@derive(Copy, Eq)
+enum Hold {
+    /// It flies.
+    Free,
+    /// It just met this block.
+    Struck { state: u16, shake: u8 },
+    /// It is inside of one.
+    Deep,
+    /// It stands in one from before, or close to another one.
+    Firm,
+    /// The block in which it stood is gone.
+    Lost,
+}
+
+fn Scene.hold_on<T: Terrain>(s: Scene<T>, one: Projectile, mut solids: Vec<Box>) -> Hold {
+    let at = one.body.at
+    let cell = at.cell()
+    let state = s.state(cell.x, cell.y, cell.z)
+    if state != 0 && s.is_inside(state, cell, at) { return .Deep }
+    if !one.shot.in_ground { return .Free }
+    if state == one.shot.state || !s.is_free(Box { low: at, high: at }.grown(HOLD), mut solids) { .Firm } else { .Lost }
+}
+
+/// Goes through a turn in which it is held so, or lets go.
+fn Projectile.hang(mut one: Projectile, hold: Hold) {
+    one.shot.in_ground = hold != .Free && hold != .Lost
+    match hold {
+        .Free => (),
+        .Struck { state, shake } => {
+            one.body.velocity = Spot {}
+            one.shot = Shot { state, shake, is_critical: false, pierces: 0, ..one.shot }
+            one.passed.clear()
+        },
+        .Deep => {
+            one.body.velocity = Spot {}
+            one.shot.life += 1
+        },
+        .Firm => { one.shot.life += 1 },
+        .Lost => {
+            let v = one.body.velocity
+            let (x, y, z) = (one.random.float() * FALL_SHARE, one.random.float() * FALL_SHARE, one.random.float() * FALL_SHARE)
+            one.body.velocity = Spot { x: v.x * x.to_f64(), y: v.y * y.to_f64(), z: v.z * z.to_f64() }
+            one.shot.life = 0
+        },
+    }
+}
+
+fn Scene.is_inside<T: Terrain>(s: Scene<T>, state: u16, c: Cell, at: Spot) -> bool {
+    let inside = at.minus(s.rules.ground.corner(state, c.x, c.y, c.z))
+    for part in s.rules.ground.solid(state) { if part.has_spot(inside) { return true } }
+    false
+}
+
+fn Box.has_spot(b: Box, at: Spot) -> bool { at.x >= b.low.x && at.x < b.high.x && at.y >= b.low.y && at.y < b.high.y && at.z >= b.low.z && at.z < b.high.z }
+
+fn Box.grown(b: Box, by: f64) -> Box {
+    let more = Spot { x: by, y: by, z: by }
+    Box { low: b.low.minus(more), high: b.high.plus(more) }
+}
+
+fn Box.feet(b: Box) -> Spot { Spot { x: (b.low.x + b.high.x) / 2.0, y: b.low.y, z: (b.low.z + b.high.z) / 2.0 } }
+
+fn Box.middle(b: Box) -> Spot { Spot { x: (b.low.x + b.high.x) / 2.0, y: (b.low.y + b.high.y) / 2.0, z: (b.low.z + b.high.z) / 2.0 } }
+
+/// Where a way first comes into the box, and through which side. One that begins inside never comes in.
+fn Box.entry_side(b: Box, from: Spot, way: Spot) -> Option<(f64, u8)> {
+    let best: Option<(f64, u8)> = .None
+    for (low, high, start, length, first) in [
+        (b.low.x, b.high.x, from.x, way.x, 4u8), (b.low.y, b.high.y, from.y, way.y, 0u8), (b.low.z, b.high.z, from.z, way.z, 2u8),
+    ] {
+        if length == 0.0 { continue }
+        let share = ((if length > 0.0 { low } else { high }) - start) / length
+        if share < 0.0 || share > 1.0 || best is .Some(found) && found.0 <= share { continue }
+        let at = from.plus(way.times(share))
+        let is_on = (first == 4 || is_between(b.low.x, at.x, b.high.x)) && (first == 0 || is_between(b.low.y, at.y, b.high.y)) && (first == 2 || is_between(b.low.z, at.z, b.high.z))
+        if is_on { best = .Some((share, if length > 0.0 { first } else { first + 1 })) }
+    }
+    best
+}
+
+fn is_between(low: f64, at: f64, high: f64) -> bool { at > low - GRAZE && at < high + GRAZE }
+
+fn Box.entry(b: Box, from: Spot, way: Spot) -> Option<Spot> {
+    let (share, _) = b.entry_side(from, way)?
+    if share > 0.0 { .Some(from.plus(way.times(share))) } else { .None }
+}
+
+/// Where an arrow meets somebody. In the space around him it only counts if nothing is between there and him.
+fn Scene.reach<T: Terrain>(s: Scene<T>, box: Box, margin: f64, from: Spot, way: Spot) -> Option<Spot> {
+    if box.entry(from, way) is .Some(at) { return .Some(at) }
+    if margin > 0.0 && box.grown(margin).entry(from, way) is .Some(at) {
+        let inward = s.leg(at, box.middle().minus(at)).to.minus(at)
+        if box.entry(at, inward) is .Some(_) { return .Some(at) }
+    }
+    .None
+}
+
+/// The way up to the first block that stops it.
+fn Scene.leg<T: Terrain>(s: Scene<T>, from: Spot, wanted: Spot) -> Stretch {
+    // High up the end is rounded, and vanilla goes to that one.
+    let way = from.plus(wanted).minus(from)
+    let c = from.cell()
+    let end = from.plus(way).cell()
+    let (step_x, next_x, each_x) = crossings(from.x, way.x)
+    let (step_y, next_y, each_y) = crossings(from.y, way.y)
+    let (step_z, next_z, each_z) = crossings(from.z, way.z)
+    let first = s.dent_in_moving(from, way)
+    while true {
+        if s.dent_in(c, from, way) is .Some(found) {
+            if first is .None || found.0 < (first ?? found).0 { first = .Some(found) }
+            break
+        }
+        let nearest = std.num.min(next_x, std.num.min(next_y, next_z))
+        if c == end || nearest > 1.0 { break }
+        // Exactly through a corner it is the cell in z that counts, as in vanilla.
+        if next_z == nearest {
+            c = c.plus(0, 0, step_z)
+            next_z += each_z
+        } else if next_y == nearest {
+            c = c.plus(0, step_y, 0)
+            next_y += each_y
+        } else {
+            c = c.plus(step_x, 0, 0)
+            next_x += each_x
+        }
+    }
+    if first is .Some((_, dent)) { Stretch { to: dent.at, dent: .Some(dent) } } else { Stretch { to: from.plus(way) } }
+}
+
+fn Scene.dent_in<T: Terrain>(s: Scene<T>, c: Cell, from: Spot, way: Spot) -> Option<(f64, Dent)> {
+    let state = s.state(c.x, c.y, c.z)
+    if state == 0 { return .None }
+    let corner = s.rules.ground.corner(state, c.x, c.y, c.z)
+    let best: Option<(f64, u8)> = .None
+    for part in s.rules.ground.solid(state) {
+        let .Some(found) = part.entry_side(from.minus(corner), way) else { continue }
+        if best is .None || found.0 < (best ?? found).0 { best = .Some(found) }
+    }
+    let (share, side) = best?
+    .Some((share, Dent { cell: c, side, at: from.plus(way.times(share)) }))
+}
+
+/// The same for the blocks that a piston moves now.
+fn Scene.dent_in_moving<T: Terrain>(s: Scene<T>, from: Spot, way: Spot) -> Option<(f64, Dent)> {
+    let best: Option<(f64, Dent)> = .None
+    for solid in s.moving {
+        let .Some((share, side)) = solid.entry_side(from, way) else { continue }
+        let at = from.plus(way.times(share))
+        if best is .None || share < (best?).0 { best = .Some((share, Dent { cell: at.plus(way.times(0.0000001)).cell(), side, at })) }
+    }
+    best
+}

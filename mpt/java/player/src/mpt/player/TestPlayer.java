@@ -391,6 +391,8 @@ final class TestPlayer {
             }
             case "use-ahead" -> useAhead(action.get("reach").getAsDouble());
             case "use-offhand" -> useItem(InteractionHand.OFF_HAND);
+            case "release" -> play(new ServerboundPlayerActionPacket(
+                ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM, BlockPos.ZERO, Direction.DOWN));
             case "command" -> {
                 String text = action.get("text").getAsString();
                 play(new ServerboundChatCommandPacket(text.startsWith("/") ? text.substring(1) : text));

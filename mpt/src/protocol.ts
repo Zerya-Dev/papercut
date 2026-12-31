@@ -133,6 +133,8 @@ export type Action =
   | { kind: "use-ahead"; reach: number }
   /** A right click into the air with the other hand. */
   | { kind: "use-offhand" }
+  /** Lets go of the item in use, such as a drawn bow. */
+  | { kind: "release" }
 
 export type BreakPhase = "start" | "stop" | "give-up"
 

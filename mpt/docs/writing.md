@@ -83,6 +83,7 @@ lowest corner comes to `at`. After that it is like `scene.place`, and both can b
   side, so `use("0 0 0", { face: "east" })` places at `1 0 0`. `{ at: "0.5 1 0.1" }` is an exact point in the block, for
   doors, slabs and trapdoors.
 - `hold(item)` takes item names: `redstone`, not `redstone_wire`.
+- `useAhead(0.1)` uses the item in hand in the air; `release()` lets go of it, as a bow needs.
 - Blocks that look at the player, such as pistons and observers, use yaw and pitch: `moveTo(place, { yaw, pitch })`.
 
 ## Ticks

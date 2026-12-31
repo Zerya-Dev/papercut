@@ -92,6 +92,8 @@ export interface Player {
   useAhead(reach: number): Promise<void>
   /** A right click into the air with the other hand. */
   useOffhand(): Promise<void>
+  /** Lets go of the item in use, such as a drawn bow. */
+  release(): Promise<void>
   /** What this player sees at a position now. */
   block(pos: string): string
   /** A hash of all changes this player has seen, to check a machine with too many of them to keep. */
@@ -634,6 +636,7 @@ export class Run {
       select: async (slot) => act({ kind: "select", slot }),
       useAhead: async (reach) => act({ kind: "use-ahead", reach }),
       useOffhand: async () => act({ kind: "use-offhand" }),
+      release: async () => act({ kind: "release" }),
       received: () => this.#do(`what ${name} received`, () => this.#session.received(name)),
       items: () => this.#do(`items of ${name}`, () => this.#session.inventory(name)),
       digest: () => this.#digest(name),
