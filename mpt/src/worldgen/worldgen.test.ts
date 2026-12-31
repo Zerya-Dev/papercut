@@ -228,9 +228,9 @@ test("says in which fields a mob differs", async () => {
   expect(output).toContain("the pig differs in yaw, variant")
 })
 
-test("a side without mobs fails only if they were asked for", async () => {
+test("a side without mobs fails", async () => {
   const layers = ["--layers", "terrain,features,mobs", "--without", "mobs"]
-  expect(await run(layers, "live", "--count", "6")).toBe(0)
+  expect(await run(layers, "live", "--count", "6")).toBe(1)
   expect(output).toContain("layers terrain, features, not compared: mobs\n")
   await expect(run(layers, "live", "--layer", "mobs")).rejects.toThrow("papercut makes none of these layers: mobs")
   expect(await run(layers, "live", "--layer", "features", "--layer", "mobs", "--count", "6")).toBe(1)

@@ -8,6 +8,16 @@ priv const LEAST_RATE: f32 = 0.01
 priv const MOST_RATE: f32 = 64.0
 priv const MAX_UNANSWERED: u64 = 10
 
+/// Somebody who carries others, and all of those in their order.
+@derive(Eq, Show)
+pub struct Ride { pub vehicle: i32, pub riders: Vec<i32> }
+
+fn Ride.packet(r: Ride) -> PlayOut { .SetPassengers { vehicle: VarInt(r.vehicle), riders: [VarInt(id) for id in r.riders] } }
+
+/// What a client has to hear in order when the server moves its player.
+@derive(Eq, Show)
+enum Jump { To { teleport: Teleport }, Riders { ride: Ride } }
+
 @derive(Copy, Eq, Show)
 pub struct Teleport { pub id: i32, pub place: Place, pub look: Look }
 
@@ -46,13 +56,15 @@ pub struct Seat {
     pub tuned: Vec<entity.Tuned> = [],
     pub aura: world.Aura = world.Aura {},
     pub sight: world.Sight = world.Sight {},
+    /// What the player rides, with everybody on it.
+    pub ride: Option<Ride> = .None,
     /// What the client has in its slots.
     pub pockets: Pockets,
     /// The same for a window that is open besides the own one.
     priv open: Option<Pockets> = .None,
     /// Windows that the world has closed and the client does not know of.
     pub closed: Vec<u8> = [],
-    priv outfit: [item.Stack; 6],
+    priv outfit: [item.Stack; 8],
     priv uses: world.UsedHand,
     priv selected: i32,
     priv teleports: i32,
@@ -102,7 +114,7 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
         uses: .None,
         seen: Set.new(),
         pockets: Pockets.new(),
-        outfit: [item.Stack {}; 6],
+        outfit: [item.Stack {}; 8],
         selected: 0,
         teleports: 0,
         confirmed: 0,
@@ -122,7 +134,7 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
 pub fn Seat.body(s: Seat) -> Body {
     Body {
         place: s.place, look: s.look, on_ground: s.on_ground, outfit: s.outfit, sneaking: s.sneaking,
-        sprinting: s.sprinting, flying: s.flying, mode: s.mode, settings: s.settings, uses: s.uses, is_alight: s.sight.is_alight,
+        sprinting: s.sprinting, flying: s.flying, mode: s.mode, settings: s.settings, uses: s.uses, is_alight: s.sight.is_alight, is_riding: s.ride.is_some(),
     }
 }
 
@@ -265,6 +277,23 @@ pub fn Seat.follow(mut s: Seat, engine: world.Engine) -> Teleport {
     s.teleport(place, look)
 }
 
+/// Learns whom the player rides, and goes along.
+fn Seat.ride_along(mut s: Seat, engine: world.Engine) {
+    let vehicle = engine.world.shown_vehicle(s.player.raw.to_i32())
+    if vehicle.is_none() && s.ride.is_none() { return }
+    s.touched = true
+    s.ride = .None
+    let .Some(id) = vehicle else { return }
+    s.ride = .Some(Ride { vehicle: id, riders: engine.world.shown_riders(id) })
+    for p in engine.world.players {
+        if p.id != s.player { continue }
+        let place = Place { x: p.x, y: p.y, z: p.z }
+        s.looks_anew = s.looks_anew || place != s.place
+        s.place = place
+        s.on_ground = false
+    }
+}
+
 /// Commands go to their own list because they run before the other packets of a step.
 pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.Input>, mut rest: Vec<world.Input>) {
     let player = s.player
@@ -274,14 +303,19 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             if id != s.teleports || settled { return }
             s.confirmed = id
             s.ignoring = false
-            s.go(place, look, false)
+            s.go(if s.ride.is_some() { s.place } else { place }, look, false)
             rest.push(s.movement())
             if s.sneaking || s.sprinting { rest.push(.Stand { player, sneaking: s.sneaking, sprinting: s.sprinting }) }
         },
         .Move { place, look, on_ground } => {
             if s.ignoring || !settled { return }
-            s.go(place ?? s.place, look ?? s.look, on_ground)
+            // Whoever rides is where the world puts him.
+            s.go(if s.ride.is_some() { s.place } else { place ?? s.place }, look ?? s.look, on_ground && s.ride.is_none())
             rest.push(s.movement())
+        },
+        .Drive { place, look, on_ground } => {
+            if s.ignoring || !settled { return }
+            rest.push(.Drive { player, x: place.x, y: place.y, z: place.z, yaw: look.yaw, pitch: look.pitch, on_ground })
         },
         .UseBlock { main_hand, pos, face, point, sequence } => {
             if s.ignoring || !settled || !main_hand {

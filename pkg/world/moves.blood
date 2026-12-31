@@ -36,6 +36,12 @@ fn World.begin_moves(mut w: World) {
         p.moves = 0
         p.walked = 0.0
         p.has_just_come = p.leap == .Ordered
+        p.ride_start = .None
+    }
+    if w.herd.rides.is_empty() { return }
+    for i in 0..w.players.len() {
+        let root = w.herd.rides.root_of(w.players[i].id.number())
+        if w.herd.find(root) is .Some(v) { w.players[i].ride_start = .Some((root, w.herd.bodies[v].at)) }
     }
 }
 
@@ -101,6 +107,7 @@ fn Player.arrive(mut p: Player, to: Arrival) -> f64 {
     p.y = to.spot.y
     p.z = to.spot.z
     p.on_ground = to.on_ground
+    p.stands = to.on_ground
     p.flying = to.flying
     p.moved = true
     landing
@@ -110,6 +117,7 @@ fn Player.arrive(mut p: Player, to: Arrival) -> f64 {
 /// else that it does from the wrong place counts.
 fn World.move_player(mut w: World, blocks: Blocks, i: u64, to: Arrival) {
     if w.players[i].teleported { return }
+    if w.is_riding(i) { return w.look_around(i, to) }
     let accepted = w.accepts_move(blocks, i, to)
     let landing: f64 = 0.0
     if accepted {
@@ -119,11 +127,72 @@ fn World.move_player(mut w: World, blocks: Blocks, i: u64, to: Arrival) {
         w.players[i].teleported = true
         w.outputs.push(.PlayerTeleported { player: w.players[i].id })
     }
-    w.players[i].yaw = wrap_degrees(to.yaw.to_f64()).to_f32()
-    w.players[i].pitch = std.num.clamp(to.pitch, -90.0, 90.0)
-    w.players[i].changed = true
+    w.look_around(i, to)
     if w.players[i].mode.is_mortal() {
         if w.is_caught(blocks, i) { w.players[i].fall = 0.0 } else { w.land_player(blocks, i, landing) }
     }
     w.learn_from_place(blocks, i)
+}
+
+/// Somebody who rides is where his vehicle is, whatever his client says.
+fn World.look_around(mut w: World, i: u64, to: Arrival) {
+    if w.players[i].leap == .Ordered { w.players[i].leap = .Ready }
+    w.players[i].yaw = wrap_degrees(to.yaw.to_f64()).to_f32()
+    w.players[i].pitch = std.num.clamp(to.pitch, -90.0, 90.0)
+    w.players[i].changed = true
+}
+
+/// A client that only sits on a vehicle hears so often where it is.
+const CORRECTION_PAUSE: u64 = 20
+const VEHICLE_STEP: f64 = 1.0
+
+/// Whether the vehicle that he steers may be there. The same limits as for his own way, but from the place at the beginning of the tick.
+fn World.accepts_drive(mut w: World, blocks: Blocks, i: u64, v: u64, to: entity.Claim) -> bool {
+    let .Some((_, start)) = w.players[i].ride_start else { return false }
+    if to.at.minus(start).square() > LONGEST_MOVE * LONGEST_MOVE { return false }
+    if w.leads_into_closed(i, Spot { x: to.at.x, y: to.at.y, z: to.at.z }) { return false }
+    let body = w.herd.bodies[v]
+    let (from, goal) = (body.box(), entity.Box.around(to.at, body.half, body.height))
+    if w.has_new_obstacle(blocks, slim(goal), .Some(slim(from))) { return false }
+    let now = w.moment()
+    let step = std.num.max(w.herd.lives[v].value(.StepHeight), VEHICLE_STEP)
+    blocks.scene(w.chunks, w.people, [], now).is_open_way(from, to.at.minus(body.at), step)
+}
+
+/// What a body fills for `World.has_new_obstacle`.
+fn slim(b: entity.Box) -> Box {
+    Box {
+        low: Spot { x: b.low.x + BODY_SLACK, y: b.low.y + BODY_SLACK, z: b.low.z + BODY_SLACK },
+        high: Spot { x: b.high.x - BODY_SLACK, y: b.high.y - BODY_SLACK, z: b.high.z - BODY_SLACK },
+    }
+}
+
+/// Where the lowest vehicle below him is, as his client has it. Only whoever steers it decides that.
+fn World.drive(mut w: World, blocks: Blocks, i: u64, to: entity.Claim) {
+    if w.players[i].teleported || w.players[i].leap == .Ordered || !w.is_riding(i) { return }
+    let person = w.person(i)
+    let .Some(v) = w.herd.find(person.root) else { return }
+    if !w.herd.is_steered_by(blocks.entities, v, person) {
+        if to.at.minus(w.herd.bodies[v].at).square() <= 1.0 {
+            if w.tick - w.players[i].corrected <= CORRECTION_PAUSE && w.players[i].corrected != 0 { return }
+            w.players[i].corrected = w.tick
+            w.players[i].changed = true
+        }
+        w.put_vehicle_back(i, v)
+        return
+    }
+    let was_there = w.players[i].ride_start is .Some((root, _)) && root == person.root
+    if !was_there { return }
+    if !w.accepts_drive(blocks, i, v, to) { return w.put_vehicle_back(i, v) }
+    let now = w.moment()
+    let scene = entity.Scene<Chunks> { shelf: .Some(blocks.shelf(w.variants)), ..blocks.scene(w.chunks, w.people, w.pistons.solids, now) }
+    w.herd.drive(scene, v, to)
+    w.take_seat(blocks, i)
+    w.settle_rides(blocks)
+    w.collect_events()
+}
+
+fn World.put_vehicle_back(mut w: World, i: u64, v: u64) {
+    let body = w.herd.bodies[v]
+    w.outputs.push(.VehiclePutBack { player: w.players[i].id, at: body.at, yaw: body.yaw, pitch: body.pitch })
 }

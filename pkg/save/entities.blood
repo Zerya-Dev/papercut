@@ -1,23 +1,17 @@
 namespace save
 
-const ITEM: str = "minecraft:item"
-const FALLING_BLOCK: str = "minecraft:falling_block"
-const ORB: str = "minecraft:experience_orb"
-/// As in vanilla, whoever is faster begins at rest.
-const FASTEST: f64 = 10.0
-
 /// What Papercut takes out of the record of a chunk. All others stay in it as they are: unknown kinds, items that are not
 /// known, and whoever carries somebody.
 fn Names.read_guests(n: Names, bytes: [u8]) -> world.Business fails { Unreadable } {
     let found = world.Business.new()
     for c in entities_of(bytes)? {
-        if n.read_drop(c) is .Some(drop) {
+        if world.read_saved_drop(n, c) is .Some(drop) {
             found.drops.push(drop)
-        } else if n.read_fall(c) is .Some(one) {
+        } else if world.read_saved_fall(n, c) is .Some(one) {
             found.falling.push(one)
-        } else if read_orb(c) is .Some(orb) {
+        } else if world.read_saved_orb(c) is .Some(orb) {
             found.orbs.push(orb)
-        } else if n.read_mob(c) is .Some(mob) { found.mobs.push(mob) }
+        } else if world.read_saved_mob(n, c) is .Some(mob) { found.mobs.push(mob) }
     }
     found
 }
@@ -35,251 +29,16 @@ fn entities_of(bytes: [u8]) -> Vec<nbt.Compound> fails { Unreadable } {
 fn Names.write_guests(n: Names, pos: world.ChunkPos, now: world.Business, before: [u8]) -> Option<Vec<u8>> fails { Unreadable } {
     let list: Vec<nbt.Value> = []
     if !before.is_empty() {
-        for c in move entities_of(before)? { if n.read_drop(c).is_none() && n.read_fall(c).is_none() && read_orb(c).is_none() && n.read_mob(c).is_none() { list.push(.Compound(move c)) } }
+        for c in move entities_of(before)? { if world.read_saved_drop(n, c).is_none() && world.read_saved_fall(n, c).is_none() && world.read_saved_orb(c).is_none() && world.read_saved_mob(n, c).is_none() { list.push(.Compound(move c)) } }
     }
-    for mob in now.mobs { list.push(.Compound(n.mob_fields(mob))) }
-    for drop in now.drops { list.push(.Compound(n.drop_fields(drop))) }
-    for one in now.falling { list.push(.Compound(n.fall_fields(one))) }
-    for orb in now.orbs { list.push(.Compound(orb_fields(orb))) }
+    for mob in now.mobs { list.push(.Compound(world.mob_fields(n, mob))) }
+    for drop in now.drops { list.push(.Compound(world.drop_fields(n, drop))) }
+    for one in now.falling { list.push(.Compound(world.fall_fields(n, one))) }
+    for orb in now.orbs { list.push(.Compound(world.orb_fields(orb))) }
     if list.is_empty() { return .None }
     let root = nbt.Compound.new()
     root.set("DataVersion", .Int(DATA_VERSION))
     root.set("Position", .Ints([pos.x, pos.z]))
     root.set("Entities", .List(nbt.List.of(list)))
     .Some(nbt.write_file(nbt.Root { fields: root }))
-}
-
-fn carries_somebody(c: nbt.Compound) -> bool { if c.list("Passengers") is .Some(list) { !list.items().is_empty() } else { false } }
-
-fn uuid_of(c: nbt.Compound, name: str) -> Option<(u64, u64)> {
-    let .Ints(parts) = c.get(name)? else { return .None }
-    if parts.len() != 4 { return .None }
-    .Some((joined(parts[0], parts[1]), joined(parts[2], parts[3])))
-}
-
-fn joined(high: i32, low: i32) -> u64 { high.to_u32().to_u64() << 32 | low.to_u32().to_u64() }
-
-fn uuid_value(uuid: (u64, u64)) -> nbt.Value {
-    .Ints([(uuid.0 >> 32).to_u32().to_i32(), (uuid.0 & 0xffffffff).to_u32().to_i32(), (uuid.1 >> 32).to_u32().to_i32(), (uuid.1 & 0xffffffff).to_u32().to_i32()])
-}
-
-fn spot_of(numbers: [f64]) -> entity.Spot { entity.Spot { x: numbers[0], y: numbers[1], z: numbers[2] } }
-
-fn motion_of(c: nbt.Compound) -> entity.Spot {
-    let parts = numbers_of(c, "Motion", 3) ?? [0.0, 0.0, 0.0]
-    spot_of([if part.abs() > FASTEST { 0.0 } else { part } for part in parts])
-}
-
-/// In the range of the short numbers that vanilla has in its files.
-fn ticks_of(c: nbt.Compound, name: str, fallback: i32) -> i32 { std.num.clamp(whole_i32(c, name, fallback), -32768, 32767) }
-
-/// Frost is only in a file while there is some.
-fn write_frost(mut c: nbt.Compound, frost: i32) { if frost > 0 { c.set("TicksFrozen", .Int(frost)) } else { c.remove("TicksFrozen") } }
-
-fn whole_i32(c: nbt.Compound, name: str, fallback: i32) -> i32 {
-    std.num.clamp(c.whole(name) ?? fallback.to_i64(), std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
-}
-
-fn Names.read_mob(n: Names, c: nbt.Compound) -> Option<entity.KeptMob> {
-    let kind = n.by_mob.lookup_str(full_name(c.text("id")?))?
-    if carries_somebody(c) { return .None }
-    let at = numbers_of(c, "Pos", 3)?
-    let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
-    let base = n.mobs[kind.to_u64()].base
-    let (values, modifiers) = read_attributes(c, { place => n.usual(kind, place) })
-    .Some(entity.KeptMob {
-        kind, uuid: uuid_of(c, "UUID")?, at: spot_of(at), velocity: motion_of(c), yaw: turn[0].to_f32(), pitch: turn[1].to_f32(),
-        on_ground: (c.whole("OnGround") ?? 0) != 0, fall: c.number("fall_distance") ?? 0.0,
-        health: (c.number("Health") ?? base[entity.Attribute.MaxHealth.index()]).to_f32(), hurt_time: whole_i32(c, "HurtTime", 0),
-        death_time: whole_i32(c, "DeathTime", 0), fire: ticks_of(c, "Fire", 0), air: ticks_of(c, "Air", entity.FULL_AIR), frost: ticks_of(c, "TicksFrozen", 0), has_ai: (c.whole("NoAI") ?? 0) == 0, is_silent: (c.whole("Silent") ?? 0) != 0, has_gravity: has_gravity(c),
-        parts: read_parts(c, n.mobs[kind.to_u64()].parts), values, modifiers, extra: nbt.write_file(nbt.Root { fields: c.clone() }),
-    })
-}
-
-fn read_parts(c: nbt.Compound, which: [entity.Part]) -> entity.Parts {
-    let parts = entity.Parts.new()
-    for (name, usual) in parts.values(which) {
-        if c.get(name) is .Some(tag) && world.read_value(tag, usual) is .Some(value) { let _ = parts.fill(which, name, value) }
-    }
-    parts
-}
-
-pub fn short_name(name: str) -> str { if name.starts_with("minecraft:") { name["minecraft:".len()..].clone() } else { name.clone() } }
-
-fn has_gravity(c: nbt.Compound) -> bool { (c.whole("NoGravity") ?? 0) == 0 }
-
-fn Names.read_drop(n: Names, c: nbt.Compound) -> Option<entity.KeptDrop> {
-    if full_name(c.text("id")?) != ITEM || carries_somebody(c) { return .None }
-    let stack = n.read_stack(c.compound("Item")?)
-    if stack.is_empty() { return .None }
-    let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
-    .Some(entity.KeptDrop {
-        uuid: uuid_of(c, "UUID")?, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), yaw: turn[0].to_f32(), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, stack, health: std.num.clamp(c.whole("Health") ?? 5, 0, 255).to_u8(), fire: ticks_of(c, "Fire", 0), age: whole_i32(c, "Age", 0), wait: whole_i32(c, "PickupDelay", 0),
-        owner: uuid_of(c, "Owner") ?? entity.NO_OWNER, has_gravity: has_gravity(c), extra: nbt.write_file(nbt.Root { fields: c.clone() }),
-    })
-}
-
-/// What the file had for this one. Only what has changed since then is written, so nothing gets another form.
-fn fields_before(extra: [u8]) -> nbt.Compound {
-    if extra.is_empty() { return nbt.Compound.new() }
-    try { nbt.read_file(extra, MOST_STATE_BYTES)?.fields } catch { nbt.BadNbt { .. } => nbt.Compound.new() }
-}
-
-/// What every entity has. `was` is what `c` says about it, or nothing for a new one.
-fn change_body(mut c: nbt.Compound, uuid: (u64, u64), was: Option<Pose>, now: Pose) {
-    if uuid_of(c, "UUID") != .Some(uuid) { c.set("UUID", uuid_value(uuid)) }
-    if was.is_none() {
-        c.set("Fire", .Short(0))
-        c.set("Air", .Short(300))
-        c.set("Invulnerable", yes_or_no(false))
-        c.set("PortalCooldown", .Int(0))
-    }
-    let old = was ?? now
-    let is_new = was.is_none()
-    if is_new || old.at != now.at { c.set("Pos", three(now.at)) }
-    if is_new || old.velocity != now.velocity { c.set("Motion", three(now.velocity)) }
-    if is_new || old.yaw != now.yaw || old.pitch != now.pitch { c.set("Rotation", .List(nbt.List.of([.Float(now.yaw), .Float(now.pitch)]))) }
-    if is_new || old.fall != now.fall { c.set("fall_distance", .Double(now.fall)) }
-    if is_new || old.on_ground != now.on_ground { c.set("OnGround", yes_or_no(now.on_ground)) }
-}
-
-@derive(Copy)
-struct Pose { at: entity.Spot, velocity: entity.Spot, yaw: f32, pitch: f32, fall: f64, on_ground: bool }
-
-fn three(at: entity.Spot) -> nbt.Value { .List(nbt.List.of([.Double(at.x), .Double(at.y), .Double(at.z)])) }
-
-fn pose_of_mob(m: entity.KeptMob) -> Pose { Pose { at: m.at, velocity: m.velocity, yaw: m.yaw, pitch: m.pitch, fall: m.fall, on_ground: m.on_ground } }
-
-fn pose_of_drop(d: entity.KeptDrop) -> Pose { Pose { at: d.at, velocity: d.velocity, yaw: d.yaw, pitch: 0.0, fall: d.fall, on_ground: d.on_ground } }
-
-fn Names.mob_fields(n: Names, m: entity.KeptMob) -> nbt.Compound {
-    let kind = n.mobs[m.kind.to_u64()]
-    let c = fields_before(m.extra)
-    let was = n.read_mob(c)
-    let is_new = was.is_none()
-    if is_new {
-        c.set("id", .of(kind.name))
-        c.set("AbsorptionAmount", .Float(0.0))
-        c.set("FallFlying", yes_or_no(false))
-        c.change("Brain", { mut brain => brain.set("memories", .Compound(nbt.Compound.new())) })
-        c.set("LeftHanded", yes_or_no(false))
-        c.set("CanPickUpLoot", yes_or_no(false))
-        c.set("PersistenceRequired", yes_or_no(false))
-        if kind.parts.contains(.Growth) {
-            c.set("ForcedAge", .Int(0))
-            c.set("AgeLocked", yes_or_no(false))
-        }
-    }
-    change_body(mut c, m.uuid, if was is .Some(old) { .Some(pose_of_mob(old)) } else { .None }, pose_of_mob(m))
-    let old = was ?? m
-    if is_new || old.health != m.health { c.set("Health", .Float(m.health)) }
-    if is_new || old.hurt_time != m.hurt_time { c.set("HurtTime", short_value(m.hurt_time)) }
-    if is_new || old.death_time != m.death_time { c.set("DeathTime", short_value(m.death_time)) }
-    if old.fire != m.fire || is_new && m.fire != 0 { c.set("Fire", short_value(m.fire)) }
-    if old.air != m.air || is_new && m.air != entity.FULL_AIR { c.set("Air", short_value(m.air)) }
-    if old.frost != m.frost || is_new { write_frost(mut c, m.frost) }
-    let (before, now) = (old.parts.values(kind.parts), m.parts.values(kind.parts))
-    for i in 0..now.len() { if is_new || before[i] != now[i] { c.set(now[i].0, world.write_value(now[i].1)) } }
-    if old.has_ai != m.has_ai || is_new && !m.has_ai { c.set("NoAI", yes_or_no(!m.has_ai)) }
-    if old.is_silent != m.is_silent || is_new && m.is_silent { c.set("Silent", yes_or_no(m.is_silent)) }
-    if old.has_gravity != m.has_gravity || is_new && !m.has_gravity { c.set("NoGravity", yes_or_no(!m.has_gravity)) }
-    write_attributes(mut c, m.values, m.modifiers, { place => n.usual(m.kind, place) })
-    c
-}
-
-fn Names.usual(n: Names, kind: u16, place: u8) -> f64 {
-    let base = n.mobs[kind.to_u64()].base
-    if place.to_u64() < base.len() { base[place.to_u64()] } else { entity.ATTRIBUTES[place.to_u64()].1 }
-}
-
-fn short_value(number: i32) -> nbt.Value { .Short(std.num.clamp(number, -32768, 32767).to_i16()) }
-
-fn Names.drop_fields(n: Names, d: entity.KeptDrop) -> nbt.Compound {
-    let c = fields_before(d.extra)
-    let was = n.read_drop(c)
-    let is_new = was.is_none()
-    if is_new {
-        c.set("id", .of(ITEM))
-    }
-    change_body(mut c, d.uuid, if was is .Some(old) { .Some(pose_of_drop(old)) } else { .None }, pose_of_drop(d))
-    let old = was ?? d
-    if is_new || old.stack != d.stack {
-        let before: Option<nbt.Compound> = if c.compound("Item") is .Some(fields) { .Some(fields.to_owned()) } else { .None }
-        c.set("Item", .Compound(n.stack_fields(d.stack, before)))
-    }
-    if is_new || old.health != d.health { c.set("Health", .Short(d.health.to_i16())) }
-    if old.fire != d.fire || is_new && d.fire != 0 { c.set("Fire", short_value(d.fire)) }
-    if is_new || old.age != d.age { c.set("Age", short_value(d.age)) }
-    if is_new || old.wait != d.wait { c.set("PickupDelay", short_value(d.wait)) }
-    if old.has_gravity != d.has_gravity || is_new && !d.has_gravity { c.set("NoGravity", yes_or_no(!d.has_gravity)) }
-    if d.owner != old.owner || is_new && d.owner != entity.NO_OWNER { if d.owner == entity.NO_OWNER { c.remove("Owner") } else { c.set("Owner", uuid_value(d.owner)) } }
-    c
-}
-
-/// Nothing if Papercut does not know the block, so that it stays in the file.
-fn Names.read_fall(n: Names, c: nbt.Compound) -> Option<entity.KeptFall> {
-    if full_name(c.text("id")?) != FALLING_BLOCK || carries_somebody(c) { return .None }
-    let state = if c.get("BlockState") is .Some(value) { n.state_in(value)? } else { n.state_in(nbt.Value.of("minecraft:sand"))? }
-    let hurts = (c.whole("HurtEntities") ?? if n.name_of(state).ends_with("anvil") { 1 } else { 0 }) != 0
-    let harm = entity.Blow { amount: (c.number("FallHurtAmount") ?? 0.0).to_f32(), most: whole_i32(c, "FallHurtMax", 40) }
-    .Some(entity.KeptFall {
-        uuid: uuid_of(c, "UUID")?, state, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, age: whole_i32(c, "Time", 0), harm: if hurts { .Some(harm) } else { .None },
-        has_gravity: has_gravity(c), is_silent: (c.whole("Silent") ?? 0) != 0, leaves_item: (c.whole("DropItem") ?? 1) != 0,
-        vanishes: (c.whole("CancelDrop") ?? 0) != 0, extra: nbt.write_file(nbt.Root { fields: c.clone() }),
-    })
-}
-
-fn pose_of_fall(f: entity.KeptFall) -> Pose { Pose { at: f.at, velocity: f.velocity, yaw: 0.0, pitch: 0.0, fall: f.fall, on_ground: f.on_ground } }
-
-fn Names.fall_fields(n: Names, f: entity.KeptFall) -> nbt.Compound {
-    let c = fields_before(f.extra)
-    let was = n.read_fall(c)
-    let is_new = was.is_none()
-    if is_new { c.set("id", .of(FALLING_BLOCK)) }
-    change_body(mut c, f.uuid, if was is .Some(old) { .Some(pose_of_fall(old)) } else { .None }, pose_of_fall(f))
-    let old = was ?? f
-    if is_new || old.state != f.state { c.set("BlockState", n.state_value(f.state)) }
-    if is_new || old.age != f.age { c.set("Time", .Int(f.age)) }
-    if is_new || old.leaves_item != f.leaves_item { c.set("DropItem", yes_or_no(f.leaves_item)) }
-    if is_new || old.vanishes != f.vanishes { c.set("CancelDrop", yes_or_no(f.vanishes)) }
-    if is_new || old.harm != f.harm {
-        let harm = f.harm ?? entity.Blow { most: 40 }
-        c.set("HurtEntities", yes_or_no(f.harm.is_some()))
-        c.set("FallHurtAmount", .Float(harm.amount))
-        c.set("FallHurtMax", .Int(harm.most))
-    }
-    if old.has_gravity != f.has_gravity || is_new && !f.has_gravity { c.set("NoGravity", yes_or_no(!f.has_gravity)) }
-    if old.is_silent != f.is_silent || is_new && f.is_silent { c.set("Silent", yes_or_no(f.is_silent)) }
-    c
-}
-
-fn read_orb(c: nbt.Compound) -> Option<entity.KeptOrb> {
-    if full_name(c.text("id")?) != ORB || carries_somebody(c) { return .None }
-    let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
-    let lying = world.Lying.read(c)
-    .Some(entity.KeptOrb {
-        uuid: uuid_of(c, "UUID")?, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: lying.velocity, yaw: turn[0].to_f32(), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, value: lying.points, count: lying.count, age: lying.age, health: lying.health, fire: lying.fire, has_gravity: has_gravity(c),
-        extra: nbt.write_file(nbt.Root { fields: c.clone() }),
-    })
-}
-
-fn pose_of_orb(o: entity.KeptOrb) -> Pose { Pose { at: o.at, velocity: o.velocity, yaw: o.yaw, pitch: 0.0, fall: o.fall, on_ground: o.on_ground } }
-
-fn orb_fields(o: entity.KeptOrb) -> nbt.Compound {
-    let c = fields_before(o.extra)
-    let was = read_orb(c)
-    let is_new = was.is_none()
-    if is_new { c.set("id", .of(ORB)) }
-    change_body(mut c, o.uuid, if was is .Some(old) { .Some(pose_of_orb(old)) } else { .None }, pose_of_orb(o))
-    let old = was ?? o
-    if is_new || old.value != o.value { c.set("Value", short_value(o.value)) }
-    if is_new || old.count != o.count { c.set("Count", .Int(o.count)) }
-    if is_new || old.age != o.age { c.set("Age", short_value(o.age)) }
-    if is_new || old.health != o.health { c.set("Health", short_value(o.health)) }
-    if old.has_gravity != o.has_gravity || is_new && !o.has_gravity { c.set("NoGravity", yes_or_no(!o.has_gravity)) }
-    if old.fire != o.fire || is_new && o.fire != 0 { c.set("Fire", short_value(o.fire)) }
-    c
 }

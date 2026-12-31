@@ -99,8 +99,11 @@ struct Frame {
     day_time: i64,
     difficulty: world.Difficulty,
     limits_crafting: bool,
+    respawns_at_once: bool,
     outputs: Vec<world.Output>,
-    teleports: Vec<(world.PlayerId, Teleport)>,
+    teleports: Vec<(world.PlayerId, Jump)>,
+    /// The new places of those who lost their vehicle.
+    unseated: Vec<(world.PlayerId, Teleport)> = [],
     /// Whose own arm the server moves.
     arms: Vec<(world.PlayerId, Hand)>,
     acks: Vec<(world.PlayerId, i32)>,
@@ -262,6 +265,14 @@ fn Frame.shown_stacks(f: Frame) -> Vec<item.Stack> {
         match notice.news {
             .ThingAppears { thing } => if thing.looks is .Item { stack, .. } { shown.push(stack) },
             .ThingChanges { looks: .Item { stack, .. }, .. } => shown.push(stack),
+            .Appears { portrait } => for (_, stack) in portrait.worn { shown.push(stack) },
+            _ => (),
+        }
+    }
+    for notice in f.herd.events {
+        match notice.news {
+            .Appears { portrait } => for (_, stack) in portrait.worn { shown.push(stack) },
+            .Dressed { news, .. } => for (_, stack) in news { shown.push(stack) },
             _ => (),
         }
     }
@@ -278,7 +289,7 @@ fn Frame.shown_stacks(f: Frame) -> Vec<item.Stack> {
 /// `PlayerJoined`. False once `run` has ended.
 pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]) -> bool {
     let frame = Frame {
-        tick: engine.world.tick.to_i64(), age: engine.world.age(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, limits_crafting: engine.world.limits_crafting, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
+        tick: engine.world.tick.to_i64(), age: engine.world.age(), day_time: engine.world.day_time, difficulty: engine.world.difficulty, limits_crafting: engine.world.limits_crafting, respawns_at_once: engine.world.respawns_at_once, outputs: outputs.to_vec(), teleports: [], arms: [], acks: [],
         views: [], chunks: ChunkNews {}, light: LightNews {}, people: People { present: [], gone: [] }, herd: HerdNews {}, bags: [], watched: [], taken: [], reborn: [], returned: [], places: [],
     }
     n.seats.with { mut seats =>
@@ -289,6 +300,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                 s.looks_anew = true
             }
         }
+        for s in mut seats { if s.in_world { s.ride_along(engine) } }
         for output in outputs {
             match output {
                 .PlayerJoined { player } => {
@@ -299,13 +311,15 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                             let returned = s.returned(engine)
                             s.tuned = returned.tuned.clone()
                             frame.returned.push(returned)
-                            frame.teleports.push((player, s.follow(engine)))
+                            frame.teleports.push((player, .To { teleport: s.follow(engine) }))
                         }
                     }
                 },
                 .PlayerTeleported { player } => {
-                    for s in mut seats { if s.player == player { frame.teleports.push((player, s.follow(engine))) } }
+                    for s in mut seats { if s.player == player { frame.teleports.push((player, .To { teleport: s.follow(engine) })) } }
                 },
+                .Unseated { player, .. } => for s in mut seats { if s.player == player { frame.unseated.push((player, s.follow(engine))) } },
+                .RidersTold { player, vehicle, riders } => frame.teleports.push((player, .Riders { ride: Ride { vehicle, riders: riders.clone() } })),
                 .BlockAck { player, sequence } => {
                     for s in mut seats { if s.player == player { s.acknowledge(sequence) } }
                 },
@@ -346,7 +360,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
                     for s in mut seats {
                         if s.player == player {
                             s.aura = world.Aura {}
-                            s.sight = world.Sight {}
+                            s.sight = world.UNSEEN
                             let seen = [other.to_i32() for other in everybody if s.seen.contains(other)]
                             s.start_anew()
                             frame.reborn.push(Reborn { player, mode: s.mode, experience: experience_of(engine, player), seen })
@@ -364,13 +378,14 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
             t.hear_all(engine, outputs, seats, mut frame.herd)
             for output in outputs {
                 match output {
-                    .HandUsed { player, .. } | .PlayerTuned { player, .. } | .AuraChanged { player, .. } | .AbsorptionChanged { player, .. } | .PlightSeen { player, .. } | .BubblesRose { player } | .PlayerHurt { player, .. } | .PlayerDied { player, .. } | .PlayerVanished { player } => {
+                    .HandUsed { player, .. } | .PlayerTuned { player, .. } | .AuraChanged { player, .. } | .AbsorptionChanged { player, .. } | .PlightSeen { player, .. } | .BubblesRose { player } | .PlayerHurt { player, .. } | .PlayerThrown { player, .. } | .PlayerDied { player, .. } | .PlayerVanished { player } => {
                         let viewers = [s.player.raw for s in seats if s.player == player || s.seen.contains(player.raw)]
                         frame.watched.push((player, frame.herd.audience(viewers)))
                     },
-                    .ItemTaken { player, drop, .. } => {
+                    .ItemTaken { by, drop, .. } => {
                         let viewers = t.viewers_of_drop(drop)
-                        if !viewers.contains(player.raw) { viewers.push(player.raw) }
+                        let player = by.to_u32()
+                        if !viewers.contains(player) && seats.any({ s => s.player.raw == player }) { viewers.push(player) }
                         frame.taken.push(frame.herd.audience(viewers))
                     },
                     .WindowClosed { player, number } => { for s in mut seats { if s.player == player { s.closed.push(number) } } },
@@ -388,7 +403,7 @@ pub fn Network.publish(n: Network, engine: world.Engine, outputs: [world.Output]
             if std.mem.replace(mut s.returns, false) {
                 if s.look_into_bag(engine) is .Some(news) { frame.bags.push((s.player, move news)) }
                 frame.returned.push(s.returned(engine))
-                frame.teleports.push((s.player, s.follow(engine)))
+                frame.teleports.push((s.player, .To { teleport: s.follow(engine) }))
             }
             frame.places.push((s.player, s.place))
             if s.take_ack() is .Some(sequence) { frame.acks.push((s.player, sequence)) }

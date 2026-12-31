@@ -5,7 +5,9 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import mpt.driver.Driver;
 import mpt.driver.LevelInternals;
+import mpt.driver.Spawning;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.BlockEventData;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,6 +36,13 @@ public abstract class ServerLevelMixin implements LevelInternals {
     @Inject(method = "getSeed", at = @At("HEAD"), cancellable = true)
     private void mpt$seedOfReset(CallbackInfoReturnable<Long> info) {
         info.setReturnValue(Driver.seed());
+    }
+
+    @Inject(method = "addEntity", at = @At("RETURN"))
+    private void mpt$tellSpawning(Entity entity, CallbackInfoReturnable<Boolean> info) {
+        if (info.getReturnValueZ()) {
+            Spawning.added(entity);
+        }
     }
 
     @Override

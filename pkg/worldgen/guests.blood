@@ -1,0 +1,119 @@
+namespace worldgen
+
+/// Who or what a structure brings along.
+pub enum Guest {
+    Mob { birth: entity.Birth },
+    Thing { thing: Thing },
+}
+
+/// What is no mob: a frame, a cart, a cushion. TODO: the server has none of them yet, only comparisons with vanilla look at it.
+@derive(Eq, Show)
+pub struct Thing { pub name: str, pub at: entity.Spot, pub yaw: f32 = 0.0, pub fields: Vec<(str, str)> = [] }
+
+/// An entity of a template, at places of the template.
+struct Resident {
+    /// Whether it comes depends on this block.
+    block: Pos,
+    at: entity.Spot,
+    yaw: f32 = 0.0,
+    /// Empty once somebody has read it.
+    fields: nbt.Compound,
+    guest: Option<Guest> = .None,
+}
+
+/// Without this nobody comes with structures. `read` makes somebody of the saved data of a template, except for the place.
+pub fn Decorator.meet(mut d: Decorator, rules: entity.Rules, read: (nbt.Compound) -> Option<Guest>) {
+    d.mobs = rules.clone()
+    for i in 0..d.templates.len() {
+        for k in 0..d.templates[i].residents.len() {
+            let fields = std.mem.take(mut d.templates[i].residents[k].fields)
+            d.templates[i].residents[k].guest = read(fields)
+        }
+    }
+}
+
+fn read_resident(mut r: nbt.Reader) -> Resident fails { nbt.BadNbt } {
+    let resident = Resident { block: Pos { x: 0, y: 0, z: 0 }, at: entity.Spot {}, fields: nbt.Compound.new() }
+    while r.next()? is .Some(kind) {
+        if r.name_is("blockPos") && kind == .List { resident.block = read_block_pos(mut r)? } else if r.name_is("pos") && kind == .List {
+            let .List(list) = r.value(.List, LARGEST_TEMPLATE, nbt.DEEPEST)? else { continue }
+            let at = [one.number() ?? 0.0 for one in list.items()]
+            if at.len() == 3 { resident.at = entity.Spot { x: at[0], y: at[1], z: at[2] } }
+        } else if r.name_is("nbt") && kind == .Compound {
+            let .Compound(fields) = r.value(.Compound, LARGEST_TEMPLATE, nbt.DEEPEST)? else { continue }
+            if fields.list("Rotation") is .Some(turn) { for one in turn.items() { resident.yaw = (one.number() ?? 0.0).to_f32(); break } }
+            resident.fields = fields
+        } else { let _ = r.skip(kind)? }
+    }
+    resident
+}
+
+/// Lets in who lives in a template. Its blocks are there already.
+fn Decorator.let_in(d: Decorator, mut a: Area, template: Template, stance: Stance) {
+    for resident in template.residents {
+        if !stance.allows(stance.place(resident.block)) { continue }
+        let .Some(guest) = resident.guest else { continue }
+        let (at, yaw) = (stance.spot(resident.at), stance.yaw(resident.yaw))
+        match guest {
+            .Thing { thing } => a.chunks[4].guests.push(.Thing { thing: Thing { at, yaw, ..thing.clone() } }),
+            .Mob { birth } => {
+                let own = entity.Birth { at, yaw, ..birth.clone() }
+                if stance.is_joined { d.bear(mut a, mut own) }
+                a.chunks[4].guests.push(.Mob { birth: own })
+            },
+        }
+    }
+}
+
+/// Only a structure bears mobs. All draws come from the source of the world, which goes on through the chunk.
+fn Decorator.bear(d: Decorator, mut a: Area, mut b: entity.Birth) {
+    let biome = a.biome(Pos { x: std.f64.floor(b.at.x).to_i32(), y: std.f64.floor(b.at.y).to_i32(), z: std.f64.floor(b.at.z).to_i32() })
+    d.mobs.bear(mut b, .Structure, entity.Place { biome, structure: a.structure }, mut entity.Group.new(), mut a.world_random)
+}
+
+fn center_of(at: Pos) -> entity.Spot { entity.Spot { x: at.x.to_f64() + 0.5, y: at.y.to_f64(), z: at.z.to_f64() + 0.5 } }
+
+/// A mob that the code of a structure puts on a block.
+fn Decorator.bring(d: Decorator, mut a: Area, name: str, at: Pos, stays: bool) {
+    let b = entity.Birth { kind: d.mobs.find_any(name) ?? { return }, at: center_of(at), seed: 0 }
+    b.parts.basics.stays = stays
+    d.bear(mut a, mut b)
+    a.chunks[4].guests.push(.Mob { birth: b })
+}
+
+/// The same at a place of a building, if the chunk has it.
+fn Decorator.bring_at(d: Decorator, mut a: Area, p: Pen, name: str, at: (i32, i32, i32), stays: bool) {
+    let place = p.place(at.0, at.1, at.2)
+    if p.has(place) { d.bring(mut a, name, place, stays) }
+}
+
+/// The same for one that is only put there, without a birth. `notes` are fields that its file has all the same.
+fn Decorator.put_mob(d: Decorator, mut a: Area, name: str, at: Pos, notes: Vec<(str, str)>) {
+    let kind = d.mobs.find_any(name) ?? { return }
+    a.chunks[4].guests.push(.Mob { birth: entity.Birth { kind, at: center_of(at), seed: 0, notes: notes.clone() } })
+}
+
+/// The exact place in the world of one in the template.
+fn Stance.spot(s: Stance, at: entity.Spot) -> entity.Spot {
+    let (x, z) = match s.mirror { .None => (at.x, at.z), .LeftRight => (at.x, 1.0 - at.z), .FrontBack => (1.0 - at.x, at.z) }
+    let (px, pz) = (s.pivot_x.to_f64(), s.pivot_z.to_f64())
+    let (own_x, own_z) = match s.turns {
+        0 => (x, z),
+        1 => (px + pz + 1.0 - z, pz - px + x),
+        2 => (px + px + 1.0 - x, pz + pz + 1.0 - z),
+        _ => (px - pz + z, px + pz + 1.0 - x),
+    }
+    entity.Spot { x: s.at.x.to_f64() + own_x, y: s.at.y.to_f64() + at.y, z: s.at.z.to_f64() + own_z }
+}
+
+/// Where somebody looks after mirror and turn. As in vanilla, whole turns too many in `yaw` come out the other way round.
+fn Stance.yaw(s: Stance, yaw: f32) -> f32 {
+    let near = yaw - 360.0 * ((yaw + 180.0) / 360.0).floor()
+    // Another order of these sums rounds differently.
+    let turned = near + 90.0 * s.turns.to_f32()
+    match s.mirror {
+        .None => turned - (yaw - near),
+        .LeftRight => turned - (near + yaw),
+        .FrontBack => turned + (180.0 - near - yaw),
+    }
+}

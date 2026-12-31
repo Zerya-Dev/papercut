@@ -1,0 +1,240 @@
+/// Mobs that appear by themselves in the chunks around players. `entity.Entities.populate` does it for one of them.
+namespace world
+
+/// Chunks up to this far from a player decide how many mobs there may be, and players look after mobs whose chunk has its middle
+/// nearer than this many blocks.
+const HOME_RADIUS: i32 = 8
+const HOME_CHUNKS: i32 = 289
+const LOOKED_AFTER: f64 = 128.0
+/// Animals have their turn only in every so many ticks.
+const RARE_TICKS: i64 = 400
+const SORTS: u64 = 7
+
+/// What one tick works out about mobs and chunks, kept only for its memory.
+@derive(std.Default)
+struct Census {
+    /// The chunks that have a turn, and how many players could have one near them.
+    turns: Vec<ChunkPos> = [],
+    homes: i32 = 0,
+    /// By `Category.index`: all of the world, and those near each player, one player after the other.
+    all: Vec<i32> = [],
+    near: Vec<i32> = [],
+    /// The categories that have their turn.
+    wanted: Vec<entity.Category> = [],
+    /// Whom the last chunk brought.
+    born: Vec<entity.Birth> = [],
+}
+
+/// The blocks as `entity.Site` wants them.
+struct Land { chunks: view Chunks, plains: u16, sea_level: i32 }
+
+impl entity.Terrain for Land {
+    fn state(l: Land, x: i32, y: i32, z: i32) -> u16 { l.chunks.get(BlockPos { x, y, z }).id }
+    fn is_bare(l: Land, low: entity.Cell, top: i32) -> bool { entity.Terrain.is_bare<Chunks>(l.chunks, low, top) }
+    fn heights(l: Land) -> (i32, i32) { entity.Terrain.heights<Chunks>(l.chunks) }
+    fn is_active(l: Land, x: i32, z: i32) -> bool { entity.Terrain.is_active<Chunks>(l.chunks, x, z) }
+    fn next_above(l: Land, x: i32, y: i32, z: i32) -> Option<i32> { entity.Terrain.next_above<Chunks>(l.chunks, x, y, z) }
+    fn is_empty_section(l: Land, x: i32, y: i32, z: i32) -> bool { entity.Terrain.is_empty_section<Chunks>(l.chunks, x, y, z) }
+    fn most_lamp(l: Land, table: light.Table, x: i32, y: i32, z: i32) -> u8 { entity.Terrain.most_lamp<Chunks>(l.chunks, table, x, y, z) }
+}
+
+impl entity.Site for Land {
+    fn biome(l: Land, c: entity.Cell) -> u16 { l.chunks.biome_at(l.plains, BlockPos { x: c.x, y: c.y, z: c.z }) }
+    fn sea_level(l: Land) -> i32 { l.sea_level }
+    fn surface(l: Land, x: i32, z: i32) -> i32 { l.chunks.surface(x, z) }
+    fn is_in(l: Land, c: entity.Cell, structure: str, is_whole: bool) -> bool {
+        let .Some(column) = l.chunks.column(ChunkPos { x: c.x >> 4, z: c.z >> 4 }) else { return false }
+        column.lairs.any({ lair => lair.is_whole == is_whole && lair.structure == structure && lair.has(c) })
+    }
+    fn lived(l: Land, x: i32, z: i32) -> i64 { l.chunks.lived(ChunkPos { x: x >> 4, z: z >> 4 }) }
+}
+
+/// The first height with nothing but air above it.
+fn Chunks.surface(chunks: Chunks, x: i32, z: i32) -> i32 {
+    let bottom = chunks.heights.end_y() - 16
+    while bottom >= chunks.heights.min_y() {
+        let corner = BlockPos { x, y: bottom, z }
+        let place = chunks.section_at(corner)
+        if place != MISSING {
+            let column = cell_of(corner)
+            for up in 0..16u64 { if chunks.cell(place, column + (15 - up) * 256) != BlockState.AIR { return bottom + 16 - up.to_i32() } }
+        }
+        bottom -= 16
+    }
+    chunks.heights.min_y()
+}
+
+fn Chunks.lived(chunks: Chunks, pos: ChunkPos) -> i64 { if chunks.column(pos) is .Some(c) { c.lived } else { 0 } }
+
+/// `spawn_monsters` counts from the moment in which it or the difficulty changed, as in vanilla: `spawn_mobs` alone brings no monsters back.
+fn World.allow_monsters(mut w: World) { w.allows_monsters = w.brings_mobs && w.brings_monsters }
+
+/// Whether mobs of this category may come in this tick, however many there are.
+fn World.is_turn_of(w: World, blocks: Blocks, category: entity.Category) -> bool {
+    // A category of which Papercut has nobody would never fill up, and each tick would look for its places in vain.
+    blocks.has_mobs_of(category) && w.brings_mobs && (category != .Monster || w.allows_monsters) && (category != .Creature || w.age() % RARE_TICKS == 0)
+}
+
+fn Blocks.has_mobs_of(blocks: Blocks, category: entity.Category) -> bool { blocks.entities.kinds.any({ kind => kind.category == category }) }
+
+fn ChunkPos.is_near(pos: ChunkPos, x: f64, z: f64) -> bool {
+    let (dx, dz) = ((pos.x * 16 + 8).to_f64() - x, (pos.z * 16 + 8).to_f64() - z)
+    dx * dx + dz * dz < LOOKED_AFTER * LOOKED_AFTER
+}
+
+/// Vanilla's third step of a tick. TODO: lightning comes with the weather.
+fn World.run_chunks(mut w: World, blocks: Blocks) {
+    if w.players.is_empty() || (w.chunks.is_endless && !w.brings_mobs) { return }
+    w.meter.begin(.Spawning, 0, NO_PLACE)
+    let census = std.mem.take(mut w.census)
+    w.find_turns(mut census)
+    census.wanted.clear()
+    for category in entity.CATEGORIES { if w.is_turn_of(blocks, category) { census.wanted.push(category) } }
+    if !census.wanted.is_empty() {
+        w.count_mobs(blocks, 0, mut census)
+        let wanted = std.mem.take(mut census.wanted)
+        wanted.retain { category => census.all[category.index()] < category.cap() * census.homes / HOME_CHUNKS }
+        census.wanted = wanted
+    }
+    if !census.wanted.is_empty() {
+        w.see_people()
+        // Vanilla shuffles in any case, but nobody can tell.
+        for i in 0..census.turns.len() {
+            let left = census.turns.len() - i
+            if left > 1 { census.turns.swap(left - 1, w.random.below(left.to_i32()).to_u64()) }
+        }
+        let season = w.season()
+        for i in 0..census.turns.len() {
+            let pos = census.turns[i]
+            if !w.chunks.runs_entities(pos) { continue }
+            for k in 0..census.wanted.len() {
+                let category = census.wanted[k]
+                if !w.has_room_for(pos, category, census) { continue }
+                let before = w.herd.len()
+                w.herd.forget_shadows()
+                w.populate(blocks, season, pos, category, mut census.born)
+                w.count_mobs(blocks, before, mut census)
+            }
+        }
+        w.herd.forget_shadows()
+        w.collect_events()
+    }
+    w.census = move census
+    w.meter.end()
+}
+
+/// The chunks whose turn it is, which become harder to live in with the time.
+fn World.find_turns(mut w: World, mut census: Census) {
+    census.turns.clear()
+    census.homes = 0
+    for i in 0..w.players.len() {
+        if w.players[i].mode == .Spectator { continue }
+        let here = w.players[i].chunk()
+        for x in here.x - HOME_RADIUS..=here.x + HOME_RADIUS {
+            for z in here.z - HOME_RADIUS..=here.z + HOME_RADIUS {
+                let pos = ChunkPos { x, z }
+                if std.slice.any(w.players[0..i], { p => p.mode != .Spectator && p.chunk().distance(pos) <= HOME_RADIUS.to_u32() }) { continue }
+                census.homes += 1
+                if !w.chunks.runs_blocks(pos) || !std.slice.any(w.players[i..], { p => p.mode != .Spectator && pos.is_near(p.x, p.z) }) { continue }
+                census.turns.push(pos)
+                w.chunks.live_in(pos, 1)
+            }
+        }
+    }
+}
+
+/// Players were near a chunk for so many ticks more.
+fn Chunks.live_in(mut chunks: Chunks, pos: ChunkPos, ticks: i64) {
+    if chunks.is_endless || ticks <= 0 || !chunks.columns.modify(pos, { mut c => c.lived += ticks }) { return }
+    chunks.lived_hash = chunks.lived_hash.wrapping_add(life_entry(pos, ticks))
+}
+
+fn Chunks.forget_life_in(mut chunks: Chunks, pos: ChunkPos, ticks: i64) { chunks.lived_hash = chunks.lived_hash.wrapping_sub(life_entry(pos, ticks)) }
+
+fn life_entry(pos: ChunkPos, ticks: i64) -> u64 { mix2(pos.x.to_i64().to_u64(), pos.z.to_i64().to_u64()).wrapping_mul(ticks.to_u64()) }
+
+/// Counts all mobs from the one at `from` on that are not here to stay.
+fn World.count_mobs(w: World, blocks: Blocks, from: u64, mut census: Census) {
+    if from == 0 {
+        census.all.clear()
+        census.near.clear()
+        for _ in 0..SORTS { census.all.push(0) }
+        for _ in 0..SORTS * w.players.len() { census.near.push(0) }
+    }
+    for i in from..w.herd.lives.len() {
+        let sort = blocks.entities.kinds[w.herd.lives[i].kind.to_u64()].category.index()
+        if sort >= SORTS || w.herd.lives[i].parts.basics.stays { continue }
+        if !w.herd.rides.is_empty() && w.is_company(w.herd.lives[i].id, from) { continue }
+        census.all[sort] += 1
+        let pos = chunk_at(w.herd.bodies[i].at)
+        for k in 0..w.players.len() { if w.players[k].mode != .Spectator && pos.is_near(w.players[k].x, w.players[k].z) { census.near[k * SORTS + sort] += 1 } }
+    }
+}
+
+/// As in vanilla nobody counts who rides. But of a tower that came just now, the one counts whom chance chose, and he has the lowest number.
+fn World.is_company(w: World, id: i32, from: u64) -> bool {
+    let rides = w.herd.rides
+    if from == 0 { return rides.vehicle_of(id).is_some() }
+    if rides.vehicle_of(id) is .Some(vehicle) { return vehicle < id && vehicle >= w.herd.lives[from].id }
+    std.slice.any(rides.above(id), { rider => rider < id })
+}
+
+/// Whether a player near this chunk has few enough of them.
+fn World.has_room_for(w: World, pos: ChunkPos, category: entity.Category, census: Census) -> bool {
+    for k in 0..w.players.len() {
+        if census.near[k * SORTS + category.index()] < category.cap() && w.players[k].mode != .Spectator && pos.is_near(w.players[k].x, w.players[k].z) { return true }
+    }
+    false
+}
+
+/// One chunk and one category. Who comes is in `born`.
+fn World.populate(mut w: World, blocks: Blocks, season: entity.Season, pos: ChunkPos, category: entity.Category, mut born: Vec<entity.Birth>) {
+    born.clear()
+    let now = w.moment()
+    let land = Land { chunks: w.chunks, plains: blocks.plains, sea_level: w.climate.sea_level }
+    let scene = entity.Scene<Land> {
+        terrain: land, rules: blocks.entities, people: w.people, tick: now.tick, version: now.version, has_loot: now.has_loot, fast_lava: now.fast_lava, sky: now.sky,
+        difficulty: now.difficulty, mobs_grief: now.mobs_grief, moving: w.pistons.solids,
+    }
+    w.herd.populate(scene, season, (pos.x, pos.z), category, mut w.random.source, mut born)
+    w.clothe(blocks)
+}
+
+/// One chunk and one category many times, whatever the rules and the number of mobs say. For tests that compare it with vanilla.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct SpawnTrial {
+    pub chunk: ChunkPos,
+    pub category: entity.Category,
+    /// The random source of the world begins anew with it.
+    pub seed: i64,
+    pub times: u32,
+    /// Whether the mobs of one time are still there in the next one.
+    pub keeps: bool,
+}
+
+/// Everybody who came, each with the number of the time.
+pub fn Engine.try_spawning(mut e: Engine, trial: SpawnTrial) -> Vec<(u32, entity.Birth)> needs { Journal } fails { std.sys.IoError } {
+    e.record(.Tried { trial })
+    e.write_log()?
+    e.world.try_spawning(e.blocks, trial)
+}
+
+fn World.try_spawning(mut w: World, blocks: Blocks, trial: SpawnTrial) -> Vec<(u32, entity.Birth)> {
+    w.random = entity.Random.new(trial.seed)
+    w.see_people()
+    let (before, season) = (w.herd.len(), w.season())
+    let (all, born): (Vec<(u32, entity.Birth)>, Vec<entity.Birth>) = ([], [])
+    for time in 0..trial.times {
+        if !trial.keeps { w.herd.forget_shadows() }
+        w.populate(blocks, season, trial.chunk, trial.category, mut born)
+        let first = all.len().to_i32()
+        for one in born { all.push((time, entity.Birth { vehicle: if one.vehicle is .Some(at) && at >= 0 { .Some(first + at) } else { one.vehicle }, ..one.clone() })) }
+        if !trial.keeps { w.herd.take_back_to(before) }
+    }
+    w.herd.forget_shadows()
+    w.collect_events()
+    all
+}
+
+/// Where the random source of the world stands.
+pub fn World.random_state(w: World) -> u64 { w.random.state() }

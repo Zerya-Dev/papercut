@@ -38,7 +38,7 @@ enum DataPlace { Block { place: BlockPlace }, Entity { who: OneEntity }, Storage
 
 /// The same after the command found it.
 @derive(Eq, Show)
-enum Held { Block { pos: BlockPos }, Storage { id: str } }
+enum Held { Block { pos: BlockPos }, Entity { who: Entity }, Storage { id: str } }
 
 impl Syntax for Scale {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Double, mut ends) }
@@ -80,27 +80,27 @@ impl Command for Data {
                 let held = target.found(mut w, source)?
                 let all: nbt.Value = .Compound(w.held_data(blocks, held)?)
                 let .Some(given) = path else {
-                    w.answer(source, "commands.data.${held.kind()}.query", held.words(.Some(data_word(all))))
+                    w.answer(source, "commands.data.${held.kind()}.query", w.words(blocks, held, .Some(data_word(all))))
                     return 1
                 }
-                w.show_part(source, held, given.path, all, scale)?
+                w.show_part(blocks, source, held, given.path, all, scale)?
             },
             .Merge { target, nbt: given } => {
-                let held = target.found(mut w, source)?
+                let held = target.to_change(mut w, source)?
                 let old = w.held_data(blocks, held)?
                 let new = old.clone()
                 new.merge(given.data)
                 if new == old { fail Failure { key: "commands.data.merge.failed" } }
                 if nbt.Value.Compound(new.clone()).depth() > nbt.DEEPEST_ALONE { fail failure_of(.TooDeep) }
-                w.change_held(blocks, source, held, new)
+                w.change_held(blocks, source, held, new)?
                 1
             },
             .Modify { target, targetPath, change } => {
-                let held = target.found(mut w, source)?
+                let held = target.to_change(mut w, source)?
                 w.modify_held(blocks, source, held, targetPath.path, change.with(mut w, blocks, source)?)?
             },
             .Remove { target, path } => {
-                let held = target.found(mut w, source)?
+                let held = target.to_change(mut w, source)?
                 w.modify_held(blocks, source, held, path.path, .Remove)?
             },
         }
@@ -110,19 +110,23 @@ impl Command for Data {
 fn DataPlace.found(holder: DataPlace, mut w: World, source: Source) -> Held fails { Failure, Missing } {
     match holder {
         .Block { place } => .Block(place.seen_from(w, source)?),
-        .Entity { who } => {
-            let _ = who.found(mut w, source)?
-            fail Missing { what: "data of entities" }
-        },
+        .Entity { who } => .Entity(who.found(mut w, source)?.entity),
         .Storage { id } => .Storage(id.clone()),
     }
 }
 
-fn Held.kind(held: Held) -> str { match held { .Block(_) => "block", .Storage(_) => "storage" } }
+/// TODO: what items, falling blocks and orbs keep.
+fn DataPlace.to_change(holder: DataPlace, mut w: World, source: Source) -> Held fails { Failure, Missing } {
+    let held = holder.found(mut w, source)?
+    if held is .Entity { who } { if !(who is .Mob { .. } || who is .Player { .. }) { fail Missing { what: "data of entities that do not live" } } }
+    held
+}
+
+fn Held.kind(held: Held) -> str { match held { .Block(_) => "block", .Entity(_) => "entity", .Storage(_) => "storage" } }
 
 /// Where the data is, and what else the answer says.
-fn Held.words(held: Held, more: Option<Word> = .None) -> Vec<Word> {
-    let words = match held { .Block { pos } => pos.words(), .Storage { id } => [text_word(id)] }
+fn World.words(w: World, blocks: Blocks, held: Held, more: Option<Word> = .None) -> Vec<Word> {
+    let words = match held { .Block { pos } => pos.words(), .Entity { who } => [w.name_of(blocks, who)], .Storage { id } => [text_word(id)] }
     if more is .Some(word) { words.push(word.clone()) }
     words
 }
@@ -137,23 +141,25 @@ fn World.held_data(w: World, blocks: Blocks, held: Held) -> nbt.Compound fails {
             if !w.chunks.is_loaded(ChunkPos.of(pos)) { fail Failure { key: "argument.pos.unloaded" } }
             w.data_at(blocks, pos) ?? fail Failure { key: "commands.data.block.invalid" }
         }
+        .Entity { who } => w.entity_data(blocks, who) ?? fail Failure { key: "argument.entity.notfound.entity" },
         .Storage { id } => w.storages.get_cloned(id) ?? nbt.Compound.new(),
     }
 }
 
-fn World.put_held(mut w: World, blocks: Blocks, held: Held, move data: nbt.Compound) {
+fn World.put_held(mut w: World, blocks: Blocks, held: Held, move data: nbt.Compound) fails { Failure } {
     match held {
         .Block { pos } => {
             let _ = w.read_data(blocks, pos, data)
             w.mark_changed(pos)
         },
+        .Entity { who } => if who is .Mob { id } { w.read_entity_data(blocks, id, data) } else { fail Failure { key: "commands.data.entity.invalid" } },
         .Storage { id } => w.store(id, data),
     }
 }
 
-fn World.change_held(mut w: World, blocks: Blocks, source: Source, held: Held, move data: nbt.Compound) {
-    w.put_held(blocks, held, data)
-    w.answer(source, "commands.data.${held.kind()}.modified", held.words())
+fn World.change_held(mut w: World, blocks: Blocks, source: Source, held: Held, move data: nbt.Compound) fails { Failure } {
+    w.put_held(blocks, held, data)?
+    w.answer(source, "commands.data.${held.kind()}.modified", w.words(blocks, held))
 }
 
 fn World.modify_held(mut w: World, blocks: Blocks, source: Source, held: Held, path: nbt.Path, change: nbt.Change) -> i64 fails { Failure } {
@@ -163,7 +169,7 @@ fn World.modify_held(mut w: World, blocks: Blocks, source: Source, held: Held, p
     try { count = path.change(mut value, change)? } catch { bad => failed = .Some(bad) }
     let data = if value is .Compound(own) { own.clone() } else { nbt.Compound.new() }
     if failed.is_none() && count > 0 {
-        w.change_held(blocks, source, held, data)
+        w.change_held(blocks, source, held, data)?
         return count.to_i64()
     }
     // What the path made on its way stays in a storage, but a block does not get it.
@@ -171,18 +177,18 @@ fn World.modify_held(mut w: World, blocks: Blocks, source: Source, held: Held, p
     fail if failed is .Some(bad) { failure_of(bad) } else { Failure { key: "commands.data.merge.failed" } }
 }
 
-fn World.show_part(mut w: World, source: Source, held: Held, path: nbt.Path, all: nbt.Value, scale: Option<Scale>) -> i64 fails { Failure } {
+fn World.show_part(mut w: World, blocks: Blocks, source: Source, held: Held, path: nbt.Path, all: nbt.Value, scale: Option<Scale>) -> i64 fails { Failure } {
     let found = try { path.find(all)? } catch { bad => fail failure_of(bad) }
     if found.len() > 1 { fail Failure { key: "commands.data.get.multiple" } }
     let value = found[0].clone()
     let .Some(scale) = scale else {
-        w.answer(source, "commands.data.${held.kind()}.query", held.words(.Some(data_word(value))))
+        w.answer(source, "commands.data.${held.kind()}.query", w.words(blocks, held, .Some(data_word(value))))
         return weight_of(value)
     }
     let number = value.number() ?? fail Failure { key: "commands.data.get.invalid", words: [text_word(path.text)] }
     let result = whole_below(number * scale.factor)
     let words: Vec<Word> = [text_word(path.text)]
-    words.append_move(held.words(.Some(text_word(two_digits(scale.factor)))))
+    words.append_move(w.words(blocks, held, .Some(text_word(two_digits(scale.factor)))))
     words.push(number_word(result))
     w.answer(source, "commands.data.${held.kind()}.get", words)
     result

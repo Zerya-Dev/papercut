@@ -1,0 +1,213 @@
+/// The mobs that come with a new chunk, after its features and its light. Structures bring theirs with the features.
+namespace terrain
+
+/// Mobs get so many tries for a place.
+const TRIES: u8 = 4
+
+/// What the stage has to know beside the chunk. It depends neither on the seed nor on the place.
+pub struct Herds {
+    pub rules: entity.Rules,
+    has_mobs: bool,
+    /// By state: what it takes from light that comes straight down, and all of it if the shape of the block matters.
+    shade: Vec<u8>,
+    is_air: Vec<bool>,
+    has_sky: bool,
+    has_ceiling: bool,
+    sea_level: i32,
+}
+
+pub fn Herds.of(dimension: worldgen.Dimension, blocks: world.Blocks) -> Herds {
+    let rules = blocks.entities.clone()
+    let states = [blocks.facts(world.BlockState { id: i.to_u16() }) for i in 0..blocks.len()]
+    Herds {
+        rules, has_mobs: dimension.has_mobs, shade: [if f.shapes_light() || f.closed != 0 { FULL_LIGHT } else { f.dampening } for f in states], is_air: [f.is_air() for f in states],
+        has_sky: dimension.has_skylight, has_ceiling: dimension.has_ceiling, sea_level: dimension.heights.sea_level,
+    }
+}
+
+/// A new chunk as mobs see it that look for a place.
+struct Lot {
+    herds: view Herds,
+    chunk: view worldgen.Chunk,
+}
+
+/// The light of the chunk, once somebody had to know it.
+struct Glow { found: Option<light.ChunkLight> = .None }
+
+const FULL_LIGHT: u8 = 15
+
+/// The column and the row in the lists of the chunk, if it has the block.
+fn Lot.place_of(l: Lot, x: i32, y: i32, z: i32) -> Option<(u64, u64)> {
+    let (dx, dy, dz) = (x - l.chunk.x * 16, y - l.chunk.room.lowest, z - l.chunk.z * 16)
+    if dx < 0 || dx > 15 || dz < 0 || dz > 15 || dy < 0 || dy >= l.chunk.room.height { return .None }
+    .Some(((dx * 16 + dz).to_u64(), dy.to_u64()))
+}
+
+impl entity.Terrain for Lot {
+    fn state(l: Lot, x: i32, y: i32, z: i32) -> u16 {
+        let .Some((column, row)) = l.place_of(x, y, z) else { return 0 }
+        l.chunk.blocks[column * l.chunk.room.height.to_u64() + row]
+    }
+    fn heights(l: Lot) -> (i32, i32) { (l.chunk.room.lowest, l.chunk.room.lowest + l.chunk.room.height) }
+    fn is_active(_l: Lot, _x: i32, _z: i32) -> bool { false }
+}
+
+impl entity.Site for Lot {
+    fn biome(l: Lot, c: entity.Cell) -> u16 {
+        let .Some((column, row)) = l.place_of(c.x, std.num.clamp(c.y, l.chunk.room.lowest, l.chunk.room.lowest + l.chunk.room.height - 1), c.z) else { return 0 }
+        l.chunk.biome_at(column, row)
+    }
+    fn sea_level(l: Lot) -> i32 { l.herds.sea_level }
+    fn surface(l: Lot, x: i32, z: i32) -> i32 { l.chunk.heightmaps[((x - l.chunk.x * 16) * 16 + z - l.chunk.z * 16).to_u64()][0] + 1 }
+}
+
+/// `around` are the chunks that light can come from, if not only from this one.
+fn Lot.is_lit(l: Lot, around: [worldgen.Chunk], mut glow: Glow, c: entity.Cell, least: u8) -> bool {
+    let .Some((column, row)) = l.place_of(c.x, c.y, c.z) else { return true }
+    if l.herds.has_sky && l.light_from_above(column, row) >= least { return true }
+    if glow.found.is_none() { glow.found = .Some(l.light_in_middle(around)) }
+    let .Some(known) = glow.found else { return false }
+    std.num.max(known.sky_at(column / 16, row, column % 16), known.lamps_at(column / 16, row, column % 16)) >= least
+}
+
+/// What at least comes straight down from the sky.
+fn Lot.light_from_above(l: Lot, column: u64, row: u64) -> u8 {
+    let height = l.chunk.room.height.to_u64()
+    let (level, is_open) = (FULL_LIGHT, true)
+    let top = std.num.max(l.chunk.heightmaps[column][0] - l.chunk.room.lowest, 0).to_u64()
+    for i in row..std.num.max(row, std.num.min(top + 1, height)) {
+        let shade = l.herds.shade[l.chunk.blocks[column * height + row + top - i].to_u64()]
+        is_open = is_open && shade == 0
+        if !is_open { level -= std.num.min(level, std.num.max(shade, 1)) }
+    }
+    level
+}
+
+/// The light of the chunk, as if there were no others than those around it.
+fn Lot.light_in_middle(l: Lot, around: [worldgen.Chunk]) -> light.ChunkLight {
+    let lights = light.Lights.new(l.herds.rules.light.clone(), l.herds.has_sky)
+    if around.is_empty() { lights.arrive(1, 1, blocks_for_light(l.herds.rules.light, l.chunk)) }
+    for i in 0..around.len() { lights.arrive((i / 3).to_i32(), (i % 3).to_i32(), blocks_for_light(l.herds.rules.light, around[i])) }
+    let _ = lights.settle()
+    lights.chunk(1, 1) ?? light.ChunkLight { has_sky: l.herds.has_sky, sections: [] }
+}
+
+pub fn blocks_for_light(table: light.Table, chunk: worldgen.Chunk) -> light.Blocks {
+    let height = chunk.room.height.to_u64()
+    let blocks = light.Blocks.new()
+    for section in 0..height / 16 {
+        blocks.add_states(table, [chunk.blocks[((cell & 15) * 16 + (cell >> 4 & 15)) * height + section * 16 + (cell >> 8)] for cell in 0..4096u64])
+    }
+    blocks
+}
+
+/// Goes about the chunk and looks for places, with the source that only decides about places.
+struct Scout {
+    random: worldgen.StageRandom,
+    west: i32, north: i32,
+    /// Where the herd began, and where the scout is now.
+    camp: (i32, i32),
+    at: (i32, i32),
+}
+
+fn Scout.of(g: worldgen.Generator, chunk: worldgen.Chunk) -> Scout {
+    let corner = (chunk.x * 16, chunk.z * 16)
+    Scout { random: g.places_of_mobs(chunk.x, chunk.z), west: corner.0, north: corner.1, camp: corner, at: corner }
+}
+
+/// To a new place for another herd.
+fn Scout.set_out(mut s: Scout) {
+    let east = s.random.below(16)
+    let south = s.random.below(16)
+    s.camp = (s.west + east, s.north + south)
+    s.at = s.camp
+}
+
+/// To a place near by. Every way that leaves the chunk is followed by one from the camp.
+fn Scout.stroll(mut s: Scout) {
+    s.at = s.few_steps_from(s.at)
+    while !s.is_inside() { s.at = s.few_steps_from(s.camp) }
+}
+
+fn Scout.few_steps_from(mut s: Scout, from: (i32, i32)) -> (i32, i32) {
+    let x = s.random.below(5) - s.random.below(5)
+    let z = s.random.below(5) - s.random.below(5)
+    (from.0 + x, from.1 + z)
+}
+
+fn Scout.is_inside(s: Scout) -> bool { (s.at.0 - s.west) & -16 == 0 && (s.at.1 - s.north) & -16 == 0 }
+
+/// The scout's place for somebody so wide, who then does not reach out of the chunk.
+fn Scout.spot(s: Scout, y: i32, width: f64) -> entity.Spot {
+    entity.Spot { x: off_the_edges(s.at.0, s.west, width), y: y.to_f64(), z: off_the_edges(s.at.1, s.north, width) }
+}
+
+fn off_the_edges(place: i32, edge: i32, width: f64) -> f64 { std.num.clamp(place.to_f64(), edge.to_f64() + width, edge.to_f64() + 16.0 - width) }
+
+/// Where a mob can be born, and where it looks.
+struct Berth { at: entity.Spot, yaw: f32 }
+
+/// Who comes with a chunk. See `Herds.of`.
+///
+/// `around` are the 3 x 3 chunks with this one in the middle, by x and then by z, or none. Without them no light comes from
+/// beside the chunk. That can only matter for a place in the shade near its edge.
+pub fn Herds.settle(h: Herds, g: worldgen.Generator, chunk: worldgen.Chunk, around: [worldgen.Chunk]) -> Vec<entity.Birth> requires around.len() == 0 || around.len() == 9 {
+    let born: Vec<entity.Birth> = []
+    let biome = chunk.biome_at(0, chunk.room.height.to_u64() - 1).to_u64()
+    if !h.has_mobs || biome >= h.rules.habitats.len() { return born }
+    let habitat = h.rules.habitats[biome]
+    let roster = habitat.rosters[entity.Category.Creature.index()]
+    if roster.weights == 0 { return born }
+    let (lot, glow) = (Lot { herds: h, chunk }, Glow {})
+    let scout = Scout.of(g, chunk)
+    let births = g.region_random(chunk.x, chunk.z)
+    while scout.random.float() < habitat.chance {
+        let troop = roster.at(scout.random.below(roster.weights))
+        let extra = if troop.sizes is .Some(sizes) { scout.random.below(sizes) } else { 0 }
+        scout.set_out()
+        let family = entity.Group.new()
+        for _ in 0..troop.least + extra {
+            let .Some(berth) = lot.berth_for(h.rules.any_kind(troop.kind), around, mut glow, mut scout, mut births) else { continue }
+            let mob = entity.Birth { kind: troop.kind, at: berth.at, yaw: berth.yaw, seed: 0 }
+            h.rules.bear(mut mob, .Generation, entity.Place { biome: entity.Site.biome<Lot>(lot, berth.at.cell()) }, mut family, mut births)
+            born.push(move mob)
+        }
+    }
+    born
+}
+
+/// The first of a few places of the scout that is right in every way.
+fn Lot.berth_for(l: Lot, kind: entity.Kind, around: [worldgen.Chunk], mut glow: Glow, mut scout: Scout, mut births: rng.Random) -> Option<Berth> {
+    let rules = l.herds.rules
+    for _ in 0..TRIES {
+        let c = l.top_of(kind, scout.at.0, scout.at.1)
+        if !kind.may_begin_in(rules, l, c) { scout.stroll(); continue }
+        let at = scout.spot(c.y, kind.half * 2.0)
+        // As in vanilla the scout stays where it is then, and only chance can make the next try another one.
+        if !rules.has_room(l, kind.box_at(at)) || !kind.haunts(rules, l, at.cell(), { (c: entity.Cell, least: u8) -> bool => l.is_lit(around, mut glow, c, least) }, mut births) { continue }
+        let berth = Berth { at, yaw: scout.random.float() * 360.0 }
+        scout.stroll()
+        if kind.stays_at(rules, l, at, { (c: entity.Cell, least: u8) -> bool => l.is_lit(around, mut glow, c, least) }) { return .Some(berth) }
+    }
+    .None
+}
+
+/// Where somebody of this kind would stand in the column.
+fn Lot.top_of(l: Lot, kind: entity.Kind, x: i32, z: i32) -> entity.Cell {
+    let map: u64 = if kind.placement is .Some(placement) && placement.heightmap == .MotionBlocking { 2 } else { 3 }
+    let highest = l.chunk.heightmaps[((x - l.chunk.x * 16) * 16 + z - l.chunk.z * 16).to_u64()][map]
+    let y = if l.herds.has_ceiling { l.floor_below(x, highest, z) } else { highest + 1 }
+    kind.settle_on(l.herds.rules, l, entity.Cell { x, y, z })
+}
+
+/// The first block below `highest` with air on it. In a column without one that is the end of the world.
+fn Lot.floor_below(l: Lot, x: i32, highest: i32, z: i32) -> i32 {
+    let lowest = l.chunk.room.lowest
+    for depth in 1..std.num.max(highest - lowest, 1) {
+        let floor = entity.Cell { x, y: highest - depth, z }
+        if l.is_air_at(floor.plus(0, 1, 0)) && !l.is_air_at(floor) { return floor.y }
+    }
+    std.num.min(highest, lowest)
+}
+
+fn Lot.is_air_at(l: Lot, c: entity.Cell) -> bool { l.herds.is_air[entity.Terrain.state<Lot>(l, c.x, c.y, c.z).to_u64()] }

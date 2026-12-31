@@ -160,6 +160,13 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   recorded ones by distribution. A server with the right behaviour fails such a check once in a million, and a small
   difference can stay hidden. [`protocol.md`](protocol.md) has the statistics.
 
+## Natural spawning
+
+Mobs do not spawn by themselves until `player.command("gamerule spawn_mobs true")`, and what comes then is chance.
+`server.spawnInChunk([1, 0], "monster", { seed: "1", times: 500 })` runs only the part of one chunk and one category,
+which the same seed makes the same each time, see [`protocol.md`](protocol.md#spawning-in-one-chunk). Spawning picks a
+height between the bottom of the world and the ground, so a floor near `y = -127` needs far fewer `times`.
+
 ## The connection itself
 
 ```ts

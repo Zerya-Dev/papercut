@@ -1,0 +1,171 @@
+/// What files, commands and tests say about a mob, in the names of vanilla.
+namespace world
+
+const OPERATIONS: [(str, entity.Operation); 3] = [("add_value", .AddValue), ("add_multiplied_base", .AddMultipliedBase), ("add_multiplied_total", .AddMultipliedTotal)]
+
+pub fn operation_word(o: entity.Operation) -> str { OPERATIONS[o.number().to_u64()].0.clone() }
+
+/// The bases that are not `usual` and the modifiers, both by the places of the attributes. What means nothing is left out.
+pub fn read_attributes(c: nbt.Compound, usual: u8 -> f64) -> (Vec<(u8, f64)>, Vec<(u8, entity.Modifier)>) {
+    let values: Vec<(u8, f64)> = []
+    let modifiers: Vec<(u8, entity.Modifier)> = []
+    let .Some(list) = c.list("attributes") else { return (values, modifiers) }
+    for one in list.items() {
+        let .Compound(fields) = one else { continue }
+        let .Some(place) = entity.place_of_attribute(short_name(fields.text("id") ?? "")) else { continue }
+        modifiers.append_move(modifiers_of(fields, place))
+        let .Some(value) = fields.number("base") else { continue }
+        if value != usual(place) { values.push((place, value)) }
+    }
+    values.sort_by { a, b => a.0.cmp(b.0) }
+    modifiers.sort_by { a, b => a.0.cmp(b.0) }
+    (values, modifiers)
+}
+
+fn modifiers_of(fields: nbt.Compound, place: u8) -> Vec<(u8, entity.Modifier)> {
+    let found: Vec<(u8, entity.Modifier)> = []
+    let .Some(list) = fields.list("modifiers") else { return found }
+    for one in list.items() {
+        let .Compound(written) = one else { continue }
+        let (.Some(id), .Some(amount)) = (written.text("id"), written.number("amount")) else { continue }
+        let word = written.text("operation") ?? ""
+        let operation = if OPERATIONS.find_index({ o => o.0 == word }) is .Some(at) { OPERATIONS[at].1 } else { entity.Operation.AddValue }
+        found.push((place, entity.Modifier { id: pack.full_id(id), amount, operation }))
+    }
+    found
+}
+
+/// A value of a part, in the form that it has in a file. Nothing for a name that is none.
+pub fn write_value(value: entity.Value, names: [str]) -> Option<nbt.Value> {
+    match value {
+        .Flag(is_set) => .Some(.Byte(if is_set { 1 } else { 0 })),
+        .Byte(number) => .Some(.Byte(number.to_i8())),
+        .Int(number) => .Some(.Int(number)),
+        .Name(at) => if at == 0 { .None } else { .Some(nbt.Value.of(names[at.to_u64()])) },
+    }
+}
+
+/// The same back, in the form of `like`. Any number does for a number, as in vanilla. `names` are those of `entity.Rules`.
+pub fn read_value(from: nbt.Value, like: entity.Value, names: [str]) -> Option<entity.Value> {
+    if like is .Name(_) {
+        let .Text(text) = from else { return .None }
+        let name = pack.full_id(text.to_str())
+        return .Some(.Name(names.find_index({ known => known == name })?.to_u16()))
+    }
+    let number = from.whole()?
+    match like {
+        .Flag(_) => .Some(.Flag(number != 0)),
+        .Byte(_) => .Some(.Byte(std.num.clamp(number, 0, 127).to_u8())),
+        .Int(_) => .Some(.Int(std.num.clamp(number, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32())),
+        .Name(_) => .None,
+    }
+}
+
+/// Where a field of a part stands: in the compound before the dot, if its name has one.
+fn split_field(name: str) -> Option<(str, str)> {
+    let dot = name.find(".") ?? { return .None }
+    .Some((name[..dot].clone(), name[dot + 1..].clone()))
+}
+
+fn part_field(c: nbt.Compound, name: str) -> Option<view nbt.Value> from { c } {
+    match split_field(name) { .Some((outer, inner)) => c.compound(outer)?.get(inner), .None => c.get(name) }
+}
+
+fn set_part_field(mut c: nbt.Compound, name: str, value: nbt.Value) {
+    match split_field(name) { .Some((outer, inner)) => c.change(outer, { mut fields => fields.set(inner, value.clone()) }), .None => c.set(name, value.clone()) }
+}
+
+/// The parts that a file has. What it does not have stays as usual.
+pub fn read_parts(c: nbt.Compound, which: [entity.Part], names: [str]) -> entity.Parts {
+    let parts = entity.Parts.new()
+    for (name, usual) in parts.values(which) {
+        if part_field(c, name) is .Some(tag) && read_value(tag, usual, names) is .Some(value) { let _ = parts.fill(which, name, value) }
+    }
+    parts
+}
+
+/// What Papercut cannot take over: it does not know the field, or the value has another form.
+@derive(Eq, Show)
+pub struct BadField { pub name: str, pub is_known: bool }
+
+/// Takes over what somebody says about a mob whose kind and place are there already. Nothing is left out in silence.
+pub fn Blocks.read_mob_data(blocks: Blocks, mut mob: Spawn, data: nbt.Compound) fails { BadField } {
+    let kind = blocks.entities.kinds[(blocks.entities.find_kind(mob.kind) ?? fail BadField { name: "id", is_known: false }).to_u64()]
+    let own = mob.parts.values(kind.parts)
+    for nbt.Field { name, value: tag } in data.fields {
+        let name = name.to_str()
+        let wrong = BadField { name: name.clone(), is_known: true }
+        match name {
+            "NoAI" => mob.has_ai = (tag.number() ?? fail wrong) == 0.0,
+            "Silent" => mob.is_silent = (tag.number() ?? fail wrong) != 0.0,
+            "NoGravity" => mob.has_gravity = (tag.number() ?? fail wrong) == 0.0,
+            "Health" => mob.health = .Some((tag.number() ?? fail wrong).to_f32()),
+            "Motion" => {
+                let n = numbers_in(tag, 3) ?? fail wrong
+                mob.speed_x = n[0]
+                mob.speed_y = n[1]
+                mob.speed_z = n[2]
+            },
+            "Rotation" => {
+                let n = numbers_in(tag, 2) ?? fail wrong
+                mob.yaw = n[0].to_f32()
+                mob.pitch = n[1].to_f32()
+            },
+            // As in vanilla, what makes no sense is as if it was missing.
+            "equipment" | "drop_chances" => mob.gear = read_gear(blocks.items, data),
+            "Passengers" => {
+                let .List(list) = tag else { fail wrong }
+                for one in list.items() { mob.riders.push(blocks.read_rider(mob, one)?) }
+            },
+            "Fire" => mob.plight.fire = (tag.number() ?? fail wrong).to_i32(),
+            "Air" => mob.plight.air = (tag.number() ?? fail wrong).to_i32(),
+            "TicksFrozen" => mob.plight.frost = (tag.number() ?? fail wrong).to_i32(),
+            "attributes" => {
+                let .List(list) = tag else { fail wrong }
+                for one in list.items() { check_attribute(one, kind)? }
+                let (values, modifiers) = read_attributes(data, { place => kind.usual(place) })
+                mob.values = values
+                mob.modifiers = modifiers
+            },
+            _ => if own.any({ field => field.0.starts_with("$name.") }) {
+                let .Compound(inner) = tag else { fail wrong }
+                for nbt.Field { name: last, value } in inner.fields { blocks.take_part_field(mut mob, kind, "$name.${last.to_str()}", value)? }
+            } else { blocks.take_part_field(mut mob, kind, name, tag)? },
+        }
+    }
+}
+
+/// Somebody in `Passengers`. Where he is follows from whom he sits on.
+fn Blocks.read_rider(blocks: Blocks, below: Spawn, one: nbt.Value) -> Spawn fails { BadField } {
+    let .Compound(given) = one else { fail BadField { name: "Passengers", is_known: true } }
+    let own = given.clone()
+    own.remove("id")
+    own.remove("Pos")
+    let rider = Spawn { kind: short_name(pack.full_id(given.text("id") ?? "")), x: below.x, y: below.y, z: below.z }
+    if blocks.entities.find_kind(rider.kind).is_none() { fail BadField { name: "a passenger ${rider.kind}", is_known: false } }
+    blocks.read_mob_data(mut rider, own)?
+    rider
+}
+
+fn Blocks.take_part_field(blocks: Blocks, mut mob: Spawn, kind: entity.Kind, name: str, tag: nbt.Value) fails { BadField } {
+    let own = mob.parts.values(kind.parts)
+    let at = own.find_index({ field => field.0 == name }) ?? fail BadField { name: name.clone(), is_known: false }
+    // As in vanilla, a variant that does not exist changes nothing.
+    if own[at].1 is .Name(_) && tag is .Text(_) && read_value(tag, own[at].1, blocks.entities.names).is_none() { return }
+    let _ = mob.parts.fill(kind.parts, name, read_value(tag, own[at].1, blocks.entities.names) ?? fail BadField { name: name.clone(), is_known: true })
+}
+
+fn check_attribute(one: nbt.Value, kind: entity.Kind) fails { BadField } {
+    let .Compound(given) = one else { fail BadField { name: "attributes", is_known: true } }
+    for field in given.fields { if !(field.name.to_str() is "id" | "base" | "modifiers") { fail BadField { name: "attributes", is_known: true } } }
+    let id = short_name(given.text("id") ?? "")
+    let is_free = if entity.place_of_attribute(id) is .Some(place) { kind.use_of(place) == .Free } else { false }
+    if !is_free { fail BadField { name: "attribute $id", is_known: false } }
+}
+
+fn numbers_in(value: nbt.Value, count: u64) -> Option<Vec<f64>> {
+    let .List(list) = value else { return .None }
+    let numbers: Vec<f64> = []
+    for item in list.items() { numbers.push(item.number() ?? { return .None }) }
+    if numbers.len() == count { .Some(numbers) } else { .None }
+}

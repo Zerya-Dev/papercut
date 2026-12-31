@@ -1,0 +1,346 @@
+namespace world
+
+const ONE_ZOMBIE: str = "@e[type=zombie,limit=1]"
+
+/// A mob beside a survival player. It does not think, and nothing burns it.
+fn with_mob(kind: str, data: str) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = beside("air")?
+    let _ = after(mut e, "time set midnight")?
+    let _ = after(mut e, "summon $kind 3.5 64 0.5 {NoAI:1b,CanPickUpLoot:0b,$data}")?
+    e
+}
+
+fn Engine.worn(e: Engine) -> str {
+    let outfit = e.world.herd.lives[0].outfit()
+    std.text.join(["${item.PLACE_NAMES[place]}: ${outfit[place].count} ${e.blocks.items.get(outfit[place].item).name[10..]}" for place in 0..item.PLACES if !outfit[place].is_empty()], ", ")
+}
+
+/// What `/data get` says of the mob.
+fn kept_by(mut e: Engine, path: str) -> str needs { Journal } fails { std.sys.IoError } {
+    let said = after(mut e, "data get entity @e[type=!player,type=!item,limit=1] $path")?
+    if said.contains(">,") { said.split(">,")[1].clone() } else { said }
+}
+
+fn Engine.value(e: Engine, attribute: entity.Attribute) -> f64 { e.world.herd.lives[0].value(attribute) }
+
+@tag("minecraft")
+test "commands put on a mob only what belongs there, and data put anything anywhere" {
+    provide { std.sys.Host, Journal.Off } {
+        for kind in ["zombie", "cow", "pig", "sheep", "chicken"] {
+            let e = with_mob(kind, "")?
+            for (slot, what, takes) in [
+                ("saddle", "saddle", true), ("armor.body", "white_carpet 5", true), ("armor.head", "stick 5", true), ("weapon.offhand", "dirt 64", true), ("armor.feet", "iron_helmet", false), ("armor.feet", "iron_boots", true),
+                ("armor.feet", "air", true), ("armor.chest", "stick", false),
+            ] {
+                assert after(mut e, "item replace entity @e[type=$kind] $slot with $what")?.contains("success") == takes
+            }
+            assert e.worn() == "offhand: 64 dirt, head: 5 stick, body: 5 white_carpet, saddle: 1 saddle"
+        }
+        let e = with_mob("pig", "Age:-100")?
+        assert after(mut e, "item replace entity @e[type=pig] saddle with saddle")?.starts_with("failed")
+        let e = with_mob("pig", "Age:-100,equipment:{saddle:{id:saddle},feet:{id:iron_helmet}}")?
+        assert e.worn() == "feet: 1 iron_helmet, saddle: 1 saddle"
+        assert after(mut e, "item replace entity @e[type=pig] container.0 with stick")?.contains("no_such_slot")
+    }
+}
+
+@tag("minecraft")
+test "what a mob wears works from its next turn on, only where it belongs, and as long as it is whole" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        e.spawn(Spawn { kind: "cow", x: 3.5, y: 64.0, z: 0.5, has_ai: false })?
+        let _ = after(mut e, "item replace entity @e[type=cow] armor.chest with iron_chestplate")?
+        e.tick([])?
+        assert e.value(.Armor) == 6.0
+        let _ = after(mut e, "item replace entity @e[type=cow] armor.body with iron_horse_armor")?
+        let _ = after(mut e, "item replace entity @e[type=cow] armor.head with iron_boots")?
+        e.tick([])?
+        assert e.value(.Armor) == 11.0
+        e.world.herd.lives[0].gear[0].outfit[item.HEAD_PLACE.to_u64() - 1].worn = 240
+        e.tick([])?
+        assert e.value(.Armor) == 5.0
+        let _ = after(mut e, "data remove entity @e[type=cow,limit=1] equipment")?
+        e.tick([])?
+        e.tick([])?
+        assert e.value(.Armor) == 0.0 && e.world.herd.lives[0].gear.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "players see once in a turn what changed on a mob, and what its hands exchange only as that" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("zombie", "Silent:1b,equipment:{mainhand:{id:stick},offhand:{id:dirt}}")?
+        e.tick([])?
+        let _ = after(mut e, "data merge entity $ONE_ZOMBIE {equipment:{head:{id:iron_helmet},feet:{id:iron_boots}}}")?
+        for (command, wanted) in [("data merge entity $ONE_ZOMBIE {equipment:{head:{id:stick},chest:{id:stone}}}", "4 5"), ("data merge entity $ONE_ZOMBIE {equipment:{mainhand:{id:dirt},offhand:{id:stick}}}", "swap")] {
+            e.tick([.Command { player: CLICKER, text: command.clone() }])?
+            let seen: Vec<str> = []
+            for output in e.take_outputs() {
+                match output {
+                    .Entity { event: .Dressed { news, .. } } => for (place, _) in news { seen.push("$place") },
+                    .Entity { event: .Status { code: 55, .. } } => seen.push("swap"),
+                    _ => (),
+                }
+            }
+            assert std.text.join(seen, " ") == wanted
+        }
+    }
+}
+
+@tag("minecraft")
+test "armour and enchantments protect a mob and do not wear, but thorns wear what has them" {
+    provide { std.sys.Host, Journal.Off } {
+        let iron = "feet:{id:iron_boots},legs:{id:iron_leggings},chest:{id:iron_chestplate},head:{id:iron_helmet}"
+        for (worn, taken) in [("", 3.936f32), (iron, 1.6), ("chest:{id:stick,components:{enchantments:{protection:4}}}", 3.30624)] {
+            let e = with_mob("zombie", "equipment:{$worn}")?
+            e.tick([])?
+            e.world.herd.lives[0].cooldown = 0
+            assert e.world.hurt_mob(e.blocks, 0, entity.Hit { harm: .Mob, amount: 4.0 })
+            assert (20.0 - e.world.herd.lives[0].health - taken).abs() < 0.001
+            assert std.slice.all(e.world.herd.lives[0].outfit(), { stack => stack.worn == 0 })
+        }
+        let e = with_mob("cow", "equipment:{chest:{id:iron_chestplate,components:{enchantments:{thorns:7}}}}")?
+        e.tick([.Attack { player: CLICKER, entity: e.world.herd.lives[0].id }])?
+        let hurt = 20.0 - e.hearts()
+        assert hurt >= 1.0 && hurt <= 5.0 && e.world.herd.lives[0].worn_at(item.HEAD_PLACE - 1).worn == 2
+    }
+}
+
+@tag("minecraft")
+test "a zombie strikes with what its main hand holds, which does not wear" {
+    provide { std.sys.Host, Journal.Off } {
+        for (held, health, push) in [
+            ("", 17.0f32, -0.4f64), ("mainhand:{id:iron_sword}", 12.0, -0.4), ("offhand:{id:iron_sword}", 17.0, -0.4), ("mainhand:{id:iron_sword,components:{enchantments:{sharpness:1}}}", 11.0, -0.4),
+            ("mainhand:{id:stick,components:{enchantments:{knockback:1}}}", 17.0, -0.7), ("mainhand:{id:stick,components:{enchantments:{fire_aspect:1}}}", 17.0, -0.4),
+        ] {
+            let e = survivor([])?
+            for text in ["difficulty normal", "summon zombie 1.5 65 0.5 {NoAI:1b,Rotation:[90f,0f],equipment:{$held}}"] { let _ = after(mut e, text)? }
+            let _ = e.take_outputs()
+            assert e.world.strike(e.blocks, 0, e.world.people[0].id, 0.0)
+            assert e.hearts() == health
+            let throws = e.take_outputs().filter({ o => o is .PlayerThrown { .. } })
+            assert throws.len() == 1
+            assert throws[0] is .PlayerThrown { velocity, tilt: .Some(_), .. } && (velocity.x - push).abs() < 0.001
+            assert (e.world.players[0].plight.fire > 0) == held.contains("fire_aspect")
+            assert e.world.herd.lives[0].worn_at(item.MAIN_HAND).worn == 0
+        }
+    }
+}
+
+/// What falls from a dying zombie, and what its own numbers say about it.
+fn left_by_zombie(number: f32, by: entity.Blame) -> (Vec<str>, i32, bool) needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let pieces = [("mainhand", "iron_sword", 250i32), ("offhand", "dirt", 0), ("feet", "iron_boots", 195), ("head", "iron_helmet", 165)]
+    let worn = std.text.join(["$place:{id:$name}" for (place, name, _) in pieces], ",")
+    let chances = std.text.join(["$place:${number}f" for (place, _, _) in pieces], ",")
+    let e = with_mob("zombie", "Health:1f,equipment:{$worn},drop_chances:{$chances}")?
+    e.tick([])?
+    let by_hand = e.world.herd.lives[0].random
+    let _ = e.world.hurt_mob(e.blocks, 0, entity.Hit { harm: if by == .Player { .Player } else { .Generic }, amount: 9.0, from: .Some(entity.Spot { x: 1.0, y: 64.0, z: 0.0 }), blame: by, has_loot: true })
+    let _ = (by_hand.float(), by_hand.float())
+    let (wanted, left) = (0u64, 0i32)
+    for (_, _, most) in pieces {
+        if number == 0.0 || number <= 1.0 && by == .Nobody { left += 1; continue }
+        if by_hand.float() >= number { left += 1; continue }
+        let is_gone = false
+        if number <= 1.0 && most > 0 {
+            let a = by_hand.below(most - 3)
+            is_gone = by_hand.below(a + 1) == 0
+        }
+        if !is_gone { wanted += 1 }
+    }
+    let points = 5i32
+    if number <= 1.0 { for _ in 0..left { points += 1 + by_hand.below(3) } }
+    let life = e.world.herd.lives[0]
+    let is_as_foretold = life.gear[0].fallen.len() == wanted && (by == .Nobody || life.experience == points && life.random == by_hand)
+    ([e.blocks.items.get(stack.item).name[10..].clone() for stack in life.gear[0].fallen], life.experience, is_as_foretold)
+}
+
+@tag("minecraft")
+test "a dying mob lets go of its things by their chances, and what stays is worth something" {
+    provide { std.sys.Host, Journal.Off } {
+        for chance in [0.0f32, 0.5, 1.0, 2.0] { assert left_by_zombie(chance, .Player)?.2 }
+        assert left_by_zombie(0.0, .Player)?.0.is_empty()
+        assert std.text.join(left_by_zombie(2.0, .Nobody)?.0, " ") == "iron_sword dirt iron_boots iron_helmet"
+        assert left_by_zombie(1.0, .Nobody)?.0.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "the things of a dying mob lie at its feet, but not those of a calf or without the rule" {
+    provide { std.sys.Host, Journal.Off } {
+        for (kind, data, rule, falls) in [("cow", "", true, true), ("cow", "Age:-100,", true, false), ("zombie", "IsBaby:1b,", true, true), ("cow", "", false, false)] {
+            let e = with_mob(kind, "${data}equipment:{saddle:{id:saddle},body:{id:saddle,components:{enchantments:{vanishing_curse:1}}}},drop_chances:{saddle:2f,body:2f}")?
+            let _ = after(mut e, "gamerule mob_drops $rule")?
+            let _ = after(mut e, "kill @e[type=$kind]")?
+            assert things(e).contains("1 saddle") == falls && things(e).all({ thing => thing != "2 saddle" })
+            for drop in e.world.drops.list { assert drop.wait == 9 }
+        }
+    }
+}
+
+/// What a mob wears after it stood beside these things for a turn, and what lies there then.
+fn takes_up(kind: str, data: str, lying: str) -> (str, str, Engine) needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = beside("air")?
+    let _ = after(mut e, "time set midnight")?
+    let _ = after(mut e, "summon $kind 5.5 64 5.5 {NoAI:1b,CanPickUpLoot:1b,$data}")?
+    let _ = after(mut e, "summon item 6.5 64 5.5 {Item:{$lying}}")?
+    e.tick([])?
+    let (worn, left) = (e.worn(), std.text.join(things(e), ", "))
+    (worn, left, e)
+}
+
+@tag("minecraft")
+test "a mob picks up what is better than what it has" {
+    provide { std.sys.Host, Journal.Off } {
+        let bound = "head:{id:leather_helmet,components:{enchantments:{binding_curse:1}}}"
+        for (kind, data, lying, worn, left) in [
+            ("zombie", "", "id:iron_helmet,count:3", "mainhand: 2 iron_helmet, head: 1 iron_helmet", ""),
+            ("cow", "", "id:stick,count:5", "mainhand: 5 stick", ""),
+            ("zombie", "", "id:glow_ink_sac", "", "1 glow_ink_sac"),
+            ("zombie", "", "id:saddle", "", "1 saddle"),
+            ("pig", "Age:-100,", "id:saddle", "", "1 saddle"),
+            ("zombie", "", "id:shield", "offhand: 1 shield", ""),
+            ("zombie", "equipment:{offhand:{id:stick}},", "id:shield", "offhand: 1 stick", "1 shield"),
+            ("zombie", "equipment:{mainhand:{id:iron_sword}},", "id:stone_sword", "mainhand: 1 iron_sword", "1 stone_sword"),
+            ("zombie", "equipment:{mainhand:{id:stone_sword}},drop_chances:{mainhand:2f},", "id:iron_sword", "mainhand: 1 iron_sword", "1 stone_sword"),
+            ("zombie", "equipment:{mainhand:{id:stone_sword}},drop_chances:{mainhand:0f},", "id:iron_sword", "mainhand: 1 iron_sword", ""),
+            ("zombie", "equipment:{mainhand:{id:iron_sword,components:{damage:5}}},drop_chances:{mainhand:0f},", "id:iron_sword", "mainhand: 1 iron_sword", ""),
+            ("zombie", "equipment:{mainhand:{id:iron_sword}},drop_chances:{mainhand:0f},", "id:iron_sword,components:{damage:9,enchantments:{looting:1}}", "mainhand: 1 iron_sword", ""),
+            ("zombie", "equipment:{mainhand:{id:iron_sword}},drop_chances:{mainhand:0f},", "id:iron_sword,components:{custom_name:'a'}", "mainhand: 1 iron_sword", ""),
+            ("zombie", "equipment:{mainhand:{id:iron_sword,components:{custom_name:'a'}}},", "id:iron_sword", "mainhand: 1 iron_sword", "1 iron_sword"),
+            ("zombie", "equipment:{head:{id:diamond_helmet}},drop_chances:{head:0f},", "id:netherite_helmet", "head: 1 netherite_helmet", ""),
+            ("zombie", "equipment:{head:{id:iron_helmet}},", "id:leather_helmet,components:{enchantments:{protection:4}}", "mainhand: 1 leather_helmet, head: 1 iron_helmet", ""),
+            ("zombie", "equipment:{$bound},", "id:diamond_helmet", "mainhand: 1 diamond_helmet, head: 1 leather_helmet", ""),
+            ("zombie", "equipment:{mainhand:{id:stick},$bound},", "id:diamond_helmet", "mainhand: 1 stick, head: 1 leather_helmet", "1 diamond_helmet"),
+        ] {
+            let (now, lies, e) = takes_up(kind, data, lying)?
+            assert "$lying $now $lies" == "$lying $worn $left"
+            assert e.world.herd.lives[0].parts.basics.stays == (lies != "1 ${lying[3..]}")
+        }
+    }
+}
+
+@tag("minecraft")
+test "what a mob picked up falls when it dies, and the rule for grief keeps its hands off" {
+    provide { std.sys.Host, Journal.Off } {
+        let (_, _, e) = takes_up("zombie", "", "id:stick,count:2")?
+        assert e.world.herd.lives[0].drop_chance(item.MAIN_HAND) == 2.0
+        let _ = after(mut e, "gamerule mob_griefing false")?
+        let _ = after(mut e, "summon item 6.5 64 5.5 {Item:{id:iron_helmet}}")?
+        e.tick([])?
+        assert things(e).contains("1 iron_helmet")
+        let _ = after(mut e, "kill @e[type=zombie]")?
+        assert things(e).contains("2 stick")
+    }
+}
+
+@tag("minecraft")
+test "zombies are born with gear where life is hard, which nothing in their file shows but the gear" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let (clothed, armed, enchanted): (u32, u32, u32) = (0, 0, 0)
+        for seed in 0..2000i64 {
+            let r = rng.Random.xoroshiro(seed)
+            let b = blocks.unborn("zombie")
+            blocks.entities.bear(mut b, .Natural, entity.Place { strain: 1.0, is_hard: true, ..blocks.biome("plains") }, mut entity.Group.new(), mut r)
+            assert b.gear.chances.is_empty()
+            if !b.gear.at(item.HEAD_PLACE).is_empty() { clothed += 1 }
+            if !b.gear.at(item.MAIN_HAND).is_empty() { armed += 1 }
+            if b.gear.items.any({ one => !one.1.parts.is_empty() }) { enchanted += 1 }
+            for (_, one) in b.gear.items { assert one.count == 1 && one.worn == 0 }
+        }
+        assert clothed > 240 && clothed < 360
+        assert armed > 60 && armed < 140
+        assert enchanted > 180 && enchanted < 340
+    }
+}
+
+@tag("minecraft")
+test "data replace what a mob wears, and wrong entries go alone" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("zombie", "equipment:{head:{id:iron_helmet},hat:{id:stone},legs:{id:nonsense},chest:{}},drop_chances:{head:5,feet:-1f,legs:0.085f}")?
+        assert kept_by(mut e, "equipment")? == "{head: {id: \"minecraft:iron_helmet\", count: 1}}"
+        assert kept_by(mut e, "drop_chances")? == "{head: 5.0f}"
+        for (change, worn, chances) in [
+            ("merge entity $ONE_ZOMBIE {equipment:{feet:{id:stick,count:3}}}", "feet: 3 stick, head: 1 iron_helmet", "{head: 5.0f}"),
+            ("merge entity $ONE_ZOMBIE {drop_chances:{head:0.085f}}", "feet: 3 stick, head: 1 iron_helmet", ""),
+            ("remove entity $ONE_ZOMBIE equipment.feet", "head: 1 iron_helmet", ""),
+            ("modify entity $ONE_ZOMBIE equipment.head.count set value 2", "head: 2 iron_helmet", ""),
+        ] {
+            assert after(mut e, "data $change")?.contains("commands.data.entity.modified")
+            assert e.worn() == worn
+            if !chances.is_empty() { assert kept_by(mut e, "drop_chances")? == chances } else { assert kept_by(mut e, "drop_chances")?.contains("nothing_found") }
+        }
+        assert after(mut e, "data merge entity $ONE_ZOMBIE {equipment:{}}")?.contains("commands.data.merge.failed")
+        let _ = after(mut e, "data merge entity $ONE_ZOMBIE {equipment:5,Health:7f,IsBaby:1b,Tags:[a],foo:1}")?
+        assert e.worn().is_empty() && e.world.herd.lives[0].health == 7.0 && e.world.herd.lives[0].is_young()
+        assert kept_by(mut e, "Tags")? == "[\"a\"]" && kept_by(mut e, "foo")?.contains("nothing_found")
+    }
+}
+
+@tag("minecraft")
+test "a saddle goes on a grown pig with a click, and off with shears" {
+    provide { std.sys.Host, Journal.Off } {
+        for (age, is_on) in [(-100i32, false), (0, true)] {
+            let e = with_mob("pig", "Age:$age")?
+            hold(mut e, "saddle")?
+            let pig = e.world.herd.lives[0].id
+            e.tick([.Interact { player: CLICKER, entity: pig, is_off_hand: false }])?
+            assert e.world.players[0].bag.held().is_empty() == is_on
+            assert e.worn().is_empty() != is_on
+            if !is_on { continue }
+            assert e.world.herd.lives[0].drop_chance(item.SADDLE_PLACE) == 2.0 && !e.world.herd.lives[0].parts.basics.stays
+            hold(mut e, "shears")?
+            e.tick([.Interact { player: CLICKER, entity: pig, is_off_hand: false }])?
+            assert e.worn().is_empty() && e.world.players[0].bag.held().worn == 1
+            assert things(e) == ["1 saddle"] && (e.world.drops.list[0].body.at.y - 65.02875).abs() < 0.001
+        }
+    }
+}
+
+@tag("minecraft")
+test "a dispenser puts something on a mob that picks up things, and saddles on every grown pig" {
+    provide { std.sys.Host, Journal.Off } {
+        let seen: Vec<str> = []
+        for (kind, data, what) in [
+            ("zombie", "CanPickUpLoot:0b", "iron_helmet"), ("zombie", "CanPickUpLoot:1b", "iron_helmet"), ("zombie", "CanPickUpLoot:1b", "shield"),
+            ("pig", "CanPickUpLoot:0b", "saddle"), ("pig", "CanPickUpLoot:0b,Age:-100", "saddle"),
+        ] {
+            let e = beside("air")?
+            let _ = after(mut e, "summon $kind 3.5 64 5.5 {NoAI:1b,$data}")?
+            let _ = after(mut e, "setblock 2 64 5 dispenser[facing=east]{Items:[{Slot:0b,id:$what,count:2}]}")?
+            let _ = after(mut e, "setblock 2 65 5 redstone_block")?
+            for _ in 0..8u8 { e.tick([])? }
+            seen.push("${e.world.herd.lives[0].parts.basics.stays} ${e.worn()} | ${std.text.join(things(e), ",")}")
+        }
+        assert std.text.join(seen, "; ") == "false  | 1 iron_helmet; true head: 1 iron_helmet | ; true offhand: 1 shield | ; true saddle: 1 saddle | ; false  | 1 saddle"
+    }
+}
+
+@tag("minecraft")
+test "/enchant changes what the main hand holds, if it can have that" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("zombie", "")?
+        for (command, wanted) in [
+            ("$ONE_ZOMBIE sharpness 6", "failed.level"), ("$ONE_ZOMBIE sharpness", "failed.itemless"), ("item", ""), ("$ONE_ZOMBIE sharpness 0", "success.single"), ("$ONE_ZOMBIE sharpness 2", "success.single"),
+            ("$ONE_ZOMBIE sharpness 3", "failed.incompatible"), ("$ONE_ZOMBIE smite", "failed.incompatible"), ("$ONE_ZOMBIE protection", "failed.incompatible"), ("@e knockback", "success.single"), ("@e knockback", "failed"),
+        ] {
+            if command == "item" { let _ = after(mut e, "item replace entity $ONE_ZOMBIE weapon with iron_sword")? } else { assert after(mut e, "enchant $command")?.contains("commands.enchant.$wanted") }
+        }
+        assert kept_by(mut e, "equipment.mainhand.components")? == "{\"minecraft:enchantments\": {\"minecraft:sharpness\": 2, \"minecraft:knockback\": 1}}"
+    }
+}
+
+@tag("minecraft")
+test "a zombie sees somebody with the head of a zombie only from half as far" {
+    provide { std.sys.Host, Journal.Off } {
+        for (head, is_seen) in [("air", true), ("zombie_head", false), ("skeleton_skull", true)] {
+            let e = beside("air")?
+            let _ = after(mut e, "time set midnight")?
+            let _ = after(mut e, "item replace entity @s armor.head with $head")?
+            let _ = after(mut e, "summon zombie 7.5 64 0.5 {attributes:[{id:follow_range,base:10},{id:movement_speed,base:0}]}")?
+            for _ in 0..100u8 { e.tick([])? }
+            assert (e.world.herd.lives[0].target != 0) == is_seen
+        }
+    }
+}

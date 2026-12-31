@@ -1,0 +1,103 @@
+/// Rules for places that no field of `Haunt` can say, and what all of them have in common while the game goes on.
+namespace entity
+
+/// How a kind chooses its places beyond the fields of `Haunt`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Custom {
+    /// By the fields alone.
+    None,
+    /// It keeps away from light.
+    Dark,
+    /// The same, but only under the open sky. The second one looks up through powder snow, and is at home without a sky.
+    DarkUnderSky, DarkUnderSnow,
+    Slime, Bat, Drowned, Guardian, Pillager, Strider,
+}
+
+const SKY_ROLL: i32 = 32
+const SWAMP: (i32, i32) = (50, 70)
+const DEEP_SLIMES: i32 = 40
+const SLIME_CHUNKS: i32 = 10
+const SLIME_SALT: i64 = 987234911
+/// In rivers one of so many draws lets it come, and elsewhere one of so many, and only so far below the sea.
+const RIVER_DROWNED: i32 = 15
+const SEA_DROWNED: i32 = 40
+const DROWNED_DEPTH: i32 = 5
+const PILLAGER_LAMPS: u8 = 8
+
+/// `Kind.haunts` for any kind while the game goes on. A spawner does not care what a monster stands on.
+fn Kind.finds_right<T: Terrain + Site>(kind: Kind, s: Scene<T>, season: Season, c: Cell, way: Way, mut random: rng.Random) -> bool {
+    if !kind.minds_no_peace(season) { return false }
+    let wants_firm = match kind.haunt.custom { .None | .Strider | .Drowned | .Guardian => kind.haunt.on_firm, _ => true }
+    let is_right = match kind.haunt.custom {
+        // Animals do not mind the night.
+        .None | .Strider => kind.haunts<T>(s.rules, s.terrain, c, { (c: Cell, least: u8) -> bool => s.is_reached(c, least, least) }, mut random),
+        .Dark => s.is_dark(season.gloom, c, mut random),
+        .DarkUnderSky => s.is_dark(season.gloom, c, mut random) && (way == .Spawner || s.is_under_sky(c)),
+        .DarkUnderSnow => s.is_dark(season.gloom, c, mut random) && (way == .Spawner || kind.is_at_home<T>(s.terrain, c) || s.is_under_sky(s.top_of_snow(c))),
+        .Slime => way == .Spawner || kind.is_slimy(s, season, c, mut random),
+        .Bat => c.y < Site.surface<T>(s.terrain, c.x, c.z) && !random.bool() && !s.is_lit(c, (random.below(4) + 1).to_u8())
+            && kind.haunts<T>(s.rules, s.terrain, c, { (_c: Cell, _least: u8) -> bool => true }, mut random),
+        .Drowned => kind.is_deep(s, season, c, way, mut random),
+        .Guardian => (random.below(20) == 0 || !s.sees_sky_through_water(c)) && s.is_wet(c.plus(0, -1, 0)),
+        .Pillager => !s.has_lamps(c, PILLAGER_LAMPS + 1),
+    }
+    is_right && (!wants_firm || way == .Spawner || kind.may_stand_on(perch_at<T>(s.rules, s.terrain, c.plus(0, -1, 0))))
+}
+
+fn Kind.minds_no_peace(kind: Kind, season: Season) -> bool { season.step > 0.0 || kind.category != .Monster || kind.haunt.is_peaceful }
+
+fn Scene.is_dark<T: Terrain>(s: Scene<T>, gloom: Gloom, c: Cell, mut random: rng.Random) -> bool {
+    if s.is_reached(c, (random.below(SKY_ROLL) + 1).to_u8(), gloom.lamps + 1) { return false }
+    let most = gloom.least + (if gloom.levels is .Some(levels) { random.below(levels) } else { 0 })
+    // Blocks shine less than that, as we know by now.
+    if most >= gloom.lamps.to_i32() { !s.has_sky(c, (most + 1).to_u8() + s.sky.darkness) } else { !s.is_lit(c, (most + 1).to_u8()) }
+}
+
+fn Scene.is_wet<T: Terrain>(s: Scene<T>, c: Cell) -> bool { facts_in<T>(s.rules, s.terrain, c).water > 0 }
+
+fn Scene.top_of_snow<T: Terrain>(s: Scene<T>, c: Cell) -> Cell {
+    let top = c
+    while perch_at<T>(s.rules, s.terrain, top.plus(0, 1, 0)).peril == .PowderSnow { top.y += 1 }
+    top
+}
+
+/// On the surface of its swamps by the moon, and deep in one of ten chunks.
+fn Kind.is_slimy<T: Terrain + Site>(kind: Kind, s: Scene<T>, season: Season, c: Cell, mut random: rng.Random) -> bool {
+    if c.y > SWAMP.0 && c.y < SWAMP.1 && kind.is_at_home<T>(s.terrain, c) && random.float() < season.moon * 0.5 && !s.is_lit(c, (random.below(8) + 1).to_u8()) { return true }
+    random.below(10) == 0 && c.y < DEEP_SLIMES && has_slimes(season.seed, c.x >> 4, c.z >> 4)
+}
+
+pub fn has_slimes(seed: i64, x: i32, z: i32) -> bool {
+    let sum = seed.wrapping_add(x.wrapping_mul(x).wrapping_mul(4987142).to_i64()).wrapping_add(x.wrapping_mul(5947611).to_i64())
+        .wrapping_add(z.wrapping_mul(z).to_i64().wrapping_mul(4392871)).wrapping_add(z.wrapping_mul(389711).to_i64())
+    let random = rng.Random.legacy(sum ^ SLIME_SALT)
+    random.below(SLIME_CHUNKS) == 0
+}
+
+fn Kind.is_deep<T: Terrain + Site>(kind: Kind, s: Scene<T>, season: Season, c: Cell, way: Way, mut random: rng.Random) -> bool {
+    if !s.is_wet(c.plus(0, -1, 0)) { return false }
+    let is_dark = s.is_dark(season.gloom, c, mut random)
+    if is_dark && way == .Spawner { return true }
+    // Vanilla draws here even if it is too light.
+    if kind.is_at_home<T>(s.terrain, c) { return random.below(RIVER_DROWNED) == 0 && is_dark }
+    random.below(SEA_DROWNED) == 0 && c.y < Site.sea_level<T>(s.terrain) - DROWNED_DEPTH && is_dark
+}
+
+/// Whether nothing but water is between this cell and the open sky above the sea.
+fn Scene.sees_sky_through_water<T: Terrain + Site>(s: Scene<T>, c: Cell) -> bool {
+    let sea = Site.sea_level<T>(s.terrain)
+    if c.y >= sea { return s.is_under_sky(c) }
+    if !s.is_under_sky(Cell { y: sea, ..c }) { return false }
+    for y in c.y + 1..sea {
+        let facts = facts_in<T>(s.rules, s.terrain, Cell { y, ..c })
+        if facts.water == 0 && facts.lava == 0 && s.rules.light.takes_light(s.state(c.x, y, c.z)) { return false }
+    }
+    true
+}
+
+fn is_air_above_lava<T: Terrain>(rules: Rules, terrain: T, c: Cell) -> bool {
+    let top = c
+    while facts_in(rules, terrain, top).lava > 0 { top.y += 1 }
+    Terrain.state<T>(terrain, top.x, top.y, top.z) == 0
+}

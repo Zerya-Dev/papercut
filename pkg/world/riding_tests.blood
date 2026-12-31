@@ -1,0 +1,298 @@
+namespace world
+
+const PIG: str = "@e[type=pig,limit=1]"
+const SADDLED: str = "equipment:{saddle:{id:saddle}}"
+
+fn drive(x: f64, y: f64, z: f64) -> Input { .Drive { player: CLICKER, x, y, z, yaw: 90.0, pitch: 20.0, on_ground: true } }
+
+/// The player on a saddled pig at (3.5, 64, 0.5), with a carrot on a stick.
+fn on_pig() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError } {
+    let e = with_mob("pig", SADDLED)?
+    let _ = after(mut e, "ride @s mount $PIG")?
+    let _ = after(mut e, "give @s carrot_on_a_stick")?
+    for _ in 0..3u8 { e.tick([walk(0.0, 0.0, 0.0)])? }
+    let _ = e.take_outputs()
+    e
+}
+
+fn Engine.put_back(mut e: Engine) -> u64 { e.take_outputs().count({ o => o is .VehiclePutBack { .. } }) }
+
+fn Engine.pig_at(e: Engine) -> entity.Spot { e.world.herd.bodies[0].at }
+
+/// Whether the player sits on somebody.
+fn Engine.sits(e: Engine) -> bool { e.world.vehicle_of(CLICKER).is_some() }
+
+@tag("minecraft")
+test "a player sits on each kind at its height, and gets off beside an animal but onto a zombie" {
+    provide { std.sys.Host, Journal.Off } {
+        for (kind, up, x, y, z) in [("cow", 0.768749976158142f64, 2.5f64, 64.0f64, 0.5f64), ("pig", 0.2687499761581421, 2.5, 64.0, 0.5), ("sheep", 0.6374999523162842, 2.5, 64.0, 0.5), ("chicken", 0.1, 2.5, 64.0, 0.5), ("zombie", 1.412500047683716, 3.5, 65.95, 0.5)] {
+            let e = with_mob(kind, "")?
+            let said = after(mut e, "ride @s mount @e[type=$kind,limit=1]")?
+            assert said.contains("commands.ride.mount.success")
+            let p = e.world.players[0]
+            assert p.x == 3.5 && (p.y - 64.0 - up).abs() < 0.000001 && (p.z - 0.5).abs() < 0.11
+            assert after(mut e, "ride @s mount @e[type=$kind,limit=1]")?.contains("commands.ride.already_riding")
+            let _ = after(mut e, "ride @s dismount")?
+            let q = e.world.players[0]
+            assert q.x == x && (q.y - y).abs() < 0.001 && q.z == z
+            assert after(mut e, "ride @s dismount")?.contains("commands.ride.not_riding")
+        }
+    }
+}
+
+@tag("minecraft")
+test "a click on a saddled pig that carries nobody lets a player get on, unless he feeds it or sneaks" {
+    provide { std.sys.Host, Journal.Off } {
+        for (data, held, sneaks, sits) in [(SADDLED, "stick", false, true), ("Age:0", "stick", false, false), (SADDLED, "carrot", false, false), (SADDLED, "stick", true, false), ("Age:-100,$SADDLED", "stick", false, false), ("$SADDLED,Passengers:[{id:chicken}]", "stick", false, false)] {
+            let e = with_mob("pig", data)?
+            hold(mut e, held)?
+            if sneaks { e.tick([.Stand { player: CLICKER, sneaking: true, sprinting: false }])? }
+            e.tick([.Interact { player: CLICKER, entity: e.world.herd.lives[0].id, is_off_hand: false }])?
+            assert e.sits() == sits
+        }
+    }
+}
+
+@tag("minecraft")
+test "the pig goes where the client of its rider says, within the limits of a player's own way" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = on_pig()?
+        assert after(mut e, "execute as $PIG on controller run data get entity @s Air")?.contains("Clicker")
+        e.tick([drive(3.5, 64.0, 2.0)])?
+        assert e.pig_at() == entity.Spot { x: 3.5, y: 64.0, z: 2.0 } && e.put_back() == 0
+        let p = e.world.players[0]
+        assert p.x == 3.5 && p.z == 2.0 && (p.y - 64.26875).abs() < 0.0001
+        // Where he himself claims to be counts for nothing.
+        e.tick([walk(0.5, 64.0, 0.5)])?
+        assert e.world.players[0].z == 2.0
+
+        for (x, y, z) in [(3.5f64, 64.0f64, 14.5f64), (3.5, 63.0, 2.0), (2.5, 64.0, 0.5)] {
+            let _ = after(mut e, "setblock 2 64 0 stone")?
+            e.tick([drive(x, y, z)])?
+            assert e.pig_at() == entity.Spot { x: 3.5, y: 64.0, z: 2.0 } && e.put_back() == 1
+        }
+        // All claims of a tick together count from where it was at its beginning.
+        e.tick([drive(3.5, 64.0, 3.0), drive(3.5, 64.0, 4.0)])?
+        assert e.pig_at().z == 4.0
+
+        let _ = after(mut e, "ride @s dismount")?
+        e.tick([drive(3.5, 64.0, 5.0)])?
+        assert e.pig_at().z == 4.0 && e.put_back() == 0
+    }
+}
+
+@tag("minecraft")
+test "whoever only sits on a pig hears at times where it is, and at once if he is far off" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = on_pig()?
+        let _ = after(mut e, "clear")?
+        let told: Vec<i64> = []
+        for tick in 0..45i64 {
+            e.tick([drive(3.5, 64.0, 0.7)])?
+            if e.put_back() == 1 { told.push(tick) }
+        }
+        assert told.len() == 3 && told[1] - told[0] == 21 && told[2] - told[1] == 21
+        for _ in 0..3u8 {
+            e.tick([drive(3.5, 64.0, 2.5)])?
+            assert e.put_back() == 1
+        }
+        assert e.pig_at().z == 0.5
+    }
+}
+
+@tag("minecraft")
+test "a carrot on a stick makes the pig rush once at a time, wears, and leaves a fishing rod" {
+    provide { std.sys.Host, Journal.Off } {
+        let use_it: Input = .UseItem { player: CLICKER, is_off_hand: false, yaw: 0.0, pitch: 0.0, sequence: 0 }
+        let e = on_pig()?
+        e.tick([use_it.clone()])?
+        let rush = e.world.herd.lives[0].parts.steering
+        assert rush.is_rushing && rush.total >= 140 && rush.total <= 700
+        assert e.world.players[0].bag.held().worn == 7
+        e.tick([use_it.clone()])?
+        assert e.world.players[0].bag.held().worn == 7 && e.world.herd.lives[0].parts.steering.ticks == rush.ticks + 1
+
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with carrot_on_a_stick[damage=20]")?
+        e.world.herd.lives[0].parts.steering = entity.Steering {}
+        e.tick([use_it.clone()])?
+        assert e.blocks.items.get(e.world.players[0].bag.held().item).name == "minecraft:fishing_rod" && e.world.players[0].bag.held().worn == 0
+    }
+}
+
+@tag("minecraft")
+test "a rider gets off if he sneaks, turns spectator or dies, and when his vehicle dies" {
+    provide { std.sys.Host, Journal.Off } {
+        for command in ["", "gamemode spectator", "kill @s", "kill $PIG"] {
+            let e = on_pig()?
+            if command.is_empty() { e.tick([.Stand { player: CLICKER, sneaking: true, sprinting: false }])? } else { let _ = after(mut e, command)? }
+            for _ in 0..22u8 { e.tick([])? }
+            assert !e.sits() && e.world.herd.rides.is_empty()
+        }
+        // A blow alone throws nobody off, and does not throw him either.
+        let e = on_pig()?
+        e.tick([.Command { player: CLICKER, text: "damage @s 1 mob_attack by $PIG" }])?
+        assert e.sits() && e.take_outputs().any({ o => o is .PlayerThrown { velocity, .. } && velocity == entity.Spot {} })
+    }
+}
+
+/// The tower in short: each kind, and in brackets who sits on it.
+fn tower(e: Engine, id: i32) -> str {
+    let name = if e.world.herd.find(id) is .Some(i) { e.blocks.entities.kinds[e.world.herd.lives[i].kind.to_u64()].name.clone() } else { "player" }
+    let riders = [tower(e, rider) for rider in e.world.herd.rides.riders_of(id)]
+    if riders.is_empty() { name } else { "$name(${std.text.join(riders, " ")})" }
+}
+
+const PILE: str = "Passengers:[{id:chicken,Passengers:[{id:zombie,IsBaby:1b,NoAI:1b}]},{id:sheep,Color:3b}]"
+
+@tag("minecraft")
+test "a whole tower comes from /summon and a spawner, and /data shows it as it came" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("cow", PILE)?
+        assert tower(e, e.world.herd.lives[0].id) == "cow(chicken(zombie) sheep)"
+        assert kept_by(mut e, "Passengers[0].Passengers[0].id")?.contains("minecraft:zombie")
+        assert kept_by(mut e, "Passengers[1].Color")?.contains("3b")
+        // A rider is kept in the middle of his vehicle.
+        assert after(mut e, "execute as @e[type=sheep] run data get entity @s Pos[0]")?.contains("3.5d")
+
+        let cage = caged("{Delay:0s,MaxNearbyEntities:1s,SpawnData:{entity:{id:\"minecraft:cow\",NoAI:1b,NoGravity:1b,$PILE}, custom_spawn_rules:{}}}")?
+        for _ in 0..3u8 { cage.tick([])? }
+        assert !cage.world.herd.is_empty() && tower(cage, cage.world.herd.lives[0].id) == "cow(chicken(zombie) sheep)"
+    }
+}
+
+@tag("minecraft")
+test "a young zombie comes on a chicken: a new one, or one that is near and carries nobody" {
+    provide { std.sys.Host, Journal.Off } {
+        for has_chicken in [false, true] {
+            let e = beside("air")?
+            let _ = after(mut e, "time set midnight")?
+            let _ = after(mut e, "gamerule spawn_mobs false")?
+            if has_chicken { let _ = after(mut e, "summon chicken 6.5 64 0.5 {NoAI:1b}")? }
+            let known = e.world.herd.len()
+            let jockey: Option<i32> = .None
+            for seed in 0..6000i64 {
+                let kind = e.blocks.entities.find_kind("zombie") ?? 0
+                let birth = e.blocks.birth_of(kind, Spawn { kind: "zombie", x: 4.5, y: 64.0, z: 0.5, has_ai: false })
+                let random = entity.Random.new(seed)
+                let place = e.world.place_of(e.blocks, birth.at)
+                e.blocks.entities.bear(mut birth, .Natural, place, mut entity.Group.new(), mut random.source)
+                if birth.mounts.is_empty() && !(has_chicken && birth.finds.is_some()) { continue }
+                let was_new = !birth.mounts.is_empty()
+                let .Some(id) = e.world.herd.add_tower(e.blocks.entities, birth) else { continue }
+                if was_new == has_chicken { continue }
+                jockey = .Some(id)
+                break
+            }
+            let id = jockey.get()?
+            let vehicle = e.world.herd.rides.vehicle_of(id).get()?
+            let k = e.world.herd.find(vehicle).get()?
+            assert e.world.herd.lives[k].parts.eggs.is_mount
+            // A new one has the higher number, but comes into the world and acts first.
+            assert (vehicle > id) != has_chicken && (known == 0) != has_chicken
+            e.tick([])?
+            let (z, c) = (e.world.herd.bodies[e.world.herd.find(id).get()?].at, e.world.herd.bodies[e.world.herd.find(vehicle).get()?].at)
+            assert z.x == c.x && (z.y - c.y - 0.5125).abs() < 0.0001
+        }
+    }
+}
+
+@tag("minecraft")
+test "whoever leaves alone on a tower takes it along, and comes back on it" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("cow", "Passengers:[{id:pig,NoAI:1b,$SADDLED}]")?
+        let _ = after(mut e, "ride @s mount $PIG")?
+        let kept = e.world.belongings_of(e.blocks, 0)
+        assert kept.x == 3.5 && kept.ridden.is_some()
+        let uuid = e.world.herd.lives[0].uuid
+        assert after(mut e, "data get entity @s RootVehicle.Entity.Passengers[0].id")?.contains("minecraft:pig")
+        e.tick([.Leave { player: CLICKER }])?
+        assert e.world.herd.is_empty() && e.world.herd.rides.is_empty()
+        for times in 0..2u8 {
+            e.tick([.Join { player: PlayerId { raw: 5 + times.to_u32() }, uuid_high: 1 + times.to_u64(), uuid_low: 2, name: "Clicker", level: 4, saved: [kept.clone()] }])?
+            // A second one with the same tower finds it here already.
+            assert e.world.herd.len() == 2 && e.world.herd.lives[0].uuid == uuid
+            assert tower(e, e.world.herd.lives[0].id) == "cow(pig(player))"
+        }
+    }
+}
+
+@tag("minecraft")
+test "commands know who sits on whom, and take a whole tower along" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_mob("cow", "Passengers:[{id:pig,NoAI:1b},{id:chicken,NoAI:1b}]")?
+        for (command, wanted) in [
+            ("ride @e[type=cow,limit=1] mount $PIG", "commands.ride.mount.failure.loop"),
+            ("ride $PIG mount @s", "commands.ride.already_riding"),
+            ("ride @e[type=cow,limit=1] mount @s", "commands.ride.mount.failure.cant_ride_players"),
+            ("ride @s mount @s", "commands.ride.mount.failure.cant_ride_players"),
+            ("execute as @e[type=cow] on passengers run data get entity @s Air", "entity.minecraft.chicken"),
+            ("execute as @e[type=chicken] on vehicle run data get entity @s Air", "entity.minecraft.cow"),
+        ] { assert after(mut e, command)?.contains(wanted) }
+        let _ = after(mut e, "ride @s mount $PIG")?
+        let _ = after(mut e, "tp @e[type=cow] -3.5 64 -3.5 90 0")?
+        for body in e.world.herd.bodies { assert body.at.x == -3.5 && (body.at.z + 3.5).abs() < 0.11 && body.yaw == 90.0 }
+        assert e.sits() && e.world.players[0].x == -3.5 && e.world.players[0].yaw == 90.0
+
+        // A player goes from where he sat, a mob from where it was put down.
+        let y = e.world.players[0].y
+        let _ = after(mut e, "tp @s ~2 ~ ~")?
+        assert !e.sits() && e.world.players[0].x == -1.5 && e.world.players[0].y == y
+        let _ = after(mut e, "execute as $PIG at @s run tp @s ~ ~ ~4")?
+        assert tower(e, e.world.herd.lives[0].id) == "cow(chicken)"
+    }
+}
+
+@tag("minecraft")
+test "of a tower only the one below counts for the limits, and riders do not disappear alone" {
+    provide { std.sys.Host, Journal.Off } {
+        let pile = with_mob("zombie", "Passengers:[{id:zombie,NoAI:1b,Passengers:[{id:zombie,NoAI:1b}]}]")?
+        let census = Census {}
+        pile.world.count_mobs(pile.blocks, 0, mut census)
+        assert pile.world.herd.len() == 3 && census.all[entity.Category.Monster.index()] == 1
+        let e = with_mob("cow", "Passengers:[{id:zombie,NoAI:1b}]")?
+        let _ = after(mut e, "tp @s 200 64 0")?
+        for _ in 0..3u8 { e.tick([])? }
+        assert e.world.herd.len() == 2
+        let _ = after(mut e, "execute as @e[type=zombie] run ride @s dismount")?
+        for _ in 0..3u8 { e.tick([])? }
+        assert e.world.herd.len() == 1
+    }
+}
+
+@tag("minecraft")
+test "whoever sits on a mob that lands feels it too, and water over his eyes throws him off" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = beside("air")?
+        let _ = after(mut e, "gamerule natural_health_regeneration false")?
+        let _ = after(mut e, "summon cow 3.5 72 0.5 {Passengers:[{id:pig}]}")?
+        let _ = after(mut e, "ride @s mount $PIG")?
+        for _ in 0..40u8 { e.tick([])? }
+        assert e.sits() && e.world.players[0].health == 15.0
+        for l in e.world.herd.lives { assert l.health == 5.0 }
+
+        let e = on_pig()?
+        let _ = after(mut e, "fill 3 64 0 3 66 0 water")?
+        let pig = e.world.herd.lives[0].id
+        for _ in 0..3u8 {
+            let sat = e.sits()
+            e.tick([])?
+            // Players have their turns after clients were told about mobs.
+            if sat && !e.sits() { assert e.world.shown_riders(pig) == [CLICKER.number()] && e.world.shown_vehicle(CLICKER.number()) == .Some(pig) }
+        }
+        assert !e.sits() && e.world.shown_riders(pig).is_empty() && !e.world.has_rides()
+    }
+}
+
+@tag("minecraft")
+test "a young zombie that rides leaves eggs where they are" {
+    provide { std.sys.Host, Journal.Off } {
+        for (is_young, what, left) in [(1i32, "egg", "1 egg"), (0, "egg", ""), (1, "stick", "")] {
+            let e = with_mob("chicken", "Passengers:[{id:zombie,NoAI:1b,CanPickUpLoot:1b,IsBaby:${is_young}b}]")?
+            // Its hands do not reach down to the ground.
+            let _ = after(mut e, "setblock 3 64 1 smooth_stone_slab")?
+            let _ = after(mut e, "summon item 3.5 64.5 1.2 {Item:{id:$what}}")?
+            for _ in 0..3u8 { e.tick([])? }
+            assert std.text.join(things(e), ", ") == left
+        }
+    }
+}

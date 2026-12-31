@@ -1,0 +1,375 @@
+/// The fields of players, as `entity_fields.blood` has those of other entities.
+namespace world
+
+/// The version of the game whose worlds Papercut reads and writes.
+pub const DATA_VERSION: i32 = 5141
+
+pub const SLOTS_IN_BAG: u64 = 36
+/// Where the bag has what players wear, see `item.Bag`.
+const WORN: [(str, u64); 5] = [("feet", 36), ("legs", 37), ("chest", 38), ("head", 39), ("offhand", 40)]
+/// Items that Papercut does not know and whose place has got something else. Vanilla would lose them.
+const KEPT_ITEMS: str = "papercut:kept_items"
+const ROOT_VEHICLE: str = "RootVehicle"
+const YELLOW_HEARTS: str = "AbsorptionAmount"
+
+pub fn read_player<N: EntityNames>(n: N, c: nbt.Compound, spawn: entity.Spot) -> Belongings {
+    let items = n.item_list()
+    let b = Belongings { x: spawn.x, y: spawn.y, z: spawn.z }
+    if numbers_of(c, "Pos", 3) is .Some(at) {
+        b.x = std.num.clamp(at[0], -FARTHEST, FARTHEST)
+        b.y = std.num.clamp(at[1], -20000000.0, 20000000.0)
+        b.z = std.num.clamp(at[2], -FARTHEST, FARTHEST)
+    }
+    if numbers_of(c, "Rotation", 2) is .Some(turn) {
+        b.yaw = turn[0].to_f32()
+        b.pitch = std.num.clamp(turn[1], -90.0, 90.0).to_f32()
+    }
+    b.fall = c.number("fall_distance") ?? 0.0
+    b.mode = mode_of(c.whole("playerGameType") ?? 0)
+    let (values, modifiers) = read_attributes(c, { place => entity.usual_of_player(place) })
+    b.values = values
+    b.modifiers = modifiers
+    b.effects = read_effects(c)
+    b.health = std.num.clamp(c.number("Health") ?? 20.0, 0.0, value_worn(b, .MaxHealth)).to_f32()
+    b.absorption = std.num.clamp(c.number(YELLOW_HEARTS) ?? 0.0, 0.0, value_worn(b, .MaxAbsorption)).to_f32()
+    b.fire = ticks_of(c, "Fire", b.fire)
+    b.air = std.num.min(ticks_of(c, "Air", b.air), entity.FULL_AIR)
+    b.frost = ticks_of(c, "TicksFrozen", 0)
+    b.food = Food {
+        level: std.num.clamp(c.whole("foodLevel") ?? 20, 0, 20).to_u8(),
+        saturation: std.num.clamp(c.number("foodSaturationLevel") ?? 5.0, 0.0, 20.0).to_f32(),
+        exhaustion: std.num.clamp(c.number("foodExhaustionLevel") ?? 0.0, 0.0, 40.0).to_f32(),
+        timer: std.num.clamp(c.whole("foodTickTimer") ?? 0, 0, 80).to_u8(),
+    }
+    let bar = c.number("XpP") ?? 0.0
+    b.experience = Experience {
+        level: std.num.clamp(c.whole("XpLevel") ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
+        bar: if bar.is_finite() { std.num.clamp(bar, 0.0, 1.0).to_f32() } else { 0.0 },
+        total: std.num.clamp(c.whole("XpTotal") ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
+        seed: std.num.clamp(c.whole("XpSeed") ?? 0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
+    }
+    if c.list("Inventory") is .Some(list) { read_player_slots(items, list, mut b.slots, SLOTS_IN_BAG) }
+    if c.list("EnderItems") is .Some(list) && !list.items().is_empty() {
+        b.ender_chest = Vec.filled(ENDER_CHEST_SIZE.to_u64(), item.Kept {})
+        read_player_slots(items, list, mut b.ender_chest, b.ender_chest.len())
+    }
+    if c.compound("equipment") is .Some(worn) {
+        for (name, slot) in WORN { if worn.compound(name) is .Some(fields) { b.slots[slot] = read_stack(items, fields) } }
+    }
+    let chosen = c.whole("SelectedItemSlot") ?? 0
+    b.ridden = read_ridden(n, c)
+    b.chosen = if chosen >= 0 && chosen < 9 { chosen.to_u8() } else { 0 }
+    b
+}
+
+const FARTHEST: f64 = 30000000.0
+
+fn value_worn(b: Belongings, attribute: entity.Attribute) -> f64 {
+    let tuning = entity.Tuning {}
+    tuning.take_back(b.values, b.modifiers, { place => entity.usual_of_player(place) })
+    tuning.value(attribute, entity.usual_of_player(attribute.place()))
+}
+
+fn numbers_of(c: nbt.Compound, name: str, count: u64) -> Option<Vec<f64>> {
+    let list = c.list(name)?
+    let numbers = [item.number() ?? 0.0 for item in list.items()]
+    if numbers.len() == count && std.slice.all(numbers, { number => number.is_finite() }) { .Some(numbers) } else { .None }
+}
+
+/// Whether the file says something here that Papercut would lose.
+fn is_unknown(items: item.Items, fields: nbt.Compound) -> bool { fields.has("id") && read_stack(items, fields).is_empty() }
+
+/// The file of a player: what `c` had, and over it what the game knows better.
+pub fn write_player<N: EntityNames>(n: N, mut c: nbt.Compound, b: Belongings, uuid: (u64, u64), dimension: str) {
+    let was: Option<Belongings> = if c.fields.is_empty() { .None } else { .Some(read_player(n, c, entity.Spot {})) }
+    let items = n.item_list()
+    if b.ridden is .Some(ridden) { c.set(ROOT_VEHICLE, .Compound(ridden_fields(n, ridden))) } else if was is .Some(old) && old.ridden.is_some() { c.remove(ROOT_VEHICLE) }
+    c.set("DataVersion", .Int(DATA_VERSION))
+    c.set("UUID", uuid_value(uuid))
+    c.set("Dimension", .of(dimension))
+    c.set("Pos", .List(nbt.List.of([.Double(b.x), .Double(b.y), .Double(b.z)])))
+    c.set("Rotation", .List(nbt.List.of([.Float(b.yaw), .Float(b.pitch)])))
+    c.set("fall_distance", .Double(b.fall))
+    if was.map({ move old => old.mode }) != .Some(b.mode) { change_mode(mut c, b.mode) }
+    c.set("Health", .Float(b.health))
+    if b.absorption != 0.0 || c.has(YELLOW_HEARTS) { c.set(YELLOW_HEARTS, .Float(b.absorption)) }
+    c.set("Fire", short_value(b.fire))
+    c.set("Air", short_value(b.air))
+    write_frost(mut c, b.frost)
+    c.set("foodLevel", .Int(b.food.level.to_i32()))
+    c.set("foodSaturationLevel", .Float(b.food.saturation))
+    c.set("foodExhaustionLevel", .Float(b.food.exhaustion))
+    c.set("foodTickTimer", .Int(b.food.timer.to_i32()))
+    c.set("XpLevel", .Int(b.experience.level))
+    c.set("XpP", .Float(b.experience.bar))
+    c.set("XpTotal", .Int(b.experience.total))
+    c.set("XpSeed", .Int(b.experience.seed))
+    c.set("SelectedItemSlot", .Int(b.chosen.to_i32()))
+    if !c.has("current_impulse_context_reset_grace_time") { c.set("current_impulse_context_reset_grace_time", .Int(0)) }
+    write_attributes(mut c, b.values, b.modifiers, { place => entity.usual_of_player(place) })
+    write_effects(mut c, b.effects)
+    write_bag(items, mut c, b)
+}
+
+/// Nothing if Papercut does not know one of the tower. Then it stays in the file.
+fn read_ridden<N: EntityNames>(n: N, c: nbt.Compound) -> Option<Ridden> {
+    let fields = c.compound(ROOT_VEHICLE)?
+    .Some(Ridden { root: read_saved_mob(n, fields.compound("Entity")?)?, on: uuid_of(fields, "Attach")? })
+}
+
+fn ridden_fields<N: EntityNames>(n: N, ridden: Ridden) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.set("Attach", uuid_value(ridden.on))
+    c.set("Entity", .Compound(mob_fields(n, ridden.root)))
+    c
+}
+
+fn read_player_slots(items: item.Items, list: nbt.List, mut into: Vec<item.Kept>, size: u64) {
+    for one in list.items() {
+        let .Compound(fields) = one else { continue }
+        let slot = fields.whole("Slot") ?? 0
+        if slot >= 0 && slot.to_u64() < size { into[slot.to_u64()] = read_stack(items, fields) }
+    }
+}
+
+/// What the file gets in each slot. Unknown items stay until something else lies there, and then they go to `lost`.
+fn slots_for_file(items: item.Items, c: nbt.Compound, name: str, stacks: [item.Kept], mut lost: Vec<nbt.Compound>) -> Vec<(u64, nbt.Compound)> {
+    let old: Map<u64, nbt.Compound> = Map.new()
+    let slots: Vec<(u64, nbt.Compound)> = []
+    if c.list(name) is .Some(list) {
+        for one in list.items() {
+            let .Compound(fields) = one else { continue }
+            let slot = fields.whole("Slot") ?? 0
+            if slot < 0 || slot.to_u64() >= stacks.len() { slots.push((slot.to_u64(), fields.clone())) } else { old.insert(slot.to_u64(), fields.clone()) }
+        }
+    }
+    for slot in 0..stacks.len() {
+        let before = old.remove(slot)
+        let is_unknown = if before is .Some(fields) { is_unknown(items, fields) } else { false }
+        if !stacks[slot].is_empty() {
+            let new = stack_fields(items, stacks[slot], if is_unknown { .None } else { before.clone() })
+            slots.push((slot, new))
+            if is_unknown && move before is .Some(fields) { lost.push(move fields) }
+        } else if is_unknown && move before is .Some(fields) { slots.push((slot, move fields)) }
+    }
+    slots
+}
+
+fn slot_list(move slots: Vec<(u64, nbt.Compound)>) -> nbt.Value {
+    slots.sort_by { x, y => x.0.cmp(y.0) }
+    let list: Vec<nbt.Value> = []
+    for (slot, fields) in move slots {
+        fields.set("Slot", .Byte(slot.to_i8()))
+        list.push(.Compound(move fields))
+    }
+    .List(nbt.List.of(list))
+}
+
+fn write_bag(items: item.Items, mut c: nbt.Compound, b: Belongings) {
+    let lost: Vec<nbt.Compound> = []
+    if c.list(KEPT_ITEMS) is .Some(list) { for one in list.items() { if one is .Compound(fields) { lost.push(fields.clone()) } } }
+    if !b.ender_chest.is_empty() {
+        let kept = slots_for_file(items, c, "EnderItems", b.ender_chest, mut lost)
+        c.set("EnderItems", slot_list(kept))
+    }
+    c.change("equipment", { mut worn =>
+        for (name, slot) in WORN {
+            let before: Option<nbt.Compound> = if worn.compound(name) is .Some(fields) { .Some(fields.to_owned()) } else { .None }
+            if !b.slots[slot].is_empty() {
+                if before is .Some(fields) && is_unknown(items, fields) { lost.push(fields.clone()) }
+                worn.set(name, .Compound(stack_fields(items, b.slots[slot], before)))
+            } else if before is .Some(fields) && !is_unknown(items, fields) { worn.remove(name) }
+        }
+    })
+    let slots = slots_for_file(items, c, "Inventory", b.slots[..SLOTS_IN_BAG], mut lost)
+    for slot in 0..SLOTS_IN_BAG {
+        if std.slice.any(slots, { taken => taken.0 == slot }) { continue }
+        let .Some(one) = move lost.try_remove(0) else { break }
+        slots.push((slot, one))
+    }
+    c.set("Inventory", slot_list(slots))
+    if lost.is_empty() { c.remove(KEPT_ITEMS) } else { c.set(KEPT_ITEMS, .List(nbt.List.of([.Compound(fields.clone()) for fields in lost]))) }
+}
+
+fn change_mode(mut c: nbt.Compound, mode: Mode) {
+    if c.whole("playerGameType") is .Some(old) { c.set("previousPlayerGameType", .Int(old.to_i32())) }
+    c.set("playerGameType", .Int(mode_number(mode)))
+    let (flies, creates) = (mode == .Creative || mode == .Spectator, mode == .Creative)
+    c.change("abilities", { mut a =>
+        a.set("flying", yes_or_no(mode == .Spectator || flies && (a.whole("flying") ?? 0) != 0))
+        a.set("mayfly", yes_or_no(flies))
+        a.set("instabuild", yes_or_no(creates))
+        a.set("invulnerable", yes_or_no(flies))
+        a.set("mayBuild", yes_or_no(mode == .Survival || creates))
+        if !a.has("flySpeed") { a.set("flySpeed", .Float(0.05)) }
+        if !a.has("walkSpeed") { a.set("walkSpeed", .Float(0.1)) }
+    })
+}
+
+pub fn mode_number(mode: world.Mode) -> i32 { match mode { .Survival => 0, .Creative => 1, .Adventure => 2, .Spectator => 3 } }
+
+pub fn mode_of(number: i64) -> world.Mode { match number { 1 => .Creative, 2 => .Adventure, 3 => .Spectator, _ => .Survival } }
+
+/// Attributes that are as `c` has them already keep their form.
+fn write_attributes(mut c: nbt.Compound, values: [(u8, f64)], modifiers: [(u8, entity.Modifier)], usual: u8 -> f64) {
+    let (old_values, old_modifiers) = read_attributes(c, usual)
+    for place in 0..entity.ATTRIBUTES.len().to_u8() {
+        let (before, now) = (base_at(old_values, place) ?? usual(place), base_at(values, place) ?? usual(place))
+        let (theirs, ours) = (written_modifiers(old_modifiers, place), written_modifiers(modifiers, place))
+        if before != now || theirs != ours { change_attribute(mut c, entity.ATTRIBUTES[place.to_u64()].0, now, ours) }
+    }
+}
+
+fn base_at(values: [(u8, f64)], place: u8) -> Option<f64> {
+    for (at, value) in values { if at == place { return .Some(value) } }
+    .None
+}
+
+fn written_modifiers(all: [(u8, entity.Modifier)], place: u8) -> nbt.List {
+    let list: Vec<nbt.Value> = []
+    for (at, m) in all {
+        if at != place { continue }
+        let one = nbt.Compound.new()
+        one.set("id", .of(pack.full_id(m.id)))
+        one.set("amount", .Double(m.amount))
+        one.set("operation", .of(operation_word(m.operation)))
+        list.push(.Compound(one))
+    }
+    nbt.List.of(list)
+}
+
+fn list_attribute(mut c: nbt.Compound, name: str, value: f64) {
+    if c.list("attributes") is .Some(list) && list.items().any({ one => one is .Compound(fields) && short_name(fields.text("id") ?? "") == name }) { return }
+    change_attribute(mut c, name, value, nbt.List.of([]))
+}
+
+fn change_attribute(mut c: nbt.Compound, name: str, value: f64, modifiers: nbt.List) {
+    let list: Vec<nbt.Value> = []
+    let has_found = false
+    if c.list("attributes") is .Some(old) {
+        for one in old.items() {
+            let .Compound(fields) = one else { continue }
+            let same = fields.clone()
+            if short_name(fields.text("id") ?? "") == name {
+                same.set("base", .Double(value))
+                if modifiers.items().is_empty() { same.remove("modifiers") } else { same.set("modifiers", .List(modifiers.clone())) }
+                has_found = true
+            }
+            list.push(.Compound(same))
+        }
+    }
+    if !has_found {
+        let one = nbt.Compound.new()
+        one.set("id", .of("minecraft:$name"))
+        one.set("base", .Double(value))
+        if !modifiers.items().is_empty() { one.set("modifiers", .List(modifiers.clone())) }
+        list.push(.Compound(one))
+    }
+    c.set("attributes", .List(nbt.List.of(list)))
+}
+
+const EFFECTS_FIELD: str = "active_effects"
+const WEAKER: str = "hidden_effect"
+const DEEPEST_DOSE: u64 = 256
+
+fn read_effects(c: nbt.Compound) -> Vec<Effect> {
+    let found: Vec<Effect> = []
+    let .Some(list) = c.list(EFFECTS_FIELD) else { return found }
+    for one in list.items() {
+        let .Compound(fields) = one else { continue }
+        let .Some(kind) = effect_of(fields) else { continue }
+        let doses = [move dose for one in layers_of(fields) if dose_of(one) is .Some(dose)]
+        if !doses.is_empty() && !std.slice.any(found, { e => e.kind == kind }) { found.push(Effect { kind, doses }) }
+    }
+    found
+}
+
+pub fn effect_of(fields: nbt.Compound) -> Option<EffectKind> {
+    let name = short_name(fields.text("id")?)
+    for facts in EFFECTS { if facts.name == name { return .Some(facts.kind) } }
+    .None
+}
+
+/// Each dose of an effect without the weaker ones below it.
+fn layers_of(fields: nbt.Compound) -> Vec<nbt.Compound> {
+    let layers: Vec<nbt.Compound> = []
+    let next: Option<nbt.Compound> = .Some(fields.clone())
+    while move next is .Some(one) && layers.len() < DEEPEST_DOSE {
+        next = if one.compound(WEAKER) is .Some(below) { .Some(below.to_owned()) } else { .None }
+        one.remove(WEAKER)
+        layers.push(one)
+    }
+    layers
+}
+
+/// Nothing if its time is over.
+fn dose_of(layer: nbt.Compound) -> Option<Dose> {
+    let left = whole_i32(layer, "duration", 0)
+    if left <= 0 && left != FOREVER { return .None }
+    .Some(Dose { amplifier: ((layer.whole("amplifier") ?? 0) & 255).to_u8(), left, is_hidden: (layer.whole("show_particles") ?? 1) == 0 })
+}
+
+/// Effects that are as `c` has them already keep their form.
+fn write_effects(mut c: nbt.Compound, effects: [Effect]) {
+    let old = read_effects(c)
+    if effects.to_vec() == old { return }
+    let list: Vec<nbt.Value> = []
+    let layers: Vec<(EffectKind, nbt.Compound)> = []
+    if c.list(EFFECTS_FIELD) is .Some(before) {
+        for one in before.items() {
+            let .Compound(fields) = one else { continue }
+            let .Some(kind) = effect_of(fields) else {
+                list.push(.Compound(fields.clone()))
+                continue
+            }
+            let found = layers_of(fields)
+            for layer in move found { layers.push((kind, move layer)) }
+            for e in effects { if e.kind == kind && std.slice.any(old, { known => known == e }) { list.push(.Compound(fields.clone())) } }
+        }
+    }
+    for e in effects { if !std.slice.any(old, { known => known == e }) { list.push(.Compound(effect_fields(e, layers))) } }
+    if list.is_empty() { c.remove(EFFECTS_FIELD) } else { c.set(EFFECTS_FIELD, .List(nbt.List.of(list))) }
+}
+
+/// A dose that only got older keeps what else the file says about it.
+fn effect_fields(e: Effect, layers: [(EffectKind, nbt.Compound)]) -> nbt.Compound {
+    let below: Option<nbt.Compound> = .None
+    let i = e.doses.len()
+    while i > 0 {
+        i -= 1
+        let dose = e.doses[i]
+        let one = nbt.Compound.new()
+        if younger(layers, e.kind, dose) is .Some(layer) { one = layer } else {
+            if dose.amplifier != 0 { one.set("amplifier", .Byte(dose.amplifier.to_i8())) }
+            if dose.is_hidden { one.set("show_particles", yes_or_no(false)) }
+            one.set("show_icon", yes_or_no(!dose.is_hidden))
+        }
+        one.set("duration", .Int(dose.left))
+        if i == 0 { one.set("id", .of("minecraft:${EFFECTS[e.kind.index()].name}")) } else { one.remove("id") }
+        if std.mem.take(mut below) is .Some(weaker) { one.set(WEAKER, .Compound(weaker)) }
+        below = .Some(one)
+    }
+    below ?? nbt.Compound.new()
+}
+
+fn younger(layers: [(EffectKind, nbt.Compound)], kind: EffectKind, dose: Dose) -> Option<nbt.Compound> {
+    for (known, layer) in layers {
+        if known != kind { continue }
+        let .Some(before) = dose_of(layer) else { continue }
+        let is_older = before.left == dose.left || before.left != FOREVER && dose.left != FOREVER && dose.left < before.left
+        if is_older && before.amplifier == dose.amplifier && before.is_hidden == dose.is_hidden { return .Some(layer.clone()) }
+    }
+    .None
+}
+
+/// What a file of a new player would get, and what vanilla adds for commands.
+fn World.player_data(w: World, blocks: Blocks, i: u64) -> nbt.Compound {
+    let p = w.players[i]
+    let belongings = w.belongings_of(blocks, i)
+    let c = nbt.Compound.new()
+    write_player(blocks, mut c, belongings, p.uuid(), "minecraft:overworld")
+    c.set("OnGround", yes_or_no(p.on_ground))
+    let held = p.bag.held()
+    if !held.is_empty() { c.set("SelectedItem", .Compound(blocks.items.saved(blocks.shelf(w.variants).kept(held)))) }
+    c
+}

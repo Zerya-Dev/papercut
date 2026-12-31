@@ -130,6 +130,28 @@ test("entity: a cow keeps its variant through restarts", async (context) => {
   await goThrough(context)
 })
 
+// In the sun a zombie burns at random.
+test("entity: sheep, chickens, pigs and zombies go through restarts", { timeout: 60_000 }, async (context) => {
+  const { scene, player, server, step, check } = context
+  await scene.floor("stone", { size: 9, y: -1 })
+  await player.command("time set midnight")
+  const mobs = [
+    ["sheep", "Color:14b,Sheared:1b"], ["sheep", "Color:3b,Age:-23000"], ["chicken", 'variant:"minecraft:cold",sound_variant:"minecraft:picky",EggLayTime:5000,IsChickenJockey:1b'],
+    ["pig", 'variant:"minecraft:warm",sound_variant:"minecraft:big",equipment:{saddle:{id:"minecraft:saddle",count:1}}'], ["zombie", "IsBaby:1b,CanBreakDoors:1b"],
+  ] as const
+  for (const [index, [kind, data]] of mobs.entries()) await scene.spawn(kind, `${index - 2.5} 0 ${index % 2 ? 2.5 : -2.5}`, `{NoAI:1b,${uuid(40 + index)},${data}}`)
+  await step(5)
+  for (const time of ["first", "second"]) {
+    await server.restart()
+    await player.join()
+    await step(5)
+    check(`seen after the ${time} restart`, seen(player))
+  }
+  await server.stop()
+  const own = /^[\d ]+\.(id|Age|Health|Color|Sheared|variant|sound_variant|EggLayTime|IsChickenJockey|IsBaby|CanBreakDoors|equipment\..*)$/
+  check("in the files", Object.fromEntries(linesOf(list(savedEntities(context))).filter(([path]) => own.test(path))))
+})
+
 test("entity: items on the ground go through restarts as they are", { timeout: 60_000 }, async (context) => {
   const { scene } = context
   await scene.floor("stone", { size: 9, y: -1 })

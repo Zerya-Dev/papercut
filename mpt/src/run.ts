@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, Status, Welcome,
+  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome,
 } from "./protocol.ts"
 import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
@@ -212,6 +212,11 @@ export interface Context<Name extends string = string> {
      * find out why a mob goes another way, and few servers can tell it.
      */
     entities(type?: string): Promise<InnerEntity[]>
+    /**
+     * Lets the game try to spawn one category of mobs in one chunk, `times` times in a row, from the world's source with
+     * this seed. No caps and no rules are asked, and no tick passes. Without `keep`, each time's mobs are taken away.
+     */
+    spawnInChunk(chunk: [x: number, z: number], category: SpawnCategory, options: { seed: string; times: number; keep?: boolean }): Promise<SpawnedInChunk>
   }
   player: Player
   players: Record<Name, Player>
@@ -528,6 +533,10 @@ export class Run {
           })
         },
         entities: (type) => this.#do("a look into the entities", () => this.#inside(type)),
+        spawnInChunk: (chunk, category, { seed, times, keep = false }) => {
+          const call = new Call()
+          return this.#do(`spawning of ${category}`, () => this.#spawnInChunk({ chunk, category, seed, times, keep }, call))
+        },
       },
       player: players[this.#names[0]!]!,
       players,
@@ -547,6 +556,7 @@ export class Run {
         return this.#do(`giving ${item} to ${name}`, async () => {
           const into = slot ?? freeSlot(view("inventory"), HOTBAR.filter((free) => !this.#given.has(`${name} ${free}`)))
           this.#begin({ tick: this.#session.tick, kind: "give", player: name, slot: into, item, count }, call)
+          this.#requireItem(item.replace(/^minecraft:/, ""))
           await this.#session.give(name, into, item, count)
           this.#given.add(`${name} ${into}`)
         })
@@ -665,6 +675,12 @@ export class Run {
       pos: subtract(pos, ORIGIN),
       ...(path !== undefined && { path: path && { ...path, nodes: path.nodes.map((node) => subtract(node, ORIGIN)) } }),
     }))
+  }
+
+  async #spawnInChunk(wanted: SpawnInChunk, call: Call): Promise<SpawnedInChunk> {
+    this.#require("spawn-in-chunk", "cannot spawn mobs for one chunk")
+    this.#begin({ tick: this.#session.tick, kind: "spawn-in-chunk", ...wanted }, call)
+    return this.#session.spawnInChunk(wanted)
   }
 
   #require(capability: string, missing: string) {
@@ -911,10 +927,7 @@ export class Run {
       else this.#tries.delete(player)
     }
     if (action.kind === "command" && action.mayBeUnknown) this.#guesses.add(player)
-    const { capabilities, engine } = this.#session.hello
-    if (action.kind === "hold" && capabilities.includes(`no-item:${action.item}`)) {
-      throw new Failure("unsupported", `${engine} does not know what ${action.item} does`)
-    }
+    if (action.kind === "hold") this.#requireItem(action.item)
     const done = this.#file.operations.length
     const answer = this.#session.act(player, toWorld(action))
     answer.catch((error: unknown) => {
@@ -1037,6 +1050,11 @@ export class Run {
     }
     // The blocks of a scene may lie at the edge, and they arrive in tick 1.
     if (this.#session.tick > 1) for (const player of this.#names) this.#requireSight(player)
+  }
+
+  #requireItem(item: string): void {
+    const { capabilities, engine } = this.#session.hello
+    if (capabilities.includes(`no-item:${item}`)) throw new Failure("unsupported", `${engine} does not know what ${item} does`)
   }
 
   #requireSight(player: string): void {

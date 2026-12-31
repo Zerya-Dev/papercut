@@ -18,6 +18,7 @@ import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.animal.equine.AbstractChestedHorse;
 import net.minecraft.world.entity.animal.equine.Horse;
+import net.minecraft.world.entity.monster.Shulker;
 import net.minecraft.world.entity.monster.zombie.Zombie;
 import net.minecraft.world.level.storage.TagValueOutput;
 
@@ -39,7 +40,8 @@ final class Entities {
         line.add(decimal(entity.getX()));
         line.add(decimal(entity.getY()));
         line.add(decimal(entity.getZ()));
-        line.add(decimal(entity.getYRot()));
+        // Vanilla turns the shulkers of end cities by chance, without a seed.
+        line.add(entity instanceof Shulker ? "0.0" : decimal(entity.getYRot()));
         if (entity instanceof Mob mob) {
             var range = mob.getAttribute(Attributes.FOLLOW_RANGE);
             var bonus = range == null ? null : range.getModifier(BONUS);

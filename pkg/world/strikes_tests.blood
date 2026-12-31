@@ -1,0 +1,110 @@
+namespace world
+
+@tag("minecraft")
+test "a zombie hurts a player by the difficulty, and its name is in the news of his death" {
+    provide { std.sys.Host, Journal.Off } {
+        for (difficulty, health) in [("easy", 17.5f32), ("normal", 17.0), ("hard", 15.5)] {
+            let e = survivor([])?
+            for text in ["difficulty $difficulty", "summon zombie 1.5 65 0.5 {NoAI:1b}"] { let _ = after(mut e, text)? }
+            let target = e.world.people[0].id
+            assert e.world.strike(e.blocks, 0, target, 0.3)
+            assert e.hearts() == health
+            // Too soon after the last one.
+            assert !e.world.strike(e.blocks, 0, target, 0.3)
+            e.world.players[0].health = 1.0
+            e.run(20)?
+            let _ = e.take_outputs()
+            assert e.world.strike(e.blocks, 0, target, 0.3)
+            assert e.world.people[0].is_dead
+            assert std.slice.any(e.take_outputs(), { o => o is .PlayerHurt { origin: entity.Origin { by: .Some(_), .. }, is_deadly: true, .. } })
+        }
+    }
+}
+
+@tag("minecraft")
+test "a blow throws a player away, and the server knows how fast he is until he comes to rest" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = survivor([])?
+        let _ = after(mut e, "summon zombie 1.5 65 0.5 {NoAI:1b}")?
+        let _ = e.take_outputs()
+        assert e.world.strike(e.blocks, 0, e.world.people[0].id, 0.0)
+        assert std.slice.any(e.take_outputs(), { o => o is .PlayerThrown { velocity, .. } && velocity.x == -0.4000000059604645 && velocity.y > 0.35 })
+        // As measured on vanilla.
+        for (x, y) in [(-0.2184f64, 0.2752f64), (-0.1987, 0.1913), (-0.1809, 0.1091), (-0.1646, 0.0285), (-0.1498, -0.0505), (-0.1363, 0.0), (-0.0744, 0.0)] {
+            e.run(1)?
+            let drift = e.world.players[0].drift
+            assert (drift.x - x).abs() < 0.0001 && (drift.y - y).abs() < 0.0001
+        }
+        e.run(20)?
+        assert e.world.players[0].drift == entity.Spot {}
+    }
+}
+
+@tag("minecraft")
+test "a zombie does not wait for its first attack when the server starts again" {
+    provide { std.sys.Host, Journal.Off } {
+        for (age, health) in [(0i64, 20.0f32), (5000, 17.5)] {
+            let e = survivor([])?
+            let (state, identity) = (e.world.game_state(), e.world.herd.identity)
+            e.go_on(GameState { age, ..state }, false, identity)?
+            e.spawn(Spawn { kind: "zombie", x: 1.5, y: 65.0, z: 0.5 })?
+            e.world.herd.lives[0].target = e.world.players[0].person().id
+            e.run(3)?
+            assert e.hearts() == health
+        }
+    }
+}
+
+/// Where `/damage @s 3 …` throws him, and which words tell of his death by it.
+fn Engine.struck(mut e: Engine, how: str) -> (Option<entity.Spot>, u64) needs { Journal } fails { std.sys.IoError } {
+    e.world.players[0].pause = 0
+    e.world.players[0].health = 1.0
+    let _ = e.take_outputs()
+    e.tick([.Command { player: DRINKER, text: "damage @s 3 $how" }])?
+    let (thrown, count): (Option<entity.Spot>, u64) = (.None, 0)
+    for o in e.take_outputs() {
+        if o is .PlayerThrown { velocity, .. } { thrown = .Some(velocity) }
+        if o is .PlayerDied { words, .. } { count = words.len() }
+    }
+    (thrown, count)
+}
+
+@tag("minecraft")
+test "a blow of /damage throws away from what hits, and the news names who is to blame" {
+    provide { std.sys.Host, Journal.Off } {
+        for (how, x, z, words) in [
+            ("mob_attack at 2.5 65 0.5", -1.0f64, 0.0f64, 1u64), ("mob_attack by @e[type=cow,limit=1]", -1.0, 0.0, 2),
+            ("mob_attack by @e[type=cow,limit=1] from @e[type=pig,limit=1]", -1.0, 0.0, 2), ("mob_attack by @e[type=pig,limit=1] from @e[type=cow,limit=1]", 0.0, -1.0, 2),
+        ] {
+            let e = survivor([])?
+            for text in ["summon cow 2.5 65 0.5 {NoAI:1b}", "summon pig 0.5 65 2.5 {NoAI:1b}"] { let _ = after(mut e, text)? }
+            let (thrown, count) = e.struck(how)?
+            let .Some(velocity) = thrown else { assert false; return }
+            assert (velocity.x - x * STRUCK).abs() < 0.01 && (velocity.z - z * STRUCK).abs() < 0.01
+            assert count == words
+        }
+    }
+}
+
+@tag("minecraft")
+test "only a mob that is to blame makes a blow of /damage count by the difficulty" {
+    provide { std.sys.Host, Journal.Off } {
+        for (how, health) in [("by @e[type=cow,limit=1]", 15.5f32), ("by @s from @e[type=cow,limit=1]", 15.5), ("by @e[type=cow,limit=1] from @s", 17.0), ("at 2 65 0", 17.0)] {
+            let e = survivor([])?
+            for text in ["difficulty hard", "summon cow 2.5 65 0.5 {NoAI:1b}", "damage @s 3 mob_attack $how"] { let _ = after(mut e, text)? }
+            assert e.hearts() == health
+        }
+    }
+}
+
+@tag("minecraft")
+test "a mob gives experience when a player is to blame, whatever hit it" {
+    provide { std.sys.Host, Journal.Off } {
+        for (how, is_paid) in [("by @e[type=cow,limit=1] from @s", true), ("by @s from @e[type=cow,limit=1]", false), ("at 2 65 0", false)] {
+            let e = survivor([])?
+            for text in ["summon cow 2.5 65 0.5 {NoAI:1b}", "summon zombie 0.5 65 2.5 {NoAI:1b}", "damage @e[type=zombie,limit=1] 100 mob_attack $how"] { let _ = after(mut e, text)? }
+            e.run(25)?
+            assert (e.world.orbs.len() > 0 || e.world.players[0].experience.total > 0) == is_paid
+        }
+    }
+}

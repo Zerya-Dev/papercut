@@ -4,7 +4,7 @@ import { connect, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import type { Acted, Action, Event, Hello, InnerEntity, Items, LostSight, Observed, Place, Pos, Probe, Ready, Received, Status, StepResult, TestStart, Welcome } from "./protocol.ts"
+import type { Acted, Action, Event, Hello, InnerEntity, Items, LostSight, Observed, Place, Pos, Probe, Ready, Received, SpawnedInChunk, SpawnInChunk, Status, StepResult, TestStart, Welcome } from "./protocol.ts"
 import { PROTOCOL_VERSION } from "./protocol.ts"
 import { AIR, formatPos } from "./blocks.ts"
 import type { Engine } from "./engines.ts"
@@ -189,6 +189,10 @@ export class Session {
   /** What is inside every entity that is not a player, by rising id. */
   async entities(): Promise<InnerEntity[]> {
     return ((await this.#drive("entities", {})) as { entities: InnerEntity[] }).entities
+  }
+
+  async spawnInChunk(wanted: SpawnInChunk): Promise<SpawnedInChunk> {
+    return (await this.#drive("spawn_in_chunk", wanted)) as SpawnedInChunk
   }
 
   async give(player: string, slot: string, item: string, count: number): Promise<void> {

@@ -1,0 +1,208 @@
+/// Spawn eggs: where the mob appears and what the item puts over it.
+namespace world
+
+const ENTITY_DATA: str = "minecraft:entity_data"
+const NAME_OF_EGG: str = "minecraft:custom_name"
+const DATA_OF_EGG: str = "minecraft:custom_data"
+const FASTEST_OF_EGG: f64 = 10.0
+
+/// Nothing for `kind` if Papercut does not have the one that the data of the egg names.
+@derive(Eq, Show)
+struct Egg { own: u16, kind: Option<u64>, stack: item.Stack, data: nbt.Compound }
+
+/// What the item adds to a mob: what only its file keeps, and what Papercut cannot take over.
+struct Laid { kept: nbt.Compound = nbt.Compound.new(), lacks: Vec<str> = [] }
+
+/// `held` is the item as `entity.Rules.items` counts, and `stack` has its components.
+fn World.egg_of(w: World, blocks: Blocks, held: u16, stack: item.Stack) -> Option<Egg> {
+    if held == 0 { return .None }
+    let own = blocks.entities.kinds.find_index({ k => k.spawn_egg == held })?
+    let data = if blocks.shelf(w.variants).component(stack, ENTITY_DATA) is .Some(.Compound(written)) { written.clone() } else { nbt.Compound.new() }
+    let kind: Option<u64> = if data.text("id") is .Some(name) { blocks.entities.find_kind(short_name(pack.full_id(name))).map({ move at => at.to_u64() }) } else { .Some(own) }
+    .Some(Egg { own: own.to_u16(), kind, stack, data })
+}
+
+/// The kind that the egg makes here and now.
+fn World.hatched_kind(mut w: World, blocks: Blocks, egg: Egg) -> Option<u64> {
+    let .Some(kind) = egg.kind else {
+        w.lack("spawn eggs of this entity")
+        return .None
+    }
+    if w.difficulty == .Peaceful && blocks.entities.kinds[kind].category == .Monster { .None } else { .Some(kind) }
+}
+
+/// Lets a mob out of a spawn egg.
+fn World.hatch(mut w: World, blocks: Blocks, kind: u64, egg: Egg, at: entity.Spot) {
+    let yaw = w.random.float() * 360.0
+    if yaw >= 180.0 { yaw -= 360.0 }
+    let name = blocks.entities.kinds[kind].name.clone()
+    if w.spawn(blocks, Spawn { kind: name, x: at.x, y: at.y, z: at.z, yaw, way: .Some(.Egg) }, .Some(egg.clone())) is .Some(id) {
+        w.herd.speak(blocks.entities, id)
+        w.collect_events()
+    }
+}
+
+/// A click on a block with a spawn egg. False if the item in the hand is something else.
+fn World.use_egg(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Face) -> bool {
+    let .Some(egg) = w.egg_of(blocks, w.players[i].main_item, w.players[i].bag.held()) else { return false }
+    if blocks.trade_of(w.chunks.get(pos)) == .Spawner {
+        let name = egg.data.text("id") ?? blocks.entities.kinds[(egg.own).to_u64()].name.clone()
+        let is_trusted = w.players[i].level >= EGG_LEVEL
+        let _ = w.set_spawner(blocks, pos, egg, name, is_trusted)
+        w.outputs.push(.BlockUsed { player: w.players[i].id, pos })
+        w.use_up_held(blocks, i)
+        return true
+    }
+    let is_open = blocks.solid_parts(w.chunks.get(pos)).is_empty()
+    let place = if is_open { pos } else { pos.step(face) }
+    if !w.chunks.holds(place) { return true }
+    let .Some(kind) = w.hatched_kind(blocks, egg) else { return true }
+    let most = if !is_open && face == .Up { 2 } else { 1 }
+    let at = w.egg_spot(blocks, place, most, blocks.entities.kinds[kind].half)
+    w.hatch(blocks, kind, egg, at)
+    w.outputs.push(.BlockUsed { player: w.players[i].id, pos })
+    w.use_up_held(blocks, i)
+    true
+}
+
+/// An egg that no block got: it makes its mob in the spring of water or lava that the player looks at.
+fn World.use_egg_in_spring(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool, yaw: f32, pitch: f32) -> bool {
+    let p = w.players[i]
+    let .Some(egg) = w.egg_of(blocks, if is_off_hand { p.off_item } else { p.main_item }, p.bag.slots[p.slot_of(is_off_hand)]) else { return false }
+    if p.mode == .Spectator || p.mode == .Adventure || p.meal.is_some() || !yaw.is_finite() || !pitch.is_finite() { return true }
+    let eye = Spot { x: p.x, y: p.y + p.eye_height(), z: p.z }
+    let reach = if p.mode == .Creative { REACH_CREATIVE } else { REACH_MORTAL }
+    let .Some((pos, _)) = w.aim(blocks, eye, yaw, pitch, reach, true) else { return true }
+    let state = w.chunks.get(pos)
+    if blocks.kind(state).behavior != .Fluid || !blocks.facts(state).flow().is_spring() { return true }
+    let .Some(kind) = w.hatched_kind(blocks, egg) else { return true }
+    w.hatch(blocks, kind, egg, entity.Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 })
+    w.use_up(blocks, i, is_off_hand)
+    true
+}
+
+/// The box of the mob falls from the top of `cell`, at most `most` blocks. Nobody asks whether there is room.
+fn World.egg_spot(w: World, blocks: Blocks, cell: BlockPos, most: i32, half: f64) -> entity.Spot {
+    let top = cell.y.to_f64() + 1.0
+    let y = top - most.to_f64()
+    let (low, high) = (0.5 - half, 0.5 + half)
+    for down in 0..=most {
+        let pos = BlockPos { y: cell.y - down, ..cell }
+        for part in blocks.solid_parts(w.chunks.get(pos)) {
+            if part.low.x >= high || part.high.x <= low || part.low.z >= high || part.high.z <= low { continue }
+            let under = pos.y.to_f64() + part.high.y
+            if under <= top && under > y { y = under }
+        }
+    }
+    entity.Spot { x: cell.x.to_f64() + 0.5, y, z: cell.z.to_f64() + 0.5 }
+}
+
+/// Components that say what a mob of this kind is like.
+fn Blocks.put_components(blocks: Blocks, kind: entity.Kind, shelf: item.Shelf, stack: item.Stack, mut parts: entity.Parts, mut laid: Laid) {
+    let own = parts.values(kind.parts)
+    for (component, field) in [("variant", "variant"), ("sound_variant", "sound_variant"), ("color", "Color")] {
+        let .Some(said) = shelf.component(stack, "minecraft:${kind.name}/$component") else { continue }
+        let .Some(at) = own.find_index({ one => one.0 == field }) else { continue }
+        let value: Option<entity.Value> = match said {
+            .Text(text) => if field == "Color" {
+                let name = text.to_str()
+                entity.DYES.find_index({ dye => dye == name }).map({ move dye => entity.Value.Byte(dye.to_u8()) })
+            } else { read_value(said, own[at].1, blocks.entities.names) },
+            _ => .None,
+        }
+        if value is .Some(value) { let _ = parts.fill(kind.parts, field, value) }
+    }
+    if shelf.component(stack, NAME_OF_EGG) is .Some(name) { laid.kept.set("CustomName", name) }
+    if shelf.component(stack, DATA_OF_EGG) is .Some(data) { laid.kept.set("data", data) }
+}
+
+/// Puts the components and then `entity_data` of the egg over a mob that is born already.
+fn Blocks.put_over(blocks: Blocks, mut b: entity.Birth, shelf: item.Shelf, egg: Egg) -> Laid {
+    let kind = blocks.entities.kinds[b.kind.to_u64()]
+    let laid = Laid {}
+    blocks.put_components(kind, shelf, egg.stack, mut b.parts, mut laid)
+    let mob = Spawn {
+        kind: kind.name.clone(), x: b.at.x, y: b.at.y, z: b.at.z, speed_x: b.velocity.x, speed_y: b.velocity.y, speed_z: b.velocity.z, yaw: b.yaw, pitch: b.pitch,
+        health: b.health, has_ai: b.has_ai, is_silent: b.is_silent, has_gravity: b.has_gravity, parts: b.parts, plight: b.plight, values: b.values.clone(), modifiers: b.modifiers.clone(), gear: b.gear.clone(),
+    }
+    // A larger maximum does not heal what the birth made.
+    let born = entity.Tuning {}
+    born.take_back(mob.values, mob.modifiers, { place => kind.usual(place) })
+    let health_of_birth = born.value(.MaxHealth, kind.usual(entity.Attribute.MaxHealth.index().to_u8())).to_f32()
+    for field in egg.data.fields {
+        let name = field.name.to_str()
+        match name {
+            "id" | "UUID" | "Passengers" => {},
+            "CustomName" | "data" => laid.kept.set(name, field.value.clone()),
+            "Pos" => if numbers_in(field.value, 3) is .Some(at) {
+                mob.x = at[0]
+                mob.y = at[1]
+                mob.z = at[2]
+            },
+            "Motion" => if numbers_in(field.value, 3) is .Some(speed) {
+                mob.speed_x = if speed[0].abs() <= FASTEST_OF_EGG { speed[0] } else { 0.0 }
+                mob.speed_y = if speed[1].abs() <= FASTEST_OF_EGG { speed[1] } else { 0.0 }
+                mob.speed_z = if speed[2].abs() <= FASTEST_OF_EGG { speed[2] } else { 0.0 }
+            },
+            "attributes" => if field.value is .List(list) {
+                for one in list.items() { merge_attribute(one, kind, mut mob, mut laid) }
+                if mob.health.is_none() { mob.health = .Some(health_of_birth) }
+            },
+            _ => {
+                let one = nbt.Compound.new()
+                one.set(name, field.value.clone())
+                try { blocks.read_mob_data(mut mob, one)? } catch {
+                    // A value of another form is as if it was missing.
+                    BadField { is_known: true, .. } => if entity.Parts.new().values(kind.parts).find_index({ usual => usual.0 == name }) is .Some(at) {
+                        let _ = mob.parts.fill(kind.parts, name, entity.Parts.new().values(kind.parts)[at].1)
+                    },
+                    BadField { .. } => laid.lacks.push("spawn eggs with $name"),
+                }
+            },
+        }
+    }
+    b.at = entity.Spot { x: mob.x, y: mob.y, z: mob.z }
+    b.velocity = entity.Spot { x: mob.speed_x, y: mob.speed_y, z: mob.speed_z }
+    b.yaw = mob.yaw
+    b.pitch = mob.pitch
+    b.health = mob.health
+    b.has_ai = mob.has_ai
+    b.is_silent = mob.is_silent
+    b.has_gravity = mob.has_gravity
+    b.parts = mob.parts
+    b.plight = mob.plight
+    b.values = mob.values.clone()
+    b.modifiers = mob.modifiers.clone()
+    b.gear = mob.gear.clone()
+    laid
+}
+
+/// Only the attribute that is named changes: its base, and the modifiers with the same ids.
+fn merge_attribute(one: nbt.Value, kind: entity.Kind, mut mob: Spawn, mut laid: Laid) {
+    try { check_attribute(one, kind)? } catch { BadField { name, .. } => {
+        laid.lacks.push("spawn eggs with $name")
+        return
+    } }
+    let .Compound(given) = one else { return }
+    let .Some(place) = entity.place_of_attribute(short_name(given.text("id") ?? "")) else { return }
+    mob.values.retain { value => value.0 != place }
+    mob.values.push((place, given.number("base") ?? 0.0))
+    for (_, modifier) in modifiers_of(given, place) {
+        mob.modifiers.retain { old => old.0 != place || old.1.id != modifier.id }
+        mob.modifiers.push((place, modifier.clone()))
+    }
+}
+
+/// The baby that an egg makes of a mob of the same kind gets only the components.
+fn World.hatch_young(mut w: World, blocks: Blocks, mob: u64, egg: Egg) {
+    let id = w.herd.add_young(blocks.entities, mob, w.strain(w.herd.bodies[mob].at), mut w.random)
+    let .Some(i) = w.herd.find(id) else { return }
+    let laid = Laid {}
+    blocks.put_components(blocks.entities.kinds[w.herd.lives[i].kind.to_u64()], blocks.shelf(w.variants), egg.stack, mut w.herd.lives[i].parts, mut laid)
+    w.keep_for_file(id, laid.kept)
+}
+
+/// What the mob does not use itself goes into its file, and `/data get` shows it.
+fn World.keep_for_file(mut w: World, id: i32, move fields: nbt.Compound) {
+    if !fields.fields.is_empty() { w.herd.extras.insert(id, nbt.write_file(nbt.Root { fields })) }
+}

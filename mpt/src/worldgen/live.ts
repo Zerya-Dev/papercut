@@ -2,7 +2,7 @@ import { RpcError } from "../rpc.ts"
 import { findEngine } from "../engines.ts"
 import { Failure } from "../failure.ts"
 import { anywhere } from "./choose.ts"
-import { type FoundStructure, Generator, isDecorated, isLayout, isMobs, type Layer } from "./generator.ts"
+import { type FoundStructure, Generator, isDecorated, isLayout, type Layer } from "./generator.ts"
 import { Random } from "./random.ts"
 import { save } from "./save.ts"
 import { again, firstWrongFeature, indent, lookAtBoth, lookAtFeature, MOST_SAVED, nameOf, type Options } from "./worldgen.ts"
@@ -121,8 +121,7 @@ async function compare(right: Generator, tested: Generator, options: Options, st
   }
   const kinds = [...wrong].sort(([, a], [, b]) => b - a).map(([kind, count]) => `${kind} in ${count}`).join(", ")
   console.log(`\n${chunks} chunks in ${worlds} worlds, ${differing ? `${differing} differ, the first cause is ${kinds}` : "all the same"}${tied ? `, ${tied} left out because two biomes fit equally well` : ""}${reordered ? `, ${reordered} left out because only the order of two structures in the density differs` : ""}`)
-  // Without --layer a server that has no mobs yet still passes.
-  return differing || missing.some((layer) => options.layers || !isMobs(layer)) ? 1 : 0
+  return differing || missing.length ? 1 : 0
 }
 
 /** Nothing without structures. */

@@ -70,7 +70,7 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - Test players are operators, so the action `command` can do anything.
 - Requests for different players may be in flight together. Answers carry the `id` and come in any order.
 - A server that does not know what an item does lists it in its capabilities, for example `no-item:water_bucket`. A test
-  that holds it is then `unsupported`, instead of a click that silently does nothing.
+  that holds it or is given it is then `unsupported`, instead of a click that silently does nothing.
 - Several `act` of one player may be in flight too, all those of one tick. They are done and answered in the order in which
   they came. The runner waits for them before the next request of another kind.
 
@@ -105,7 +105,7 @@ gateway`), which passes everything on to the game port.
   `show_advancement_messages`. So is `block_drops`, because dropped items fly in a random direction, may press a plate or
   a tripwire, and would make the same scene end differently. `random_tick_speed` is 0, or leaves would decay and crops
   grow by chance. A test that needs drops or random ticks turns the rule on with a command.
-  Everything else has vanilla's default value.
+  Everything else has vanilla's default value, and so has the world's spawn point, also after `/setworldspawn`.
 - `scene` places blocks without causing updates, all at once and between two ticks. A property left out has its default
   value. An unknown block or property is the error `invalid`, and nothing is placed.
 - Blocks removed by `reset` reach players before marker 0, and blocks placed by `scene` before the marker of the next
@@ -134,6 +134,27 @@ gateway`), which passes everything on to the game port.
   saying so.
 - When the player has lost the connection, `observe` answers at once, and its last event is `disconnect`.
 
+## Spawning in one chunk
+
+With the capability `spawn-in-chunk` a driver knows the request `spawn_in_chunk`, between two ticks. It runs the part of
+natural spawning that is about one chunk and one category of mobs, so that the same ground and players give the same mobs.
+
+- `chunk: [x, z]` counts in chunks from the chunk of the origin of the tests, which is the chunk [0, 0] of the world.
+- `category` is `monster`, `creature`, `ambient`, `axolotls`, `underground_water_creature`, `water_creature` or
+  `water_ambient`.
+- The world's random source gets `seed`, a signed 64-bit integer in decimal, once. Then spawning runs `times` times, one
+  after another, with the source going on. Nothing else draws from it in between.
+- Not asked: the mob caps, the spawn costs of a biome, the game rules, whether the category's turn has come, and whether
+  entities tick in the chunk. Everything else is, also the distance to players and to the world's spawn point.
+- With `keep: false` the mobs of one time are taken away before the next. With `true` they stay and are in each other's way.
+- It answers `{ mobs, random }`. `mobs` are in the order in which they are added, with those that another one brings:
+  `time` (from 0), `kind` without `minecraft:`, `pos` as a text such as `"4.5 1 9.5"` from the origin of the tests, `yaw`
+  (the 32-bit float widened to a double) and `is_baby`, what it was born with: `can_pick_up_loot` and `equipment` and `drop_chances` as vanilla's text of NBT (fields sorted by name, no spaces, numbers
+  with the letter of their type), left out when the saved mob has no such field. `random` is the state of the world's source at the end, as
+  `entities` tells it for mobs.
+- A server that lacks a kind lists it all the same and draws its birth, but the mob does not come into the world.
+- No tick passes, and nothing changes but the mobs.
+
 ## Probes
 
 Everything here is optional. A player or driver that cannot do it says so, and a test that needs it is `unsupported`.
@@ -159,6 +180,7 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - `experience` tells the bar, the level and the points in all when one of them changed.
 - `state` tells health, age, variant, `air`, `frost`, the points of an experience orb and what else decides the look, such as
   the size of a slime, when they change. What nobody told has its usual value.
+  `aggressive` is the raised arms of a mob. It is only told once it was true.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.
 
@@ -169,6 +191,9 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - With the capability `seeded-mobs`, `spawn` takes `seed`, a signed 64-bit integer in decimal. It is set as the last thing
   of the birth, on the entity's own random numbers, like `setSeed` of Java's `Random`. What it does afterwards is then the
   same on every server that draws the same numbers in the same order. The random numbers of the world stay as they are.
+- A mob that is born during a `step`, such as a baby, gets a seed too, once a `spawn` had one since the last `reset`: 1 for
+  the first mob born since then, 2 for the next one, and so on. It is set before the first draw of the birth, so the draw
+  of the UUID comes from it.
 - `give` puts items into a slot of the player, without a sound or a message, as the command `item replace` does.
 - `connect` handles logins and sends a new player the world without a tick of the game. The runner repeats it until `join`
   answers, and then steps one tick, because the server ignores a newcomer's hands until it has confirmed its position.
@@ -201,7 +226,11 @@ another way, and why.
 - Doubles have all their digits. Floats are widened to a double first: 0.2 is `0.20000000298023224`.
 - `random` is the state of 48 bits after the last draw, not the seed that would lead to it.
 - The names of `goals` are those of vanilla in small letters, with `stroll` for every walk without an aim and
-  `look_around` for looking at nothing.
+  `look_around` for looking at nothing. Others: `float`, `panic`, `breed`, `tempt` (twice for a pig), `follow_parent`,
+  `eat`, `look_at_player`, `attack`, `break_door`, `through_village`, `trample_turtle_egg`, `spear`.
+- `targets` are the running goals of the second list, with which a mob looks for someone to fight: `hurt_by_target`, and
+  for the nearest of a kind `player`, `villager`, `iron_golem`, `turtle`. `target` is the `id` of whom it fights, or 0.
+  `aggressive` is what a client learns as raised arms.
 
 ## Messages
 
@@ -300,6 +329,7 @@ of this chunk add, `mobs` what vanilla's stage for mobs adds after the features 
 
 - Numbers are the shortest that read back as the same 32-bit float (yaw) or 64-bit double, without an exponent and with at
   least one digit after the point. Names are without `minecraft:`.
+- The yaw of a `shulker` is always `0.0`, because vanilla draws it without a seed.
 - `<bonus>` is the amount of the modifier `random_spawn_bonus` of `follow_range`, `-` for a mob without it. An entity that
   is not a mob has neither it nor the hand, and one without the saved field `Age` has no `age`.
 - The other fields are saved ones and go in byte order of their names: `Color`, `Facing`, `HiddenGene`, `Item`, `LootTable`,

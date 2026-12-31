@@ -8,7 +8,7 @@ const DEATH_TIME: i32 = 20
 pub const FULL_AIR: i32 = 300
 const DROWNING_AIR: i32 = -20
 const DROWNING_DAMAGE: f32 = 2.0
-/// How long a mob panics about a hit, and remembers the player who hit it. Both go down before it thinks.
+/// How long a mob panics about a hit, and remembers who hit it. Both go down before it thinks.
 const PANIC_TIME: i32 = 41
 const GRUDGE_TIME: i32 = 100
 const KNOCKBACK: f64 = 0.4000000059604645
@@ -28,32 +28,65 @@ pub struct Hit {
     pub amount: f32,
     /// Where it came from.
     pub from: Option<Spot> = .None,
-    /// The entity that is to blame.
-    pub by: Option<i32> = .None,
+    pub origin: Origin = Origin {},
+    /// Whether the one who did it lives, and may be attacked for it.
+    pub blame: Blame = .Nobody,
     /// The share that armor takes, if the weapon changes it.
     pub armor_share: Option<f32> = .None,
+    /// In the main hand of the player who is to blame. It may let more fall down.
+    pub weapon: item.Stack = item.Stack {},
     /// Whether it leaves experience if this kills it.
     has_loot: bool = false,
+    /// Whether the world is hard, where zombies call others.
+    pub is_hard: bool = false,
     /// Whether it burned at this moment, if its flames began or went out in the same tick.
     was_burning: Option<bool> = .None,
 }
+
+/// What clients hear about where damage came from.
+@derive(Copy, Eq, Show)
+pub struct Origin {
+    /// The entity that did it.
+    pub by: Option<i32> = .None,
+    /// What hit: the same, or something of his.
+    pub direct: Option<i32> = .None,
+    /// Only if it came from a place and not from an entity.
+    pub place: Option<Spot> = .None,
+}
+
+pub fn Origin.of(id: i32) -> Origin { Origin { by: .Some(id), direct: .Some(id) } }
+
+@derive(Copy, Eq, Show)
+pub enum Blame { Nobody, Player, Mob }
 
 /// What players learn about entities at once. What changes slowly they are told by `pkg/net` every few ticks.
 @derive(Eq, Show)
 pub enum Event {
     Appeared { birth: Newborn }
     Gone { id: i32 }
-    Hurt { id: i32, harm: Harm, by: Option<i32> }
+    Hurt { id: i32, harm: Harm, origin: Origin }
     /// Clients act these out on their own.
     Status { id: i32, code: u8 }
+    /// Its main arm moves.
+    Swung { id: i32 }
     /// One green spark of a meal.
     Spark { at: Spot }
+    /// How far it has broken this block. Below 0 the cracks go away.
+    Cracked { id: i32, at: Cell, stage: i8 }
+    /// One of the sounds and effects that clients have, by its number.
+    Happened { at: Cell, event: i32 }
     /// The sound of a block after a fall that hurts.
-    HardLanding { state: u16, at: Spot }
+    HardLanding { state: u16, from: SoundCategory, at: Spot }
     /// Somebody who burned was put out by the blocks between these places, which are used up.
     Cooled { low: Cell, high: Cell, by_player: bool }
-    /// `sound` is a place in `Rules.sounds`. Clients have a volume of its own for what players do.
-    Sound { sound: u16, by_player: bool, at: Spot, volume: f32, pitch: f32 }
+    /// What is new at these places of `item.PLACE_NAMES`.
+    Dressed { id: i32, news: Vec<(u8, item.Stack)> }
+    /// Somebody put on something that sounds like this.
+    PutOn { sound: item.Heard, from: SoundCategory, at: Spot }
+    /// `sound` is a place in `Rules.sounds`.
+    Sound { sound: u16, from: SoundCategory, at: Spot, volume: f32, pitch: f32 }
+    /// A player loses his vehicle for good. `riders` still sit on it.
+    Unseated { person: i32, vehicle: i32, riders: Vec<i32> }
 }
 
 /// Who died with this event.
@@ -67,6 +100,10 @@ pub struct Newborn {
     pub parts: Parts,
     pub tuning: Tuning,
     pub plight: Plight,
+    pub outfit: [item.Stack; 8] = [item.Stack {}; 8],
+    /// Who sits on it, what it sits on, and everybody who sits there.
+    pub riders: Vec<i32> = [],
+    pub vehicle: Option<(i32, Vec<i32>)> = .None,
 }
 
 /// Health and time of a living entity.
@@ -82,6 +119,8 @@ pub struct Life {
     pub plight: Plight = Plight {},
     /// Ticks without a player near it and without being hurt.
     pub idle: i32 = 0,
+    /// Whom it rode when both came into the world. That one is before it in vanilla's list although it has the higher number.
+    born_on: i32 = 0,
     /// What it leaves, once it is dead.
     pub experience: i32 = 0,
     pub burned_at_death: bool = false,
@@ -95,14 +134,23 @@ pub struct Life {
     priv values: [f64; 14],
     pub tuning: Tuning = Tuning {},
     pub random: Random,
+    /// At most one, so that somebody without anything costs next to nothing.
+    pub gear: Vec<Gear> = [],
     priv last_damage: f32 = 0.0,
     /// Ticks for which it is still afraid, and for which it still knows the player that hit it.
     priv fear: i32 = 0,
     priv grudge: i32 = 0,
+    /// Whom it wants to attack, or 0.
+    pub target: i32 = 0,
+    /// Who hurt it last, or 0, and its age then.
+    priv foe: i32 = 0,
+    priv foe_since: i32 = 0,
     /// Grows up to the next ambient sound.
     priv silence: i32 = 0,
     priv jump_pause: i32 = 0,
     priv is_wet: bool = false,
+    priv has_wet_eyes: bool = false,
+    priv was_in_snow: bool = false,
     /// It has disappeared, and is still here only until the tick ends.
     priv is_out: bool = false,
     /// Last, because most ticks read little of it.
@@ -110,6 +158,9 @@ pub struct Life {
 }
 
 pub fn Life.is_alive(l: Life) -> bool { l.health > 0.0 && !l.is_out }
+
+/// Whether a player struck it not long ago, who gets what it leaves then.
+pub fn Life.is_victim(l: Life) -> bool { l.grudge > 0 }
 
 @inline
 pub fn Life.value(l: Life, a: Attribute) -> f64 { l.values[a.index()] }
@@ -123,41 +174,68 @@ fn Life.is_open_to(l: Life, harm: HarmFacts) -> bool { l.cooldown <= PROTECTED |
 fn Life.already_lost(l: Life, harm: HarmFacts) -> f32 { if l.is_open_to(harm) { 0.0 } else { l.last_damage } }
 
 /// Takes a hit. False if it did nothing at all.
-fn Life.hurt(mut l: Life, mut body: Body, hit: Hit, kind: Kind, rules: Rules, mut events: Vec<Event>) -> bool {
+fn Life.hurt(mut l: Life, mut body: Body, hit: Hit, kind: Kind, rules: Rules, shelf: Option<item.Shelf>, mut events: Vec<Event>) -> bool {
     if !l.is_alive() { return false }
     let harm = rules.harm(hit.harm)
+    let armory = if l.gear.is_empty() { Option.None<item.Shelf> } else { shelf }
+    if armory is .Some(own) { if is_spared(l.outfit(), own, harm, mut l.random.source) { return false } }
     l.idle = 0
     let damage = std.num.max(hit.amount, 0.0)
+    if harm.hits_helmet && !l.worn_at(item.HEAD_PLACE).is_empty() { damage *= 1.0 - HELMET_SHARE }
     let counted = l.already_lost(harm)
     let is_full = l.is_open_to(harm)
     if !is_full && damage <= counted { return false }
-    l.lose(damage - counted, harm, hit.armor_share)
+    l.lose(damage - counted, harm, hit.armor_share, kind, armory)
     l.last_damage = damage
-    if hit.harm == .Player || hit.by.is_some() { l.grudge = GRUDGE_TIME }
+    if hit.blame == .Player { l.grudge = GRUDGE_TIME }
+    if hit.blame != .Nobody && hit.origin.by is .Some(foe) && foe != l.id {
+        l.foe = foe
+        l.foe_since = l.age
+    }
     if harm.causes_panic { l.fear = PANIC_TIME }
     let is_dead = l.health <= 0.0
     if is_full {
         l.cooldown = COOLDOWN
         l.hurt_time = HURT_TIME
-        events.push(.Hurt { id: l.id, harm: hit.harm, by: hit.by })
+        events.push(.Hurt { id: l.id, harm: hit.harm, origin: hit.origin })
         if harm.pushes { l.is_thrown = true }
         if harm.knocks_back {
             let (x, z) = if hit.from is .Some(from) { (from.x - body.at.x, from.z - body.at.z) } else { (0.0f64, 0.0f64) }
             l.knock_back(mut body, KNOCKBACK, x, z)
         }
         if !is_dead { l.silence = -kind.ambient_interval }
-        l.cry(if is_dead { kind.voice.death } else { kind.voice.hurt }, body, kind, mut events)
+        let cries = kind.cries(l.parts)
+        l.cry(if is_dead { cries.death } else { cries.hurt }, body, kind, mut events)
     }
     if is_dead {
         l.burned_at_death = hit.was_burning ?? (l.plight.fire > 0)
-        l.die(kind, hit.has_loot, mut events)
+        l.die(kind, hit, rules, armory, mut events)
     }
+    if hit.is_hard && kind.calls_others() && (l.target != 0 || hit.blame != .Nobody) { l.call_others(kind) }
     true
 }
 
-fn Life.lose(mut l: Life, damage: f32, harm: HarmFacts, armor_share: Option<f32>) {
+fn Kind.calls_others(kind: Kind) -> bool { kind.use_of(SPAWN_REINFORCEMENTS) != .None }
+
+/// TODO: with the spawning of monsters, which knows where it is dark enough: up to 50 tries to bring another one with the same target,
+/// see `docs/entities.md`.
+fn Life.call_others(mut l: Life, kind: Kind) {
+    let _ = l.random.float().to_f64() < l.tuning.value_at(SPAWN_REINFORCEMENTS, kind.usual(SPAWN_REINFORCEMENTS))
+}
+
+/// A hit that nobody is to blame for.
+fn Scene.hit<T>(s: Scene<T>, harm: Harm, amount: f32) -> Hit { Hit { harm, amount, has_loot: s.has_loot, is_hard: s.difficulty == HARD } }
+
+/// The one who hurt it, as long as it remembers him.
+fn Life.known_foe(l: Life) -> i32 { if l.age - l.foe_since <= GRUDGE_TIME { l.foe } else { 0 } }
+
+/// What it wears does not wear out by that, unlike with players.
+fn Life.lose(mut l: Life, damage: f32, harm: HarmFacts, armor_share: Option<f32>, kind: Kind, armory: Option<item.Shelf>) {
     l.parts.love.ticks = 0
     let left = damage * (1.0 - (armor_share ?? l.armor_share(damage, harm)))
+    if armory is .Some(shelf) && left > 0.0 && !harm.ignores_effects && !harm.ignores_enchantments {
+        left = after_enchantments(l.outfit(), shelf, harm, .Some(kind.type.to_u32()), left, mut l.random.source)
+    }
     l.health = std.num.clamp(l.health - left, 0.0, l.value(.MaxHealth).to_f32())
 }
 
@@ -183,32 +261,49 @@ fn Life.knock_back(mut l: Life, mut body: Body, strength: f64, x: f64, z: f64) {
 }
 
 /// It is worth something if a player hurt it in the last 100 ticks.
-fn Life.die(mut l: Life, kind: Kind, has_loot: bool, mut events: Vec<Event>) {
-    if has_loot && l.grudge > 0 && !l.is_young() { l.experience = kind.experience.0 + l.random.below(kind.experience.1 - kind.experience.0 + 1) }
+fn Life.die(mut l: Life, kind: Kind, hit: Hit, rules: Rules, armory: Option<item.Shelf>, mut events: Vec<Event>) {
+    let has_gear = !l.gear.is_empty() && kind.leaves_something(l.is_young())
+    if hit.has_loot {
+        if has_gear && armory is .Some(shelf) { l.drop_gear(kind, shelf, hit.weapon, if hit.blame == .Player { .Some(rules.player_type.to_u32()) } else { .None }) }
+        if l.is_victim() {
+            l.experience = l.worth(kind)
+            if has_gear && kind.category == .Monster { l.experience += l.worth_of_gear() }
+        }
+    }
     events.push(.Status { id: l.id, code: DIES })
+}
+
+/// Of young ones only monsters have anything.
+pub fn Kind.leaves_something(kind: Kind, is_young: bool) -> bool { !is_young || kind.category == .Monster }
+
+fn Life.worth(mut l: Life, kind: Kind) -> i32 {
+    if l.is_young() { return kind.experience_of_young ?? 0 }
+    if l.parts.eggs.is_mount && kind.experience_of_mount is .Some(points) { return points }
+    let (least, most) = kind.experience
+    if most > least { least + l.random.below(most - least + 1) } else { least }
 }
 
 /// A sound at its feet with a pitch that differs each time.
 fn Life.cry(mut l: Life, sound: u16, body: Body, kind: Kind, mut events: Vec<Event>) {
     let pitch = (l.random.float() - l.random.float()) * 0.2 + (if l.is_young() { 1.5f32 } else { 1.0f32 })
-    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume: kind.voice.volume, pitch }) }
+    l.call(sound, kind.noise.volume, pitch, body, kind, mut events)
 }
 
 /// Air, counters and dying, before anything moves.
 fn Scene.live<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, around: Surroundings, mut events: Vec<Event>) {
-    let n = l.nature(kind)
-    if l.plight.burn(around.lava > 0.0) { let _ = l.hurt(mut body, Hit { harm: .OnFire, amount: BURN_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events) }
+    let n = l.nature(kind, s.shelf)
+    if l.plight.burn(around.lava > 0.0) { let _ = l.hurt(mut body, s.hit(.OnFire, BURN_DAMAGE), kind, s.rules, s.shelf, mut events) }
     let (lowest, _) = s.heights()
     if body.at.y < lowest.to_f64() - VOID_DEPTH {
-        let _ = l.hurt(mut body, Hit { harm: .OutOfWorld, amount: VOID_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events)
+        let _ = l.hurt(mut body, s.hit(.OutOfWorld, VOID_DAMAGE), kind, s.rules, s.shelf, mut events)
     }
     l.plight.is_alight = l.plight.fire > 0
     if l.is_alive() {
-        if around.is_smothered { let _ = l.hurt(mut body, Hit { harm: .InWall, amount: 1.0, has_loot: s.has_loot }, kind, s.rules, mut events) }
+        if around.is_smothered { let _ = l.hurt(mut body, s.hit(.InWall, 1.0), kind, s.rules, s.shelf, mut events) }
         let drowns = l.plight.breathe(n, around.eyes_in_water, mut l.random)
         if drowns {
             events.push(.Status { id: l.id, code: DROWNS })
-            let _ = l.hurt(mut body, Hit { harm: .Drown, amount: DROWNING_DAMAGE, has_loot: s.has_loot }, kind, s.rules, mut events)
+            let _ = l.hurt(mut body, s.hit(.Drown, DROWNING_DAMAGE), kind, s.rules, s.shelf, mut events)
         }
     }
     if l.hurt_time > 0 { l.hurt_time -= 1 }
@@ -224,36 +319,40 @@ fn Scene.live<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, 
     if l.fear > 0 { l.fear -= 1 }
 }
 
-fn Life.nature(l: Life, kind: Kind) -> Nature {
-    let burning = l.tuning.value_at(BURNING_TIME, 1.0)
+fn Life.nature(l: Life, kind: Kind, shelf: Option<item.Shelf>) -> Nature {
     let traits = kind.traits
-    Nature { breath: if traits.breathes_water { .Water } else { .Air }, can_freeze: !traits.never_freezes, freezes_hard: traits.freezes_hard, burning }
+    let is_warm = if !l.gear.is_empty() && shelf is .Some(armory) { is_warm(l.outfit(), armory) } else { false }
+    Nature {
+        breath: if traits.breathes_water { .Water } else { .Air }, can_freeze: !traits.never_freezes && !is_warm, freezes_hard: traits.freezes_hard,
+        burning: l.tuning.value_at(BURNING_TIME, 1.0), oxygen: l.tuning.value_at(OXYGEN_BONUS, 0.0),
+    }
 }
 
 /// The floor and everything that it touched on its way, after it moved.
 fn Scene.meet_blocks<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, mut events: Vec<Event>) {
     let floor = if body.on_ground { s.facts_at(s.cell_below(body, LANDING_DEPTH)).matter.floor_damage } else { 0.0 }
     if floor == 0.0 && body.touched.is_empty() && l.plight.code() == 0 { return }
-    let n = l.nature(kind)
-    if floor > 0.0 { let _ = l.hurt(mut body, Hit { harm: .HotFloor, amount: floor, has_loot: s.has_loot }, kind, s.rules, mut events) }
+    let n = l.nature(kind, s.shelf)
+    if floor > 0.0 { let _ = l.hurt(mut body, s.hit(.HotFloor, floor), kind, s.rules, s.shelf, mut events) }
     if !l.is_alive() { return }
     let was_burning = l.plight.fire > 0
     let ordeal = l.plight.feel(n, body.touched, mut l.random)
     // As in vanilla a campfire hurts before anything lights it or puts it out.
     let hits: [(Harm, f32, bool); 3] = [(.Campfire, ordeal.campfire, was_burning), (.InFire, ordeal.fire, ordeal.was_lit), (.Lava, ordeal.lava, ordeal.was_lit)]
     for (harm, amount, burned) in hits {
-        if amount == 0.0 || !l.hurt(mut body, Hit { harm, amount, has_loot: s.has_loot, was_burning: .Some(burned) }, kind, s.rules, mut events) || harm != .Lava { continue }
-        l.sizzle(BURN, BURN_LOUDNESS, 2.0f32 + l.random.float() * 0.4, body, mut events)
+        if amount == 0.0 || !l.hurt(mut body, Hit { was_burning: .Some(burned), ..s.hit(harm, amount) }, kind, s.rules, s.shelf, mut events) || harm != .Lava { continue }
+        l.call(BURN, BURN_LOUDNESS, 2.0f32 + l.random.float() * 0.4, body, kind, mut events)
     }
-    if ordeal.hisses { l.sizzle(HISS, HISS_LOUDNESS, hiss_pitch(mut l.random), body, mut events) }
+    if ordeal.hisses { l.call(HISS, HISS_LOUDNESS, hiss_pitch(mut l.random), body, kind, mut events) }
     for (low, high) in ordeal.used_up { events.push(.Cooled { low, high, by_player: false }) }
-    let cold = l.plight.thaw(n, body.touched.any({ part => part.snow }), l.age)
+    let cold = l.plight.thaw(n, body.is_in_snow(), l.age)
     if l.plight.slow(mut l.tuning, kind.usual(Attribute.MovementSpeed.place())) { l.values[Attribute.MovementSpeed.index()] = l.tuning.value(.MovementSpeed, kind.usual(Attribute.MovementSpeed.place())) }
-    if cold > 0.0 && l.is_alive() { let _ = l.hurt(mut body, Hit { harm: .Freeze, amount: cold, has_loot: s.has_loot }, kind, s.rules, mut events) }
+    if cold > 0.0 && l.is_alive() { let _ = l.hurt(mut body, s.hit(.Freeze, cold), kind, s.rules, s.shelf, mut events) }
 }
 
-fn Life.sizzle(l: Life, sound: u16, volume: f32, pitch: f32, body: Body, mut events: Vec<Event>) {
-    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume, pitch }) }
+/// A sound at its feet, unless it is silent. What its pitch draws, it draws all the same.
+fn Life.call(l: Life, sound: u16, volume: f32, pitch: f32, body: Body, kind: Kind, mut events: Vec<Event>) {
+    if !l.is_silent { events.push(.Sound { sound, from: kind.noise.category, at: body.at, volume, pitch }) }
 }
 
 /// What landing after a fall of `height` blocks does.
@@ -261,23 +360,31 @@ fn Scene.land<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, 
     let below = s.cell_below(body, LANDING_DEPTH)
     let matter = s.facts_at(below).matter
     if matter.is_sticky {
-        if !l.is_silent { events.push(.Sound { sound: HONEY, by_player: false, at: body.at, volume: 1.0, pitch: 1.0 }) }
+        l.call(HONEY, 1.0, 1.0, body, kind, mut events)
         events.push(.Status { id: l.id, code: SPLASHES_HONEY })
     }
-    let damage = matter.hit(height, l.value(.SafeFall), l.value(.FallDamage))
-    if damage <= 0.0 || !l.is_alive() { return }
-    let sound = if damage > 4.0 { BIG_FALL } else { SMALL_FALL }
-    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume: 1.0, pitch: 1.0 }) }
-    // Not the block that carries it: a fence is silent.
-    let under = Spot { y: body.at.y - LANDING_DEPTH, ..body.at }.cell()
-    let heard = s.state(under.x, under.y, under.z)
-    l.sound_landing(body, heard, mut events)
-    let _ = l.hurt(mut body, Hit { harm: matter.harm_of_fall(), amount: damage.to_f32(), has_loot: s.has_loot }, kind, s.rules, mut events)
-    if matter.is_sticky { l.sound_landing(body, heard, mut events) }
+    let is_hurt = s.suffer_fall(mut l, mut body, kind, matter, height, mut events)
+    if is_hurt && matter.is_sticky { l.sound_landing(body, kind, s.heard_below(body), mut events) }
 }
 
-fn Life.sound_landing(l: Life, body: Body, state: u16, mut events: Vec<Event>) {
-    if state != 0 && !l.is_silent { events.push(.HardLanding { state, at: body.at }) }
+/// Not the block that carries it: a fence is silent.
+fn Scene.heard_below<T: Terrain>(s: Scene<T>, body: Body) -> u16 {
+    let under = Spot { y: body.at.y - LANDING_DEPTH, ..body.at }.cell()
+    s.state(under.x, under.y, under.z)
+}
+
+/// What is left of a landing on `matter` for whoever fell, or sat on the one who did. Whether it was too high.
+fn Scene.suffer_fall<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, matter: Matter, height: f64, mut events: Vec<Event>) -> bool {
+    let damage = matter.hit(height, l.value(.SafeFall), l.value(.FallDamage))
+    if damage <= 0.0 || !l.is_alive() || kind.traits.survives_falls { return false }
+    l.call(if damage > 4.0 { kind.noise.big_fall } else { kind.noise.small_fall }, 1.0, 1.0, body, kind, mut events)
+    l.sound_landing(body, kind, s.heard_below(body), mut events)
+    let _ = l.hurt(mut body, s.hit(matter.harm_of_fall(), damage.to_f32()), kind, s.rules, s.shelf, mut events)
+    true
+}
+
+fn Life.sound_landing(l: Life, body: Body, kind: Kind, state: u16, mut events: Vec<Event>) {
+    if state != 0 && !l.is_silent { events.push(.HardLanding { state, from: kind.noise.category, at: body.at }) }
 }
 
 /// What the blocks around a body do to it.
@@ -295,6 +402,7 @@ pub struct Surroundings {
 const DROPS: f32 = 20.0
 const SPLASH_LOUDNESS: f32 = 0.2
 const SWIM_LOUDNESS: f32 = 0.35
+const BIG_SPLASH: f32 = 0.25
 
 fn Facts.depth(f: Facts, liquid: Liquid) -> u8 { if liquid == .Water { f.water } else { f.lava } }
 
@@ -314,16 +422,21 @@ fn Scene.touches<T: Terrain>(s: Scene<T>, box: Box, liquid: Liquid) -> bool {
     false
 }
 
-/// A sound of water, the louder the faster the body is.
-fn Life.splutter(mut l: Life, sound: u16, loudness: f32, body: Body, mut events: Vec<Event>) {
-    let v = body.velocity
-    let volume = std.num.min(1.0, (v.x * v.x * 0.2 + v.y * v.y + v.z * v.z * 0.2).sqrt().to_f32() * loudness)
-    let pitch = 1.0f32 + (l.random.float() - l.random.float()) * 0.4
-    if !l.is_silent { events.push(.Sound { sound, by_player: false, at: body.at, volume, pitch }) }
+/// How loud water is, the louder the faster the body is.
+fn Body.loudness(b: Body, most: f32) -> f32 {
+    let v = b.velocity
+    std.num.min(1.0, (v.x * v.x * 0.2 + v.y * v.y + v.z * v.z * 0.2).sqrt().to_f32() * most)
 }
 
-fn Life.splash(mut l: Life, body: Body, mut events: Vec<Event>) {
-    l.splutter(SPLASH, SPLASH_LOUDNESS, body, mut events)
+fn Life.splutter(mut l: Life, sound: u16, volume: f32, body: Body, kind: Kind, mut events: Vec<Event>) {
+    let pitch = 1.0f32 + (l.random.float() - l.random.float()) * 0.4
+    l.call(sound, volume, pitch, body, kind, mut events)
+}
+
+fn Life.splash(mut l: Life, body: Body, kind: Kind, mut events: Vec<Event>) {
+    let volume = body.loudness(SPLASH_LOUDNESS)
+    // Only a small splash can be one of its kind.
+    l.splutter(if volume < BIG_SPLASH { kind.noise.splash } else { SPLASH }, volume, body, kind, mut events)
     let drops = 1.0f32 + (body.half * 2.0).to_f32() * DROPS
     let i: f32 = 0.0
     while i < drops {

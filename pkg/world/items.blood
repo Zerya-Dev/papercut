@@ -3,7 +3,11 @@ namespace world
 const LOOT: str = "loot_table"
 
 /// What blocks and mobs leave behind. Number 0 is nothing.
-struct Loot { tables: item.Tables, of_block: Vec<u32>, of_mob: Vec<u32> }
+struct Loot {
+    tables: item.Tables, of_block: Vec<u32>, of_mob: Vec<u32>,
+    /// By place in `entity.Rules.tables`.
+    of_rules: Vec<u32>,
+}
 
 /// Items know their block and the form that it has on a wall, and the rest of what they are.
 fn Blocks.read_items(mut blocks: Blocks, packs: pack.Packs, numbers: Map<str, u32>) needs { std.sys.Fs } fails { pack.BadPack } {
@@ -28,7 +32,7 @@ fn Blocks.read_items(mut blocks: Blocks, packs: pack.Packs, numbers: Map<str, u3
             durability: std.num.min(sheet.count("durability")? ?? 0, 2147483647).to_u32(),
             tool: blocks.read_tool(sheet)?,
             hit_wear: std.num.min(sheet.count("wear_by_hit")? ?? 0, 255).to_u8(),
-            worn_on: item.place_on_body(sheet.text("worn_on", "")?),
+            place: item.find_place(sheet.text("worn_on", "")?),
             dish: read_dish(sheet),
             places: placed,
             is_for_operators: sheet.text("kind", "")? == "operator",
@@ -108,7 +112,7 @@ fn check_table(file: pack.File) fails { pack.BadPack } {
 /// A table that Papercut does not understand leaves nothing behind, and blocks keep it. A note says so, but for a table of vanilla
 /// only if a block or a mob has it.
 fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
-    let loot = Loot { tables: item.Tables.new(), of_block: [], of_mob: [] }
+    let loot = Loot { tables: item.Tables.new(), of_block: [], of_mob: [], of_rules: [] }
     let faults: Map<str, str> = Map.new()
     let calls: Map<str, Vec<str>> = Map.new()
     let ids = packs.list(LOOT)
@@ -138,10 +142,12 @@ fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut 
         wanted.push(sheet.text("loot_table", "${sheet.id[..at]}:blocks/${sheet.id[at + 1..]}")?)
     }
     for kind in blocks.entities.kinds { wanted.push("minecraft:entities/${kind.name}") }
+    let kinds = sheets.len() + blocks.entities.kinds.len()
+    for table in blocks.entities.tables { wanted.push(table.clone()) }
     for i in 0..wanted.len() {
         if faults.remove(wanted[i]) is .Some(fault) { notes.push(fault) }
         let number = loot.tables.find(wanted[i]) ?? 0
-        if i < sheets.len() { loot.of_block.push(number) } else { loot.of_mob.push(number) }
+        if i < sheets.len() { loot.of_block.push(number) } else if i < kinds { loot.of_mob.push(number) } else { loot.of_rules.push(number) }
     }
     blocks.loot = loot
 }
@@ -151,8 +157,21 @@ fn Blocks.read_loot(mut blocks: Blocks, packs: pack.Packs, sheets: [Sheet], mut 
 struct About {
     kind: Option<u32>,
     is_burning: bool,
-    /// What whoever struck the blow himself has in the main hand.
+    /// In the main hand of what struck the blow itself.
     weapon: Option<item.Stack>,
+    /// In the main hand of who is to blame.
+    tool: item.Stack = item.Stack {},
+    mob: Option<Animal> = .None,
+}
+
+/// What a table can ask about a mob. `kind` is its place in `entity.Rules.kinds`.
+@derive(Copy)
+struct Animal { kind: u16, parts: entity.Parts, is_killed_by_player: bool }
+
+fn World.about_mob(w: World, blocks: Blocks, i: u64, is_burning: bool, by: Culprit) -> About {
+    let life = w.herd.lives[i]
+    let mob = Animal { kind: life.kind, parts: life.parts, is_killed_by_player: life.is_victim() }
+    About { kind: blocks.number_of_kind(blocks.entities.kinds[life.kind.to_u64()].name), is_burning, weapon: w.held_by(by.direct), tool: w.held_by(by.by) ?? item.Stack {}, mob: .Some(mob) }
 }
 
 /// The place that was broken or where a mob died, for the conditions of a table.
@@ -195,6 +214,27 @@ impl item.Around for Remains {
     fn harm(_s: Remains) -> Option<u32> { .None }
     fn kind_of_entity(s: Remains) -> Option<u32> { s.about?.kind }
     fn is_burning(s: Remains) -> Option<bool> { .Some(s.about?.is_burning) }
-    fn biome(s: Remains) -> Option<u32> { .Some(s.chunks.biome_at(s.pos).to_u32()) }
+    fn is_young(s: Remains) -> Option<bool> { .Some(s.about?.mob?.parts.is_young()) }
+    fn is_shorn(s: Remains) -> Option<bool> {
+        let mob = s.about?.mob?
+        if s.blocks.entities.kinds[mob.kind.to_u64()].has(.Wool) { .Some(mob.parts.wool.is_shorn) } else { .None }
+    }
+    fn trait_of_entity(s: Remains, id: str) -> Option<str> { s.blocks.trait_of(s.about?.mob?, id) }
+    fn is_killed_by_player(s: Remains) -> bool { if s.about is .Some(about) && about.mob is .Some(mob) { mob.is_killed_by_player } else { false } }
+    fn biome(s: Remains) -> Option<u32> { .Some(s.chunks.biome_at(s.blocks.plains, s.pos).to_u32()) }
     fn place(s: Remains) -> Option<[f64; 3]> { .Some([s.spot.x, s.spot.y, s.spot.z]) }
+}
+
+/// Vanilla calls these components by the kind: `minecraft:sheep/color`.
+fn Blocks.trait_of(blocks: Blocks, mob: Animal, id: str) -> Option<str> {
+    let kind = blocks.entities.kinds[mob.kind.to_u64()]
+    let start = pack.full_id("${kind.name}/")
+    if !id.starts_with(start) { return .None }
+    let name = match id[start.len()..].clone() {
+        "variant" => mob.parts.variant.look.at,
+        "sound_variant" => mob.parts.variant.voice.at,
+        "color" => return if kind.has(.Wool) { .Some(entity.DYES[mob.parts.wool.color.to_u64() % 16].clone()) } else { .None },
+        _ => return .None,
+    }
+    if name == 0 { .None } else { .Some(blocks.entities.names[name.to_u64()].clone()) }
 }

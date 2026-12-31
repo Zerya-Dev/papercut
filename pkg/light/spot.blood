@@ -1,0 +1,200 @@
+/// The light of one cell, for whoever does not keep that of all others.
+namespace light
+
+/// Where the blocks are.
+pub trait Space {
+    fn state(s: Self, x: i32, y: i32, z: i32) -> u16;
+    /// The height of the next block above this cell that is not state 0.
+    fn next_above(s: Self, x: i32, y: i32, z: i32) -> Option<i32>;
+    /// Whether there is only air in the section of this cell.
+    fn is_empty_section(s: Self, x: i32, y: i32, z: i32) -> bool;
+    /// No block in the section of this cell shines brighter.
+    fn most_lamp(_s: Self, _t: Table, _x: i32, _y: i32, _z: i32) -> u8 { FULL }
+}
+
+@derive(Copy, Eq)
+priv struct Cell { x: i32, y: i32, z: i32 }
+
+/// A cell whose light may come here, see `key_of`. `before` is the next one with the same loss, or `NOBODY`.
+@derive(Copy)
+priv struct Waiting { key: u16, kind: u16, before: u16 }
+
+const NOBODY: u16 = 65535
+/// How many cells of a cave wait at the most, as a rule.
+const USUAL_ROOM: u64 = 512
+
+/// How much light of the open sky comes here. Less than `least` counts as none, and the higher that is, the quicker is the answer.
+pub fn Table.sky_at<S: Space>(t: Table, s: S, x: i32, y: i32, z: i32, least: u8) -> u8 {
+    t.brightest(s, Cell { x, y, z }, Search { least: least.to_i32(), sun: FULL.to_i32() }).to_u8()
+}
+
+/// The same for the light of blocks.
+pub fn Table.lamps_at<S: Space>(t: Table, s: S, x: i32, y: i32, z: i32, least: u8) -> u8 {
+    t.brightest(s, Cell { x, y, z }, Search { least: least.to_i32(), lamp: FULL.to_i32() }).to_u8()
+}
+
+/// Whether the sky brings at least `sky` or blocks bring at least `lamps`, both above 0. Quicker than to ask for both.
+pub fn Table.reaches<S: Space>(t: Table, s: S, x: i32, y: i32, z: i32, sky: u8, lamps: u8) -> bool {
+    if sky > FULL && lamps > FULL { return false }
+    let at = Cell { x, y, z }
+    let shine = t.most_lamp_near(s, at, lamps).to_i32()
+    if shine == 0 { return sky <= FULL && t.sky_at(s, x, y, z, sky) >= sky }
+    // Both have to pass the same number, so the light of blocks counts as if it were so much stronger.
+    let search = if sky > FULL { Search { least: lamps.to_i32(), lamp: shine, is_hasty: true } } else {
+        let more = sky.to_i32() - lamps.to_i32()
+        Search { least: sky.to_i32(), sun: FULL.to_i32(), lamp: shine + more, more, is_hasty: true }
+    }
+    t.brightest(s, at, search) >= search.least
+}
+
+/// The brightest block in the sections around whose light might come here with at least `least`, or 0.
+priv fn Table.most_lamp_near<S: Space>(t: Table, s: S, at: Cell, least: u8) -> u8 {
+    if least > FULL { return 0 }
+    let best: u8 = 0
+    for x in (at.x - 14 >> 4)..=(at.x + 14 >> 4) {
+        for y in (at.y - 14 >> 4)..=(at.y + 14 >> 4) {
+            for z in (at.z - 14 >> 4)..=(at.z + 14 >> 4) {
+                let steps = steps_to(at.x, x) + steps_to(at.y, y) + steps_to(at.z, z)
+                if FULL.to_i32() - steps < least.to_i32() { continue }
+                let lamp = S.most_lamp(s, t, x * 16, y * 16, z * 16)
+                if lamp > best && lamp.to_i32() - steps >= least.to_i32() { best = lamp }
+            }
+        }
+    }
+    best
+}
+
+/// From a cell to the nearest one of this section, along one axis.
+priv fn steps_to(cell: i32, section: i32) -> i32 { if cell < section * 16 { section * 16 - cell } else { std.num.max(cell - section * 16 - 15, 0) } }
+
+/// The brightest of these states. For `Space.most_lamp`.
+pub fn Table.most_lamp_of(t: Table, states: [u16]) -> u8 {
+    let best: u8 = 0
+    for state in states { best = std.num.max(best, t.kinds[t.kind(state).to_u64()].emission) }
+    best
+}
+
+/// Light falls through a column without a loss until the first block that takes some of it, see `Exact.shine`. If there is one, no cell
+/// below the height that comes back is under the sky.
+priv fn Table.roof_over<S: Space>(t: Table, s: S, at: Cell, kind: u16) -> Option<i32> {
+    if t.kinds[kind.to_u64()].dampening > 0 { return .Some(at.y + 1) }
+    let (below, y) = (kind, at.y)
+    while true {
+        let next = S.next_above(s, at.x, y, at.z)
+        let top = next ?? (y + 1)
+        let above = if next.is_some() { t.kind(S.state(s, at.x, top, at.z)) } else { AIR }
+        if top > y + 1 {
+            if t.is_closed(AIR, below, DOWN) { return .Some(y + 1) }
+            below = AIR
+        }
+        let falls = below == AIR && top % 16 == 0 && S.is_empty_section(s, at.x, top - 1, at.z)
+        if !falls && t.is_closed(above, below, DOWN) { return .Some(top) }
+        if next.is_none() { return .None }
+        if t.kinds[above.to_u64()].dampening > 0 { return .Some(top + 1) }
+        below = above
+        y = top
+    }
+    .None
+}
+
+/// What `Table.brightest` looks for: light of at least `least`, where a cell under the sky gives `sun`, and a lamp what it has and
+/// `more`, up to `lamp`. 0 for either is no search for it.
+@derive(Copy)
+priv struct Search {
+    least: i32,
+    sun: i32 = 0, lamp: i32 = 0, more: i32 = 0,
+    /// The first light that is enough will do.
+    is_hasty: bool = false,
+}
+
+/// What a cell gives of which so much will be lost.
+priv fn Table.source<S: Space>(t: Table, s: S, search: Search, place: Cell, kind: u16, lost: i32, mut roofs: [i32; 1024]) -> i32 {
+    let emission = t.kinds[kind.to_u64()].emission.to_i32()
+    let lamp = if emission > 0 && search.lamp > 0 { emission + search.more } else { 0 }
+    if lamp >= search.sun || search.sun - lost < search.least { return lamp }
+    let column = ((place.x & 31) << 5 | place.z & 31).to_u64()
+    if roofs[column] > place.y - LOWEST { return lamp }
+    let roof = t.roof_over(s, place, kind) ?? { return search.sun }
+    roofs[column] = roof - LOWEST
+    lamp
+}
+
+/// No cell is lower, so that a column without a roof has 0.
+const LOWEST: i32 = -100000
+
+/// Goes back on the ways of the light, those with the smallest loss first.
+priv fn Table.brightest<S: Space>(t: Table, s: S, at: Cell, search: Search) -> i32 {
+    let (enough, most) = (std.num.max(search.least, 1), std.num.max(search.sun, search.lamp))
+    if enough > most { return 0 }
+    let first = t.kind(S.state(s, at.x, at.y, at.z))
+    let roofs: [i32; 1024] = [0; 1024]
+    let best = t.source(s, search, at, first, 0, mut roofs)
+    if best < enough { best = 0 }
+    if best >= most || enough == most || search.is_hasty && best > 0 { return best }
+    // The last one found for each loss on the way from there to here, and with each the one before it.
+    let last: [u16; 15] = [NOBODY; 15]
+    let waiting: Vec<Waiting> = Vec.with_capacity<Waiting>(USUAL_ROOM)
+    waiting.push(Waiting { key: key_of(at, at), kind: first, before: NOBODY })
+    last[0] = 0
+    // Cells to which no other way is shorter, and those that are done.
+    let (found, done): ([u64; 512], [u64; 512]) = ([0; 512], [0; 512])
+    mark(mut found, key_of(at, at))
+    for lost in 0..FULL.to_u64() {
+        while last[lost] != NOBODY {
+            let Waiting { key, kind, before } = waiting[last[lost].to_u64()]
+            last[lost] = before
+            if is_marked(done, key) { continue }
+            mark(mut done, key)
+            let place = cell_at(at, key)
+            let left = t.source(s, search, place, kind, lost.to_i32(), mut roofs) - lost.to_i32()
+            if left >= enough {
+                if search.is_hasty { return left }
+                best = std.num.max(best, left)
+            }
+            let next = lost + std.num.max(t.kinds[kind.to_u64()].dampening, 1).to_u64()
+            if next >= FULL.to_u64() || most - next.to_i32() < enough || most - next.to_i32() <= best { continue }
+            for side in 0..SIDES {
+                let from = place.beside(side)
+                let its_key = key_of(at, from)
+                if is_marked(found, its_key) { continue }
+                let near = t.kind(S.state(s, from.x, from.y, from.z))
+                if t.is_dead(near) {
+                    mark(mut found, its_key)
+                    continue
+                }
+                if t.is_closed(near, kind, side ^ 1) { continue }
+                if next == lost + 1 { mark(mut found, its_key) }
+                waiting.push(Waiting { key: its_key, kind: near, before: last[next] })
+                last[next] = (waiting.len() - 1).to_u16()
+            }
+        }
+    }
+    best
+}
+
+/// Nothing shines out of it or through it.
+@inline
+priv fn Table.is_dead(t: Table, kind: u16) -> bool { t.kinds[kind.to_u64()].dampening >= FULL && t.kinds[kind.to_u64()].emission == 0 }
+
+priv fn is_marked(marks: [u64; 512], key: u16) -> bool { marks[key.to_u64() >> 6] >> (key & 63).to_u32() & 1 != 0 }
+
+priv fn mark(mut marks: [u64; 512], key: u16) { marks[key.to_u64() >> 6] |= 1u64 << (key & 63).to_u32() }
+
+/// At most 14 steps from the first one, so a few bits of each number tell them apart.
+priv fn key_of(at: Cell, p: Cell) -> u16 { ((p.x - at.x + 16) << 10 | (p.y - at.y + 16) << 5 | p.z - at.z + 16).to_u16() }
+
+priv fn cell_at(at: Cell, key: u16) -> Cell {
+    let bits = key.to_i32()
+    Cell { x: at.x + (bits >> 10) - 16, y: at.y + (bits >> 5 & 31) - 16, z: at.z + (bits & 31) - 16 }
+}
+
+priv fn Cell.beside(p: Cell, side: u64) -> Cell {
+    match side {
+        0 => Cell { y: p.y - 1, ..p },
+        1 => Cell { y: p.y + 1, ..p },
+        2 => Cell { z: p.z - 1, ..p },
+        3 => Cell { z: p.z + 1, ..p },
+        4 => Cell { x: p.x - 1, ..p },
+        _ => Cell { x: p.x + 1, ..p },
+    }
+}

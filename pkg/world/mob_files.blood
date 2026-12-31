@@ -1,0 +1,165 @@
+/// Reads the files about kinds of mobs, for `entity.Rules`.
+namespace world
+
+const MOBS: str = "papercut/mob"
+/// What Minecraft knows about a kind, by its name.
+const MOB_FACTS: str = "papercut/entity"
+/// Of these fields the facts from Minecraft and our files each say a part.
+const JOINED_FIELDS: [str; 2] = ["attributes", "young"]
+
+/// The facts from Minecraft lie under what the files of the mob say. Of `JOINED_FIELDS` each part counts for itself.
+fn read_mob(packs: pack.Packs, id: str) -> Sheet needs { std.sys.Fs } fails { pack.BadPack } {
+    let name = pack.full_id(Sheet.read(packs, MOBS, id)?.text("entity", "")?)
+    let sheet = Sheet { id: id.clone(), places: [] }
+    let files = packs.read_all(MOB_FACTS, name)?
+    files.append_move(packs.read_all(MOBS, id)?)
+    for file in files {
+        let below = [(field.clone(), sheet.fields.remove(field)) for field in JOINED_FIELDS]
+        sheet.lay(file)?
+        for (field, value) in move below { if value is .Some(value) { sheet.lay_below(field, value) } }
+    }
+    sheet
+}
+
+/// What a kind has of which nobody wrote more than Minecraft says: it only draws what every mob does, and appears like most animals.
+const UNKNOWN: str = r##"{"is_sketch":true,"births":[{"birth":"basics"}],"appears":{"on":"#minecraft:animals_spawnable_on","least_light":9}}"##
+/// The same for a monster.
+const UNKNOWN_MONSTER: str = r##"{"is_sketch":true,"births":[{"birth":"basics"}],"appears":{"custom":"dark","liking":"dim"}}"##
+/// What sketches lack, because nobody hears or meets them.
+const UNHEARD: str = r#"{
+    "sounds":{"volume":1.0,"step_volume":1.0},"ambient_interval":0,"experience":[0,0],"path_costs":{}
+}"#
+
+fn Sheet.lay_under(mut sheet: Sheet, text: str) {
+    let .Object { keys, values } = std.json.Value.parse(text) ?? .Null else { return }
+    for i in 0..keys.len() { if sheet.get(keys[i]).is_none() { sheet.fields.insert(keys[i].clone(), Field { value: values[i].clone(), place: 0 }) } }
+}
+
+/// The kinds in `MOBS`, first those that are more than a sketch, and then the ones of which only facts are known.
+fn read_all_mobs(packs: pack.Packs) -> Vec<Sheet> needs { std.sys.Fs } fails { pack.BadPack } {
+    let (mobs, sketches): (Vec<Sheet>, Vec<Sheet>) = ([], [])
+    let known: Set<str> = Set.new()
+    for id in packs.list(MOBS) {
+        let sheet = read_mob(packs, id)?
+        let _ = known.insert(pack.full_id(sheet.text("entity", "")?))
+        if sheet.bool("is_sketch", false)? { sketches.push(move sheet) } else { mobs.push(move sheet) }
+    }
+    for id in packs.list(MOB_FACTS) {
+        if known.contains(pack.full_id(id)) { continue }
+        let sheet = Sheet.read(packs, MOB_FACTS, id)?
+        sheet.lay_under(if sheet.text("category", "")? == "monster" { UNKNOWN_MONSTER } else { UNKNOWN })
+        sketches.push(move sheet)
+    }
+    for sheet in mut sketches { sheet.lay_under(UNHEARD) }
+    mobs.append_move(sketches)
+    mobs
+}
+
+fn Blocks.read_mobs(mut blocks: Blocks, before: Numbering, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    blocks.entities.items = before.items.clone()
+    blocks.entities.names = before.variants.clone()
+    for sheet in read_all_mobs(packs)? {
+        blocks.fingerprint = mix2(blocks.fingerprint, sheet.hash)
+        let variants = entity.Variants { looks: blocks.read_looks_of(packs, sheet)?, voices: blocks.read_voices_of(packs, sheet)? }
+        try { blocks.entities.add_kind(std.bytes.of_str(sheet.to_json()), variants, blocks.items.components.registries)? } catch { entity.BadKind { field, message } => fail sheet.bad(field, message) }
+    }
+    if blocks.entities.put_first(before.mobs) is .Some(name) {
+        fail pack.BadPack { place: "", why: "minecraft:$name is in no pack any more, but there can be some in the world" }
+    }
+    blocks.read_blends()
+}
+
+/// The files of the registry that the sheet names in `field`, in the order of their names, which clients count them by.
+fn Blocks.variant_files(mut blocks: Blocks, packs: pack.Packs, sheet: Sheet, field: str) -> Vec<(str, pack.File)> needs { std.sys.Fs } fails { pack.BadPack } {
+    let .Some(choices) = sheet.get(field) else { return [] }
+    let registry = json_text(choices, "registry")
+    let files: Vec<(str, pack.File)> = []
+    for id in packs.list(registry) {
+        let file = packs.read(registry, id)?
+        blocks.sign_text(file.text)
+        files.push((pack.full_id(id), file))
+    }
+    files
+}
+
+fn Blocks.read_looks_of(mut blocks: Blocks, packs: pack.Packs, sheet: Sheet) -> Vec<entity.LookFile> needs { std.sys.Fs } fails { pack.BadPack } {
+    let looks: Vec<entity.LookFile> = []
+    for (name, file) in move blocks.variant_files(packs, sheet, "variants")? {
+        let conditions: Vec<(i32, entity.Fit)> = []
+        if file.json()?.root().to_value().get_view("spawn_conditions") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let one = items[i]
+                let .Some(value) = one.get_view("priority") else { fail file.bad("a spawn condition has no priority") }
+                let priority = value.as_i64() ?? fail file.bad("a spawn condition has no priority")
+                conditions.push((priority.to_i32(), blocks.fit_of(packs, one.get_view("condition"))?))
+            }
+        }
+        looks.push(entity.LookFile { name, conditions })
+    }
+    looks
+}
+
+/// A look with a condition that is not here never comes by itself.
+fn Blocks.fit_of(blocks: Blocks, packs: pack.Packs, condition: Option<view std.json.Value>) -> entity.Fit needs { std.sys.Fs } fails { pack.BadPack } {
+    let .Some(condition) = condition else { return .Always }
+    match pack.short_id(json_text(condition, "type")) {
+        "biome" => {
+            let biomes: Vec<u16> = []
+            for name in texts_at(condition, "biomes") { for number in blocks.items.components.registries.called(item.BIOMES, name) { biomes.push(number.to_u16()) } }
+            .In(biomes)
+        },
+        "structure" => .Within(structures_called(packs, texts_at(condition, "structures"))?),
+        "moon_brightness" => {
+            let least: f64 = 0.0
+            if condition.get_view("range") is .Some(range) { if range.get_view("min") is .Some(number) { least = number.as_f64() ?? 0.0 } }
+            .Moonlit(least.to_f32())
+        },
+        _ => .Never,
+    }
+}
+
+/// One name or a list of them.
+fn texts_at(condition: std.json.Value, field: str) -> Vec<str> {
+    match condition.get_view(field) {
+        .Some(.List { items }) => [items[i].as_str() ?? "" for i in 0..items.len()],
+        .Some(one) => [one.as_str() ?? ""],
+        .None => [],
+    }
+}
+
+const STRUCTURES: str = "worldgen/structure"
+
+/// The numbers of structures, which are their places in the sorted list of all.
+fn structures_called(packs: pack.Packs, names: Vec<str>) -> Vec<u16> needs { std.sys.Fs } fails { pack.BadPack } {
+    let ids: Map<str, u32> = Map.new()
+    for id in packs.list(STRUCTURES) { ids.insert(id.clone(), ids.len().to_u32()) }
+    let tags = packs.tags(STRUCTURES, ids, .Drop, mut [])?
+    let numbers: Vec<u16> = []
+    for name in names {
+        if name.starts_with("#") {
+            for number in tags.get(name[1..].clone()) ?? [] { numbers.push(number.to_u16()) }
+        } else if ids.get_cloned_str(pack.full_id(name)) is .Some(number) { numbers.push(number.to_u16()) }
+    }
+    numbers
+}
+
+fn Blocks.read_voices_of(mut blocks: Blocks, packs: pack.Packs, sheet: Sheet) -> Vec<entity.VoiceFile> needs { std.sys.Fs } fails { pack.BadPack } {
+    let voices: Vec<entity.VoiceFile> = []
+    for (name, file) in move blocks.variant_files(packs, sheet, "sound_variants")? {
+        let root = file.json()?.root().to_value()
+        // Cows sound the same at any age.
+        let grown = cry_names(file, root.get_view("adult_sounds") ?? root)?
+        let young = cry_names(file, root.get_view("baby_sounds") ?? root)?
+        voices.push(entity.VoiceFile { name, grown, young })
+    }
+    voices
+}
+
+fn cry_names(file: pack.File, sounds: std.json.Value) -> entity.CryNames fails { pack.BadPack } {
+    if json_text(sounds, "ambient_sound").is_empty() { fail file.bad("it has no ambient_sound") }
+    let eat = json_text(sounds, "eat_sound")
+    entity.CryNames {
+        ambient: pack.full_id(json_text(sounds, "ambient_sound")), hurt: pack.full_id(json_text(sounds, "hurt_sound")), death: pack.full_id(json_text(sounds, "death_sound")), step: pack.full_id(json_text(sounds, "step_sound")),
+        eat: if eat.is_empty() { .None } else { .Some(pack.full_id(eat)) },
+    }
+}

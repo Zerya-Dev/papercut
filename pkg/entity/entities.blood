@@ -8,6 +8,7 @@ const CRAMMED: u64 = 24
 const CRAMMING_DAMAGE: f32 = 6.0
 const LONELY_TICKS: i32 = 600
 const NEAR_PLAYER: f64 = 32.0
+const DISAPPEARS_ONE_IN: i32 = 800
 
 /// The UUIDs of all who come follow from it, and from their numbers. The numbers begin anew at every start, so this has to be
 /// another one then, or somebody new gets the UUID of somebody saved.
@@ -25,6 +26,8 @@ pub struct Entities {
     pub events: Vec<Event> = [],
     /// The rule `mob_drops`: births and deaths leave experience.
     pub has_loot: bool = true,
+    /// What those have with them who came since the world looked. It makes stacks of it, see `dress`.
+    pub arrivals: Vec<(i32, KeptGear)> = [],
     /// Orbs that births leave, with the numbers that they get.
     pub gifts: Vec<Gift> = [],
     /// The seeds of all who come follow from it, and from their numbers.
@@ -32,8 +35,19 @@ pub struct Entities {
     pub identity: Identity = Identity {},
     /// Seeds that somebody chose for mobs who are not born yet, by their numbers, to compare them with vanilla.
     pub chosen_seeds: Vec<(i32, i64)> = [],
+    /// For the same reason: the seed of the next one that is born, and one more for each after it.
+    pub newborn_seed: Option<i64> = .None,
     /// Fields of a file that Papercut does not know, by the number of the mob that they belong to. The next file gets them back.
     pub extras: Map<i32, Vec<u8>> = Map.new(),
+    pub rides: Rides = Rides {},
+    /// Players who got off since the world looked.
+    pub landed: Vec<Landed> = [],
+    /// Players whose vehicle landed hard.
+    pub jolts: Vec<Jolt> = [],
+    /// Riders whose vehicle just had its turn, the next one last.
+    priv waiting: Vec<i32> = [],
+    /// The way of the vehicle while its rider thinks.
+    priv lent: Course = Course {},
     /// Blocks that got another shape since the last tick.
     priv changed: Vec<Cell> = [],
     /// How the players were pushed in this tick, by their places in `Scene.people`.
@@ -46,7 +60,19 @@ pub struct Entities {
     priv finder: Finder = Finder {},
     priv solids: Vec<Box> = [],
     priv near: Vec<u32> = [],
+    /// The room that those take who came in this chunk and stay outside of the world.
+    priv shadows: Vec<Box> = [],
+    priv rivals: Vec<Other> = [],
+    priv prey: Vec<Other> = [],
+    /// The turn that waits for the world, and what the mob wants whose turn it is. Whoever takes the wish says in `is_granted` whether he could do it.
+    priv turn: Option<Turn> = .None,
+    pub wish: Option<Wish> = .None,
+    pub is_granted: bool = false,
 }
+
+/// A fall of a vehicle, for the player on it.
+@derive(Copy)
+pub struct Jolt { pub person: i32, pub height: f64, pub matter: Matter }
 
 /// Experience that comes into the world as one orb.
 @derive(Copy, Eq, Show)
@@ -73,9 +99,29 @@ pub struct Birth {
     pub plight: Plight = Plight {},
     /// It has a mother here, and nobody chose where it looks.
     pub is_born: bool = false,
-    /// Bases that differ from those of its kind, by the places of their attributes in `ATTRIBUTES`.
+    /// Bases that differ from those of its kind, and what else changes its attributes, by their places in `ATTRIBUTES`.
     pub values: Vec<(u8, f64)> = [],
+    pub modifiers: Vec<(u8, Modifier)> = [],
+    pub gear: KeptGear = KeptGear {},
+    /// How many times wider and higher it is than others of its kind. TODO: a part, once a slime is real.
+    pub bulk: f64 = 1.0,
+    /// `Place.strain`, if chance made it and not a file or a mother. Then its own source has something to say too.
+    pub strain: Option<f32> = .None,
+    /// Fields of a file that only a sketch has and no part can hold yet, with their values as text of NBT. Whoever compares us with
+    /// vanilla looks at them. They go away when the real kind comes and has a part for them.
+    pub notes: Vec<(str, str)> = [],
+    /// Who came with it: whoever rides on it.
+    pub riders: Vec<Birth> = [],
+    /// What it rode into the world on. If there are more, the others sit behind it on the first one.
+    pub mounts: Vec<Birth> = [],
+    /// It rides one of this kind that is here already, if there is one beside it.
+    pub finds: Option<u16> = .None,
+    /// In a list of births the place of the one it rides, or `WAS_HERE`.
+    pub vehicle: Option<i32> = .None,
 }
+
+/// Instead of a place in a list, for a mount that was in the world before.
+pub const WAS_HERE: i32 = -1
 
 pub fn Entities.new(first_id: i32) -> Entities { Entities { next_id: first_id } }
 
@@ -99,11 +145,12 @@ pub fn Entities.change_rules(mut e: Entities, old: Rules, new: Rules) {
     for i in 0..e.lives.len() {
         let kind = e.lives[i].kind.to_u64()
         if !old.kinds[kind].has_goals_of(new.kinds[kind]) { e.minds[i].forget(new.kinds[kind]) }
+        for gear in mut e.lives[i].gear { gear.attire.is_outdated = true }
     }
 }
 
 /// Adds a mob, which acts for the first time in the next tick, and returns its number.
-pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
+pub fn Entities.add(mut e: Entities, rules: Rules, move birth: Birth) -> i32 {
     let kind = rules.kinds[birth.kind.to_u64()]
     let id = e.next_id
     e.next_id += 1
@@ -113,27 +160,76 @@ pub fn Entities.add(mut e: Entities, rules: Rules, birth: Birth) -> i32 {
     // Vanilla draws a yaw here, and then the data that the mob is made from sets another one.
     let angle = random.float() * 360.0
     let head = if birth.is_born { angle } else { birth.yaw }
+    for habit in kind.habits { habit.begin(mut birth.parts, mut random) }
+    if birth.strain is .Some(strain) { for draw in kind.births { if draw is .Strength(d) { d.draw(mut birth, strain, mut random) } } }
     if birth.first_draw is .Some(seed) { random = Random.new(seed) }
+    let parts = birth.parts.kept(kind.parts)
+    if parts.is_young() && kind.small is .Some(small) { for m in small.modifiers { birth.modifiers.push((m.0, m.1.clone())) } }
+    kind.settle_variant(mut parts.variant)
     let tuning = Tuning {}
-    for (place, base) in birth.values { tuning.set_base(place, kind.usual(place), base) }
+    tuning.take_back(birth.values, birth.modifiers, { place => kind.usual(place) })
     let values = kind.values(tuning)
     let most = values[Attribute.MaxHealth.index()].to_f32()
     let health = std.num.min(birth.health ?? most, most)
-    let parts = birth.parts.kept(kind.parts)
     let (half, height) = kind.size(parts.is_young())
     e.bodies.push(Body {
         at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, half, height,
         step: values[Attribute.StepHeight.index()],
     })
     e.lives.push(Life { id, kind: birth.kind, health, has_ai: birth.has_ai, is_silent: birth.is_silent, has_gravity: birth.has_gravity, uuid, values, tuning: tuning.clone(), random, parts, plight: birth.plight })
-    e.minds.push(Mind { head, body: birth.yaw, wants: Wants.of(kind.goals) })
+    e.minds.push(Mind { head, body: birth.yaw, wants: Wants.of(kind.goals), aims: Wants.of(kind.targets) })
     e.sections.add((e.lives.len() - 1).to_u32(), birth.at)
     e.sections.widen(kind.half, kind.height)
     e.events.push(.Appeared { birth: Newborn {
         id, kind: birth.kind, uuid, at: birth.at, velocity: birth.velocity, yaw: birth.yaw, pitch: birth.pitch, head, health, has_ai: birth.has_ai,
         parts, is_silent: birth.is_silent, has_gravity: birth.has_gravity, tuning, plight: birth.plight,
     } })
+    if !birth.gear.is_empty() { e.arrivals.push((id, birth.gear.clone())) }
     id
+}
+
+/// Adds a mob with all who come with it, and returns its own number. The numbers follow the order in which they were born, but as in vanilla a
+/// mount comes into the world before the one who rides it. Whoever is only a sketch stays outside, and so does his tower.
+pub fn Entities.add_tower(mut e: Entities, rules: Rules, move b: Birth) -> Option<i32> {
+    if !rules.has_kind(b.kind) { return .None }
+    let (mounts, riders, finds) = (std.mem.take(mut b.mounts), std.mem.take(mut b.riders), b.finds)
+    let first = e.events.len()
+    b.seed = e.take_seed()
+    let id = e.add(rules, move b)
+    if finds is .Some(kind) && e.free_mount(id, kind) is .Some(k) {
+        e.lives[k].parts.eggs.is_mount = true
+        e.rides.join(id, e.lives[k].id, 0)
+    }
+    let mount: Option<i32> = .None
+    for one in move mounts {
+        let .Some(next) = e.add_tower(rules, move one) else { continue }
+        if mount is .Some(below) { e.rides.join(next, below, std.u64.MAX) } else {
+            mount = .Some(next)
+            e.rides.join(id, next, 0)
+            if e.find(id) is .Some(i) { e.lives[i].born_on = next }
+        }
+    }
+    if mount.is_some() { if e.events.try_remove(first) is .Some(own) { e.events.push(own) } }
+    for one in move riders { if e.add_tower(rules, move one) is .Some(rider) { e.rides.join(rider, id, std.u64.MAX) } }
+    .Some(id)
+}
+
+/// How far a young zombie looks for a chicken, sideways and up.
+const MOUNT_RANGE: (f64, f64) = (5.0, 3.0)
+
+/// The first one of this kind near `id` that neither rides nor carries.
+fn Entities.free_mount(mut e: Entities, id: i32, kind: u16) -> Option<u64> {
+    let i = e.find(id)?
+    let (reach, box) = (Spot { x: MOUNT_RANGE.0, y: MOUNT_RANGE.1, z: MOUNT_RANGE.0 }, e.bodies[i].box())
+    let area = Box { low: box.low.minus(reach), high: box.high.plus(reach) }
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for number in e.near {
+        let k = number.to_u64()
+        if e.lives[k].kind != kind || !e.lives[k].is_alive() || e.lives[k].is_out || !e.bodies[k].box().touches(area) { continue }
+        if e.rides.vehicle_of(e.lives[k].id).is_none() && !e.rides.carries_somebody(e.lives[k].id) { return .Some(k) }
+    }
+    .None
 }
 
 /// Makes a change of its attributes count.
@@ -143,10 +239,18 @@ pub fn Entities.settle(mut e: Entities, rules: Rules, i: u64) {
     e.bodies[i].step = e.lives[i].value(.StepHeight)
 }
 
-priv fn Kind.values(kind: Kind, tuning: Tuning) -> [f64; 14] {
-    let values = kind.base
+fn Kind.values(kind: Kind, tuning: Tuning) -> [f64; 14] {
+    let values = [0.0f64; 14]
+    for i in 0..MOB_VALUES { values[i] = kind.base[i] }
     for tuned in tuning.list { if tuned.place.to_u64() < MOB_VALUES { values[tuned.place.to_u64()] = tuned.value() } }
     values
+}
+
+/// Its ambient sound, without a new pause until the next one.
+pub fn Entities.speak(mut e: Entities, rules: Rules, id: i32) {
+    let .Some(i) = e.find(id) else { return }
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    e.lives[i].cry(kind.cries(e.lives[i].parts).ambient, e.bodies[i], kind, mut e.events)
 }
 
 /// What everything about the mob with this number follows from.
@@ -155,6 +259,15 @@ pub fn Entities.seed_of(e: Entities, id: i32) -> i64 {
     let d = Digest { sum: e.salt }
     d.add(id.to_u64())
     d.sum.to_i64()
+}
+
+/// The same for the one that comes next.
+pub fn Entities.take_seed(mut e: Entities) -> i64 {
+    let is_chosen = e.chosen_seeds.any({ chosen => chosen.0 == e.next_id })
+    let .Some(seed) = e.newborn_seed else { return e.seed_of(e.next_id) }
+    if is_chosen { return e.seed_of(e.next_id) }
+    e.newborn_seed = .Some(seed + 1)
+    seed
 }
 
 /// The UUID of whoever gets this number, marked as a random one.
@@ -177,6 +290,8 @@ pub fn Entities.clear(mut e: Entities) {
     e.lives.clear()
     e.minds.clear()
     e.extras.clear()
+    e.rides = Rides {}
+    e.waiting.clear()
     e.sections = Sections {}
     e.changed.clear()
 }
@@ -187,14 +302,15 @@ pub fn Entities.armor_share(e: Entities, rules: Rules, i: u64, hit: Hit) -> f32 
     e.lives[i].armor_share(hit.amount - e.lives[i].already_lost(harm), harm)
 }
 
-pub fn Entities.hurt(mut e: Entities, rules: Rules, i: u64, hit: Hit) -> bool {
-    e.lives[i].hurt(mut e.bodies[i], Hit { has_loot: e.has_loot, ..hit }, rules.kinds[e.lives[i].kind.to_u64()], rules, mut e.events)
+/// Without a `shelf` nothing that it wears does anything.
+pub fn Entities.hurt(mut e: Entities, rules: Rules, i: u64, hit: Hit, shelf: Option<item.Shelf> = .None) -> bool {
+    e.lives[i].hurt(mut e.bodies[i], Hit { has_loot: e.has_loot, ..hit }, rules.kinds[e.lives[i].kind.to_u64()], rules, shelf, mut e.events)
 }
 
 /// Throws a mob the way that somebody with this yaw looks.
 /// Sets it on fire for at least so many ticks.
 pub fn Entities.ignite(mut e: Entities, rules: Rules, i: u64, ticks: i32) {
-    let nature = e.lives[i].nature(rules.kinds[e.lives[i].kind.to_u64()])
+    let nature = e.lives[i].nature(rules.kinds[e.lives[i].kind.to_u64()], .None)
     e.lives[i].plight.ignite(nature, ticks)
 }
 
@@ -209,8 +325,8 @@ pub fn Entities.tell_change(mut e: Entities, changed: Cell) { if !e.is_empty() {
 fn Entities.mind_changes(mut e: Entities) {
     if e.changed.is_empty() { return }
     for i in 0..e.minds.len() {
-        if !e.minds[i].is_walking() || e.minds[i].pace.is_outdated { continue }
-        e.minds[i].pace.is_outdated = std.slice.any(e.changed, { c => e.minds[i].minds_change(e.bodies[i], c) })
+        if !e.minds[i].is_walking() || e.minds[i].course.pace.is_outdated { continue }
+        e.minds[i].course.pace.is_outdated = std.slice.any(e.changed, { c => e.minds[i].minds_change(e.bodies[i], c) })
     }
     e.changed.clear()
 }
@@ -227,186 +343,411 @@ pub fn Entities.begin_tick(mut e: Entities) {
     }
 }
 
-/// Lets every mob act once.
-pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>) {
+/// Lets every mob act once, and grants no wish.
+pub fn Entities.tick<T: Terrain>(mut e: Entities, s: Scene<T>, mut random: Random) {
     e.start_turns(s.everybody().len())
-    e.act_before(s, std.i32.MAX)
+    e.act_before(s, std.i32.MAX, mut random)
+    while std.mem.take(mut e.wish).is_some() { e.act_before(s, std.i32.MAX, mut random) }
     e.end_turns()
 }
 
 pub fn Entities.start_turns(mut e: Entities, people: u64) {
     e.next_turn = 0
     e.turns = e.lives.len()
+    e.waiting.clear()
     e.shoves = Vec.filled(people, Spot {})
 }
 
-/// Lets all mobs with a number below `id` act that did not act yet. The things between them have their turns then.
-pub fn Entities.act_before<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32) {
+/// Lets all mobs with a number below `id` act that did not act yet. The things between them have their turns then. It stops in the middle of a turn at
+/// a wish, and whoever carries that out calls again. `random` is the source of the world, which some births draw from.
+pub fn Entities.act_before<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32, mut random: Random) {
     e.mind_changes()
+    if e.wish.is_some() { return }
+    let out = Out { events: std.mem.take(mut e.events) }
+    while out.wish.is_none() {
+        let turn = e.turn ?? e.begin_turn(s, id, mut out) ?? { break }
+        if e.turn.is_some() { e.turn = .None }
+        e.go_on(s, turn, mut random, mut out)
+    }
+    e.events = out.events
+    e.wish = out.wish
+}
+
+/// The first half of the turn of the next mob, up to its thoughts.
+@inline
+fn Entities.begin_turn<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32, mut out: Out) -> Option<Turn> {
+    if !e.waiting.is_empty() {
+        let turn = e.begin_ride(s, mut out)
+        if turn.is_some() || out.wish.is_some() { return turn }
+    }
     while e.next_turn < e.turns && e.lives[e.next_turn].id < id {
         let i = e.next_turn
         e.next_turn += 1
-        let at = e.bodies[i].at
-        if e.lives[i].is_out || !s.is_active(whole(at.x), whole(at.z)) { continue }
-        let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
-        let company = e.company(s.rules, i)
-        s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, company, mut e.finder, mut e.solids, mut e.events)
-        if e.minds[i].labour is .Some(labour) {
-            e.minds[i].labour = .None
-            e.give_birth(s.rules, i, labour)
-        }
-        if e.bodies[i].at != at { e.sections.moved(i.to_u32(), at, e.bodies[i].at) }
-        e.push_others(s.everybody(), s.rules, kind, i)
-        if !kind.habits.is_empty() {
-            let before = e.bodies[i].at
-            for habit in kind.habits { habit.end_turn(s, mut e.lives[i], mut e.bodies[i], kind, mut e.solids, mut e.events) }
-            if e.bodies[i].at != before { e.sections.moved(i.to_u32(), before, e.bodies[i].at) }
-        }
-        e.minds[i].turn_body(e.bodies[i], at)
-        if e.lives[i].is_out {
-            e.has_gone = true
-            e.events.push(.Gone { id: e.lives[i].id })
+        let turn = e.begin_own(s, i, mut out)
+        if turn.is_some() { return turn }
+        if !e.waiting.is_empty() {
+            let ride = e.begin_ride(s, mut out)
+            if ride.is_some() || out.wish.is_some() { return ride }
         }
     }
+    .None
+}
+
+/// Nothing if it does not act in this tick, or only as a rider.
+@inline(always)
+fn Entities.begin_own<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut out: Out) -> Option<Turn> {
+    let at = e.bodies[i].at
+    if e.lives[i].is_out { return .None }
+    let is_riding = !e.rides.is_empty() && e.rides.vehicle_of(e.lives[i].id).is_some()
+    if !s.outlives(mut e.lives[i], e.bodies[i], s.rules.kinds[e.lives[i].kind.to_u64()], is_riding) {
+        e.lives[i].is_out = true
+        e.has_gone = true
+        if !e.rides.is_empty() { e.leave_tower(s, i, mut out.events) }
+        out.events.push(.Gone { id: e.lives[i].id })
+        return .None
+    }
+    if is_riding || !s.is_active(whole(at.x), whole(at.z)) { return .None }
+    let around = s.wake(mut e.lives[i], mut e.bodies[i], s.rules.kinds[e.lives[i].kind.to_u64()], mut out.events)
+    .Some(Turn { i, at, around })
+}
+
+/// The same for the next rider whose vehicle just had its turn. Players have theirs in the world.
+@cold
+fn Entities.begin_ride<T: Terrain>(mut e: Entities, s: Scene<T>, mut out: Out) -> Option<Turn> {
+    while e.waiting.try_pop() is .Some(id) {
+        let .Some(vehicle) = e.rides.vehicle_of(id) else {
+            // It just lost the one it was born on, and has a turn of its own.
+            if e.find(id) is .Some(i) && e.begin_own(s, i, mut out) is .Some(turn) { return .Some(turn) }
+            continue
+        }
+        let .Some(i) = e.find(id) else {
+            out.wish = .Some(Wish { mob: vehicle, errand: .Carry { person: id } })
+            return .None
+        }
+        let at = e.bodies[i].at
+        if !s.is_active(whole(at.x), whole(at.z)) { continue }
+        e.bodies[i].velocity = Spot {}
+        let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+        if e.sheds(s.rules, vehicle) && s.surroundings(e.bodies[i], e.lives[i].eye_height(kind)).eyes_in_water { e.dismount(s, id) }
+        let around = s.wake(mut e.lives[i], mut e.bodies[i], kind, mut out.events)
+        return .Some(Turn { i, at: e.bodies[i].at, around })
+    }
+    .None
+}
+
+/// Whether riders get off this one when their eyes are under water.
+pub fn Entities.sheds(e: Entities, rules: Rules, vehicle: i32) -> bool {
+    if e.find(vehicle) is .Some(v) { rules.kinds[e.lives[v].kind.to_u64()].traits.sheds_wet_riders } else { false }
+}
+
+/// After the turn of somebody who may ride or carry.
+@cold
+fn Entities.end_ride<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64) {
+    e.sit_down(s.rules, i)
+    let riders = e.rides.riders_of(e.lives[i].id)
+    while riders.try_pop() is .Some(rider) { e.waiting.push(rider) }
+}
+
+/// The rest of a turn, or only up to the next wish.
+@inline
+fn Entities.go_on<T: Terrain>(mut e: Entities, s: Scene<T>, turn: Turn, mut random: Random, mut out: Out) {
+    let i = turn.i
+    let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+    let first_habit: u64 = 0
+    if turn.after is .Some(.Habit(asker)) {
+        kind.habits[asker].hears(e.is_granted, mut e.lives[i], e.bodies[i], kind, mut out.events)
+        first_habit = asker + 1
+    } else {
+        if !e.lives[i].is_out && e.move_mob(s, kind, turn, mut out) is .Some(asker) {
+            e.turn = .Some(Turn { after: .Some(.Goal(asker)), ..turn })
+            return
+        }
+        if e.minds[i].labour is .Some(labour) {
+            e.minds[i].labour = .None
+            std.mem.swap(mut e.events, mut out.events)
+            e.give_birth(s.rules, i, labour, mut random)
+            std.mem.swap(mut e.events, mut out.events)
+        }
+        if e.minds[i].alarm is .Some(target) {
+            e.minds[i].alarm = .None
+            e.alert(s.rules, i, turn.at, target)
+        }
+        if e.bodies[i].at != turn.at { e.sections.moved(i.to_u32(), turn.at, e.bodies[i].at) }
+        if !e.rides.is_empty() && e.bodies[i].thud > 0.0 { e.jolt_riders(s, i, mut out.events) }
+        e.push_others(s, kind, i, mut out.events)
+    }
+    let before = e.bodies[i].at
+    for k in first_habit..kind.habits.len() {
+        kind.habits[k].end_turn(s, mut e.lives[i], mut e.bodies[i], kind, mut random, mut e.solids, mut out)
+        if out.wish.is_some() {
+            e.turn = .Some(Turn { after: .Some(.Habit(k)), ..turn })
+            break
+        }
+    }
+    if e.bodies[i].at != before { e.sections.moved(i.to_u32(), before, e.bodies[i].at) }
+    if out.wish.is_some() { return }
+    let is_free = e.rides.is_empty() || !e.carries_mob(e.lives[i].id)
+    e.minds[i].turn_body(e.bodies[i], turn.at, is_free)
+    if e.lives[i].is_out {
+        e.has_gone = true
+        if !e.rides.is_empty() { e.leave_tower(s, i, mut out.events) }
+        out.events.push(.Gone { id: e.lives[i].id })
+    } else if !e.rides.is_empty() { e.end_ride(s, i) }
+}
+
+/// Everybody above it falls as far as it did.
+@cold
+fn Entities.jolt_riders<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
+    let height = std.mem.replace(mut e.bodies[i].thud, 0.0)
+    if s.rules.kinds[e.lives[i].kind.to_u64()].traits.survives_falls { return }
+    let matter = s.facts_at(s.cell_below(e.bodies[i], LANDING_DEPTH)).matter
+    for id in e.rides.above(e.lives[i].id) {
+        if e.find(id) is .Some(k) {
+            let _ = s.suffer_fall(mut e.lives[k], mut e.bodies[k], s.rules.kinds[e.lives[k].kind.to_u64()], matter, height, mut events)
+        } else { e.jolts.push(Jolt { person: id, height, matter }) }
+    }
+}
+
+/// Thinks and moves. Returns the goal that left a wish.
+@inline
+fn Entities.move_mob<T: Terrain>(mut e: Entities, s: Scene<T>, kind: Kind, turn: Turn, mut out: Out) -> Option<u64> {
+    let i = turn.i
+    let company = e.company(s.rules, i)
+    let after: Option<u64> = .None
+    if turn.after is .Some(.Goal(asker)) {
+        kind.goals[asker].task.hears(e.is_granted, s, mut e.lives[i], mut e.bodies[i], kind, mut e.solids)
+        after = .Some(asker)
+    }
+    if !e.rides.is_empty() { return e.move_rider(s, kind, turn, company, after, mut out) }
+    s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, Saddle {}, company, e.rivals, e.prey, turn.around, after, mut e.finder, mut e.solids, mut e.lent, mut out)
+}
+
+/// The same where somebody rides. The goals of whoever steers a mob lead that one and not himself.
+@cold
+fn Entities.move_rider<T: Terrain>(mut e: Entities, s: Scene<T>, kind: Kind, turn: Turn, company: Company, after: Option<u64>, mut out: Out) -> Option<u64> {
+    let i = turn.i
+    let saddle = Saddle { driver: e.driver_of(s, i), seat: e.seat_box(i) }
+    e.bodies[i].thud = 0.0
+    let vehicle = e.led_by(s.rules, i)
+    if vehicle is .Some(v) {
+        saddle.legs = .Some(Legs {
+            body: e.bodies[v].clone(), life: e.lives[v].clone(), kind: s.rules.kinds[e.lives[v].kind.to_u64()],
+            around: s.surroundings(e.bodies[v], e.lives[v].eye_height(s.rules.kinds[e.lives[v].kind.to_u64()])), sits: e.rides.vehicle_of(e.lives[v].id).is_some(),
+        })
+        std.mem.swap(mut e.lent, mut e.minds[v].course)
+    }
+    let asker = s.let_act(mut e.lives[i], mut e.bodies[i], mut e.minds[i], kind, saddle, company, e.rivals, e.prey, turn.around, after, mut e.finder, mut e.solids, mut e.lent, mut out)
+    if vehicle is .Some(v) { std.mem.swap(mut e.lent, mut e.minds[v].course) }
+    asker
 }
 
 pub fn Entities.end_turns(mut e: Entities) { if e.has_gone { e.remove_gone() } }
 
-fn Scene.let_act<T: Terrain>(
-    s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, company: Company, mut finder: Finder, mut solids: Vec<Box>,
-    mut events: Vec<Event>,
-) {
-    s.count_idle(mut l, body)
+/// What happens to a mob before it thinks.
+@inline
+fn Scene.wake<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, mut events: Vec<Event>) -> Surroundings {
     l.age += 1
     l.health = std.num.min(l.health, l.value(.MaxHealth).to_f32())
     let around = if s.is_resting(body) { Surroundings {} } else { s.surroundings(body, l.eye_height(kind)) }
     s.drift(mut body, around)
     let is_wet = around.water > 0.0
-    if is_wet && !l.is_wet && l.age > 1 { l.splash(body, mut events) }
+    if is_wet && !l.is_wet && l.age > 1 { l.splash(body, kind, mut events) }
     l.is_wet = is_wet
+    l.has_wet_eyes = around.eyes_in_water
+    l.was_in_snow = body.is_in_snow()
     s.live(mut l, mut body, kind, around, mut events)
-    if l.is_out { return }
+    if l.is_out { return around }
     if l.is_alive() {
         let silence = l.silence
         l.silence += 1
         if l.random.below(1000) < silence {
             l.silence = -kind.ambient_interval
-            l.cry(kind.voice.ambient, body, kind, mut events)
+            l.cry(kind.cries(l.parts).ambient, body, kind, mut events)
         }
     }
+    if !l.gear.is_empty() && s.shelf is .Some(shelf) { l.notice_gear(mut body, kind, shelf, mut events) }
+    if kind.has_early_habits { for habit in kind.habits { habit.before_thinking(s, mut l, body, kind) } }
     if l.jump_pause > 0 { l.jump_pause -= 1 }
     body.settle()
+    around
+}
+
+/// It thinks and moves, or stops at a goal that left a wish, as `Scene.think` does.
+@inline
+fn Scene.let_act<T: Terrain>(
+    s: Scene<T>, mut l: Life, mut body: Body, mut m: Mind, kind: Kind, saddle: Saddle, company: Company, rivals: [Other], prey: [Other], around: Surroundings, after: Option<u64>, mut finder: Finder,
+    mut solids: Vec<Box>, mut lent: Course, mut out: Out,
+) -> Option<u64> {
     if !l.is_alive() {
         m.forward = 0.0
         m.jumps = false
+    } else if saddle.driver is .Person(p) {
+        l.follow_reins(mut body, mut m, p)
+        body.touched.clear()
+        s.touched_on(body.box(), Spot {}, false, mut body.touched)
+        s.meet_blocks(mut l, mut body, kind, mut out.events)
+        return .None
     } else if l.has_ai {
-        s.think(mut m, mut l, mut body, Thinker { kind, company, eye_height: l.eye_height(kind), id: l.id, water: around.water, lava: around.lava }, mut finder)
+        let is_steered = !(saddle.driver is .Nobody)
+        let thinker = Thinker { kind, company, rivals, prey, eye_height: l.eye_height(kind), id: l.id, water: around.water, lava: around.lava, is_steered, legs: saddle.legs, seat: saddle.seat }
+        let asker = s.think(mut m, mut l, mut body, thinker, after, mut finder, mut lent, mut out)
+        if asker.is_some() { return asker }
+        if l.age % 5 == 0 { m.is_led = saddle.driver is .Mob }
     }
     s.jump(mut l, mut body, m.jumps, around)
     if l.has_ai {
         let from = body.at
-        s.over_snow(body).travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut events)
+        s.over_snow(body).travel(mut l, mut body, kind, m.speed, m.forward, m.jumps, around, mut solids, mut out.events)
         s.carry(mut body, from)
     } else { body.touched.clear(); s.touched_on(body.box(), Spot {}, false, mut body.touched) }
-    if l.is_alive() { s.meet_blocks(mut l, mut body, kind, mut events) }
+    if l.is_alive() { s.meet_blocks(mut l, mut body, kind, mut out.events) }
+    .None
 }
 
-/// Animals never disappear, however far away players are, but the draw for it is there.
-fn Scene.count_idle<T>(s: Scene<T>, mut l: Life, body: Body) {
-    let nearest: Option<f64> = .None
-    for p in s.everybody() {
-        if p.is_spectator { continue }
-        let square = p.at.minus(body.at).square()
-        nearest = .Some(if nearest is .Some(known) { std.num.min(known, square) } else { square })
-    }
-    let .Some(square) = nearest else { return }
-    if l.idle > LONELY_TICKS { let _ = l.random.below(800) }
-    if square < NEAR_PLAYER * NEAR_PLAYER { l.idle = 0 }
+/// How far the nearest player is, for a mob that may disappear.
+@derive(Copy, Eq, Show)
+enum Band { Near, Edge, Apart, Lost }
+
+fn Band.of(square: f64, reach: f64) -> Band {
+    let near = NEAR_PLAYER * NEAR_PLAYER
+    if square > reach * reach { .Lost } else if square > near { .Apart } else if square == near { .Edge } else { .Near }
 }
+
+/// Whether it is still here in this tick. As in vanilla this is asked too where no entity acts, and the draw is there for all who are
+/// alone for long, also for those who never disappear. Whoever rides stays without a draw.
+fn Scene.outlives<T: Terrain>(s: Scene<T>, mut l: Life, body: Body, kind: Kind, is_riding: bool) -> bool {
+    if s.difficulty == 0 && kind.category == .Monster && !kind.haunt.is_peaceful { return false }
+    let .Some(square) = s.square_to_player(body.at) else { return true }
+    let band = Band.of(square, kind.category.reach())
+    let is_loose = !l.parts.basics.stays && !is_riding
+    let may_go = is_loose && kind.may_disappear(l.parts)
+    if may_go && band == .Lost { return false }
+    let is_forgotten = is_loose && l.idle > LONELY_TICKS && l.random.below(DISAPPEARS_ONE_IN) == 0
+    match band {
+        .Near => { l.idle = 0; true },
+        .Edge => true,
+        .Apart | .Lost => !(is_forgotten && may_go),
+    }
+}
+
+/// Animals stay for ever, but not the chicken that a zombie rode.
+fn Kind.may_disappear(kind: Kind, parts: Parts) -> bool { kind.category != .Misc && (kind.category != .Creature || parts.eggs.is_mount) }
 
 /// Pushes everybody who overlaps with `i`, and is pushed back.
-fn Entities.push_others(mut e: Entities, people: [Person], rules: Rules, kind: Kind, i: u64) {
+fn Entities.push_others<T: Terrain>(mut e: Entities, s: Scene<T>, kind: Kind, i: u64, mut events: Vec<Event>) {
     let box = e.bodies[i].box()
     let (middle, reach) = (e.bodies[i].at, e.bodies[i].half + e.sections.half + HAIR)
     e.near.clear()
     e.sections.gather(box, mut e.near)
     let count: u64 = 0
+    // Two of the same tower do not push each other.
+    let own = if e.rides.is_empty() { 0i32 } else { e.rides.root_of(e.lives[i].id) }
     for k in 0..e.near.len() {
         let other = e.near[k].to_u64()
         // Most of a section is far away, and their boxes would cost more than all the rest.
         let there = e.bodies[other].at
         if (there.x - middle.x).abs() > reach || (there.z - middle.z).abs() > reach { continue }
         if other == i || !e.bodies[other].box().touches(box) || !e.lives[other].is_alive() { continue }
+        if own != 0 && e.rides.root_of(e.lives[other].id) == own { continue }
         e.near[count] = other.to_u32()
         count += 1
     }
     e.near.truncate(count)
+    let people = s.everybody()
     let crowd = count
-    for p in people { if p.is_solid_in(box) { crowd += 1 } }
+    for p in people { if p.is_pushed_in(box, own) { crowd += 1 } }
     if crowd == 0 { return }
-    if crowd >= CRAMMED && e.lives[i].random.below(4) == 0 {
-        let _ = e.lives[i].hurt(mut e.bodies[i], Hit { harm: .Cramming, amount: CRAMMING_DAMAGE, has_loot: e.has_loot }, kind, rules, mut e.events)
+    if crowd >= CRAMMED && e.lives[i].random.below(4) == 0 && (own == 0 || e.count_walkers(people, box, own) >= CRAMMED) {
+        let _ = e.lives[i].hurt(mut e.bodies[i], s.hit(.Cramming, CRAMMING_DAMAGE), kind, s.rules, s.shelf, mut events)
     }
+    // The dead still push, but nothing pushes them.
+    let is_moved = e.lives[i].is_alive() && !e.stands_firm(i)
     for other in e.near {
         let .Some(push) = push_between(e.bodies[i].at, e.bodies[other.to_u64()].at) else { continue }
-        e.bodies[other.to_u64()].shove(push, true)
-        e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true)
+        if !e.stands_firm(other.to_u64()) { e.bodies[other.to_u64()].shove(push, true) }
+        if is_moved { e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true) }
     }
     for k in 0..people.len() {
-        if !people[k].is_solid_in(box) { continue }
+        if !people[k].is_pushed_in(box, own) { continue }
         if push_between(e.bodies[i].at, people[k].at) is .Some(push) {
-            e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true)
+            if is_moved { e.bodies[i].shove(Spot { x: -push.x, z: -push.z }, true) }
             e.shoves[k] = e.shoves[k].plus(push)
         }
     }
 }
 
+/// Nobody pushes away whoever carries somebody.
+fn Entities.stands_firm(e: Entities, i: u64) -> bool { !e.rides.is_empty() && e.rides.carries_somebody(e.lives[i].id) }
+
+/// How many of those who touch this box ride nobody.
+fn Entities.count_walkers(e: Entities, people: [Person], box: Box, own: i32) -> u64 {
+    let count: u64 = 0
+    for other in e.near { if e.rides.vehicle_of(e.lives[other.to_u64()].id).is_none() { count += 1 } }
+    for p in people { if p.is_pushed_in(box, own) && p.vehicle == 0 { count += 1 } }
+    count
+}
+
 /// The turn of the player `k`, after the entities acted: he pushes everybody whom he touches, and they move in the next
-/// tick. `drift` is his velocity here. Only his client decides where he is, but in vanilla he is where it leads him for
-/// as long as he pushes, and goes back.
-pub fn Entities.push_from<T: Terrain>(mut e: Entities, s: Scene<T>, k: u64, mut drift: Spot, on_ground: bool) {
+/// tick. `drift` is his velocity here, with a height only while a blow has thrown him. Only his client decides where he is, but in vanilla
+/// he is where it leads him for as long as he pushes, and goes back. `stands` is what comes out of that, until his client says something else.
+pub fn Entities.push_from<T: Terrain>(mut e: Entities, s: Scene<T>, k: u64, mut drift: Spot, mut stands: bool) {
     let p = s.everybody()[k]
-    if k < e.shoves.len() {
-        drift = drift.plus(e.shoves[k])
-        e.shoves[k] = Spot {}
-    }
+    drift = drift.plus(e.take_shove(k))
     if p.is_spectator {
         drift = Spot {}
         return
     }
-    let body = Body { at: p.at, velocity: drift, half: PERSON_HALF, height: p.height, step: PERSON_STEP, on_ground }
-    body.settle()
-    if body.velocity.square() != 0.0 {
-        if on_ground { body.velocity.y = -PERSON_WEIGHT }
-        let friction = if on_ground { s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.friction } else { 1.0 }
+    // Of a mob each side that is slow alone stops, of a player only both together.
+    if drift.flat_square() < STILL * STILL { drift = Spot { y: drift.y } }
+    let is_carried = p.vehicle != 0
+    if is_carried { drift = Spot {} }
+    let body = Body { at: p.at, velocity: drift, half: PERSON_HALF, height: p.height, step: PERSON_STEP, on_ground: stands }
+    if body.velocity.square() != 0.0 || !stands && !p.is_flying && !is_carried {
+        let is_thrown = drift.y != 0.0
+        if !is_thrown && !p.is_flying { body.velocity.y = -PERSON_WEIGHT * PERSON_FALL_DRAG }
+        let friction = if stands { s.facts_at(s.cell_below(body, BRAKING_DEPTH)).matter.friction } else { 1.0 }
         let _ = s.move_body(mut body, PERSON_WEIGHT, mut e.solids)
         let drag = (friction * AIR_DRAG).to_f64()
-        drift = Spot { x: body.velocity.x * drag, z: body.velocity.z * drag }
+        stands = body.on_ground
+        drift = Spot { x: body.velocity.x * drag, y: if stands || !is_thrown { 0.0 } else { (body.velocity.y - PERSON_WEIGHT) * PERSON_FALL_DRAG }, z: body.velocity.z * drag }
     } else { drift = Spot {} }
     let box = body.box()
     e.near.clear()
     e.sections.gather(box, mut e.near)
     for other in e.near {
         let i = other.to_u64()
-        if !e.bodies[i].box().touches(box) || !e.lives[i].is_alive() { continue }
+        if !e.bodies[i].box().touches(box) || !e.lives[i].is_alive() || is_carried && e.rides.root_of(e.lives[i].id) == p.root { continue }
         if push_between(body.at, e.bodies[i].at) is .Some(push) {
-            e.bodies[i].shove(push, false)
-            drift = Spot { x: drift.x - push.x, z: drift.z - push.z }
+            if !e.stands_firm(i) { e.bodies[i].shove(push, false) }
+            if !p.is_dead { drift = Spot { x: drift.x - push.x, y: drift.y, z: drift.z - push.z } }
             e.bodies[i].is_marked_next = true
         }
     }
 }
 
+/// What they gave him since then, which stays.
+pub fn Entities.shove_of(e: Entities, k: u64) -> Spot { if k < e.shoves.len() { e.shoves[k] } else { Spot {} } }
+
+/// What mobs that acted since his last turn gave the player `k`. A blow halves it too, so it has to be in his velocity by then.
+pub fn Entities.take_shove(mut e: Entities, k: u64) -> Spot {
+    if k >= e.shoves.len() { return Spot {} }
+    let shove = e.shoves[k]
+    e.shoves[k] = Spot {}
+    shove
+}
+
 const PERSON_HALF: f64 = 0.30000001192092896
 const PERSON_STEP: f64 = 0.6000000238418579
-const PERSON_WEIGHT: f64 = 0.08
+pub const PERSON_WEIGHT: f64 = 0.08
+pub const PERSON_FALL_DRAG: f64 = 0.9800000190734863
 
 pub fn Person.box(p: Person) -> Box { Box.around(p.at, PERSON_HALF, p.height) }
 
 /// Whether this box hits him.
-pub fn Person.is_in(p: Person, area: Box) -> bool { p.is_solid_in(area) }
+pub fn Person.is_in(p: Person, area: Box) -> bool { !p.is_spectator && p.box().touches(area) }
 
-fn Person.is_solid_in(p: Person, area: Box) -> bool { !p.is_spectator && p.box().touches(area) }
+/// `own` is the root of the tower that asks, or 0.
+fn Person.is_pushed_in(p: Person, area: Box, own: i32) -> bool { !p.is_dead && p.is_in(area) && (own == 0 || p.root != own) }
 
 /// How one at `from` pushes another one at `to`, or nothing if they stand too exactly in each other.
 fn push_between(from: Spot, to: Spot) -> Option<Spot> {
@@ -451,12 +792,14 @@ fn Entities.remove_gone(mut e: Entities) {
 }
 
 /// What decides how all of them go on, as one number.
-pub fn Entities.hash(e: Entities) -> u64 {
+pub fn Entities.hash(e: Entities, variants: item.Variants) -> u64 {
     let d = Digest { sum: e.next_id.to_u64() }
     for i in 0..e.lives.len() {
         e.lives[i].digest(mut d)
+        for gear in e.lives[i].gear { gear.digest(variants, mut d) }
         e.bodies[i].digest(mut d)
         e.minds[i].digest(mut d)
+        if !e.rides.is_empty() { for rider in e.rides.riders_of(e.lives[i].id) { d.add_two(e.lives[i].id, rider) } }
     }
     d.sum
 }
@@ -490,8 +833,12 @@ fn Life.digest(l: Life, mut d: Digest) {
     d.add_two(l.death_time, l.plight.air)
     if !l.plight.is_usual() || l.plight.fire != 0 { l.plight.digest(mut d) }
     d.add_two(l.idle, l.silence)
-    if l.parts != (Parts {}) { PartList.mix_parts(l.parts, mut d) }
+    PartList.mix_parts(l.parts, Parts {}, mut d)
     d.add_two(l.fear, l.grudge)
+    if l.target != 0 || l.foe != 0 {
+        d.add_two(l.target, l.foe)
+        d.add(l.foe_since.to_u64())
+    }
     d.add(l.jump_pause.to_u64() << 32 | l.last_damage.to_bits().to_u64())
     d.add(l.random.state() << 3 | flag(l.has_ai, 0) | flag(l.is_silent, 1) | flag(l.random.has_spare, 2))
     d.add(flag(l.is_wet, 0) | flag(!l.has_gravity, 1))
@@ -514,20 +861,26 @@ fn Mind.digest(m: Mind, mut d: Digest) {
     d.add_floats(m.head, m.body)
     d.add_floats(m.steady_head, m.speed)
     d.add_two(m.steady_ticks, m.wants.running.to_i32())
+    if m.is_led { d.add(1) }
     for memo in m.wants.memos {
         d.add_two(memo.timer, memo.who)
         d.add(memo.place.x.to_bits() ^ memo.place.z.to_bits() >> 1)
     }
-    if m.path is .Some(path) {
+    if !m.aims.memos.is_empty() {
+        d.add(m.aims.running.to_u64() << 1 | flag(m.is_aggressive, 0))
+        for memo in m.aims.memos { d.add_two(memo.timer, memo.who) }
+        for list in [m.wants.memos.view_of(), m.aims.memos.view_of()] { for memo in list { d.add(memo.since.to_u64() << 32 | memo.count.to_u32().to_u64()) } }
+    }
+    if m.course.path is .Some(path) {
         d.add(path.next << 32 | path.nodes.len())
         for c in path.nodes {
             d.add_two(c.x, c.z)
             d.add(c.y.to_u64())
         }
     }
-    d.add((m.pace.seen - m.pace.leg.since).to_u64())
-    d.add((m.pace.leg.last_tick ?? -1).to_u64())
-    d.add(m.pace.checked.to_u64())
-    d.add_spot(m.pace.checked_at)
-    d.add(m.pace.searched.to_u64() << 1 | flag(m.pace.is_outdated, 0))
+    d.add((m.course.pace.seen - m.course.pace.leg.since).to_u64())
+    d.add((m.course.pace.leg.last_tick ?? -1).to_u64())
+    d.add(m.course.pace.checked.to_u64())
+    d.add_spot(m.course.pace.checked_at)
+    d.add(m.course.pace.searched.to_u64() << 1 | flag(m.course.pace.is_outdated, 0))
 }

@@ -21,8 +21,8 @@ impl Command for Rotate {
             .To { target, rotation } => (target.found(mut w, source)?, rotation.aim(source)),
             .Facing { target, facingLocation } => (target.found(mut w, source)?, Aim.Towards { spot: facingLocation.seen_from(source) }),
         }
-        need_players("/rotate", Few { first: .Some(target) })?
-        w.teleport(blocks, source, target.entity, target.feet(), aim)
+        if w.player_of(target.entity).is_none() { fail Missing { what: "/rotate for mobs" } }
+        w.put_at(blocks, source, target.entity, target.feet(), aim)
         w.answer(source, "commands.rotate.success", [w.name_of(blocks, target.entity)])
         1
     }
@@ -68,7 +68,7 @@ vanilla has and Papercut does not: whole usages for a struct, what follows its o
 | `Entities`, `OneEntity`, `Players`, `OnePlayer` | a name, a UUID, `@e[...]` | `.found(mut w, source)` fails if there is nobody |
 | `GivenItem`, `AtLeastOne` | `stone`, `64` | |
 | `Ticks`, `Mode`, `Anchor`, `GivenFunction`, `EntityKind` | `5s`, `creative`, `eyes`, `#tick`, `cow` | |
-| `GivenAttribute`, `GivenEffect` | `armor`, `haste` | |
+| `GivenAttribute`, `GivenEffect`, `GivenEnchantment` | `armor`, `haste`, `sharpness` | |
 | `DataPlace`, `DataPath` | `block 1 2 3`, `Items[0].id` | `.found(mut w, source)`, `.path` |
 | `GivenCompound`, `GivenValue` | `{a:1b}`, `[1,2]` | `.data`, `.value` |
 

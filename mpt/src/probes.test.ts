@@ -68,6 +68,7 @@ test("a server can say that it does not know an item", async () => {
     outcome: "unsupported",
     message: "fake-correct does not know what water_bucket does",
   })
+  expect((await play(({ player }) => player.give("minecraft:water_bucket"), {}, knowsNoBuckets)).stopped).toMatchObject({ outcome: "unsupported" })
   expect((await play(hold("stone"), {}, knowsNoBuckets)).stopped).toBeUndefined()
 })
 

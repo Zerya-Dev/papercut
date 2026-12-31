@@ -13,23 +13,42 @@ const FULL_TURN: f32 = 6.2831855
 const RADIANS: f32 = 0.017453292
 
 fn World.hurt_player(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32) -> bool {
-    w.hurt_player_by(blocks, i, harm, amount, .None)
+    w.hurt_player_by(blocks, i, harm, amount, Culprit {})
+}
+
+/// Who hurts somebody.
+@derive(Copy)
+struct Culprit {
+    /// Who is to blame.
+    by: Option<Entity> = .None,
+    /// What hits: the same, or something of his.
+    direct: Option<Entity> = .None,
+    /// A blow throws away from here.
+    from: Option<entity.Spot> = .None,
+    /// Of a falling block, for the news of a death.
+    block: Option<BlockState> = .None,
+}
+
+fn Culprit.origin(c: Culprit) -> entity.Origin {
+    entity.Origin {
+        by: if c.by is .Some(who) { .Some(who.number()) } else { .None }, direct: if c.direct is .Some(what) { .Some(what.number()) } else { .None },
+        place: if c.direct.is_none() { c.from } else { .None },
+    }
 }
 
 /// Hurts a player and says whether it did. A blow in the pause after another one only counts as far as it is harder.
-/// `below` is the falling block that did it.
-fn World.hurt_player_by(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32, below: Option<BlockState>) -> bool {
+fn World.hurt_player_by(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32, by: Culprit) -> bool {
     let p = w.players[i]
     let facts = blocks.entities.harm(harm)
     if p.health <= 0.0 || !facts.ignores_mode && (!p.mode.is_mortal() || p.loading > 0) { return false }
-    let scaled = if facts.is_scaled { w.difficulty.scale(amount) } else { amount }
+    let scaled = if facts.is_scaled || facts.is_scaled_by_mobs && by.by is .Some(.Mob { .. }) { w.difficulty.scale(amount) } else { amount }
     if scaled <= 0.0 { return false }
     let (is_harder, last) = (p.pause > PAUSE_THAT_COUNTS && !facts.ignores_cooldown, p.last_blow)
     let damage = w.after_helmet(blocks, i, facts, scaled)
     if w.spares(blocks, i, facts) { return false }
     if is_harder && damage <= last { return false }
     let counted = if is_harder { damage - last } else { damage }
-    let left = w.after_gear(blocks, i, facts, counted)
+    let left = w.after_gear(blocks, i, facts, counted, by)
     let lost = std.num.max(left - w.players[i].absorption, 0.0)
     // Not the same as the smaller of the two: rounding can leave a rest, with which the effect goes on.
     w.players[i].absorption = std.num.max(w.players[i].absorption - (left - lost), 0.0)
@@ -39,18 +58,20 @@ fn World.hurt_player_by(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm,
     w.players[i].changed = true
     if lost > 0.0 { w.players[i].tire(facts.exhaustion) }
     let player = w.players[i].id
-    if !is_harder { w.outputs.push(.PlayerHurt { player, harm, is_deadly: w.players[i].health <= 0.0 }) }
-    if w.players[i].health <= 0.0 { w.die(blocks, i, harm, below) }
+    if !is_harder { w.outputs.push(.PlayerHurt { player, harm, origin: by.origin(), is_deadly: w.players[i].health <= 0.0 }) }
+    if !is_harder && facts.knocks_back { w.throw_player(blocks, i, by.from) }
+    if w.players[i].health <= 0.0 { w.die(blocks, i, harm, by) }
     true
 }
 
 /// Everything that a dead player carried lies around him.
-fn World.die(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, below: Option<BlockState>) {
+fn World.die(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, by: Culprit) {
     let words: Vec<Word> = [.Text { text: w.players[i].name.clone() }]
-    if below is .Some(state) {
+    if by.block is .Some(state) {
         let block = "${blocks.name_of(blocks.block_of(state))}"
         words.push(.FallingBlock { key: "block.${pack.full_id(block).replace(":", ".")}" })
     }
+    if by.by is .Some(who) { words.push(w.name_of(blocks, who)) }
     let facts = blocks.entities.harm(harm)
     let key = if facts.is_fall && w.players[i].fall > LONG_FALL { "death.fell.accident.generic" } else { "death.attack.${facts.message}" }
     w.players[i].fall = 0.0
@@ -78,19 +99,22 @@ fn World.lie_dead(mut w: World, i: u64) {
     if w.players[i].dead_for >= DEAD_TICKS { return }
     w.players[i].dead_for += 1
     w.players[i].changed = true
-    if w.players[i].dead_for == DEAD_TICKS { w.outputs.push(.PlayerVanished { player: w.players[i].id }) }
+    if w.players[i].dead_for == DEAD_TICKS {
+        w.outputs.push(.PlayerVanished { player: w.players[i].id })
+        w.lose_seat(i)
+    }
 }
 
 /// A dead player comes back where everybody joins, with nothing if the world does not let him keep it.
 fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
     if w.players[i].health > 0.0 { return }
+    w.herd.rides.forget(w.players[i].id.number())
     for stack in w.players[i].bag.take_loose() { w.throw(blocks, i, stack) }
     for pos in w.lose_window(blocks, i) { w.look_at_lid(blocks, pos, false) }
     let p = w.players[i].clone()
     p.tuning.die()
     p.tuning.lengthen_arm(p.mode == .Creative)
-    p.dressed = [Garment {}; 6]
-    p.added.clear()
+    p.attire = entity.Attire {}
     p.effects.clear()
     p.absorption = 0.0
     p.has_new_aura = false
@@ -99,7 +123,7 @@ fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
     p.told_health = 0.0
     p.food = Food {}
     p.plight = entity.Plight.new()
-    p.told_sight = Sight {}
+    p.told_sight = UNSEEN
     p.born = w.tick
     p.is_new = true
     p.jumped = 0
@@ -124,12 +148,19 @@ fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
 /// The client says that it stands again after `fall` blocks.
 fn World.land_player(mut w: World, blocks: Blocks, i: u64, fall: f64) {
     if !w.players[i].mode.is_mortal() || fall <= 0.0 { return }
+    w.jar_player(blocks, i, blocks.entities.ground.facts(w.chunks.get(w.players[i].floor()).id).matter, fall)
+}
+
+/// The block that the feet stand on.
+fn Player.floor(p: Player) -> BlockPos { BlockPos { x: p.x.floor().to_i32(), y: (p.y - 0.2).floor().to_i32(), z: p.z.floor().to_i32() } }
+
+/// A fall of his own, or one of his vehicle, on this matter.
+fn World.jar_player(mut w: World, blocks: Blocks, i: u64, matter: entity.Matter, fall: f64) {
+    if !w.players[i].mode.is_mortal() { return }
     let p = w.players[i]
-    let under = BlockPos { x: p.x.floor().to_i32(), y: (p.y - 0.2).floor().to_i32(), z: p.z.floor().to_i32() }
-    let matter = blocks.entities.ground.facts(w.chunks.get(under).id).matter
     let damage = matter.hit(fall, p.value(.SafeFall), p.value(.FallDamage))
     if damage <= 0.0 { return }
-    w.outputs.push(.PlayerLanded { player: p.id, state: w.chunks.get(under), damage: damage.to_f32() })
+    w.outputs.push(.PlayerLanded { player: p.id, state: w.chunks.get(p.floor()), damage: damage.to_f32() })
     let _ = w.hurt_player(blocks, i, matter.harm_of_fall(), damage.to_f32())
 }
 

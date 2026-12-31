@@ -26,8 +26,40 @@ pub struct KeptMob {
     pub values: Vec<(u8, f64)> = [],
     /// What changes its attributes, by the same places.
     pub modifiers: Vec<(u8, Modifier)> = [],
+    pub gear: KeptGear = KeptGear {},
     /// What only a file knows about it, see `Entities.extras`.
     pub extra: Vec<u8> = [],
+    pub riders: Vec<KeptMob> = [],
+    /// It begins with its chunk and was in no world yet. So it still gets a UUID and its full health, and what it draws from its own
+    /// source is not drawn.
+    pub is_new: bool = false,
+}
+
+/// The towers of all these, see `Birth.wait`.
+pub fn wait_all(births: [Birth], rules: Rules) -> Vec<KeptMob> {
+    let kept: Vec<KeptMob> = []
+    for b in births { if b.wait(rules) is .Some(mob) { kept.push(mob) } }
+    kept
+}
+
+/// For a chunk that is not in the world yet: the lowest one of a tower with everybody above it. Whoever is only a sketch stays outside.
+pub fn Birth.wait(b: Birth, rules: Rules) -> Option<KeptMob> {
+    if !rules.has_kind(b.kind) { return .None }
+    let own = b.wait_alone()
+    own.riders = wait_all(b.riders, rules)
+    let mounts = wait_all(b.mounts, rules)
+    let .Some(root) = mounts.try_remove(0) else { return .Some(own) }
+    root.riders.push(own)
+    root.riders.append_move(mounts)
+    .Some(root)
+}
+
+/// Without those who came with it.
+pub fn Birth.wait_alone(b: Birth) -> KeptMob {
+    KeptMob {
+        kind: b.kind, uuid: b.uuid ?? (0, 0), at: b.at, velocity: b.velocity, yaw: b.yaw, pitch: b.pitch, health: b.health ?? 0.0, has_ai: b.has_ai, is_silent: b.is_silent,
+        has_gravity: b.has_gravity, parts: b.parts, values: b.values.clone(), modifiers: b.modifiers.clone(), gear: b.gear.clone(), is_new: true,
+    }
 }
 
 pub const NO_OWNER: (u64, u64) = (0, 0)
@@ -50,27 +82,105 @@ pub struct KeptDrop {
     pub extra: Vec<u8> = [],
 }
 
-/// All that still exist, in their order.
-pub fn Entities.keep(e: Entities, rules: Rules) -> Vec<KeptMob> {
-    [e.kept(rules, i) for i in 0..e.lives.len() if !e.lives[i].is_out]
+/// All that still exist, in their order, each with those who ride it. A tower with one player goes into the file of that player.
+pub fn Entities.keep(e: Entities, rules: Rules, shelf: item.Shelf) -> Vec<KeptMob> {
+    [e.kept(rules, shelf, i) for i in 0..e.lives.len() if !e.lives[i].is_out && e.stays_with_chunk(e.lives[i].id)]
 }
 
-fn Entities.kept(e: Entities, rules: Rules, i: u64) -> KeptMob {
+@inline
+fn Entities.stays_with_chunk(e: Entities, id: i32) -> bool {
+    e.rides.is_empty() || (e.rides.vehicle_of(id).is_none() && e.players_above(id) != 1)
+}
+
+pub fn Entities.players_above(e: Entities, id: i32) -> u64 { e.rides.above(id).filter({ rider => e.is_player(rider) }).len() }
+
+/// One of them, while it exists.
+pub fn Entities.keep_one(e: Entities, rules: Rules, shelf: item.Shelf, id: i32) -> Option<KeptMob> {
+    let i = e.find(id)?
+    if e.lives[i].is_out { .None } else { .Some(e.kept(rules, shelf, i)) }
+}
+
+fn Entities.kept(e: Entities, rules: Rules, shelf: item.Shelf, i: u64) -> KeptMob {
     let body = e.bodies[i]
     let l = e.lives[i].clone()
     let kind = rules.kinds[l.kind.to_u64()]
     let (values, modifiers) = l.tuning.kept({ place => kind.usual(place) })
+    let parts = l.parts.kept(kind.parts)
+    if !l.has_wet_eyes { parts.zombie.in_water = -1 }
+    if !body.is_in_snow() { parts.zombie.in_snow = -1 }
+    let riders: Vec<KeptMob> = []
+    for rider in e.rides.riders_of(l.id) {
+        if e.find(rider) is .Some(k) && !e.lives[k].is_out { riders.push(KeptMob { at: Spot { y: e.bodies[k].at.y, ..body.at }, ..e.kept(rules, shelf, k) }) }
+    }
     KeptMob {
         kind: l.kind, uuid: l.uuid, at: body.at, velocity: body.velocity, yaw: body.yaw, pitch: body.pitch, on_ground: body.on_ground, fall: body.fall,
         health: l.health, hurt_time: l.hurt_time, death_time: l.death_time, fire: l.plight.fire, air: l.plight.air, frost: l.plight.frost, has_ai: l.has_ai, is_silent: l.is_silent, has_gravity: l.has_gravity,
-        parts: l.parts.kept(kind.parts), values, modifiers, extra: e.extras.get_cloned(l.id) ?? [],
+        parts, values, modifiers, gear: l.kept_gear(shelf), extra: e.extras.get_cloned(l.id) ?? [], riders,
     }
 }
 
-/// Lets go of everybody whom `leaves` chooses by his place.
+/// Makes of a mob what `k` says, but it stays the same one and goes on with its thoughts.
+pub fn Entities.recast(mut e: Entities, rules: Rules, i: u64, k: KeptMob) {
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    let from = e.bodies[i].at
+    let parts = k.parts.kept(kind.parts)
+    kind.settle_variant(mut parts.variant)
+    let was_young = e.lives[i].is_young()
+    let (half, height) = kind.size(parts.is_young())
+    e.lives[i].parts = parts
+    if e.lives[i].tuning.kept({ place => kind.usual(place) }) != (k.values.clone(), k.modifiers.clone()) {
+        e.lives[i].tuning.reset({ place => kind.usual(place) })
+        e.lives[i].tuning.take_back(k.values, k.modifiers, { place => kind.usual(place) })
+    }
+    if parts.is_young() != was_young && kind.small is .Some(small) {
+        for (place, m) in small.modifiers { let _ = if was_young { e.lives[i].tuning.remove_modifier(place, m.id) } else { e.lives[i].tuning.add_modifier(place, kind.usual(place), m.clone()) } }
+    }
+    e.settle(rules, i)
+    e.lives[i].health = std.num.min(k.health, e.lives[i].value(.MaxHealth).to_f32())
+    e.lives[i].hurt_time = k.hurt_time
+    e.lives[i].death_time = k.death_time
+    e.lives[i].has_ai = k.has_ai
+    e.lives[i].is_silent = k.is_silent
+    e.lives[i].has_gravity = k.has_gravity
+    e.lives[i].plight = Plight.with(k.fire, k.air, k.frost)
+    let step = e.bodies[i].step
+    e.bodies[i] = Body { at: k.at, velocity: k.velocity, yaw: k.yaw, pitch: k.pitch, half, height, step, on_ground: k.on_ground, fall: k.fall }
+    e.minds[i].head = k.yaw
+    e.minds[i].body = k.yaw
+    if k.at != from { e.sections.moved(i.to_u32(), from, k.at) }
+    if k.extra.is_empty() { let _ = e.extras.remove(e.lives[i].id) } else { e.extras.insert(e.lives[i].id, k.extra.clone()) }
+}
+
+/// Lets go of everybody whom `leaves` chooses by the place of his tower. A tower with a player stays with him.
 pub fn Entities.take_out(mut e: Entities, leaves: (Spot) -> bool) {
     for i in 0..e.lives.len() {
-        if e.lives[i].is_out || !leaves(e.bodies[i].at) { continue }
+        if e.lives[i].is_out || (!e.rides.is_empty() && e.rides.vehicle_of(e.lives[i].id).is_some()) || !leaves(e.bodies[i].at) { continue }
+        if e.rides.is_empty() || e.players_above(e.lives[i].id) == 0 { e.take_tower(e.lives[i].id) }
+    }
+    if e.has_gone { e.remove_gone() }
+}
+
+/// Everybody in the tower of `root` leaves the world at once. Players only get off, without a new place.
+pub fn Entities.take_tower(mut e: Entities, root: i32) {
+    let all = e.rides.above(root)
+    all.push(root)
+    for id in all {
+        e.rides.forget(id)
+        let .Some(i) = e.find(id) else { continue }
+        if e.lives[i].is_out { continue }
+        e.lives[i].is_out = true
+        e.has_gone = true
+        e.events.push(.Gone { id })
+    }
+}
+
+pub fn Entities.sweep(mut e: Entities) { if e.has_gone { e.remove_gone() } }
+
+/// Takes out all that came after the first so many.
+pub fn Entities.take_back_to(mut e: Entities, count: u64) {
+    for i in count..e.lives.len() {
+        if e.lives[i].is_out { continue }
+        e.rides.forget(e.lives[i].id)
         e.lives[i].is_out = true
         e.has_gone = true
         e.events.push(.Gone { id: e.lives[i].id })
@@ -78,27 +188,39 @@ pub fn Entities.take_out(mut e: Entities, leaves: (Spot) -> bool) {
     if e.has_gone { e.remove_gone() }
 }
 
-/// Goes on with a mob. It gets a new number.
-pub fn Entities.bring(mut e: Entities, rules: Rules, k: KeptMob) {
+/// Goes on with a mob and with those who ride it. They get new numbers. Returns its own.
+pub fn Entities.bring(mut e: Entities, rules: Rules, k: KeptMob) -> i32 {
+    let id = e.bring_one(rules, k)
+    for rider in k.riders {
+        let above = e.bring(rules, rider)
+        e.rides.join(above, id, std.u64.MAX)
+    }
+    id
+}
+
+fn Entities.bring_one(mut e: Entities, rules: Rules, k: KeptMob) -> i32 {
     let values = [(place, base) for (place, base) in k.values if place.to_u64() < ATTRIBUTES.len()]
     let id = e.add(rules, Birth {
-        kind: k.kind, uuid: .Some(k.uuid), at: k.at, seed: e.seed_of(e.next_id), velocity: k.velocity, yaw: k.yaw, pitch: k.pitch, health: .Some(k.health),
+        kind: k.kind, uuid: if k.is_new { .None } else { .Some(k.uuid) }, at: k.at, seed: e.seed_of(e.next_id), velocity: k.velocity, yaw: k.yaw, pitch: k.pitch, health: if k.is_new { .None } else { .Some(k.health) },
         has_ai: k.has_ai, is_silent: k.is_silent, has_gravity: k.has_gravity, parts: k.parts, values,
-        plight: Plight.with(k.fire, k.air, k.frost),
+        plight: Plight.with(k.fire, k.air, k.frost), modifiers: [m.clone() for m in k.modifiers if m.0.to_u64() < ATTRIBUTES.len()], gear: k.gear.clone(),
+        // TODO: how hard the game is where the chunk is. The source of chunks does not know the clock, and counts it as nothing too.
+        strain: if k.is_new { .Some(0.0) } else { .None },
     })
+    if k.is_new { return id }
     let i = e.lives.len() - 1
-    let kind = rules.kinds[k.kind.to_u64()]
-    e.lives[i].tuning.take_back([], k.modifiers, { place => kind.usual(place) })
-    if !k.modifiers.is_empty() { e.settle(rules, i) }
     e.lives[i].health = k.health
     e.lives[i].hurt_time = k.hurt_time
     e.lives[i].death_time = k.death_time
     e.bodies[i].on_ground = k.on_ground
     e.bodies[i].fall = k.fall
     if !k.extra.is_empty() { e.extras.insert(id, k.extra.clone()) }
+    id
 }
 
 pub fn Drops.keep(d: Drops, shelf: item.Shelf) -> Vec<KeptDrop> { [drop.kept(shelf) for drop in d.list if !drop.is_out] }
+
+pub fn Drops.keep_one(d: Drops, shelf: item.Shelf, id: i32) -> Option<KeptDrop> { .Some(d.list[d.find(id)?].kept(shelf)) }
 
 fn Drop.kept(d: Drop, shelf: item.Shelf) -> KeptDrop {
     KeptDrop {
@@ -142,6 +264,8 @@ pub struct KeptFall {
 }
 
 pub fn FallingBlocks.keep(f: FallingBlocks) -> Vec<KeptFall> { [b.kept() for b in f.list if !b.is_out] }
+
+pub fn FallingBlocks.keep_one(f: FallingBlocks, id: i32) -> Option<KeptFall> { .Some(f.list[f.find(id)?].kept()) }
 
 fn FallingBlock.kept(b: FallingBlock) -> KeptFall {
     KeptFall {

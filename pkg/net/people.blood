@@ -33,7 +33,7 @@ pub struct Body {
     pub look: Look,
     pub on_ground: bool,
     /// As `Bag.outfit` has it.
-    pub outfit: [item.Stack; 6],
+    pub outfit: [item.Stack; 8],
     pub sneaking: bool,
     pub sprinting: bool,
     pub flying: bool,
@@ -42,6 +42,7 @@ pub struct Body {
     pub settings: Settings,
     /// The hand that eats or drinks. Changes of it go out on their own.
     pub uses: world.UsedHand,
+    pub is_riding: bool = false,
 }
 
 /// A player as others learn about them after one tick.
@@ -55,6 +56,7 @@ pub struct Person {
     pub tuned: Vec<entity.Tuned> = [],
     pub aura: world.Aura = world.Aura {},
     pub sight: world.Sight = world.Sight {},
+    pub ride: Option<Ride> = .None,
     /// Who sees them from now on.
     pub appears_to: Vec<world.PlayerId>,
     /// Who saw them before and still does.
@@ -92,6 +94,7 @@ pub fn look_around(mut seats: Vec<Seat>) -> People {
             person.tuned = seats[b].tuned.clone()
             person.aura = seats[b].aura.clone()
             person.sight = seats[b].sight
+            person.ride = seats[b].ride.clone()
         }
         if touched { seats[b].shown = .Some(now) }
         if !person.appears_to.is_empty() || !person.seen_by.is_empty() { people.present.push(move person) }
@@ -123,14 +126,15 @@ pub fn put_appears(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, w
         entity: id, uuid: who.uuid, kind: VarInt(data.player_type), place: body.place, motion: Motion {}, pitch: turn.pitch, yaw: turn.yaw,
         head_yaw: turn.yaw, detail: VarInt(0),
     })
-    let fields: Vec<DataField> = [DataField { number: FIELD_HEALTH, value: .Float { value: 20.0 } }]
+    let fields: Vec<DataField> = [health_field(person.sight.health)]
     if body.uses != .None { fields.push(used_hand(body.uses)) }
     if person.aura.is_seen() { fields.append_move(aura_fields(data, person.aura)) }
     fields.append_move(breath_and_frost(person.sight))
     fields.append_move(shape_of(body))
     c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } })
-    put_outfit(mut out, data, looks, person.player, [item.Stack {}; 6], body.outfit)
+    put_outfit(mut out, data, looks, person.player.raw.to_i32(), [item.Stack {}; 8], body.outfit)
     if !person.tuned.is_empty() { c.put(mut out, attributes_of(data, id, person.tuned)) }
+    if person.ride is .Some(ride) { c.put(mut out, ride.packet()) }
 }
 
 fn aura_fields(data: GameData, aura: world.Aura) -> Vec<DataField> {
@@ -148,7 +152,7 @@ pub fn put_changes(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, p
     let id = entity(player)
     put_movement(mut out, data, id, old, now)
     if has_other_looks(old, now) { c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields: shape_of(now) } }) }
-    put_outfit(mut out, data, looks, player, old.outfit, now.outfit)
+    put_outfit(mut out, data, looks, player.raw.to_i32(), old.outfit, now.outfit)
     if swung is .Some(hand) { c.put(mut out, swing_of(player, hand)) }
 }
 
@@ -166,8 +170,11 @@ fn sight_fields(body: Body, old: world.Sight, now: world.Sight) -> Vec<DataField
     if old.is_alight != now.is_alight { fields.push(flags_field(body)) }
     if old.air != now.air { fields.push(air_field(now.air)) }
     if old.frost != now.frost { fields.push(frost_field(now.frost)) }
+    if old.health != now.health { fields.push(health_field(now.health)) }
     fields
 }
+
+fn health_field(health: f32) -> DataField { DataField { number: FIELD_HEALTH, value: .Float { value: health } } }
 
 fn swing_of(player: world.PlayerId, hand: Hand) -> PlayOut {
     .SwingAnimation { entity: entity(player), hand, style: VarInt(WHACK), ticks: VarInt(WHACK_TICKS) }
@@ -180,14 +187,20 @@ priv fn put_movement(mut out: std.bytes.Bytes, data: GameData, id: VarInt, old: 
     let y = steps(now.place.y) - steps(old.place.y)
     let z = steps(now.place.z) - steps(old.place.z)
     let on_ground = now.on_ground
-    if on_ground != old.on_ground || !fits_step(x) || !fits_step(y) || !fits_step(z) {
+    let turn = turn_of(now.look)
+    let has_turned = turn != turn_of(old.look)
+    if now.is_riding {
+        // Clients put him on his vehicle by themselves.
+        if has_turned { c.put(mut out, .MoveEntityRot { entity: id, on_ground, turn }) }
+        if turn.yaw != angle(old.look.yaw) { c.put(mut out, .RotateHead { entity: id, yaw: turn.yaw }) }
+        return
+    }
+    if old.is_riding || on_ground != old.on_ground || !fits_step(x) || !fits_step(y) || !fits_step(z) {
         c.put(mut out, .EntityPositionSync { entity: id, route: .Straight { place: now.place }, look: now.look, head_yaw: now.look.yaw, on_ground })
         return
     }
     let step = Step { x: x.to_i16(), y: y.to_i16(), z: z.to_i16() }
-    let turn = turn_of(now.look)
     let has_moved = x != 0 || y != 0 || z != 0
-    let has_turned = turn != turn_of(old.look)
     if has_moved && has_turned {
         c.put(mut out, .MoveEntityPosRot { entity: id, way: Way { on_ground, end: step }, turn })
     } else if has_moved {
@@ -224,12 +237,14 @@ fn used_hand(hand: world.UsedHand) -> DataField {
     DataField { number: FIELD_USED_HAND, value: .Byte { value: match hand { .None => 0, .Main => 1, .Off => 3 } } }
 }
 
-fn put_outfit(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, player: world.PlayerId, old: [item.Stack; 6], now: [item.Stack; 6]) {
+fn put_outfit(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, of: i32, old: [item.Stack; 8], now: [item.Stack; 8]) {
     if old == now { return }
-    let changed = [i for i in 0..6u64 if old[i] != now[i]]
-    let slots = data.slots(looks, [now[i] for i in changed])
-    let places = [(changed[at].to_u8(), slots[at].clone()) for at in 0..changed.len()]
-    data.packets.play_out.put(mut out, .SetEquipment { entity: entity(player), outfit: Outfit { places } })
+    data.packets.play_out.put(mut out, equipment_of(data, looks, of, [(i.to_u8(), now[i]) for i in 0..item.PLACES if old[i] != now[i]]))
+}
+
+fn equipment_of(data: GameData, looks: ItemLooks, of: i32, news: [(u8, item.Stack)]) -> PlayOut {
+    let slots = data.slots(looks, [one.1 for one in news])
+    .SetEquipment { entity: VarInt(of), outfit: Outfit { places: [(news[at].0, slots[at].clone()) for at in 0..news.len()] } }
 }
 
 priv fn turn_of(look: Look) -> Turn { Turn { yaw: angle(look.yaw), pitch: angle(look.pitch) } }

@@ -1,0 +1,277 @@
+namespace entity
+
+const DOOR: u16 = 10
+const HUNTS_PLAYERS: str = "{ \"target\": \"nearest\", \"priority\": 2, \"kinds\": [\"minecraft:player\"], \"one_in\": 1 }"
+const HUNTS_COWS: str = "{ \"target\": \"nearest\", \"priority\": 3, \"kinds\": [\"minecraft:cow\"], \"one_in\": 1, \"must_see\": false }"
+const STRIKES_BACK: str = "{ \"target\": \"hurt_by_target\", \"priority\": 1, \"alerts\": [\"minecraft:zombie\"] }"
+const ATTACK: str = "{ \"goal\": \"attack\", \"priority\": 3, \"arms_after\": 5 }"
+const BREAK_DOOR: str = "{ \"goal\": \"break_door\", \"priority\": 1 }"
+/// The kinds in this plot.
+const ZOMBIE: u16 = 0
+const COW: u16 = 1
+
+/// Zombies like those of the data file, with only these goals, and cows with none.
+fn arena(goals: str, targets: str) -> Farm fails { BadKind } {
+    let rules = plot_rules()
+    let _ = rules.ground.add(Facts { block: DOOR, step: .ClosedDoor, opens_by_hand: true }, [CUBE])
+    let known = item.Registries.new()
+    known.put("entity_type", ["minecraft:player", "minecraft:zombie", "minecraft:cow", "minecraft:villager"], pack.Tags.none())
+    for (name, parts, lists) in [("zombie", "\"zombie\"", "\"goals\": [$goals], \"targets\": [$targets]"), ("cow", "\"growth\"", "\"goals\": []")] {
+        let text = """
+            {
+            "entity": "$name", "width": 0.6, "height": 1.95, "eye_height": 1.74, "tracking_range": 10, "update_interval": 3,
+            "attributes": { "max_health": 20, "movement_speed": 0.23, "follow_range": 35, "attack_damage": 3 },
+            "sounds": { "ambient": "a", "hurt": "h", "death": "d", "step": "s", "volume": 1, "step_volume": 0.15 },
+            "ambient_interval": 80, "experience": [5, 5], "path_costs": {}, "parts": [$parts], "habits": [], $lists
+            }
+            """
+        rules.add_kind(text, Variants {}, known)?
+    }
+    rules.player_type = 0
+    Farm { plot: Plot { blocks: Map.new() }, rules, herd: Entities {}, people: [], tick: 0 }
+}
+
+fn Farm.add_kind(mut f: Farm, kind: u16, x: f64, z: f64) -> i32 { f.herd.add(f.rules, Birth { kind, at: Spot { x, y: 64.0, z }, seed: 7 }) }
+
+fn victim(id: i32, x: f64, z: f64) -> Person { Person { id, main: 0, ..feeder(x, z) } }
+
+/// A tick in which every wish comes true, as far as the mob can tell.
+fn Farm.wishes(mut f: Farm, difficulty: u8) -> Vec<Errand> {
+    f.tick += 1
+    let scene: Scene<Plot> = Scene { terrain: f.plot, rules: f.rules, people: f.people, tick: f.tick, version: 1, moving: [], difficulty }
+    f.herd.start_turns(f.people.len())
+    let errands: Vec<Errand> = []
+    while true {
+        f.herd.act_before(scene, std.i32.MAX, mut f.random)
+        let .Some(wish) = std.mem.take(mut f.herd.wish) else { break }
+        errands.push(wish.errand)
+        f.herd.is_granted = true
+    }
+    f.herd.end_turns()
+    errands
+}
+
+fn Farm.wall(mut f: Farm, x: i32, state: u16) { for z in -8..=8i32 { for y in 64..68i32 { f.plot.put(x, y, z, state) } } }
+
+test "it chooses the nearest player that it sees and that may be hurt" {
+    let f = arena("", HUNTS_PLAYERS)?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    f.wall(3, STONE)
+    f.people = [victim(1001, 6.5, 0.5), victim(2, -20.5, 0.5), victim(3, -9.5, 0.5), Person { is_mortal: false, ..victim(4, -2.5, 0.5) }, Person { is_dead: true, ..victim(5, -1.5, 0.5) }]
+    f.run_many(2)
+    assert f.herd.lives[0].target == 3
+    assert f.herd.minds[0].target_names(f.rules.kinds[0]) == ["player"]
+    f.people[2].is_mortal = false
+    f.run_many(2)
+    assert f.herd.lives[0].target == 2
+}
+
+test "whoever sneaks is seen less far, and nobody beyond the range" {
+    for (x, sneaks, target) in [(34.0f64, false, 1001i32), (29.0, true, 0), (27.0, true, 1001), (37.0, false, 0)] {
+        let f = arena("", HUNTS_PLAYERS)?
+        let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+        f.herd.lives[0].tuning = Tuning {}
+        f.people.push(Person { is_sneaking: sneaks, ..victim(1001, 0.5 + x, 0.5) })
+        f.run_many(4)
+        assert f.herd.lives[0].target == target
+    }
+}
+
+test "it remembers for 3 seconds a player that it does not see any more" {
+    let f = arena("", HUNTS_PLAYERS)?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    f.people.push(victim(1001, 6.5, 0.5))
+    f.run_many(4)
+    f.wall(3, STONE)
+    f.run_many(58)
+    assert f.herd.lives[0].target == 1001
+    f.run_many(6)
+    assert f.herd.lives[0].target == 0
+}
+
+test "a mob can be the target, and one of a kind that does not exist costs only a draw" {
+    for (kind, target) in [("cow", 2i32), ("villager", 0)] {
+        let f = arena("", HUNTS_COWS.replace("cow", kind))?
+        let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+        let _ = f.add_kind(COW, 8.5, 0.5)
+        let _ = f.add_kind(COW, 12.5, 0.5)
+        f.run_many(2)
+        assert f.herd.lives[0].target == target
+    }
+}
+
+test "a hit alerts those of its kind near it that have no target" {
+    let f = arena("", STRIKES_BACK)?
+    for x in [0.5f64, 20.5, 25.5, 60.5] { let _ = f.add_kind(ZOMBIE, x, 0.5) }
+    let _ = f.add_kind(COW, 4.5, 0.5)
+    f.people = [victim(1001, -4.5, 0.5), victim(1002, 0.5, 9.5)]
+    f.run_many(2)
+    f.herd.lives[2].target = 1002
+    let _ = f.herd.hurt(f.rules, 0, Hit { harm: .Player, amount: 1.0, from: .Some(f.people[0].at), origin: Origin.of(1001), blame: .Player })
+    f.run_many(2)
+    assert [life.target for life in f.herd.lives] == [1001, 1001, 1002, 0, 0]
+    assert f.herd.minds[1].target_names(f.rules.kinds[0]).is_empty()
+    // It begins once for each hit.
+    f.people[0].is_mortal = false
+    f.run_many(4)
+    f.people[0].is_mortal = true
+    f.run_many(4)
+    assert f.herd.lives[0].target == 0
+}
+
+/// The first mob is hit by somebody with this number.
+fn Farm.hit_by(mut f: Farm, foe: i32, blame: Blame) { let _ = f.herd.hurt(f.rules, 0, Hit { harm: .Generic, amount: 1.0, origin: Origin.of(foe), blame }) }
+
+/// In how many of the next ticks each mob has this target.
+fn Farm.ticks_with(mut f: Farm, target: i32, ticks: u32) -> Vec<u32> {
+    let counts: Vec<u32> = [0 for _ in f.herd.lives]
+    for _ in 0..ticks {
+        f.run_many(1)
+        for i in 0..counts.len() { if f.herd.lives[i].target == target { counts[i] += 1 } }
+    }
+    counts
+}
+
+test "whoever hurt it becomes its target behind a wall and out of range too, and those alerted keep him" {
+    for (x, has_wall, ticks) in [(7.5f64, true, 302u32), (40.5, false, 2)] {
+        let f = arena("", "$STRIKES_BACK, $HUNTS_PLAYERS")?
+        for own in [0.5f64, -9.5] { let _ = f.add_kind(ZOMBIE, own, 0.5) }
+        if has_wall { f.wall(3, STONE) }
+        f.people = [victim(1001, x, 0.5)]
+        assert f.ticks_with(1001, 20) == [0, 0]
+        f.hit_by(1001, .Player)
+        let counts = f.ticks_with(1001, 400)
+        assert (counts[0], counts[1] >= 398, f.herd.lives[1].target) == (ticks, true, 1001)
+    }
+}
+
+test "nobody strikes back at one who cannot be hurt" {
+    let f = arena("", STRIKES_BACK)?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    f.people = [Person { is_mortal: false, ..victim(1001, 4.5, 0.5) }]
+    f.hit_by(1001, .Player)
+    assert f.ticks_with(1001, 20) == [0]
+}
+
+test "a mob that hurts it is more important than the player whom it hunts" {
+    let f = arena("", "$STRIKES_BACK, $HUNTS_PLAYERS")?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    let cow = f.add_kind(COW, 6.5, 0.5)
+    f.wall(3, STONE)
+    f.people = [victim(1001, -4.5, 0.5)]
+    f.run_many(4)
+    assert f.herd.lives[0].target == 1001
+    f.hit_by(cow, .Mob)
+    f.run_many(2)
+    assert f.herd.lives[0].target == cow
+}
+
+test "a hit is forgotten after 100 ticks, and nobody is to blame for a fall" {
+    for (blame, pause, target) in [(Blame.Player, 90u32, 1001i32), (.Player, 110, 0), (.Nobody, 4, 0)] {
+        let f = arena("", STRIKES_BACK)?
+        let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+        f.run_many(2)
+        let _ = f.herd.hurt(f.rules, 0, Hit { harm: .Generic, amount: 1.0, origin: Origin.of(1001), blame })
+        f.run_many(pause)
+        f.people.push(victim(1001, -4.5, 0.5))
+        f.run_many(2)
+        assert f.herd.lives[0].target == target
+    }
+}
+
+test "it hits when it arrives, and then in every 20th tick since it began to run" {
+    let f = arena(ATTACK, HUNTS_PLAYERS)?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    f.people.push(victim(1001, 3.5, 0.5))
+    let blows: Vec<i64> = []
+    for _ in 0..100u8 {
+        for errand in f.wishes(2) {
+            assert errand == .Strike { target: 1001, spreads_fire: 0.0 }
+            blows.push(f.tick)
+        }
+    }
+    let pauses = [blows[i + 1] - blows[i] for i in 0..blows.len() - 1]
+    assert pauses == [11, 20, 20]
+}
+
+test "it runs to a player, and raises its arms on the way" {
+    let f = arena(ATTACK, HUNTS_PLAYERS)?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    f.people.push(victim(1001, 14.5, 0.5))
+    let raised: Vec<bool> = []
+    for _ in 0..40u8 {
+        assert f.wishes(2).is_empty()
+        raised.push(f.herd.minds[0].is_aggressive)
+    }
+    assert !raised[20] && raised[39]
+    let ticks: u32 = 0
+    while f.wishes(2).is_empty() && ticks < 300 { ticks += 1 }
+    assert ticks < 300 && f.herd.bodies[0].at.x > 12.0
+    assert !f.herd.minds[0].is_aggressive
+    f.people[0].is_mortal = false
+    f.run_many(3)
+    assert f.herd.lives[0].target == 0 && f.herd.minds[0].course.path.is_none()
+}
+
+test "a target lets it go down as far as it can bear" {
+    let f = arena("", "")?
+    let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+    for (difficulty, drop) in [(1u8, 8i32), (2, 12), (3, 16)] {
+        let scene: Scene<Plot> = Scene { terrain: f.plot, rules: f.rules, people: f.people, tick: 1, version: 1, moving: [], difficulty }
+        f.herd.lives[0].target = 0
+        assert scene.deepest_drop(f.herd.lives[0]) == 3
+        f.herd.lives[0].target = 1
+        assert scene.deepest_drop(f.herd.lives[0]) == drop
+    }
+}
+
+test "only one that breaks doors does, only where it is hard, and after 240 ticks" {
+    for (breaks, difficulty, smashes) in [(true, 3u8, true), (true, 2, false), (false, 3, false)] {
+        let f = arena("$BREAK_DOOR, $ATTACK", HUNTS_PLAYERS.replace("\"one_in\"", "\"must_see\": false, \"one_in\""))?
+        let _ = f.add_kind(ZOMBIE, 0.5, 0.5)
+        f.herd.lives[0].parts.zombie.breaks_doors = breaks
+        f.people.push(victim(1001, 5.5, 0.5))
+        f.run_many(4)
+        f.wall(3, STONE)
+        f.plot.put(3, 64, 0, DOOR)
+        f.plot.put(3, 65, 0, DOOR)
+        f.herd.bodies[0].at.x = 2.65
+        let found: Vec<(i64, Errand)> = []
+        let start = f.tick
+        for _ in 0..300u32 { for errand in f.wishes(difficulty) { if errand is .Smash { .. } { found.push((f.tick - start, errand)) } } }
+        assert !found.is_empty() == smashes
+        if smashes { assert found[0].1 == .Smash { at: Cell { x: 3, y: 65, z: 0 } } && found[0].0 >= 240 }
+    }
+}
+
+test "it draws for a new way only while its target stands still" {
+    let here = Spot { x: 3.5, y: 64.0, z: 0.5 }
+    for (led_to, goal, draws) in [(Spot {}, here, false), (here, Spot { x: 4.5, ..here }, false), (here, Spot { x: 4.4, ..here }, true), (here, here, true)] {
+        let (random, hand) = (Random.new(3), Random.new(3))
+        for _ in 0..200u32 { assert Chase { led_to, pause: 0 }.is_stale(goal, mut random) == (!draws || hand.float() < 0.05) }
+        assert random.state() == (if draws { hand.state() } else { Random.new(3).state() })
+    }
+    assert [pause_for(blocks * blocks) for blocks in [0.0f64, 16.0, 16.1, 32.0, 32.1]] == [0, 0, 5, 5, 10]
+}
+
+/// Of a way through five cells, while its next one is this.
+fn heads_at(next: u64) -> Vec<i32> {
+    let nodes = [Cell { x, y: 64, z: 0 } for x in 0..5i32]
+    let course = Course { path: .Some(Path { nodes, next, target: Cell { x: 4, y: 64, z: 0 }, is_whole: true }) }
+    [c.x for c in course.heads_ahead(Spot { x: 9.5, y: 64.0, z: 0.5 })]
+}
+
+test "it looks for a door on its way up to the next step but one, and where it stands" {
+    assert (heads_at(0), heads_at(2), heads_at(4)) == ([0, 1, 9], [0, 1, 2, 3, 9], [0, 1, 2, 3, 4, 9])
+    assert heads_at(5).is_empty() && Course {}.heads_ahead(Spot {}).is_empty()
+}
+
+test "what counts most decides which of two things is better" {
+    let usual = Rank { is_preferred: false, value: 2.0, toughness: 0.0, charms: 1, condition: -5, is_named: false }
+    for better in [
+        Rank { is_preferred: true, value: 1.0, ..usual }, Rank { value: 3.0, charms: 0, ..usual }, Rank { toughness: 1.0, charms: 0, ..usual }, Rank { charms: 2, condition: -9, ..usual }, Rank { condition: -4, ..usual },
+        Rank { is_named: true, ..usual },
+    ] { assert better > usual && !(usual > better) }
+    let (zero, minus) = (Rank { value: 0.0, ..usual }, Rank { value: -0.0, ..usual })
+    assert !(zero > minus) && !(minus > zero) && Rank { is_named: true, ..minus } > zero
+}

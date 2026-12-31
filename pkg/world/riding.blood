@@ -1,0 +1,238 @@
+/// Players on the backs of mobs. `pkg/entity` knows who sits on whom, and here is what follows from it for a player.
+namespace world
+
+/// What a player leaves the world with, as `RootVehicle` in his file: everybody of his tower but him, and whom he sat on.
+@derive(Eq, Show, bind.Pack)
+pub struct Ridden { pub root: entity.KeptMob, pub on: (u64, u64) }
+
+fn PlayerId.number(id: PlayerId) -> i32 { id.raw.to_i32() }
+
+/// Whom he rides.
+pub fn World.vehicle_of(w: World, id: PlayerId) -> Option<i32> { w.herd.rides.vehicle_of(id.number()) }
+
+/// Mobs and players share their numbers.
+fn World.living(w: World, id: i32) -> Entity { if w.herd.find(id).is_some() { .Mob { id } } else { .Player { id: PlayerId { raw: id.to_u32() } } } }
+
+/// Who decides where this mob goes.
+fn World.steerer_of(mut w: World, blocks: Blocks, id: i32) -> Option<i32> {
+    w.see_people()
+    let now = w.moment()
+    w.herd.steerer(blocks.scene(w.chunks, w.people, w.pistons.solids, now), w.herd.find(id)?)
+}
+
+fn World.is_riding(w: World, i: u64) -> bool { !w.herd.rides.is_empty() && w.vehicle_of(w.players[i].id).is_some() }
+
+fn World.person(w: World, i: u64) -> entity.Person {
+    let person = w.players[i].person()
+    if w.vehicle_of(w.players[i].id) is .Some(vehicle) {
+        person.vehicle = vehicle
+        person.root = w.herd.rides.root_of(person.id)
+    }
+    person
+}
+
+/// The turn of a player as a rider, right after the one of his vehicle.
+fn World.carry_player(mut w: World, blocks: Blocks, person: i32) -> bool {
+    let .Some(i) = w.players.find_index({ p => p.id.number() == person }) else { return false }
+    if w.players[i].sneaking {
+        w.get_off(blocks, i)
+        return true
+    }
+    w.take_seat(blocks, i)
+    if i < w.people.len() { w.people[i] = w.person(i) }
+    true
+}
+
+fn World.take_seat(mut w: World, blocks: Blocks, i: u64) {
+    let .Some(at) = w.herd.place_of_rider(blocks.entities, w.players[i].id.number()) else { return }
+    let p = w.players[i]
+    if p.x == at.x && p.y == at.y && p.z == at.z && p.fall == 0.0 && !p.on_ground { return }
+    w.players[i].x = at.x
+    w.players[i].y = at.y
+    w.players[i].z = at.z
+    w.players[i].fall = 0.0
+    w.players[i].on_ground = false
+    w.players[i].stands = false
+    w.players[i].changed = true
+}
+
+/// The client of a player who sits down learns at once where that is.
+fn World.get_on(mut w: World, blocks: Blocks, i: u64, vehicle: i32, how: entity.Mounting) -> Option<entity.Refusal> {
+    let id = w.players[i].id
+    if w.herd.mount(id.number(), vehicle, how) is .Some(why) { return .Some(why) }
+    let .Some(at) = w.herd.place_of_rider(blocks.entities, id.number()) else { return .None }
+    w.players[i].fall = 0.0
+    w.players[i].on_ground = false
+    w.players[i].stands = false
+    w.put_player(i, Spot { x: at.x, y: at.y, z: at.z })
+    w.tell_riders(i, vehicle)
+    .None
+}
+
+/// Players have their own turns after clients were told about mobs, so what they do to a vehicle then is told in the next tick.
+fn World.keep_late(mut w: World, i: u64) {
+    let .Some(vehicle) = w.vehicle_of(w.players[i].id) else { return }
+    if !w.late_rides.any({ late => late.0 == vehicle }) { w.late_rides.push((vehicle, w.herd.rides.riders_of(vehicle))) }
+}
+
+/// Who sits on it, as clients know it after this tick.
+pub fn World.shown_riders(w: World, vehicle: i32) -> Vec<i32> {
+    for (known, riders) in w.late_rides { if known == vehicle { return riders.clone() } }
+    w.herd.rides.riders_of(vehicle)
+}
+
+/// What he sits on, in the same way.
+pub fn World.shown_vehicle(w: World, rider: i32) -> Option<i32> {
+    for (vehicle, riders) in w.late_rides { if riders.contains(rider) { return .Some(vehicle) } }
+    w.herd.rides.vehicle_of(rider)
+}
+
+pub fn World.has_rides(w: World) -> bool { !w.herd.rides.is_empty() || !w.late_rides.is_empty() }
+
+/// Lets him get off, if he rides. Whoever sees him learns it from the tracker.
+fn World.get_off(mut w: World, blocks: Blocks, i: u64) { if w.is_riding(i) { w.let_off(blocks, w.players[i].id.number()) } }
+
+/// The body of a dead player is gone, and his place on a vehicle is free.
+fn World.lose_seat(mut w: World, i: u64) {
+    let player = w.players[i].id
+    let .Some(vehicle) = w.vehicle_of(player) else { return }
+    w.keep_late(i)
+    w.herd.rides.leave(player.number())
+    w.outputs.push(.Unseated { player, vehicle, riders: w.herd.rides.riders_of(vehicle) })
+}
+
+/// He goes somewhere else at once, so nobody puts him down.
+fn World.slip_off(mut w: World, i: u64) {
+    let .Some(vehicle) = w.vehicle_of(w.players[i].id) else { return }
+    w.herd.rides.leave(w.players[i].id.number())
+    w.tell_riders(i, vehicle)
+}
+
+fn World.let_off(mut w: World, blocks: Blocks, rider: i32) {
+    w.see_people()
+    let now = w.moment()
+    let scene = blocks.scene(w.chunks, w.people, w.pistons.solids, now)
+    w.herd.dismount(scene, rider)
+    w.settle_rides(blocks)
+}
+
+/// Puts down the players who got off, and lets those fall whose vehicle just landed.
+fn World.settle_rides(mut w: World, blocks: Blocks) {
+    if w.herd.landed.is_empty() && w.herd.jolts.is_empty() { return }
+    for landed in move std.mem.take(mut w.herd.landed) {
+        let .Some(i) = w.players.find_index({ p => p.id.number() == landed.person }) else { continue }
+        let at = Spot { x: landed.at.x, y: landed.at.y, z: landed.at.z }
+        if landed.is_told { w.place_player(i, at) } else {
+            w.tell_riders(i, landed.vehicle)
+            w.put_player(i, at)
+        }
+        if i < w.people.len() { w.people[i] = w.person(i) }
+    }
+    for jolt in move std.mem.take(mut w.herd.jolts) {
+        if w.players.find_index({ p => p.id.number() == jolt.person }) is .Some(i) { w.jar_player(blocks, i, jolt.matter, jolt.height) }
+    }
+}
+
+/// A command puts a mob somewhere else, and whoever sits on it goes along. `turn` is where it looks from now on.
+fn World.put_mob(mut w: World, blocks: Blocks, id: i32, goal: Spot, turn: Option<(f32, f32)>) {
+    let .Some(k) = w.herd.find(id) else { return }
+    let (yaw, pitch) = (w.herd.bodies[k].yaw, w.herd.bodies[k].pitch)
+    w.herd.put_at(k, entity.Spot { x: goal.x, y: goal.y, z: goal.z }, turn)
+    for person in w.herd.rides.above(id) {
+        let .Some(i) = w.players.find_index({ p => p.id.number() == person }) else { continue }
+        let .Some(at) = w.herd.place_of_rider(blocks.entities, person) else { continue }
+        if turn is .Some((new_yaw, new_pitch)) {
+            w.players[i].yaw = wrap_degrees((w.players[i].yaw + new_yaw - yaw).to_f64()).to_f32()
+            w.players[i].pitch = std.num.clamp(w.players[i].pitch + new_pitch - pitch, -90.0, 90.0)
+        }
+        w.put_player(i, Spot { x: at.x, y: at.y, z: at.z })
+    }
+}
+
+/// He hears of it before everybody else, and in order with where he is.
+fn World.tell_riders(mut w: World, i: u64, vehicle: i32) {
+    w.outputs.push(.RidersTold { player: w.players[i].id, vehicle, riders: w.herd.rides.riders_of(vehicle) })
+}
+
+/// A click on a mob that has a saddle, and that one can steer. Whether it was meant for that.
+fn World.climb(mut w: World, blocks: Blocks, i: u64, mob: u64, is_off_hand: bool) -> bool {
+    let p = w.players[i]
+    let l = w.herd.lives[mob]
+    let kind = blocks.entities.kinds[l.kind.to_u64()]
+    let (held, id, player) = (if is_off_hand { p.off_item } else { p.main_item }, l.id, p.id)
+    if kind.riding.reins.is_none() || kind.food.contains(held) || p.sneaking || l.is_young() { return false }
+    if l.worn_at(item.SADDLE_PLACE).is_empty() || w.herd.rides.carries_somebody(id) { return false }
+    let _ = w.get_on(blocks, i, id, .Free { sneaks: false })
+    w.outputs.push(.ArmMoved { player, is_off_hand, is_told: false })
+    true
+}
+
+/// He uses what he steers with. Whether the item is one for that.
+fn World.urge(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool) -> bool {
+    let p = w.players[i]
+    let (place, slot) = (if is_off_hand { item.SECOND_HAND } else { item.MAIN_HAND }, p.slot_of(is_off_hand))
+    let stack = p.bag.slots[slot]
+    let name = blocks.items.get(stack.item).name
+    if !blocks.entities.kinds.any({ kind => kind.riding.reins is .Some(reins) && reins.item == name }) { return false }
+    let .Some(vehicle) = w.vehicle_of(p.id) else { return true }
+    let .Some(mob) = w.herd.find(vehicle) else { return true }
+    let .Some(reins) = blocks.entities.kinds[w.herd.lives[mob].kind.to_u64()].riding.reins else { return true }
+    if reins.item != name || !w.herd.is_steered_by(blocks.entities, mob, w.person(i)) || !w.herd.lives[mob].rush(reins) { return true }
+    let player = p.id
+    w.wear(blocks, i, place, reins.wear)
+    if w.players[i].bag.slots[slot].is_empty() && blocks.items.find(reins.leaves) is .Some(left) {
+        let rest = item.Kept { item: left, worn: 0, ..blocks.shelf(w.variants).kept(stack) }
+        w.players[i].bag.slots[slot] = w.variants.take(blocks.items, rest)
+        w.bag_changed(blocks, i)
+    }
+    w.outputs.push(.ArmMoved { player, is_off_hand, is_told: true })
+    true
+}
+
+/// What he has with him when he leaves.
+pub fn World.belongings_of(w: World, blocks: Blocks, i: u64) -> Belongings {
+    let b = w.players[i].belongings(blocks.shelf(w.variants))
+    let .Some(v) = w.herd.find(w.vehicle_of(w.players[i].id) ?? { return b }) else { return b }
+    // As in vanilla, a rider is saved in the middle of his vehicle, but at his own height.
+    b.x = w.herd.bodies[v].at.x
+    b.z = w.herd.bodies[v].at.z
+    let root = w.herd.rides.root_of(w.players[i].id.number())
+    if w.herd.players_above(root) != 1 { return b }
+    let .Some(tower) = w.herd.keep_one(blocks.entities, blocks.shelf(w.variants), root) else { return b }
+    b.ridden = .Some(Ridden { root: tower, on: w.herd.lives[v].uuid })
+    b
+}
+
+/// His tower leaves the world with him, unless somebody else sits on it too.
+fn World.take_ridden(mut w: World, i: u64) {
+    if !w.is_riding(i) { return }
+    let person = w.players[i].id.number()
+    let root = w.herd.rides.root_of(person)
+    let is_alone = w.herd.players_above(root) == 1
+    if !is_alone { w.keep_late(i) }
+    w.herd.rides.forget(person)
+    if !is_alone { return }
+    w.herd.take_tower(root)
+    w.herd.sweep()
+    w.collect_events()
+}
+
+/// Goes on with the tower that he left with.
+fn World.bring_ridden(mut w: World, blocks: Blocks, i: u64, ridden: Ridden) {
+    if w.knows_somebody_of(ridden.root) { return }
+    let root = w.herd.bring(blocks.entities, ridden.root)
+    w.clothe(blocks)
+    let tower = w.herd.rides.above(root)
+    tower.push(root)
+    let seat = tower.find_index({ id => if w.herd.find(id) is .Some(k) { w.herd.lives[k].uuid == ridden.on } else { false } })
+    if seat is .Some(k) { let _ = w.get_on(blocks, i, tower[k], .Forced) } else {
+        w.herd.take_tower(root)
+        w.herd.sweep()
+    }
+    w.collect_events()
+}
+
+/// Whether one of a tower is in the world already.
+fn World.knows_somebody_of(w: World, tower: entity.KeptMob) -> bool {
+    !tower.is_new && (w.has_uuid(tower.uuid) || std.slice.any(tower.riders, { rider => w.knows_somebody_of(rider) }))
+}

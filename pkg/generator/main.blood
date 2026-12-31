@@ -36,6 +36,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 fn measure_all(side: i32, rounds: u64, others: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
     let packs = open_packs(if others.len() > 3 { others.slice(3, others.len()) } else { [] })?
     let blocks = worldgen.Blocks.read(BLOCK_REPORT)?
+    let known = open_blocks(if others.len() > 3 { others.slice(3, others.len()) } else { [] })?
     let seed = if others.len() > 1 { std.num.parse_i64(others[1]) ?? 42 } else { 42 }
     // The end has its outer islands only far from its centre.
     let places: Vec<(str, (i32, i32))> = [("minecraft:overworld", (0, 0)), ("minecraft:the_nether", (0, 0)), ("minecraft:the_end", (0, 0)), ("minecraft:the_end", (100, 100))]
@@ -45,7 +46,7 @@ fn measure_all(side: i32, rounds: u64, others: Vec<str>) needs { std.sys.Fs, std
     }
     for (dimension, from) in places {
         if others.len() > 0 && others[0] != dimension { continue }
-        measure(packs, blocks, "minecraft:normal", dimension, seed, side, rounds, from)?
+        measure(packs, blocks, known, "minecraft:normal", dimension, seed, side, rounds, from)?
     }
 }
 
@@ -57,10 +58,18 @@ fn open_packs(folders: Vec<str>) -> pack.Packs needs { std.sys.Fs } fails { pack
     pack.Packs.new(packs, mut notes)
 }
 
+/// The blocks as a server with these packs knows them.
+fn open_blocks(folders: Vec<str>) -> world.Blocks needs { std.sys.Fs } fails { pack.BadPack } {
+    let notes: Vec<str> = []
+    let packs: Vec<pack.Pack> = [pack.Pack.open("vanilla", VANILLA, true, mut notes)?, pack.Pack.open("papercut", "packs/papercut", false, mut notes)?]
+    for folder in folders { packs.push(pack.Pack.open(folder, folder, false, mut notes)?) }
+    world.Blocks.load(pack.Packs.new(packs, mut notes), mut notes)?
+}
+
 /// What the answers need. The world is there after the first request `world`.
 struct Session { known: world.Blocks, blocks: worldgen.Blocks, block_hashes: Vec<u64>, light: light.Table, world: Option<World> = .None }
 
-struct World { generator: worldgen.Generator, decorator: worldgen.Decorator, contents: terrain.Contents, data_types: world.DataTypes, biome_hashes: Vec<u64>, block_names: Vec<str> }
+struct World { generator: worldgen.Generator, decorator: worldgen.Decorator, contents: terrain.Contents, data_types: world.DataTypes, herds: terrain.Herds, biome_hashes: Vec<u64>, block_names: Vec<str>, items: item.Items }
 
 /// A request that we cannot answer.
 struct Refused { code: str, message: str }
@@ -70,8 +79,7 @@ fn refuse(message: str) -> Refused { Refused { code: "invalid", message: message
 fn serve() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError, std.Malformed } {
     let blocks = worldgen.Blocks.read(BLOCK_REPORT)?
     let block_hashes = hashes_of(blocks.states)
-    let notes: Vec<str> = []
-    let known = world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)?
+    let known = open_blocks([])?
     let light = known.light_table()
     let session = Session { known, blocks, block_hashes, light }
     let input = std.bytes.Bytes.new()
@@ -154,13 +162,18 @@ fn Session.open_world(mut s: Session, params: std.json.DocNode) -> str needs { s
     let (preset, id) = (text_of(params, "preset")?, text_of(params, "dimension")?)
     try {
         let packs = open_packs(folders)?
+        // A pack can have biomes and tags of its own.
+        let own: Option<world.Blocks> = if folders.is_empty() { .None } else { .Some(open_blocks(folders)?) }
+        let known = own ?? s.known
         let dimension = worldgen.Dimension.load(packs, s.blocks, preset, id)?
         let decorator = worldgen.Decorator.load(packs, s.blocks, dimension)?
+        terrain.settle_guests(mut decorator, known)
+        let herds = terrain.Herds.of(dimension, known)
         let biome_hashes = hashes_of(dimension.biomes.ids)
         let generator = worldgen.Generator.new(move dimension, seed)
         generator.use_sets(sets)
         let room = generator.dimension.room
-        s.world = .Some(World { generator, contents: terrain.Contents.of(decorator, s.known), data_types: s.known.data_types.clone(), decorator, biome_hashes, block_names: s.blocks.states.clone() })
+        s.world = .Some(World { generator, contents: terrain.Contents.of(decorator, known), data_types: known.data_types.clone(), herds, decorator, biome_hashes, block_names: s.blocks.states.clone(), items: known.items.clone() })
         "{\"minY\":${room.lowest},\"height\":${room.height}}"
     } catch { bad => fail refuse(bad.text()) }
 }

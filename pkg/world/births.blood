@@ -1,0 +1,128 @@
+/// What the world adds to a birth, and what mobs leave while they live. `pkg/entity` decides everything else.
+namespace world
+
+const MONTH: i64 = 1440000
+/// Numbers of clients for the end of a door.
+const DOOR_SMASHED: i32 = 1021
+const DAYS_UNTIL_HARDER: i64 = 72000
+/// By the day of eight. 0 is the full moon.
+const MOON: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75]
+
+/// What a birth here has to know.
+fn World.place_of(w: World, blocks: Blocks, at: entity.Spot) -> entity.Place {
+    // TODO: nobody tells the world the date, and a recording would have to keep it. It counts only for what monsters wear.
+    entity.Place { biome: w.chunks.biome_at(blocks.plains, BlockPos.under(at)), strain: w.strain(at), is_hard: w.difficulty == .Hard }
+}
+
+fn World.season(w: World) -> entity.Season {
+    entity.Season {
+        gloom: w.climate.gloom, step: w.difficulty.step().to_f32(),
+        by_time: std.num.clamp((w.day_time - DAYS_UNTIL_HARDER).to_f32() / MONTH.to_f32(), 0.0, 1.0) * 0.25f32,
+        moon: MOON[(std.num.max(w.day_time, 0) / DAY % 8).to_u64()], origin: .Some(entity.Cell { x: w.spawn.x, y: w.spawn.y, z: w.spawn.z }),
+        seed: w.seed, allows_monsters: w.allows_monsters,
+    }
+}
+
+/// How hard the game is at this place, see `entity.Season.strain`.
+fn World.strain(w: World, at: entity.Spot) -> f32 { w.season().strain(w.chunks.lived(chunk_at(at))) }
+
+/// The same without the start at 2, see `entity.Season.hardness`.
+fn World.hardness(w: World, at: entity.Spot) -> f32 { w.season().hardness(w.chunks.lived(chunk_at(at))) }
+
+/// Rolls a table of `entity.Rules.tables` about a mob.
+fn World.roll_for(mut w: World, blocks: Blocks, table: u16, i: u64, tool: item.Stack) -> Vec<item.Stack> {
+    let number = blocks.loot.of_rules[table.to_u64()]
+    if number == 0 { return [] }
+    let about = w.about_mob(blocks, i, w.herd.lives[i].plight.fire > 0, Culprit {})
+    w.roll_about(blocks, number, w.herd.bodies[i].at, tool, about)
+}
+
+/// Does what a mob wants, if it can.
+fn World.grant(mut w: World, blocks: Blocks, wish: entity.Wish) -> bool {
+    match wish.errand {
+        .Leave { table } => {
+            let .Some(i) = w.herd.find(wish.mob) else { return false }
+            let left = w.roll_for(blocks, table, i, item.Stack {})
+            for stack in left { w.drop(blocks, w.herd.bodies[i].at, stack, DROP_WAIT, .None) }
+            !left.is_empty()
+        },
+        .Break { at, leaves } => {
+            if !w.mobs_grief { return false }
+            let pos = BlockPos { x: at.x, y: at.y, z: at.z }
+            let state = w.chunks.get(pos)
+            w.outputs.push(.BlockBroken { player: .None, pos, state })
+            if leaves is .Some(block) { w.change(blocks, pos, blocks.kind_at(block).default, .Quiet) } else { w.remove(blocks, pos) }
+            true
+        },
+        .Smash { at } => {
+            if !w.mobs_grief { return false }
+            let pos = BlockPos { x: at.x, y: at.y, z: at.z }
+            let state = w.chunks.get(pos)
+            w.remove(blocks, pos)
+            w.outputs.push(.Happened { pos, event: DOOR_SMASHED, detail: 0 })
+            w.outputs.push(.BlockBroken { player: .None, pos, state })
+            true
+        },
+        .Gather { area } => {
+            w.gather(blocks, wish.mob, area)
+            true
+        },
+        .Strike { target, spreads_fire } => {
+            let .Some(i) = w.herd.find(wish.mob) else { return false }
+            w.strike(blocks, i, target, spreads_fire)
+        },
+        .Carry { person } => w.carry_player(blocks, person),
+    }
+}
+
+/// What somebody or a dispenser does with an item to a mob. The one who holds it has to pay the cost.
+fn World.treat(mut w: World, blocks: Blocks, i: u64, tool: item.Stack, from: entity.SoundCategory) -> entity.Outcome {
+    // The table may ask what the mob was like before.
+    let before = w.herd.lives[i].parts
+    let outcome = w.herd.use_item(blocks.entities, i, blocks.bait(tool))
+    if outcome is .Done { sound, table, .. } {
+        let at = w.herd.bodies[i].at
+        w.herd.note(.Sound { sound, from, at, volume: 1.0, pitch: 1.0 })
+        if table is .Some(table) {
+            let after = std.mem.replace(mut w.herd.lives[i].parts, before)
+            let left = w.roll_for(blocks, table, i, tool)
+            w.herd.lives[i].parts = after
+            for stack in left { for _ in 0..stack.count { w.throw_off(blocks, i, stack.of(1)) } }
+        }
+    }
+    outcome
+}
+
+/// It jumps off the back of a mob.
+fn World.throw_off(mut w: World, blocks: Blocks, i: u64, stack: item.Stack) {
+    let at = w.herd.bodies[i].at
+    w.drop(blocks, entity.Spot { y: at.y + 1.0, ..at }, stack, DROP_WAIT, .None)
+    let push = w.herd.lives[i].push_off()
+    let last = w.drops.list.len() - 1
+    w.drops.list[last].body.velocity = w.drops.list[last].body.velocity.plus(push)
+}
+
+/// A mob in this place, the first one on which the item does something.
+fn World.treat_in_front(mut w: World, blocks: Blocks, pos: BlockPos, tool: item.Stack) -> bool {
+    let low = entity.Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    let cell = entity.Box { low, high: entity.Spot { x: low.x + 1.0, y: low.y + 1.0, z: low.z + 1.0 } }
+    for i in 0..w.herd.len() { if w.herd.bodies[i].box().touches(cell) && w.treat(blocks, i, tool, .Blocks) is .Done { .. } { return true } }
+    false
+}
+
+/// The dyes that two dyes make in a crafting field, for `entity.Rules.blends`.
+fn Blocks.read_blends(mut blocks: Blocks) {
+    let dyes: Vec<Option<u16>> = [blocks.items.find("minecraft:${name}_dye") for name in entity.DYES]
+    let shelf = blocks.shelf(item.Variants.new())
+    let blends: Vec<Option<u8>> = []
+    for a in dyes {
+        for b in dyes { blends.push(blocks.blend_of(shelf, a, b, dyes)) }
+    }
+    blocks.entities.blends = blends
+}
+
+fn Blocks.blend_of(blocks: Blocks, shelf: item.Shelf, a: Option<u16>, b: Option<u16>, dyes: Vec<Option<u16>>) -> Option<u8> {
+    let field = item.Field { stacks: [item.Stack { item: a?, count: 1 }, item.Stack { item: b?, count: 1 }], width: 2 }
+    let made = blocks.recipes.make(blocks.recipes.find(shelf, field)?, blocks.items, mut item.Variants.new(), field)
+    .Some(dyes.find_index({ dye => dye == .Some(made.item) })?.to_u8())
+}

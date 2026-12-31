@@ -41,6 +41,7 @@ final class Details {
     private static final int FROST = idOf(Entity.class, "DATA_TICKS_FROZEN");
     private static final int SHEARED = 1 << 4;
     private static final int SITTING = 1;
+    private static final int AGGRESSIVE = 4;
 
     private record Numbered(String field, IntFunction<? extends StringRepresentable> variant) {}
 
@@ -73,6 +74,8 @@ final class Details {
                 state.addProperty("variant", of.variant.apply(number).getSerializedName());
                 if (entity == Horse.class) state.addProperty("markings", Markings.byId(number >> 8 & 0xFF).name().toLowerCase(Locale.ROOT));
             }
+            case Byte flags when value.id() == idOf(entity, "DATA_MOB_FLAGS_ID") ->
+                state.addProperty("aggressive", (flags & AGGRESSIVE) != 0);
             case Byte wool when value.id() == idOf(entity, "DATA_WOOL_ID") -> {
                 state.addProperty("variant", DyeColor.byId(wool & 0xF).getSerializedName());
                 state.addProperty("sheared", (wool & SHEARED) != 0);

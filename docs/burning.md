@@ -9,7 +9,7 @@
   world. Movement collects what was touched in two `Touched`, for where the way began and for the rest;
   `Plight.feel` says what comes of them, one after the other.
 - Mobs, items and orbs call it themselves. For players `World.suffer` and `World.meet_blocks` do, in `pkg/world/plight.blood`.
-- `Sight` is what clients know of it.
+- `Sight` is what clients know of it, and of his health.
 - `pkg/world/lighting.blood`: what flint and steel, fire charges, shovels and buckets of powder snow do to a block.
 
 ## Measure

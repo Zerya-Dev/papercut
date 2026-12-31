@@ -1,0 +1,127 @@
+namespace entity
+
+const GAZE_SPEED: f32 = 30.0
+const GAZE_PITCH: f32 = 30.0
+/// So long after the last time it asked whether it can begin, it asks again.
+const ATTACK_PAUSE: i64 = 20
+const BLOW_PAUSE: i32 = 20
+/// It does not look for a way in every tick: the least pause, and how many longer ones there are.
+const WAY_PAUSE: (i32, i32) = (4, 7)
+/// Beyond so many blocks the pause is so much longer. The first that is true counts.
+const FAR_PAUSES: [(f64, i32); 2] = [(32.0, 10), (16.0, 5)]
+const NO_WAY_PAUSE: i32 = 15
+/// So far a target goes before the way to it is old, and the chance that it is old all the same.
+const STALE_AFTER: f64 = 1.0
+const STALE_CHANCE: f32 = 0.05
+/// The root of vanilla's 2.04F, less 0.6F.
+const ARM: f64 = 0.8282856485126004
+
+/// Runs to its target and hits it.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Attack {
+    speed: f64 = 1.0,
+    /// Its arms go up after so many ticks, and only for the second half of the pause between two blows. At 0 they stay up.
+    arms_after: i32 = 0,
+    /// See `Errand.Strike`.
+    spreads_fire: f32 = 0.0,
+}
+
+/// The way to the target: where it led, and the ticks until the next one.
+@derive(Copy)
+struct Chase { led_to: Spot, pause: i32 }
+
+/// The ticks until the next blow, and those since it began.
+@derive(Copy)
+struct Swing { pause: i32, ticks: i32 }
+
+/// `memo` has the `Chase` in `place` and `who`, the `Swing` in `timer` and `count`. As in vanilla the place outlives the end of the goal.
+fn Attack.wants<T: Terrain>(_g: Attack, ask: Ask, s: Scene<T>, mut memo: Memo, m: Mind, l: Life, body: Body, t: Thinker) -> bool {
+    if ask == .Begin && !memo.is_time_to_ask(s.tick) { return false }
+    let .Some(target) = s.other(t, l.target) else { return false }
+    target.is_alive && match ask {
+        .Begin => t.can_set_out(body) || body.reaches(target, t),
+        .GoOn => target.is_fair && m.is_walking(),
+    }
+}
+
+/// Every answer but a no for being too early starts the pause anew.
+fn Memo.is_time_to_ask(mut memo: Memo, now: i64) -> bool {
+    let is_time = now - memo.since >= ATTACK_PAUSE
+    if is_time { memo.since = now }
+    is_time
+}
+
+fn Attack.does<T: Terrain>(
+    g: Attack, deed: Deed, s: Scene<T>, mut memo: Memo, mut m: Mind, mut l: Life, body: Body, t: Thinker, mut f: Finder, mut out: Out,
+) {
+    let target = s.other(t, l.target)
+    match deed {
+        .Start => {
+            if target is .Some(target) { let _ = s.go_to(mut m, l, body, t, target.at, g.speed, false, mut f, 0) }
+            memo = Memo { place: memo.place, since: memo.since }
+            m.is_aggressive = true
+        },
+        .Act => {
+            let .Some(target) = target else { return }
+            if !target.is_alive { return }
+            m.look = .Some(LookWish { at: target.eyes, speed: GAZE_SPEED, ticks: LOOK_TICKS, pitch: GAZE_PITCH })
+            let chase = g.follow(s, Chase { led_to: memo.place, pause: memo.who }, mut m, mut l, body, t, target, mut f)
+            let swing = g.strike(s, Swing { pause: memo.timer, ticks: memo.count }, l.id, body, t, target, mut out)
+            if g.arms_after > 0 { m.is_aggressive = swing.ticks >= g.arms_after && swing.pause < BLOW_PAUSE / 2 }
+            memo = Memo { place: chase.led_to, who: chase.pause, timer: swing.pause, count: swing.ticks, ..memo }
+        },
+        .Stop => {
+            m.is_aggressive = false
+            m.course.path = .None
+            // Whoever comes back from death has the same number here, but is not the one whom it wanted.
+            let is_wanted = target is .Some(target) && target.is_alive && target.is_fair
+            if !is_wanted { l.target = 0 }
+        },
+    }
+}
+
+/// A tick less to wait.
+fn shorter(pause: i32) -> i32 { std.num.max(pause - 1, 0) }
+
+/// Keeps its way to the target fresh.
+fn Attack.follow<T: Terrain>(g: Attack, s: Scene<T>, old: Chase, mut m: Mind, mut l: Life, body: Body, t: Thinker, target: Other, mut f: Finder) -> Chase {
+    let chase = Chase { pause: shorter(old.pause), ..old }
+    if chase.pause > 0 || !s.sees(body.eyes(t), target.eyes) || !chase.is_stale(target.at, mut l.random) { return chase }
+    let (least, more) = WAY_PAUSE
+    let pause = least + l.random.below(more) + pause_for(target.at.minus(body.at).square())
+    if !s.go_to(mut m, l, body, t, target.at, g.speed, true, mut f, 0) { pause += NO_WAY_PAUSE }
+    Chase { led_to: target.at, pause }
+}
+
+/// It draws only for a target that stands still.
+fn Chase.is_stale(c: Chase, goal: Spot, mut random: Random) -> bool {
+    c.led_to == Spot {} || goal.minus(c.led_to).square() >= STALE_AFTER * STALE_AFTER || random.float() < STALE_CHANCE
+}
+
+fn pause_for(square: f64) -> i32 {
+    for (blocks, pause) in FAR_PAUSES { if square > blocks * blocks { return pause } }
+    0
+}
+
+/// Hits the target as soon as it can.
+fn Attack.strike<T: Terrain>(g: Attack, s: Scene<T>, old: Swing, id: i32, body: Body, t: Thinker, target: Other, mut out: Out) -> Swing {
+    let swing = Swing { pause: shorter(old.pause), ticks: old.ticks + 1 }
+    if swing.pause > 0 || !body.reaches(target, t) || !s.sees(body.eyes(t), target.eyes) { return swing }
+    out.events.push(.Swung { id })
+    out.wish = .Some(Wish { mob: id, errand: .Strike { target: target.id, spreads_fire: g.spreads_fire } })
+    Swing { pause: BLOW_PAUSE, ..swing }
+}
+
+/// Whether its arms are long enough. It also reaches around the one on whom it rides, and of a rider only what is above his seat.
+fn Body.reaches(b: Body, target: Other, t: Thinker) -> bool {
+    let arm = Spot { x: ARM, z: ARM }
+    let own = b.box()
+    if t.seat is .Some(below) {
+        own.low = Spot { x: std.num.min(own.low.x, below.low.x), z: std.num.min(own.low.z, below.low.z), ..own.low }
+        own.high = Spot { x: std.num.max(own.high.x, below.high.x), z: std.num.max(own.high.z, below.high.z), ..own.high }
+    }
+    let other = Box.around(target.at, target.half, target.height)
+    other.low.y += target.hidden
+    Box { low: own.low.minus(arm), high: own.high.plus(arm) }.touches(other)
+}
