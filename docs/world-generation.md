@@ -11,6 +11,20 @@ the same bits: a sum in another order is already another world. `pkg/rng` holds 
 2. `Worker.generate` makes one chunk alone: where structures begin, biomes, noise, water and lava, caves, surface.
 3. `Decorator.tasks` lists what stands in the chunk: in each step first the structures, then the features. Each task sees an
    `Area` of 3 x 3 chunks and may change all of them, so neighbours must not be decorated at the same time.
+4. `Herds.settle` in `pkg/terrain` brings the animals, once the chunk and its light are ready. Two sources of random
+   numbers decide: one about the kinds and the places, the other about what each mob is. A kind that the server lacks is
+   tried and born all the same, see `is_sketch` in [data-packs.md](data-packs.md), and only then left out.
+   `pkg/entity/arrival.blood` has the tests of a place, which do not know who asks.
+
+Structures bring mobs too, while their blocks are placed: `Chunk.guests` in `pkg/worldgen`. They are born from the
+source that goes on through all features of the chunk, so one mob too few changes blocks after it. `Decorator.meet`
+tells the decorator the kinds, without it nobody comes. A template has its mobs as saved data, those of code come by
+`Decorator.bring`. What is no mob, like the frames and carts, is a `Thing`, and only the generator for comparisons lists
+it so far.
+
+The mobs come into the world with their chunk, in `Business.mobs`, those of step 4 only while the rule `spawn_mobs` is
+on. Such a chunk counts as changed from the start, so nobody comes twice. A server only has the light of the chunk
+itself then, and always thinks of a new world of normal difficulty, because a source has to give the same chunk again.
 
 The material rules are asked for a block only where they can differ. `choose_programs` takes out of them what cannot happen in a
 section, because of its height, its biomes and its veins. Where a rule asks a noise that depends on the height, `RuleNoises`

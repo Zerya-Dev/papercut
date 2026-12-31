@@ -1,0 +1,182 @@
+namespace entity
+
+/// A value as a file has it, in the form that it has there.
+@derive(Copy, Eq, Show)
+pub enum Value { Flag(bool), Byte(u8), Int(i32), Name(u16) }
+
+/// The type of a field in a part. A new one needs a form in `Value`, which `pkg/world/part_values.blood` reads and writes.
+pub trait Stored {
+    fn value(x: Self) -> Value;
+    /// False if the value has another form.
+    fn fill(mut x: Self, value: Value) -> bool;
+    fn mix(x: Self, mut d: Digest);
+}
+
+impl Stored for bool {
+    fn value(x: bool) -> Value { .Flag(x) }
+    fn fill(mut x: bool, value: Value) -> bool { if value is .Flag(found) { x = found; true } else { false } }
+    fn mix(x: bool, mut d: Digest) { d.add(flag(x, 0)) }
+}
+
+impl Stored for u8 {
+    fn value(x: u8) -> Value { .Byte(x) }
+    fn fill(mut x: u8, value: Value) -> bool { if value is .Byte(found) { x = found; true } else { false } }
+    fn mix(x: u8, mut d: Digest) { d.add(x.to_u64()) }
+}
+
+impl Stored for i32 {
+    fn value(x: i32) -> Value { .Int(x) }
+    fn fill(mut x: i32, value: Value) -> bool { if value is .Int(found) { x = found; true } else { false } }
+    fn mix(x: i32, mut d: Digest) { d.add(x.to_u32().to_u64()) }
+}
+
+/// A name in a file, as its place in `Rules.names`. 0 is none.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Named { pub at: u16 = 0 }
+
+impl Stored for Named {
+    fn value(x: Named) -> Value { .Name(x.at) }
+    fn fill(mut x: Named, value: Value) -> bool { if value is .Name(at) { x = Named { at }; true } else { false } }
+    fn mix(x: Named, mut d: Digest) { d.add(x.at.to_u64()) }
+}
+
+/// `name` is what files call the field. One without it begins anew when the mob is loaded.
+pub struct SavedAttrs { name: str = "" }
+
+/// The fields of one part.
+@deriver(derive_saved, attrs: SavedAttrs)
+pub trait Saved {
+    fn put(x: Self, mut into: Vec<(str, Value)>);
+    /// False if no field has this name, or if its value has another form.
+    fn take(mut x: Self, name: str, value: Value) -> bool;
+    fn mix_all(x: Self, mut d: Digest);
+}
+
+/// Finds a part among all of them. A field `slow_fall` belongs to the variant `SlowFall` of `Part`.
+@deriver(derive_parts)
+pub trait PartList {
+    fn put_part(x: Self, part: Part, mut into: Vec<(str, Value)>);
+    fn take_part(mut x: Self, part: Part, name: str, value: Value) -> bool;
+    /// Those that are as in `usual` cost nothing. Most mobs have few others.
+    fn mix_parts(x: Self, usual: Self, mut d: Digest);
+}
+
+/// An enum whose variants hold one struct each, and which a file names in small letters.
+@deriver(derive_choice)
+trait Choice {
+    fn names() -> Vec<str> from {};
+    /// Reads the struct of the variant `name`, or gives nothing if there is none.
+    fn read(name: str, text: [u8]) -> Option<Self> from {} fails { std.json.Bad };
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_saved(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (x, second, value) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let stored = quote { Stored }
+    try {
+        let puts: Vec<std.meta.Expr> = []
+        let mixes: Vec<std.meta.Expr> = []
+        let taken = quote { false }
+        for f in fields_of(s)? {
+            let ty = f.ty
+            let held = std.meta.field_expr(mut b, x, f.name)
+            mixes.push(quote { $(stored).mix<$(ty)>($held, mut $second) })
+            let name = std.meta.attr_str(f.attrs, "name", "")?
+            if name.is_empty() { continue }
+            let text = std.meta.str_lit(mut b, name)
+            puts.push(quote { put_value(mut $second, $text, $(stored).value<$(ty)>($held)) })
+            taken = quote { if $second == $text { $(stored).fill<$(ty)>(mut $held, $value) } else { $taken } }
+        }
+        std.meta.emit(b, [
+            derived("put", std.meta.block_stmts(mut b, puts)), derived("take", taken), derived("mix_all", std.meta.block_stmts(mut b, mixes)),
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+fn put_value(mut into: Vec<(str, Value)>, name: str, value: Value) { into.push((name.clone(), value)) }
+
+@budget(max_steps: 20000000)
+pub fn derive_parts(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (x, part, third, value) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2), std.meta.param(mut b, 3))
+    let saved = quote { Saved }
+    try {
+        let .Named { def, .. } = std.meta.ty_node(s, std.meta.trait_fns(s)?[0].params[1].ty) else {
+            fail std.meta.Refused { field: "", reason: "needs an enum of the parts" }
+        }
+        let (puts, takes): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>) = ([], [])
+        let mixes: Vec<std.meta.Expr> = []
+        let place = 0u64
+        for f in fields_of(s)? {
+            let ty = f.ty
+            let held = std.meta.field_expr(mut b, x, f.name)
+            let variant = pascal_case(f.name)
+            let put = quote { $(saved).put<$(ty)>($held, mut $third) }
+            puts.push(std.meta.arm(mut b, std.meta.variant_bind_pat(mut b, def, variant, "of_", []), put))
+            let take = quote { $(saved).take<$(ty)>(mut $held, $third, $value) }
+            takes.push(std.meta.arm(mut b, std.meta.variant_bind_pat(mut b, def, variant, "of_", []), take))
+            let usual = std.meta.field_expr(mut b, part, f.name)
+            let number = std.meta.uint_lit(mut b, place)
+            mixes.push(quote { if $held != $usual { Digest.add(mut $third, $number); $(saved).mix_all<$(ty)>($held, mut $third) } })
+            place += 1
+        }
+        std.meta.emit(b, [
+            derived("put_part", quote { match $part { ..$puts } }), derived("take_part", quote { match $part { ..$takes } }),
+            derived("mix_parts", std.meta.block_stmts(mut b, mixes)),
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let (name, text) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let names: Vec<std.meta.Expr> = []
+    let found = quote { no_choice() }
+    for v in s.variants() {
+        if v.fields.len() != 1 { return .Refuse { field: v.name.clone(), reason: "holds one struct" } }
+        let ty = v.fields[0].ty
+        let word = std.meta.str_lit(mut b, snake_case(v.name))
+        names.push(word)
+        let read = quote { std.json.decode_bytes<$(ty)>($text)? }
+        let choice = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: v.fields[0].name.clone(), value: read }])
+        found = quote { if $name == $word { chosen($choice) } else { $found } }
+    }
+    std.meta.emit(b, [derived("names", quote { [..$names] }), derived("read", found)])
+}
+
+fn no_choice<C>() -> Option<C> { .None }
+
+fn chosen<C>(move choice: C) -> Option<C> { .Some(choice) }
+
+priv fn derived(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+priv fn fields_of(s: std.meta.Schema) -> Vec<std.meta.Field> fails { std.meta.Refused } {
+    let .Struct { fields, .. } = std.meta.def_info(s, s.target).shape else { fail std.meta.Refused { field: "", reason: "expects a struct" } }
+    fields.clone()
+}
+
+/// `slow_fall` becomes `SlowFall`.
+priv fn pascal_case(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let starts = true
+    for i in 0..name.len() {
+        let letter = name.byte(i)
+        if letter != '_' { out.push_byte(if starts { letter - 32 } else { letter }) }
+        starts = letter == '_'
+    }
+    out.to_str() ?? ""
+}
+
+/// `SlowFall` becomes `slow_fall`.
+priv fn snake_case(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let letter = name.byte(i)
+        let is_upper = letter >= 'A' && letter <= 'Z'
+        if is_upper && i > 0 { out.push_byte('_') }
+        out.push_byte(if is_upper { letter + 32 } else { letter })
+    }
+    out.to_str() ?? ""
+}

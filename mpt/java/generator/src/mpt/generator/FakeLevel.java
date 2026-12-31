@@ -5,6 +5,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
@@ -15,12 +18,14 @@ import net.minecraft.world.attribute.EnvironmentAttributeSystem;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.minecraft.world.level.storage.LevelData;
@@ -78,6 +83,11 @@ final class FakeLevel extends ServerLevel {
     }
 
     @Override
+    public ResourceKey<Level> dimension() {
+        return ResourceKey.create(Registries.DIMENSION, Identifier.parse(world.dimension));
+    }
+
+    @Override
     public DimensionType dimensionType() {
         return world.dimensionType;
     }
@@ -110,6 +120,16 @@ final class FakeLevel extends ServerLevel {
     @Override
     public Difficulty getDifficulty() {
         return Difficulty.NORMAL;
+    }
+
+    /** Mobs look at the light, unlike features. */
+    void lightWith(LevelLightEngine lit) {
+        light = lit;
+    }
+
+    @Override
+    public GameRules getGameRules() {
+        return new GameRules(FeatureFlags.DEFAULT_FLAGS);
     }
 
     @Override

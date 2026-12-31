@@ -88,6 +88,9 @@ An engine may name a file with the tests that it is known not to support, in its
 Everything else does turn it red: an unsupported test that is not on the list, and a test on the list that is supported
 now. Remove that one from the list.
 
+A line `fails: <file> > <test>` names a known failure: while the test fails, the run stays green, and the test still counts
+and shows as a `fail`. When it passes, becomes unsupported or does not exist, the run is red until the line is changed.
+
 Each line is `<file> > <test>`. Files are named from `mpt/tests`, and those of another folder with the folder in front, such
 as `saving/world.test.ts > world: keeps its seed`. A run looks only at the entries of its own folder.
 

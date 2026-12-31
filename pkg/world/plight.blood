@@ -9,11 +9,14 @@ const SIZZLE_PITCH: f32 = 2.0
 const LONGEST_LOOK: f64 = 500.0
 const SIXTEENTHS: f32 = 16.0
 
-/// What others and the player himself see of his flames, his breath and the frost on him.
+/// What others and the player himself see of his flames, his breath, the frost on him and his health.
 @derive(Copy, Eq, Show)
-pub struct Sight { pub is_alight: bool = false, pub air: i32 = entity.FULL_AIR, pub frost: i32 = 0 }
+pub struct Sight { pub is_alight: bool = false, pub air: i32 = entity.FULL_AIR, pub frost: i32 = 0, pub health: f32 = FULL_HEALTH }
 
-pub fn Sight.of(p: entity.Plight) -> Sight { Sight { is_alight: p.is_alight, air: p.air, frost: p.frost } }
+/// Clients know nothing of the health of a new entity.
+pub const UNSEEN: Sight = Sight { health: 0.0 }
+
+fn Player.sight(p: Player) -> Sight { Sight { is_alight: p.plight.is_alight, air: p.plight.air, frost: p.plight.frost, health: p.health } }
 
 /// What a block does to whoever touches it, apart from what it is made of.
 @derive(Copy, Eq, Show)
@@ -77,25 +80,7 @@ fn World.cool_down(mut w: World, blocks: Blocks) {
 fn World.spares(mut w: World, blocks: Blocks, i: u64, harm: entity.HarmFacts) -> bool {
     if harm.is_fire && !w.fire_hurts || harm.is_drowning && !w.drowning_hurts || harm.is_freezing && !w.freezing_hurts { return true }
     if harm.is_fire && w.players[i].effect(.FireResistance).is_some() { return true }
-    let outfit = w.players[i].bag.outfit()
-    for place in 0..OUTFIT {
-        if outfit[place].is_empty() { continue }
-        let blow = Blow { blocks, variants: w.variants, tool: outfit[place], harm: .Some(harm.number) }
-        if blocks.shelf(w.variants).makes_immune(outfit[place], place.to_u8(), blow, mut w.random.source) { return true }
-    }
-    false
-}
-
-/// Leather keeps warm. Nobody asks before the cold comes.
-fn World.is_warm(_w: World, blocks: Blocks, p: Player) -> bool {
-    let outfit = p.bag.outfit()
-    if std.slice.all(outfit[FIRST_ARMOR.to_u64()..], { stack => stack.is_empty() }) { return false }
-    let registries = blocks.items.components.registries
-    let warm = registries.members("item", "minecraft:freeze_immune_wearables") ?? { return false }
-    std.slice.any(outfit[FIRST_ARMOR.to_u64()..], { stack =>
-        let number = registries.number("item", blocks.items.get(stack.item).name)
-        !stack.is_empty() && std.slice.any(warm, { member => number == .Some(member) })
-    })
+    entity.is_spared(w.players[i].bag.outfit(), blocks.shelf(w.variants), harm, mut w.random.source)
 }
 
 fn World.nature(w: World, blocks: Blocks, i: u64) -> entity.Nature {
@@ -103,7 +88,7 @@ fn World.nature(w: World, blocks: Blocks, i: u64) -> entity.Nature {
     let traits = blocks.entities.player
     entity.Nature {
         breath: if traits.breathes_water || !p.mode.is_mortal() || p.effect(.WaterBreathing).is_some() { .Water } else { .Air },
-        can_freeze: !traits.never_freezes && !w.is_warm(blocks, p), freezes_hard: traits.freezes_hard,
+        can_freeze: !traits.never_freezes && !entity.is_warm(p.bag.outfit(), blocks.shelf(w.variants)), freezes_hard: traits.freezes_hard,
         burning: p.tuning.value_at(entity.BURNING_TIME, entity.usual_of_player(entity.BURNING_TIME)),
         oxygen: p.tuning.value_at(entity.OXYGEN_BONUS, entity.usual_of_player(entity.OXYGEN_BONUS)), is_player: true, is_creative: !p.mode.is_mortal(),
     }
@@ -127,8 +112,8 @@ fn Blocks.read_diving_gear(mut blocks: Blocks, packs: pack.Packs) needs { std.sy
 fn World.fill_gear(mut w: World, blocks: Blocks, i: u64) {
     for gear in blocks.diving_gear {
         let outfit = w.players[i].bag.outfit()
-        for place in FIRST_ARMOR.to_u64()..OUTFIT {
-            if outfit[place].is_empty() || outfit[place].item != gear.item { continue }
+        for stack in outfit[item.FEET_PLACE.to_u64()..=item.HEAD_PLACE.to_u64()] {
+            if stack.is_empty() || stack.item != gear.item { continue }
             let _ = w.give_effect(i, .WaterBreathing, Dose { amplifier: 0, left: gear.ticks, is_hidden: true })
         }
     }
@@ -136,7 +121,7 @@ fn World.fill_gear(mut w: World, blocks: Blocks, i: u64) {
 
 /// As in vanilla, clients hear in the next tick what a tick did.
 fn World.tell_plight(mut w: World, i: u64) {
-    let sight = Sight.of(w.players[i].plight)
+    let sight = w.players[i].sight()
     if sight == w.players[i].told_sight { return }
     w.players[i].told_sight = sight
     w.players[i].changed = true
@@ -159,6 +144,10 @@ fn World.suffer(mut w: World, blocks: Blocks, i: u64) -> bool {
     }
     // Respiration can hold the air for a while.
     if !w.players[i].plight.is_usual() || around.is_smothered || n.breath == .Air { w.players[i].changed = true }
+    if around.eyes_in_water && w.is_riding(i) && w.vehicle_of(w.players[i].id) is .Some(vehicle) && w.herd.sheds(blocks.entities, vehicle) {
+        w.keep_late(i)
+        w.get_off(blocks, i)
+    }
     around.eyes_in_water
 }
 
@@ -206,9 +195,9 @@ fn World.meet_blocks(mut w: World, blocks: Blocks, i: u64) {
     let hits: [(entity.Harm, f32); 3] = [(.Campfire, ordeal.campfire), (.InFire, ordeal.fire), (.Lava, ordeal.lava)]
     for (harm, amount) in hits {
         if amount == 0.0 || !w.hurt_player(blocks, i, harm, amount) || harm != .Lava { continue }
-        w.herd.note(.Sound { sound: entity.BURN, by_player: true, at: person.at, volume: entity.BURN_LOUDNESS, pitch: SIZZLE_PITCH + w.random.float() * 0.4 })
+        w.herd.note(.Sound { sound: entity.BURN, from: .Player, at: person.at, volume: entity.BURN_LOUDNESS, pitch: SIZZLE_PITCH + w.random.float() * 0.4 })
     }
-    if ordeal.hisses { w.herd.note(.Sound { sound: entity.HISS, by_player: true, at: person.at, volume: entity.HISS_LOUDNESS, pitch: entity.hiss_pitch(mut w.random) }) }
+    if ordeal.hisses { w.herd.note(.Sound { sound: entity.HISS, from: .Player, at: person.at, volume: entity.HISS_LOUDNESS, pitch: entity.hiss_pitch(mut w.random) }) }
     for (low, high) in ordeal.used_up { w.used_coolants.push((low, high, true)) }
     let cold = w.players[i].plight.thaw(n, touched.any({ part => part.snow }), (w.tick - w.players[i].born).to_i32())
     if was_frozen || w.players[i].plight.frost > 0 {

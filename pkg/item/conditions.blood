@@ -17,13 +17,23 @@ enum Condition {
     Tool { trials: Vec<Trial> }
     /// Somebody struck the blow himself, and what he holds in the main hand passes these.
     Weapon { trials: Vec<Trial> }
-    /// Whether the entity that it is about burns.
+    /// Whether the entity that it is about burns, is young, or is shorn.
     Burning { is_on_fire: bool }
+    Young { is_young: bool }
+    Shorn { is_shorn: bool }
+    /// A component of that entity, by its full name, is one of these.
+    Trait { id: str, values: Vec<str> }
+    /// A player struck it not long before it died.
+    KilledByPlayer
+    /// By the level of an enchantment on the tool: without it, or with level 1 and for each further one.
+    ChanceByCharm { charm: u32, without: f32, base: f32, step: f32 }
     Somebody
     /// The damage is in all of these groups, or not in them.
     Harm { groups: Vec<Group> }
     /// The entity that it is about is of one of these kinds.
     Kind { kinds: Vec<u32> }
+    /// Whoever hurt it is of one of these kinds.
+    Striker { kinds: Vec<u32> }
     Biome { biomes: Vec<u32> }
     /// From and up to, for x, y and z.
     Place { limits: [(f64, f64); 3] }
@@ -59,7 +69,13 @@ pub trait Around {
     fn harm(s: Self) -> Option<u32>
     /// The number of the kind of entity.
     fn kind_of_entity(s: Self) -> Option<u32>
+    fn kind_of_striker(_s: Self) -> Option<u32> { .None }
     fn is_burning(s: Self) -> Option<bool>
+    fn is_young(_s: Self) -> Option<bool> { .None }
+    fn is_shorn(_s: Self) -> Option<bool> { .None }
+    /// What a component of the entity that it is about says, for example `minecraft:sheep/color`.
+    fn trait_of_entity(_s: Self, _id: str) -> Option<str> { .None }
+    fn is_killed_by_player(_s: Self) -> bool { false }
     /// The number of the biome where it happens.
     fn biome(s: Self) -> Option<u32>
     fn place(s: Self) -> Option<[f64; 3]>
@@ -125,6 +141,15 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
             .ChanceByLevel { charm: names.enchantment(value)?, chances: [(chance.as_f64() ?? 0.0).to_f32() for chance in chances] }
         },
         "random_chance" => .Chance { chance: read_chance(value)? },
+        "killed_by_player" => .KilledByPlayer,
+        "random_chance_with_enchanted_bonus" => {
+            let grown = value.get("enchanted_chance") ?? .Null
+            let kind = type_of(grown)
+            let (base, step) = if grown.as_f64() is .Some(same) { (same, 0.0f64) } else if kind == "linear" {
+                (number(grown, "base") ?? 0.0, number(grown, "per_level_above_first") ?? 0.0)
+            } else { fail BadTable { message: "Papercut cannot work out a chance of the type '$kind'" } }
+            .ChanceByCharm { charm: names.enchantment(value)?, without: (number(value, "unenchanted_chance") ?? 0.0).to_f32(), base: base.to_f32(), step: step.to_f32() }
+        },
         "damage_source_properties" => match value.get_view("predicate") {
             .Some(.Object { keys, values }) => if keys.len() != 1 { .Never } else if keys[0] == "tags" { .Harm { groups: names.groups_of(values[0]) } }
                 // Whoever asks hits with his own hand.
@@ -140,11 +165,18 @@ fn read_condition(value: std.json.Value, names: Names) -> Condition fails { BadT
             match text(value, "entity") {
                 .Some("this") => read_entity(predicate, names),
                 .Some("direct_attacker") => read_striker(predicate, names)?,
+                .Some("attacker") => if only_kind(predicate) is .Some(field) { .Striker { kinds: names.numbers_in("entity_type", texts(predicate, field)) } } else if is_empty(predicate) { .Somebody } else { .Never },
                 _ => if is_empty(predicate) { .Somebody } else { .Never },
             }
         },
         other => fail BadTable { message: "there is no condition of the type '$other'" },
     }
+}
+
+/// The field that asks for the kind, if nothing else is asked.
+fn only_kind(predicate: std.json.Value) -> Option<str> {
+    let .Object { keys, .. } = predicate else { return .None }
+    if keys.len() == 1 && pack.short_id(keys[0]) == "entity_type" { .Some(keys[0].clone()) } else { .None }
 }
 
 fn is_empty(predicate: std.json.Value) -> bool { if predicate is .Object { keys, .. } { keys.len() == 0 } else { true } }
@@ -157,6 +189,8 @@ fn read_entity(predicate: std.json.Value, names: Names) -> Condition {
         terms.push(match pack.short_id(keys[i]) {
             "entity_type" => .Kind { kinds: names.numbers_in("entity_type", texts(predicate, keys[i])) },
             "flags" => read_flags(values[i]),
+            "components" => .AllOf { terms: read_traits(values[i]) },
+            "type_specific/sheep" => if truth(values[i].get("sheared") ?? .Null) is .Some(is_shorn) { .Shorn { is_shorn } } else { .Never },
             _ => .Never,
         })
     }
@@ -166,8 +200,18 @@ fn read_entity(predicate: std.json.Value, names: Names) -> Condition {
 fn read_flags(flags: std.json.Value) -> Condition {
     if is_empty(flags) { return .Somebody }
     let .Object { keys, values } = flags else { return .Never }
-    if keys.len() != 1 || keys[0] != "is_on_fire" { return .Never }
-    if truth(values[0]) is .Some(is_on_fire) { .Burning { is_on_fire } } else { .Never }
+    let terms: Vec<Condition> = []
+    for i in 0..keys.len() {
+        let .Some(is_so) = truth(values[i]) else { return .Never }
+        terms.push(match keys[i] { "is_on_fire" => .Burning { is_on_fire: is_so }, "is_baby" => .Young { is_young: is_so }, _ => .Never })
+    }
+    .AllOf { terms }
+}
+
+/// One name or a list of them for each component.
+fn read_traits(wanted: std.json.Value) -> Vec<Condition> {
+    let .Object { keys, .. } = wanted else { return [.Never] }
+    [.Trait { id: pack.full_id(keys[i]), values: texts(wanted, keys[i]) } for i in 0..keys.len()]
 }
 
 /// Of whoever struck the blow only the main hand can be asked about.
@@ -299,6 +343,14 @@ fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Ra
             trials.all({ trial => trial.passes(weapon, around) })
         },
         .Burning { is_on_fire } => around.is_burning() == .Some(is_on_fire),
+        .Young { is_young } => around.is_young() == .Some(is_young),
+        .Shorn { is_shorn } => around.is_shorn() == .Some(is_shorn),
+        .Trait { id, values } => if around.trait_of_entity(id) is .Some(own) { values.any({ value => pack.full_id(value) == pack.full_id(own) }) } else { false },
+        .KilledByPlayer => around.is_killed_by_player(),
+        .ChanceByCharm { charm, without, base, step } => {
+            let level = around.level_of(charm)
+            r.float() < (if level > 0 { base + step * (level - 1).to_f32() } else { without })
+        },
         .Somebody => around.is_somebody(),
         .Harm { groups } => {
             let .Some(harm) = around.harm() else { return false }
@@ -311,6 +363,7 @@ fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Ra
             true
         },
         .Kind { kinds } => if around.kind_of_entity() is .Some(kind) { kinds.contains(kind) } else { false },
+        .Striker { kinds } => if around.kind_of_striker() is .Some(kind) { kinds.contains(kind) } else { false },
     }
 }
 
@@ -318,7 +371,7 @@ fn Condition.holds<A: Around>(c: Condition, around: A, level: i32, mut r: rng.Ra
 /// Whether Papercut can tell if it is so for an enchantment.
 fn Condition.is_clear(c: Condition) -> bool {
     match c {
-        .Never | .Weapon { .. } | .Burning { .. } => false,
+        .Never | .Weapon { .. } | .Burning { .. } | .Young { .. } | .Shorn { .. } | .Trait { .. } | .KilledByPlayer => false,
         .AnyOf { terms } | .AllOf { terms } | .NoneOf { terms } => {
             for term in terms { if !term.is_clear() { return false } }
             true

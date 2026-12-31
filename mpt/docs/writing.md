@@ -160,6 +160,13 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   recorded ones by distribution. A server with the right behaviour fails such a check once in a million, and a small
   difference can stay hidden. [`protocol.md`](protocol.md) has the statistics.
 
+## Natural spawning
+
+Mobs do not spawn by themselves until `player.command("gamerule spawn_mobs true")`, and what comes then is chance.
+`server.spawnInChunk([1, 0], "monster", { seed: "1", times: 500 })` runs only the part of one chunk and one category,
+which the same seed makes the same each time, see [`protocol.md`](protocol.md#spawning-in-one-chunk). Spawning picks a
+height between the bottom of the world and the ground, so a floor near `y = -127` needs far fewer `times`.
+
 ## The connection itself
 
 ```ts
@@ -255,6 +262,15 @@ Two layers come last. `block-entities` has the data of chests, spawners, vaults,
 `updates` has the scheduled ticks and the blocks that look at their neighbours once the chunk is ready, such as water that
 starts to flow. As long as a server does not have them, the comparison says so and exits with 1: choose the layers with
 `--layer`.
+
+The layers `mobs` and `structure-mobs` have a line for each mob that a new chunk gets, and for each entity that its
+features add. They are not recorded, and only `live` compares them. About one chunk in ten tries to make mobs, so with
+`--layer mobs` alone only such chunks are drawn:
+
+```sh
+just mpt worldgen live --layer mobs --time 300 --bugs 20
+just mpt worldgen live --layer structure-mobs --structures villages
+```
 
 The layer `features` has the trees, ores and everything else that is placed on the terrain. It takes much longer than
 the others, so it has worlds of its own, `features-...`, and is best compared alone:

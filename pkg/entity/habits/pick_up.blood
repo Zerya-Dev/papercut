@@ -1,0 +1,88 @@
+namespace entity
+
+/// Takes what lies beside it, if `CanPickUpLoot` says so.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PickUp {}
+
+const REACH_OF_HANDS: f64 = 1.0
+
+fn PickUp.end_turn<T>(_h: PickUp, s: Scene<T>, l: Life, body: Body, mut out: Out) {
+    if !l.parts.basics.picks_up || !s.mobs_grief || !l.is_alive() { return }
+    let box = body.box()
+    let area = Box { low: Spot { x: box.low.x - REACH_OF_HANDS, z: box.low.z - REACH_OF_HANDS, ..box.low }, high: Spot { x: box.high.x + REACH_OF_HANDS, z: box.high.z + REACH_OF_HANDS, ..box.high } }
+    out.wish = .Some(Wish { mob: l.id, errand: .Gather { area } })
+}
+
+/// Where a mob would put something, and how much of it.
+@derive(Copy, Eq, Show)
+struct Want { place: u8, count: u8 }
+
+/// Whether it takes something that lies there, by what it is and what it has at that place already.
+fn Life.want(l: Life, kind: Kind, shelf: item.Shelf, stack: item.Stack) -> Option<Want> {
+    let own = shelf.get(stack).place ?? item.MAIN_HAND
+    let place = if l.can_use(kind, own) { own } else { item.MAIN_HAND }
+    if kind.gear.refuses.contains(stack.item) || !l.fits(kind, shelf, stack, place) { return .None }
+    let in_hand = Want { place: item.MAIN_HAND, count: stack.count }
+    if place < item.FEET_PLACE { return if l.would_change(kind, shelf, stack, place) { .Some(Want { place, ..in_hand }) } else { .None } }
+    if l.would_change(kind, shelf, stack, place) { return .Some(Want { place, count: 1 }) }
+    // Armour that it does not put on it carries, if it can.
+    if place <= item.BODY_PLACE && l.worn_at(item.MAIN_HAND).is_empty() { .Some(in_hand) } else { .None }
+}
+
+/// Whether this comes to a place instead of what is there.
+fn Life.would_change(l: Life, kind: Kind, shelf: item.Shelf, new: item.Stack, place: u8) -> bool {
+    let old = l.worn_at(place)
+    if old.is_empty() { return true }
+    let is_stuck = place == item.SECOND_HAND || place == item.SADDLE_PLACE || place != item.MAIN_HAND && shelf.stays_on(old)
+    !is_stuck && l.rank(kind, shelf, new, place) > l.rank(kind, shelf, old, place)
+}
+
+/// How good something is at its place. What stands first here counts most.
+@derive(Copy, Eq, Ord, Show)
+struct Rank { is_preferred: bool, value: f64, toughness: f64, charms: u64, condition: i64, is_named: bool }
+
+fn Life.rank(l: Life, kind: Kind, shelf: item.Shelf, stack: item.Stack, place: u8) -> Rank {
+    let is_weapon = place == item.MAIN_HAND
+    Rank {
+        is_preferred: is_weapon && kind.gear.prefers.contains(stack.item),
+        value: l.value_with(kind, shelf, stack, place, if is_weapon { .AttackDamage } else { .Armor }),
+        toughness: if is_weapon { 0.0 } else { l.value_with(kind, shelf, stack, place, .ArmorToughness) },
+        charms: shelf.get(stack).charms.len(),
+        condition: -stack.worn.to_i64(),
+        is_named: shelf.component(stack, NAME).is_some(),
+    }
+}
+
+/// Its attribute if it had nothing but this. Enchantments do not count.
+fn Life.value_with(l: Life, kind: Kind, shelf: item.Shelf, stack: item.Stack, place: u8, attribute: Attribute) -> f64 {
+    let own = attribute.place()
+    let tuned = Tuned { place: own, base: l.tuning.get(own, kind.usual(own)).base }
+    for boost in shelf.get(stack).boosts {
+        if boost.places >> place & 1 == 0 || place_of_attribute(boost.attribute) != .Some(own) { continue }
+        tuned.modifiers.push(Modifier { id: boost.id.clone(), amount: boost.amount, operation: operation_of(boost.operation) })
+    }
+    tuned.value()
+}
+
+const NAME: str = "minecraft:custom_name"
+const LET_GO: f32 = 0.1
+
+/// What came of it: so many are taken, and what it had before falls down.
+@derive(Copy, Eq, Show)
+pub struct Haul { pub count: u8, pub dropped: item.Stack = item.Stack {} }
+
+/// Takes from a stack that lies beside the mob what it wants, or nothing.
+pub fn Entities.gather(mut e: Entities, rules: Rules, shelf: item.Shelf, i: u64, stack: item.Stack) -> Option<Haul> {
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    if kind.gear.young_rider_refuses.contains(stack.item) && e.lives[i].is_young() && e.rides.vehicle_of(e.lives[i].id).is_some() { return .None }
+    let want = e.lives[i].want(kind, shelf, stack)?
+    let old = e.lives[i].worn_at(want.place)
+    let haul = Haul { count: want.count }
+    // What does not fall down is gone for good.
+    if !old.is_empty() && std.num.max(e.lives[i].random.float() - LET_GO, 0.0) < e.lives[i].drop_chance(want.place) { haul.dropped = old }
+    e.put_on(rules, shelf, i, want.place, stack.of(want.count))
+    e.lives[i].set_drop_chance(want.place, SURE_CHANCE)
+    e.lives[i].parts.basics.stays = true
+    .Some(haul)
+}

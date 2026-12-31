@@ -97,3 +97,72 @@ test("breeding: a spawn egg on a cow makes a calf", async ({ scene, player, step
   check("both", (await server.entities("cow")).map(({ pos, yaw, growth, love }) => ({ pos, yaw, growth, love })))
   check("the calf", player.entity("cow#2")?.variant)
 })
+
+const FOODS = {
+  sheep: ["wheat_seeds", "carrot", "wheat"],
+  chicken: ["wheat", "carrot", "wheat_seeds", "melon_seeds", "pumpkin_seeds", "beetroot_seeds", "torchflower_seeds", "pitcher_pod"],
+  pig: ["wheat", "golden_carrot", "carrot", "potato", "beetroot"],
+} as const
+
+type Animal = keyof typeof FOODS
+
+for (const [kind, foods] of Object.entries(FOODS) as [Animal, readonly string[]][]) {
+  test(`breeding: what a ${kind} eats`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await player.command("gamemode survival")
+    await player.moveTo("0.5 1 0.5")
+    const animal = await scene.spawn(kind, "2.5 1 0.5", "{NoAI:1b}")
+    await step(1)
+    for (const food of foods) {
+      await player.command(`data merge entity @e[type=${kind},limit=1] {InLove:0}`)
+      await player.command(`item replace entity @s weapon.mainhand with ${food} 2`)
+      await step(1)
+      await player.interact(animal)
+      await step(1)
+      check(`after ${food}`, { love: (await server.entities(kind))[0]!.love, held: player.inventory })
+    }
+    check("the hearts", player.saw("entity").filter((probe) => probe.change === "event"))
+  })
+
+  test(`breeding: a baby ${kind} is fed`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 9 })
+    await player.command("gamemode survival")
+    await player.moveTo("0.5 1 0.5")
+    await player.give(foods.at(-1)!, 3)
+    const baby = await scene.spawn(kind, "2.5 1 0.5", "{NoAI:1b,Age:-24000}")
+    await step(1)
+    for (const time of ["first", "second"]) {
+      await player.interact(baby)
+      await step(5)
+      check(`after the ${time} time`, { growth: (await server.entities(kind))[0]!.growth, held: player.inventory })
+    }
+  })
+}
+
+/** Both parents are alike where the baby would take one of them by chance. */
+const PAIRS: [name: string, kind: Animal, food: string, one: string, other: string][] = [
+  ["two chickens", "chicken", "wheat_seeds", 'variant:"cold"', 'variant:"cold"'],
+  ["two pigs", "pig", "carrot", 'variant:"warm"', 'variant:"warm"'],
+  ["two sheep of one colour", "sheep", "wheat", "Color:12b", "Color:12b"],
+  ["a red and a yellow sheep", "sheep", "wheat", "Color:14b", "Color:4b"],
+  ["a white and a black sheep", "sheep", "wheat", "Color:0b", "Color:15b"],
+]
+
+for (const [name, kind, food, one, other] of PAIRS) {
+  test(`breeding: ${name} have a baby`, async ({ scene, player, server, step, check }) => {
+    await scene.floor("stone", { size: 13 })
+    await player.command("gamemode survival")
+    await player.moveTo("0.5 1 0.5")
+    await player.give(food, 2)
+    const first = await scene.spawn(kind, "2.5 1 1.5", `{${CANNOT_WALK},${one}}`)
+    const second = await scene.spawn(kind, "2.5 1 -0.5", `{${CANNOT_WALK},${other}}`)
+    await step(2)
+    await player.interact(first)
+    await player.interact(second)
+    await step(100)
+    check("how many", (await server.entities(kind)).length)
+    const baby = player.entity(`${kind}#3`)
+    check("the baby", { baby: baby?.baby, variant: baby?.variant })
+    check("food left", player.inventory)
+  })
+}

@@ -1,0 +1,186 @@
+namespace world
+
+const STRUCK: f64 = 0.4000000059604645
+const HIGHEST_THROW: f64 = 0.4
+
+/// What somebody keeps of his way after a blow with a weapon that throws.
+const KEPT_WAY: f64 = 0.6
+
+/// The damage that a blow with this does.
+fn World.harm_with(w: World, blocks: Blocks, held: item.Stack, usual: entity.Harm) -> entity.Harm {
+    if blocks.shelf(w.variants).get(held).strikes_as is .Some(number) { blocks.entities.harm_of(number) ?? usual } else { usual }
+}
+
+/// The kinds of the two, first of the one who strikes.
+fn World.types_of(w: World, blocks: Blocks, striker: Being, victim: Being) -> (u32, u32) { (w.type_of(blocks, striker), w.type_of(blocks, victim)) }
+
+/// What the enchantments of `tool` can ask about.
+fn Blocks.blow(blocks: Blocks, variants: item.Variants, tool: item.Stack, harm: entity.Harm, types: (u32, u32)) -> item.Blow {
+    item.Blow { shelf: blocks.shelf(variants), tool, harm: .Some(blocks.entities.harm(harm).number), striker: .Some(types.0), victim: .Some(types.1) }
+}
+
+/// After a blow that hurt: first what the victim wears answers, then the weapon does the rest.
+fn World.answer_blow(mut w: World, blocks: Blocks, striker: Being, victim: Being, harm: entity.Harm) {
+    let worn = w.outfit_of(victim)
+    for place in 0..item.PLACES { if !worn[place].is_empty() { w.act_after_blow(blocks, .Victim, worn[place], place.to_u8(), striker, victim, harm) } }
+    let held = w.outfit_of(striker)[0]
+    if !held.is_empty() { w.act_after_blow(blocks, .Striker, held, item.MAIN_HAND, striker, victim, harm) }
+}
+
+fn World.act_after_blow(mut w: World, blocks: Blocks, from: item.Side, stack: item.Stack, place: u8, striker: Being, victim: Being, harm: entity.Harm) {
+    let types = w.types_of(blocks, striker, victim)
+    let blow = blocks.blow(w.variants, stack, harm, types)
+    let deeds = blocks.shelf(w.variants).after_blow(stack, place, from, blow, mut w.random.source)
+    let (owner, other) = if from == .Victim { (victim, striker) } else { (striker, victim) }
+    for deed in deeds {
+        match deed {
+            .Ignite { to, seconds } => w.ignite(blocks, if to == from { owner } else { other }, (seconds * TICKS_IN_SECOND.to_f32()).to_i32()),
+            .Hurt { to, harm: name, least, most } => {
+                let who = if to == from { owner } else { other }
+                let share = match who { .Mob { i } => w.herd.lives[i].random.float(), .Player { .. } => w.random.float() }
+                if blocks.entities.harm_of(name) is .Some(kind) { let _ = w.hurt_by(blocks, who, owner, kind, least + share * (most - least)) }
+            },
+            .Wear { points } => match owner {
+                .Player { i } => w.wear(blocks, i, place, points.to_u32()),
+                .Mob { i } => w.herd.wear(blocks.entities, blocks.shelf(w.variants), i, place, points.to_u32(), mut w.random.source),
+            },
+        }
+    }
+}
+
+fn World.ignite(mut w: World, blocks: Blocks, who: Being, ticks: i32) {
+    match who {
+        .Player { i } => {
+            w.players[i].plight.ignite(w.nature(blocks, i), ticks)
+            w.players[i].changed = true
+        },
+        .Mob { i } => w.herd.ignite(blocks.entities, i, ticks),
+    }
+}
+
+/// `by` hurts `who`, with what is in his hand.
+fn World.hurt_by(mut w: World, blocks: Blocks, who: Being, by: Being, harm: entity.Harm, amount: f32) -> bool {
+    w.hurt(blocks, who, harm, amount, w.culprit(by))
+}
+
+fn World.culprit(w: World, by: Being) -> Culprit {
+    let (one, at): (Entity, entity.Spot) = match by {
+        .Player { i } => (.Player { id: w.players[i].id }, w.players[i].person().at),
+        .Mob { i } => (.Mob { id: w.herd.lives[i].id }, w.herd.bodies[i].at),
+    }
+    Culprit { by: .Some(one), direct: .Some(one), from: .Some(at) }
+}
+
+fn World.hurt(mut w: World, blocks: Blocks, who: Being, harm: entity.Harm, amount: f32, by: Culprit) -> bool {
+    match who {
+        // TODO: players who fight each other.
+        .Player { i } => w.hurt_player_by(blocks, i, harm, amount, by),
+        .Mob { i } => {
+            let blame: entity.Blame = match by.by { .Some(.Player { .. }) => .Player, .Some(.Mob { .. }) => .Mob, _ => .Nobody }
+            let hit = entity.Hit { harm, amount, from: by.from, origin: by.origin(), blame, is_hard: w.difficulty == .Hard }
+            if by.by is .Some(.Player { id }) && w.find_player(id) is .Some(k) { hit.weapon = w.players[k].bag.held() }
+            if w.striker(by) is .Some(striker) && !blocks.entities.harm(harm).ignores_armor {
+                hit.armor_share = .Some(w.pierced(blocks, striker, who, harm, w.herd.armor_share(blocks.entities, i, hit)))
+            }
+            w.hurt_mob(blocks, i, hit)
+        },
+    }
+}
+
+fn World.held_by(w: World, who: Option<Entity>) -> Option<item.Stack> { .Some(if w.being_of(who?) is .Some(one) { w.outfit_of(one)[0] } else { item.Stack {} }) }
+
+/// Who hits with something in his hand.
+fn World.striker(w: World, by: Culprit) -> Option<Being> {
+    let who = w.being_of(by.direct?)?
+    if w.outfit_of(who)[0].is_empty() { .None } else { .Some(who) }
+}
+
+/// What a weapon leaves of the share that armor takes.
+fn World.pierced(mut w: World, blocks: Blocks, by: Being, who: Being, harm: entity.Harm, share: f32) -> f32 {
+    let (held, types) = (w.outfit_of(by)[0], w.types_of(blocks, by, who))
+    let blow = blocks.blow(w.variants, held, harm, types)
+    std.num.clamp(blocks.shelf(w.variants).enchant(held, .ArmorShare, .None, share, blow, mut w.random.source), 0.0, 1.0)
+}
+
+/// What a mob does with its arms to a player or another mob. Only what is in its main hand counts, and does not wear.
+/// TODO: a spear hits like any other item, see `docs/entities.md`.
+fn World.strike(mut w: World, blocks: Blocks, i: u64, target: i32, spreads_fire: f32) -> bool {
+    let striker = w.herd.lives[i]
+    let (at, yaw, burns, held) = (w.herd.bodies[i].at, w.herd.bodies[i].yaw, striker.plight.fire > 0, striker.worn_at(item.MAIN_HAND))
+    let kind = blocks.entities.kinds[striker.kind.to_u64()]
+    let amount = striker.tuning.value_at(entity.STRIKE_DAMAGE, kind.usual(entity.STRIKE_DAMAGE)).to_f32()
+    let push = striker.tuning.value_at(entity.STRIKE_KNOCKBACK, kind.usual(entity.STRIKE_KNOCKBACK)).to_f32()
+    let player = w.people.find_index({ p => p.id == target })
+    let victim: Being = if player is .Some(k) { .Player { i: k } } else { .Mob { i: w.herd.find(target) ?? { return false } } }
+    let harm = w.harm_with(blocks, held, .Mob)
+    if !held.is_empty() {
+        let types = w.types_of(blocks, .Mob { i }, victim)
+        let blow = blocks.blow(w.variants, held, harm, types)
+        let shelf = blocks.shelf(w.variants)
+        amount = shelf.enchant(held, .Damage, .None, amount, blow, mut w.random.source)
+        push = shelf.enchant(held, .Knockback, .None, push, blow, mut w.random.source)
+    }
+    if !w.hurt_by(blocks, victim, .Mob { i }, harm, amount) { return false }
+    if push > 0.0 {
+        let (turn, strength) = (yaw * RADIANS, push.to_f64() / 2.0)
+        match victim {
+            .Player { i: k } => w.push_player(blocks, k, strength, blocks.entities.circle.sin(turn).to_f64(), -blocks.entities.circle.cos(turn).to_f64(), false),
+            .Mob { i: k } => w.herd.knock_back(blocks.entities, k, strength, yaw),
+        }
+        w.herd.bodies[i].velocity.x *= KEPT_WAY
+        w.herd.bodies[i].velocity.z *= KEPT_WAY
+    }
+    w.answer_blow(blocks, .Mob { i }, victim, harm)
+    if burns && held.is_empty() && w.herd.lives[i].random.float() < spreads_fire * w.hardness(at) { w.ignite(blocks, victim, 2 * w.hardness(at).to_i32() * TICKS_IN_SECOND) }
+    if player is .Some(k) { w.people[k] = w.players[k].person() }
+    true
+}
+
+/// A blow from this place throws him away from it, one from nowhere to any side.
+fn World.throw_player(mut w: World, blocks: Blocks, i: u64, from: Option<entity.Spot>) {
+    let p = w.players[i]
+    let (x, z) = if from is .Some(spot) { (spot.x - p.x, spot.z - p.z) } else { (0.0f64, 0.0f64) }
+    w.push_player(blocks, i, STRUCK, x, z, from.is_some())
+}
+
+/// Clients hear how fast he is after everybody else has acted, and pushed him too.
+fn World.settle_throws(mut w: World) {
+    for k in w.throws {
+        if w.outputs[k] is .PlayerThrown { player, tilt, .. } && w.find_player(player) is .Some(i) {
+            let velocity = if w.vehicle_of(player).is_some() { entity.Spot {} } else { w.players[i].drift.plus(w.herd.shove_of(i)) }
+            w.outputs[k] = .PlayerThrown { player, tilt, velocity }
+        }
+    }
+}
+
+/// Pushes him away from (x, z), which is counted from where he stands. His client moves him, so the server keeps only what `Entities.push_from`
+/// needs.
+fn World.push_player(mut w: World, blocks: Blocks, i: u64, strength: f64, from_x: f64, from_z: f64, is_seen: bool) {
+    let p = w.players[i]
+    let power = strength * (1.0 - p.value(.KnockbackResistance))
+    if power <= 0.0 { return }
+    let (x, z) = (from_x, from_z)
+    while x * x + z * z < 0.00001 {
+        x = (w.random.double() - w.random.double()) * 0.01
+        z = (w.random.double() - w.random.double()) * 0.01
+    }
+    let length = (x * x + z * z).sqrt()
+    let drift = p.drift.plus(w.herd.take_shove(i))
+    let falls = if p.drift.y != 0.0 { p.drift.y } else { ((if p.stands { 0.0 } else { p.y - p.tick_start.y }) - entity.PERSON_WEIGHT) * entity.PERSON_FALL_DRAG }
+    let player = p.id
+    let tilt: Option<f32> = if is_seen { .Some((blocks.entities.circle.angle(z, x) * DEGREES - p.yaw.to_f64()).to_f32()) } else { .None }
+    let velocity = entity.Spot {
+        x: drift.x / 2.0 - x / length * power, y: if p.stands { std.num.min(HIGHEST_THROW, falls / 2.0 + power) } else { falls },
+        z: drift.z / 2.0 - z / length * power,
+    }
+    w.players[i].drift = velocity
+    w.players[i].changed = true
+    for k in w.throws {
+        if w.outputs[k] is .PlayerThrown { player: thrown, tilt: before, .. } && thrown == player {
+            w.outputs[k] = .PlayerThrown { player, tilt: if is_seen { tilt } else { before }, velocity }
+            return
+        }
+    }
+    w.throws.push(w.outputs.len())
+    w.outputs.push(.PlayerThrown { player, tilt, velocity })
+}

@@ -12,7 +12,8 @@ if (has("--broken")) {
   process.exit(3)
 }
 
-const layers = option("--layers")?.split(",") ?? ["noise-biomes", "terrain", "heightmaps"]
+const without = option("--without")?.split(",") ?? []
+const layers = (option("--layers")?.split(",") ?? ["noise-biomes", "terrain", "heightmaps"]).filter((layer) => !without.includes(layer))
 /** From this layer on, its ground is one block too high wherever x is odd. */
 const wrong = option("--wrong")
 const [bottom, height] = [-8, 32]
@@ -40,6 +41,12 @@ const textsOf = {
   ] : [],
   "block-entities": ([x, z]: Chunk) => [`${x * 16} 1 ${z * 16} minecraft:chest {LootTable:"minecraft:chests/${wrong === "block-entities" ? "ruin" : "hut"}",LootTableSeed:${x + z}L}`],
   updates: ([x, z]: Chunk) => [`${x * 16} 1 ${z * 16} ${wrong === "updates" ? "mark" : "fluid minecraft:water 0"}`],
+  "structure-mobs": ([x, z]: Chunk) => [`chest_minecart ${x * 16}.5 1.0 ${z * 16}.5 0.0 LootTableSeed=${x + z}`],
+  mobs: ([x, z]: Chunk) => {
+    const lines = ["cow", "pig", "sheep"].map((kind, at) => `${kind} ${x * 16 + at}.0 1.0 ${z * 16}.0 90.0 0.1 right age=0 variant=temperate`)
+    if (wrong === "mobs") lines[1] = lines[1]!.replace("90.0", "91.0").replace("temperate", "warm")
+    return has("--fewer") ? lines.toSpliced(1, 1) : lines
+  },
   references: ([x, z]: Chunk) => [x - 1, x].filter((start) => isStart([start, z])).map((start) => `minecraft:hut ${start} ${z}`),
 }
 const isText = (layer: string): layer is keyof typeof textsOf => layer in textsOf
@@ -73,7 +80,7 @@ function answer(method: string, params: { seed: string; structures?: string[]; r
     case "hello":
       return {
         protocol: 1, engine: "fake", engineVersion: "1", minecraft: "26.4.1", layers, structureSets: option("--sets")?.split(","),
-        extensions: has("--ties") ? ["vanilla:ties", "vanilla:traits", "vanilla:structures"] : [],
+        extensions: has("--ties") ? ["vanilla:ties", "vanilla:traits", "vanilla:structures", "vanilla:spawning"] : [],
       }
     case "world":
       seed = BigInt(params.seed)
@@ -93,6 +100,8 @@ function answer(method: string, params: { seed: string; structures?: string[]; r
       return Array.from({ length: side ** 2 }, (_, at): Chunk => [x - radius + Math.floor(at / side), z - radius + (at % side)])
         .filter(isStart).map((chunk) => ({ structure: "minecraft:hut", chunk, touches: [chunk, [chunk[0] + 1, chunk[1]]] }))
     }
+    case "vanilla:spawning":
+      return params.chunks.map(([x]) => x % 3 === 0)
     case "vanilla:ties":
       return params.chunks.map(([x]) => (Math.abs(x) === Number(option("--ties")) ? [[x * 16, 0, 0]] : []))
     default:

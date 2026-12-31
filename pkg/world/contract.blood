@@ -77,6 +77,8 @@ pub enum Input {
     ArrangeBook { player: PlayerId, book: u8, look: item.BookLook }
     /// A button that is no slot, such as the next page of a book.
     PressInWindow { player: PlayerId, window: u8, button: i32 }
+    /// The client of a player on a vehicle says where that is.
+    Drive { player: PlayerId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool }
 }
 
 /// Who did it, or nobody if a tool did.
@@ -88,7 +90,7 @@ pub fn Input.player(input: Input) -> Option<PlayerId> {
             | .ClickBag { player, .. } | .CloseBag { player } | .ThrowHeld { player, .. } | .SwapHands { player }
             | .PickBlock { player, .. } | .Respawn { player } | .UseItem { player, .. } | .LetGo { player } | .Loaded { player }
             | .LayRecipe { player, .. } | .SeeRecipe { player, .. } | .ArrangeBook { player, .. }
-            | .Chat { player, .. } | .Command { player, .. } | .Complete { player, .. } | .WriteSign { player, .. } | .PressInWindow { player, .. } => .Some(player),
+            | .Chat { player, .. } | .Command { player, .. } | .Complete { player, .. } | .WriteSign { player, .. } | .PressInWindow { player, .. } | .Drive { player, .. } => .Some(player),
         .ToolSetBlock { .. } => .None,
     }
 }
@@ -110,14 +112,16 @@ pub struct Spawn {
     pub health: Option<f32> = .None,
     pub has_ai: bool = true,
     pub is_silent: bool = false,
-    /// Ticks until it is grown up, below 0, or until it can be fed again.
-    pub growth: i32 = 0,
-    /// Ticks for which it looks for a partner.
-    pub love: i32 = 0,
+    /// Only what its kind has counts.
+    pub parts: entity.Parts = entity.Parts.new(),
     /// Its flames, air and frost.
     pub plight: entity.Plight = entity.Plight.new(),
-    /// Base values of attributes, by their names without `minecraft:`.
-    pub attributes: Vec<(str, f64)> = [],
+    /// Bases and modifiers of attributes, by their places in `entity.ATTRIBUTES`.
+    pub values: Vec<(u8, f64)> = [],
+    pub modifiers: Vec<(u8, entity.Modifier)> = [],
+    pub gear: entity.KeptGear = entity.KeptGear {},
+    /// What chance decides about it follows from this way into the world. Without one it is as described here.
+    pub way: Option<entity.Way> = .None,
     /// Only for items: what lies there, for how long already, and how long until somebody can take it.
     pub stack: item.Kept = item.Kept {},
     pub age: i32 = 0,
@@ -133,6 +137,8 @@ pub struct Spawn {
     pub harm: Option<entity.Blow> = .None,
     /// Starts its random numbers anew after it was made, to compare it with vanilla.
     pub seed: Option<i64> = .None,
+    /// Only for mobs: whoever comes sitting on it.
+    pub riders: Vec<Spawn> = [],
 }
 
 /// The game modes that Papercut knows.
@@ -141,6 +147,9 @@ pub enum Mode { Creative, Spectator, Survival, Adventure }
 
 @derive(Copy, Eq, Show, Syntax, bind.Pack)
 pub enum Difficulty { Peaceful, Easy, Normal, Hard }
+
+/// As `entity.Scene.difficulty`.
+fn Difficulty.step(d: Difficulty) -> u8 { match d { .Peaceful => 0, .Easy => 1, .Normal => 2, .Hard => entity.HARD } }
 
 fn Difficulty.scale(d: Difficulty, damage: f32) -> f32 {
     match d { .Peaceful => 0.0, .Easy => std.num.min(damage / 2.0 + 1.0, damage), .Normal => damage, .Hard => damage * 3.0 / 2.0 }
@@ -160,7 +169,7 @@ pub enum Sound { On, Off, Note { note: u8 } }
 /// A part of a message: text as it is, a number, a key of the client's language file, a list of names, an item in
 /// brackets and with its color, or data.
 @derive(Eq, Show)
-pub enum Word { Text { text: str }, Number { number: i64 }, Float { number: f32 }, Double { number: f64 }, Key { key: str }, FallingBlock { key: str }, Names { names: Vec<str> }, Item { name: item.Called, color: str }, Called { name: item.Called }, Data { text: str } }
+pub enum Word { Text { text: str }, Number { number: i64 }, Float { number: f32 }, Double { number: f64 }, Key { key: str }, FallingBlock { key: str }, Names { names: Vec<str> }, Item { name: item.Called, color: str }, Called { name: item.Called }, Enchantment { name: item.Called, color: str, level: Option<i32> }, Data { text: str } }
 
 /// What observers learn after a tick, in sending order. Block changes hold only the final state, as in vanilla.
 @derive(Eq, Show)
@@ -178,13 +187,21 @@ pub enum Output {
     PlayerMoved { player: PlayerId }
     /// The server moved the player, so the player must be told too.
     PlayerTeleported { player: PlayerId }
+    /// Who sits on this vehicle by now. He got on or off, so he learns it in order with where he is.
+    RidersTold { player: PlayerId, vehicle: i32, riders: Vec<i32> }
+    /// The same when the vehicle is gone, together with where he is now. It stands between the last events of the vehicle.
+    Unseated { player: PlayerId, vehicle: i32, riders: Vec<i32> }
+    /// His client has to put the vehicle back to where the world has it.
+    VehiclePutBack { player: PlayerId, at: entity.Spot, yaw: f32, pitch: f32 }
+    /// A blow pushes the vehicle that he steers, and only his client can move that.
+    VehiclePushed { player: PlayerId, vehicle: i32, velocity: entity.Spot }
     Message { player: PlayerId, text: str }
     Said { player: PlayerId, text: str }
-    /// Others see how far this player has broken it. Below 0 the cracks go away.
-    Cracked { player: PlayerId, pos: BlockPos, stage: i8 }
+    /// Others see how far this player or mob has broken it. Below 0 the cracks go away.
+    Cracked { by: i32, pos: BlockPos, stage: i8 }
     /// The client may not know what is in its slots any more.
     BagChanged { player: PlayerId }
-    /// `place` is one of `Bag.outfit`.
+    /// `place` is one of `item.PLACE_NAMES`.
     GearBroke { player: PlayerId, place: u8 }
     /// Somebody has another piece of armor on now.
     PutOn { player: PlayerId, sound: item.Heard }
@@ -199,10 +216,12 @@ pub enum Output {
     /// An arm moves. The client of the player does it by itself, unless `is_told`.
     ArmMoved { player: PlayerId, is_off_hand: bool, is_told: bool }
     /// `count` is how many lay there before.
-    ItemTaken { player: PlayerId, drop: i32, count: u8 }
+    ItemTaken { by: i32, drop: i32, count: u8 }
     /// A command gave him something. Everybody sees it jump out of him for a moment, but it never lies around.
     ItemGiven { player: PlayerId, id: i32, uuid: (u64, u64), stack: item.Stack, velocity: entity.Spot, yaw: f32, pitch: f32 }
-    PlayerHurt { player: PlayerId, harm: entity.Harm, is_deadly: bool }
+    PlayerHurt { player: PlayerId, harm: entity.Harm, origin: entity.Origin, is_deadly: bool }
+    /// A blow throws him away. `tilt` is the side from which it came, in degrees from where he looks, if it hurt him.
+    PlayerThrown { player: PlayerId, tilt: Option<f32>, velocity: entity.Spot }
     /// `bar` is how much of the way to the next level is done.
     ExperienceChanged { player: PlayerId, bar: f32, level: i32, total: i32 }
     /// Everybody near hears it.
@@ -228,9 +247,11 @@ pub enum Output {
     DifficultyChanged
     /// The rule `limited_crafting` changed.
     CraftingLimited
+    /// The rule `immediate_respawn` changed.
+    RespawnEased
     /// The world chose another slot of the hotbar for the player.
     SlotChosen { player: PlayerId, slot: u8 }
-    /// `key` is the message, with the name as its only word.
+    /// `key` is the message. Its words are his name, and that of whoever did it.
     PlayerDied { player: PlayerId, key: str, words: Vec<Word> }
     /// He stands somewhere else now, with an empty bag.
     PlayerRespawned { player: PlayerId }

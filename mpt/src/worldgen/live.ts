@@ -15,7 +15,9 @@ const GROUP_SIZE = 3
 const SEARCH_RADIUS = 24
 const SEARCHES = 20
 const STARTS = 12
-/** A world without any of the structures is drawn again so many times. */
+/** About one chunk in ten tries to make mobs, so so many are looked at for each one that is compared. */
+const MOB_CANDIDATES = 10
+/** A world without any of the structures, or without mobs, is drawn again so many times. */
 const MOST_MISSES = 30
 const PROGRESS_INTERVAL = 5_000
 
@@ -58,6 +60,7 @@ async function compare(right: Generator, tested: Generator, options: Options, st
   const seconds = () => (Date.now() - started) / 1000
   const time = options.time ?? (options.count === undefined ? 60 : Infinity)
   const isFixed = options.chunks.length > 0
+  const onlyMobs = layers.every((layer) => layer === "mobs") && right.canFindSpawning
   const wrong = new Map<string, number>()
   let [chunks, worlds, tied, differing, reordered, misses, lastProgress] = [0, 0, 0, 0, 0, 0, started]
   const isOver = () => (isFixed && worlds > 0) || chunks >= (options.count ?? Infinity) || seconds() > time || differing >= options.bugs
@@ -72,11 +75,14 @@ async function compare(right: Generator, tested: Generator, options: Options, st
     }
     const drawn = isFixed ? options.chunks
       : sets.structures ? drawNearStructures(random, await findStructures(random, right))
+        : onlyMobs ? await drawWithMobs(random, right, options.threads)
         : drawChunks(random, layers.some(isDecorated) ? 1 : GROUP_SIZE)
     const batch = drawn.slice(0, (options.count ?? Infinity) - chunks)
     if (batch.length === 0) {
       if (++misses < MOST_MISSES) continue
-      throw new Failure("error", `none of these structures is in ${MOST_MISSES} random worlds, choose a dimension that has them: ${sets.structures!.join(", ")}`)
+      const missed = sets.structures ? `none of these structures is in ${MOST_MISSES} random worlds, choose a dimension that has them: ${sets.structures.join(", ")}`
+        : `no chunk of ${MOST_MISSES} random worlds tries to make mobs, choose a dimension that has them`
+      throw new Failure("error", missed)
     }
     misses = 0
     const [expected, actual] = await Promise.all([right.hashes(batch, layers, options.threads), tested.hashes(batch, layers, options.threads)])
@@ -175,6 +181,12 @@ async function causeAround(chunk: Chunk, decorated: Layer, right: Generator, tes
     if (index >= 0) return { chunk: around[index]!, layer }
   }
   return { chunk, layer: decorated }
+}
+
+async function drawWithMobs(random: Random, right: Generator, threads: number): Promise<Chunk[]> {
+  const drawn = Array.from({ length: GROUPS * MOB_CANDIDATES }, () => anywhere(random))
+  const tries = await right.spawning(drawn, threads)
+  return drawn.filter((_, index) => tries[index]).slice(0, GROUPS)
 }
 
 /** Small squares, because what neighbours share is a source of mistakes. Features need the neighbours anyway. */

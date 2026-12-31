@@ -87,6 +87,35 @@ export function describeLines(expected: string[], actual: string[], [right, test
   ].join("\n")
 }
 
+/** The first mob that differs: whether one side lacks it, or in which fields. */
+export function describeMobs(expected: string[], actual: string[], names: [string, string]): string | undefined {
+  const at = Array.from({ length: Math.max(expected.length, actual.length) }).findIndex((_, index) => expected[index] !== actual[index])
+  const lines = describeLines(expected, actual, names)
+  if (lines === undefined) return undefined
+  const [right, wrong] = [expected[at], actual[at]]
+  const [, tested] = names
+  if (wrong === undefined || (right !== undefined && expected[at + 1] === wrong)) return `${lines}
+${tested} lacks this ${right!.split(" ")[0]}`
+  if (right === undefined || actual[at + 1] === right) return `${lines}
+${tested} has one ${wrong.split(" ")[0]} more`
+  const [one, other] = [mobFields(right), mobFields(wrong)]
+  const differing = [...new Set([...one.keys(), ...other.keys()])].filter((field) => one.get(field) !== other.get(field))
+  return `${lines}
+the ${one.get("kind")} differs in ${differing.join(", ")}`
+}
+
+/** Only mobs have a bonus and a hand, after the place and the yaw. */
+function mobFields(line: string): Map<string, string> {
+  const [kind, x, y, z, yaw, ...rest] = line.split(" ")
+  const fields = new Map(Object.entries({ kind: kind!, x: x!, y: y!, z: z!, yaw: yaw! }))
+  for (const [index, word] of rest.entries()) {
+    const equals = word.indexOf("=")
+    if (equals < 0) fields.set(index === 0 ? "bonus" : "hand", word)
+    else fields.set(word.slice(0, equals), word.slice(equals + 1))
+  }
+  return fields
+}
+
 export function describeDifference(layer: Layer, difference: LayerDifference, names: [right: string, tested: string]): string {
   const { pos, count, total, expected, actual } = difference
   const [x, y, z] = pos

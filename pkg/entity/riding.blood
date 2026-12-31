@@ -1,0 +1,154 @@
+/// What a kind says about riding: where one sits on it, how it sits itself, and who can steer it.
+namespace entity
+
+/// Where somebody sits, counted from the feet of the vehicle, for one that looks south.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Seat { up: f64, back: f64 = 0.0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RidingFile {
+    /// One for each rider in their order, and the last one for all that come after. Without any it is the top of its box.
+    seats: Vec<Seat> = [],
+    seats_of_young: Vec<Seat> = [],
+    /// How far above its own feet it touches the seat.
+    own_point: f64 = 0.0,
+    own_point_of_young: Option<f64> = .None,
+    /// Its riders look where it looks.
+    turns_riders: bool = false,
+    /// Riders get off to the block beside it, and not onto its top.
+    puts_down_beside: bool = false,
+    steered_with: Option<Reins> = .None,
+}
+
+/// How a player steers it, once it has a saddle: with this item in either hand.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Reins {
+    /// Its full name.
+    pub item: str,
+    /// Using it wears it so much and makes the vehicle rush, for `rush_least` ticks and up to `rush_spread` - 1 more.
+    pub wear: u32,
+    /// What is left once it is worn out.
+    pub leaves: str,
+    rush_least: i32,
+    rush_spread: i32,
+}
+
+pub struct RidingRules { own: RidingFile = RidingFile {}, pub reins: Option<Reins> = .None, item: u16 = 0, pub puts_down_beside: bool = false }
+
+fn RidingFile.with_places(file: RidingFile, mut r: Rules) -> RidingRules {
+    let item: u16 = if file.steered_with is .Some(reins) { place_in(mut r.items, reins.item) } else { 0 }
+    RidingRules { reins: file.steered_with.clone(), item, puts_down_beside: file.puts_down_beside, own: file.clone() }
+}
+
+/// How far above his feet a player touches the seat.
+const PERSON_POINT: f64 = 0.6
+
+/// How far above its feet a mob of this kind touches the seat.
+fn RidingRules.point(r: RidingRules, is_young: bool) -> f64 { if is_young { r.own.own_point_of_young ?? r.own.own_point } else { r.own.own_point } }
+
+/// The place in the world where the rider with this place in the list touches it. TODO: all of it times the attribute `scale`, once that can change.
+fn Entities.seat(e: Entities, rules: Rules, i: u64, place: u64) -> Spot {
+    let body = e.bodies[i]
+    let own = rules.kinds[e.lives[i].kind.to_u64()].riding.own
+    let seats = if e.lives[i].is_young() && !own.seats_of_young.is_empty() { own.seats_of_young.view_of() } else { own.seats.view_of() }
+    let seat = if seats.is_empty() { Seat { up: body.height } } else { seats[std.num.min(place, seats.len() - 1)] }
+    let turn = body.yaw * RADIANS
+    body.at.plus(Spot { x: seat.back * rules.circle.sin(turn).to_f64(), y: seat.up, z: -seat.back * rules.circle.cos(turn).to_f64() })
+}
+
+/// Where the feet of this rider are while he sits, or nothing if he rides nobody.
+pub fn Entities.place_of_rider(e: Entities, rules: Rules, rider: i32) -> Option<Spot> {
+    let vehicle = e.rides.vehicle_of(rider)?
+    let at = e.seat(rules, e.find(vehicle)?, e.rides.riders_of(vehicle).find_index({ id => id == rider }) ?? 0)
+    .Some(Spot { y: at.y - e.point_of(rules, rider), ..at })
+}
+
+/// How far above his feet he touches the seat.
+fn Entities.point_of(e: Entities, rules: Rules, rider: i32) -> f64 {
+    let .Some(i) = e.find(rider) else { return PERSON_POINT }
+    rules.kinds[e.lives[i].kind.to_u64()].riding.point(e.lives[i].is_young())
+}
+
+/// Where what comes off its back begins to fall.
+pub fn Entities.back_of(e: Entities, rules: Rules, i: u64) -> Spot { e.seat(rules, i, 0) }
+
+/// Who decides where a vehicle goes.
+@derive(Copy)
+enum Driver { Nobody, Mob, Person(Person) }
+
+/// The mob in this place asks its first rider.
+fn Entities.driver_of<T>(e: Entities, s: Scene<T>, i: u64) -> Driver {
+    let .Some(first) = e.rides.first_on(e.lives[i].id) else { return .Nobody }
+    if e.find(first) is .Some(k) {
+        return if e.lives[i].has_ai && !s.rules.kinds[e.lives[k].kind.to_u64()].traits.never_steers { .Mob } else { .Nobody }
+    }
+    let .Some(p) = s.person(first) else { return .Nobody }
+    if e.is_steered_by(s.rules, i, p) { .Person(p) } else { .Nobody }
+}
+
+/// The number of the one who decides that.
+pub fn Entities.steerer<T>(e: Entities, s: Scene<T>, i: u64) -> Option<i32> { if e.driver_of(s, i) is .Nobody { .None } else { e.rides.first_on(e.lives[i].id) } }
+
+/// Whether the first rider is this player, and has what he needs to steer it.
+pub fn Entities.is_steered_by(e: Entities, rules: Rules, i: u64, p: Person) -> bool {
+    let riding = rules.kinds[e.lives[i].kind.to_u64()].riding
+    riding.item != 0 && e.rides.first_on(e.lives[i].id) == .Some(p.id) && p.holds([riding.item]) && !e.lives[i].worn_at(item.SADDLE_PLACE).is_empty()
+}
+
+/// Makes a vehicle rush, unless it does so already. `random` is its own source.
+pub fn Life.rush(mut l: Life, reins: Reins) -> bool {
+    if l.parts.steering.is_rushing { return false }
+    l.parts.steering = Steering { is_rushing: true, ticks: 0, total: reins.rush_least + l.random.below(reins.rush_spread) }
+    true
+}
+
+/// The turn of a vehicle that a player steers. His client moves it and says where it is, see `World.accepts_drive`.
+fn Life.follow_reins(mut l: Life, mut body: Body, mut m: Mind, p: Person) {
+    let rush = l.parts.steering
+    if rush.is_rushing { l.parts.steering = Steering { is_rushing: rush.ticks <= rush.total, ticks: rush.ticks + 1, total: if rush.ticks <= rush.total { rush.total } else { 0 } } }
+    body.velocity = Spot {}
+    body.yaw = p.yaw
+    body.pitch = p.pitch * 0.5
+    m.body = p.yaw
+    m.head = p.yaw
+}
+
+/// Where the client of the player who steers says that the vehicle is.
+@derive(Copy)
+pub struct Claim { pub at: Spot, pub yaw: f32, pub pitch: f32, pub on_ground: bool }
+
+/// Takes it there, with the sounds of its steps and the end of its fall.
+pub fn Entities.drive<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, to: Claim) {
+    let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+    let way = to.at.minus(e.bodies[i].at)
+    e.move_to(i, to.at)
+    e.bodies[i].yaw = to.yaw
+    e.bodies[i].pitch = to.pitch
+    e.bodies[i].on_ground = to.on_ground
+    e.bodies[i].support = if to.on_ground { s.support_below(to.at, e.bodies[i]) } else { Option.None<Cell> }
+    if way.y < 0.0 { e.bodies[i].fall = if s.touches(e.bodies[i].box(), .Water) { 0.0 } else { e.bodies[i].fall - way.y } }
+    if to.on_ground {
+        let height = std.mem.replace(mut e.bodies[i].fall, 0.0)
+        if height > 0.0 {
+            e.bodies[i].thud = height
+            s.land(mut e.lives[i], mut e.bodies[i], kind, height, mut e.events)
+            let events = std.mem.take(mut e.events)
+            e.jolt_riders(s, i, mut events)
+            e.events = events
+        }
+    }
+    s.sound_steps(mut e.lives[i], mut e.bodies[i], kind, way, mut e.events)
+}
+
+/// Puts a rider on his seat.
+fn Entities.sit_down(mut e: Entities, rules: Rules, i: u64) {
+    let id = e.lives[i].id
+    let (.Some(at), .Some(vehicle)) = (e.place_of_rider(rules, id), e.rides.vehicle_of(id)) else { return }
+    e.move_to(i, at)
+    e.bodies[i].fall = 0.0
+    let .Some(v) = e.find(vehicle) else { return }
+    if rules.kinds[e.lives[v].kind.to_u64()].riding.own.turns_riders { e.minds[i].body = e.minds[v].body }
+}

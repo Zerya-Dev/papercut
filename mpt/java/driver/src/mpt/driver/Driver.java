@@ -62,6 +62,11 @@ public final class Driver {
         return seed;
     }
 
+    /** Whether the server thread is in a tick of a `step`. */
+    static boolean isStepping() {
+        return instance != null && instance.ticksLeft > 0 && Thread.currentThread() == serverThread();
+    }
+
     public static Thread serverThread() {
         return instance == null ? null : instance.server.getRunningThread();
     }
@@ -173,6 +178,7 @@ public final class Driver {
                 yield Map.of();
             }
             case "entities" -> world.entities();
+            case "spawn_in_chunk" -> world.spawnInChunk(params);
             case "vanilla:blocks" -> world.blocks(params);
             default -> throw RequestError.unsupported("unknown method " + request.method());
         };
@@ -205,7 +211,7 @@ public final class Driver {
             "engine", "vanilla",
             "engineVersion", version,
             "minecraft", version,
-            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "saves-world"),
+            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "spawn-in-chunk", "saves-world"),
             "extensions", List.of("vanilla:blocks"));
     }
 

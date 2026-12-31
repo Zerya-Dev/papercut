@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import net.minecraft.core.BlockPos;
@@ -34,6 +35,7 @@ final class Decoration {
     /** How far the game looks around a chunk for structures. The chunks out there stay empty. */
     static final int REACH = ChunkStatus.MAX_STRUCTURE_DISTANCE;
     private static final ChunkStep STEP = ChunkPyramid.GENERATION_PYRAMID.getStepTo(ChunkStatus.FEATURES);
+    static final ChunkStep SPAWN = ChunkPyramid.GENERATION_PYRAMID.getStepTo(ChunkStatus.SPAWN);
     private static final Comparator<BlockPos> BY_COLUMN =
         Comparator.<BlockPos>comparingInt(pos -> pos.getX()).thenComparingInt(pos -> pos.getZ()).thenComparingInt(pos -> pos.getY());
 
@@ -41,8 +43,10 @@ final class Decoration {
     private final World world;
     /** Null without structures. */
     private final Structures structures;
-    private final ServerLevel level;
+    private final FakeLevel level;
     private final Map<ChunkPos, ProtoChunk> chunks = new HashMap<>();
+    private final List<String> structureMobs = new ArrayList<>();
+    private Lights lights;
 
     interface Observer {
         /** After each placed feature, also when it changed nothing. */
@@ -83,12 +87,16 @@ final class Decoration {
     }
 
     void run(Observer observer) {
+        structureMobs.clear();
         for (var pos : around(middle, 1)) {
-            decorate(world, level, structures, chunks.get(pos), (x, z) -> {
-                var place = new ChunkPos(x, z);
-                return new Holder(place, chunks.containsKey(place) ? chunks.get(place) : farAway(world, structures, place));
-            }, observer);
+            Consumer<Entity> added = pos.equals(middle) ? entity -> structureMobs.add(Entities.describe(entity)) : null;
+            decorate(world, level, structures, chunks.get(pos), this::holder, observer, added);
         }
+    }
+
+    private GenerationChunkHolder holder(int x, int z) {
+        var place = new ChunkPos(x, z);
+        return new Holder(place, chunks.containsKey(place) ? chunks.get(place) : farAway(world, structures, place));
     }
 
     /** The game only looks at the structures of these chunks. */
@@ -98,10 +106,10 @@ final class Decoration {
 
     /** Without an observer it does only what the game does. */
     static void decorate(World world, ServerLevel level, Structures structures, ProtoChunk chunk,
-            StaticCache2D.Initializer<GenerationChunkHolder> holders, Observer observer) {
+            StaticCache2D.Initializer<GenerationChunkHolder> holders, Observer observer, Consumer<Entity> added) {
         var pos = chunk.getPos();
         var around = StaticCache2D.create(pos.x(), pos.z(), REACH, holders);
-        var region = new Region(level, around, chunk, structures, observer);
+        var region = new Region(level, around, STEP, chunk, structures, observer, added);
         var manager = structures == null ? new NoStructures() : structures.manager(region);
         if (hasSharedStones(chunk)) {
             synchronized (Decoration.class) {
@@ -134,11 +142,33 @@ final class Decoration {
 
     /** The light of these chunks. Nothing shines in from outside of them. */
     Box light() {
-        var nine = new HashMap<ChunkPos, ProtoChunk>();
-        for (var pos : around(middle, 1)) {
-            nine.put(pos, chunk(pos));
+        return lights().levels();
+    }
+
+    private Lights lights() {
+        if (lights == null) {
+            var nine = new HashMap<ChunkPos, ProtoChunk>();
+            for (var pos : around(middle, 1)) {
+                nine.put(pos, chunk(pos));
+            }
+            lights = new Lights(world, middle, nine);
         }
-        return new Lights(world, middle, nine).levels();
+        return lights;
+    }
+
+    /** What the features of the middle chunk have added. */
+    List<String> structureMobs() {
+        return structureMobs;
+    }
+
+    /** What vanilla's stage for mobs adds to the middle chunk, once all nine are decorated and lit. */
+    List<String> mobs() {
+        level.lightWith(lights().engine());
+        var found = new ArrayList<String>();
+        var chunk = chunks.get(middle);
+        var around = StaticCache2D.create(middle.x(), middle.z(), REACH, this::holder);
+        world.generator.spawnOriginalMobs(new Region(level, around, SPAWN, chunk, structures, null, entity -> found.add(Entities.describe(entity))));
+        return found;
     }
 
     /** A line for each block with more than its state, with the loot table that fills it later. */
@@ -201,19 +231,24 @@ final class Decoration {
         private final ChunkPos pos;
         private final Structures structures;
         private final Observer observer;
+        private final Consumer<Entity> added;
         private Supplier<String> current;
 
-        Region(ServerLevel level, StaticCache2D<GenerationChunkHolder> holders, ChunkAccess chunk,
-                Structures structures, Observer observer) {
-            super(level, holders, STEP, chunk);
+        Region(ServerLevel level, StaticCache2D<GenerationChunkHolder> holders, ChunkStep step, ChunkAccess chunk,
+                Structures structures, Observer observer, Consumer<Entity> added) {
+            super(level, holders, step, chunk);
+            this.added = added;
             pos = chunk.getPos();
             this.structures = structures;
             this.observer = observer;
         }
 
-        /** Mobs are not compared, and some cannot be saved without a real level. */
+        /** A chunk would save them, so they are only told to who wants them. */
         @Override
         public boolean addFreshEntity(Entity entity) {
+            if (added != null) {
+                added.accept(entity);
+            }
             return true;
         }
 

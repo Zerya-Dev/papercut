@@ -64,6 +64,7 @@ import net.minecraft.world.level.gamerules.GameRule;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
+import net.minecraft.world.level.storage.LevelData;
 import net.minecraft.world.level.storage.LevelResource;
 
 public final class World {
@@ -80,6 +81,7 @@ public final class World {
 
     private final MinecraftServer server;
     private final ServerLevel overworld;
+    private final LevelData.RespawnData worldSpawn;
     private final Map<ServerPlayer, Views> settledViews = new IdentityHashMap<>();
 
     /** What the player sees, and what vanilla loads. A piston moves only the first one over a chunk border, until the player moves. */
@@ -92,6 +94,7 @@ public final class World {
     World(MinecraftServer server) {
         this.server = server;
         this.overworld = server.overworld();
+        this.worldSpawn = server.getRespawnData();
         if (!RESTARTED) {
             resetRules();
         }
@@ -154,6 +157,10 @@ public final class World {
 
     Object entities() {
         return Mobs.describe(overworld);
+    }
+
+    Object spawnInChunk(JsonObject params) throws RequestError {
+        return Spawning.inChunk(overworld, params);
     }
 
     void give(JsonObject params) throws RequestError {
@@ -300,6 +307,7 @@ public final class World {
                     "a test changed " + level.dimension().identifier() + ", which only a new server can restore");
             }
         }
+        Mobs.forgetBirths();
         server.getPlayerList().getPlayers().forEach(ServerPlayer::doCloseContainer);
         resetRules();
         // The dead are told nothing, so they would not learn that the blocks go away.
@@ -309,6 +317,9 @@ public final class World {
         }
         emptyOverworld();
         resetServerData();
+        if (!server.getRespawnData().equals(worldSpawn)) {
+            server.setRespawnData(worldSpawn);
+        }
         resetPlayers();
         sendChunks();
     }

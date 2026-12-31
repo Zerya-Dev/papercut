@@ -1,0 +1,104 @@
+namespace world
+
+const CAGE: BlockPos = BlockPos { x: 5, y: 66, z: 5 }
+
+fn Engine.wait_of(e: Engine) -> i32 { (e.world.fields_at(e.blocks, CAGE).count("Delay") ?? FIRST_WAIT) }
+
+/// A spawner in the dark, with a player 8 blocks away.
+fn caged(data: str) -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, std.sys.IoError } {
+    let e = Engine.new(load_builtin()?, 5)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }, walk(0.5, 64.0, 0.5)])?
+    e.world.day_time = 18000
+    let _ = after(mut e, "setblock 5 66 5 spawner$data")?
+    e
+}
+
+@tag("minecraft")
+test "a spawner counts only while somebody is near and the rule is on" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = caged("{Delay:200s,SpawnData:{entity:{id:\"minecraft:zombie\"}}}")?
+        let before = e.wait_of()
+        for _ in 0..10u8 { e.tick([])? }
+        assert e.wait_of() == before - 10
+        e.tick([walk(30.5, 64.0, 0.5)])?
+        e.world.players[0].x = 30.5
+        let far = e.wait_of()
+        for _ in 0..10u8 { e.tick([])? }
+        assert e.wait_of() >= far - 1 && e.wait_of() == e.wait_of()
+        e.world.players[0].x = 0.5
+        let _ = after(mut e, "gamerule spawner_blocks_work false")?
+        let still = e.wait_of()
+        for _ in 0..10u8 { e.tick([])? }
+        assert e.wait_of() == still
+        assert e.world.herd.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "a spawner brings up to its count, stops at the limit and tells the clients" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = caged("{Delay:0s,MinSpawnDelay:1s,MaxSpawnDelay:1s,MaxNearbyEntities:6s,SpawnData:{entity:{id:\"minecraft:cow\",NoAI:1b,NoGravity:1b}, custom_spawn_rules:{}}}")?
+        let outputs = e.take_outputs()
+        for _ in 0..20u8 {
+            e.tick([])?
+            outputs.append_move(e.take_outputs())
+        }
+        let count = e.world.herd.len()
+        assert count >= 6 && count <= 9
+        for body in e.world.herd.bodies { assert body.at.y >= 65.0 && body.at.y <= 67.0 && (body.at.x - 5.5).abs() < 4.0 && (body.at.z - 5.5).abs() < 4.0 }
+        assert outputs.any({ o => o is .Happened { event: 2004, pos, .. } && pos == CAGE }) && outputs.any({ o => o is .BlockActed { pos, action: 1, .. } && pos == CAGE })
+    }
+}
+
+@tag("minecraft")
+test "a zombie wants the dark but no ground under it, and gets its birth" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = caged("{Delay:0s,SpawnData:{entity:{id:\"minecraft:zombie\"}}}")?
+        e.world.day_time = 6000
+        for _ in 0..50u8 { e.tick([])? }
+        assert e.world.herd.is_empty() && e.wait_of() == 0
+        e.world.day_time = 18000
+        let ticks: u32 = 0
+        while e.world.herd.is_empty() && ticks < 100 {
+            e.tick([])?
+            ticks += 1
+        }
+        assert !e.world.herd.is_empty() && e.wait_of() >= 199 && e.wait_of() < 800
+        assert !e.world.herd.keep(e.blocks.entities, e.blocks.shelf(e.world.variants))[0].modifiers.is_empty()
+    }
+}
+
+@tag("minecraft")
+test "an egg on a spawner chooses its mob" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = caged("")?
+        assert after(mut e, "data get block 5 66 5 SpawnPotentials")? == "commands.data.block.query 5,66,5,[{data: {entity: {}}, weight: 1}]"
+        assert after(mut e, "data get block 5 66 5 SpawnData")? == "failed arguments.nbtpath.nothing_found SpawnData"
+        let _ = after(mut e, "gamemode survival")?
+        e.take_in_hand("cow_spawn_egg 2")?
+        e.world.players[0].x = 3.5
+        e.world.players[0].z = 3.5
+        e.tick([click(CAGE)])?
+        let _ = e.take_outputs()
+        assert e.world.herd.is_empty() && e.world.players[0].bag.held().count == 1
+        assert after(mut e, "data get block 5 66 5 SpawnData")? == "commands.data.block.query 5,66,5,{entity: {id: \"minecraft:cow\"}}"
+        assert after(mut e, "data get block 5 66 5 SpawnPotentials")? == "commands.data.block.query 5,66,5,[{data: {entity: {id: \"minecraft:cow\"}}, weight: 1}]"
+    }
+}
+
+@tag("minecraft")
+test "a spawner gives up at the first mob that it cannot read or that is one too many, and goes on after one without room" {
+    provide { std.sys.Host, Journal.Off } {
+        for (traits, count, crowd, wall, brought, is_over) in [
+            ("", 4i32, 9i32, "air", 1u64, true), ("", 4, 0, "air", 0, true), ("", 4, 9, "stone", 0, false),
+            (",Health:\"much\"", 4, 9, "air", 0, true), ("", 0, 9, "air", 0, false),
+        ] {
+            let e = caged("{Delay:200s,SpawnCount:${count}s,MaxNearbyEntities:${crowd}s,SpawnData:{entity:{id:\"minecraft:cow\",Pos:[5.5d,68d,5.5d],NoAI:1b$traits},custom_spawn_rules:{}}}")?
+            let _ = after(mut e, "setblock 5 68 5 $wall")?
+            let data = e.world.chunks.data_of_block(CAGE)
+            let .Some(type) = e.blocks.data_types.of(e.world.chunks.get(CAGE)) else { assert false }
+            let cage = Cage.of(type, data.fields)
+            assert (e.world.bring_mobs(e.blocks, CAGE, cage, mut data), e.world.herd.len()) == (is_over, brought)
+        }
+    }
+}

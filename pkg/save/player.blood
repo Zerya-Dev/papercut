@@ -1,12 +1,6 @@
 namespace save
 
 const MOST_PLAYER_BYTES: u64 = 16777216
-const SLOTS_IN_BAG: u64 = 36
-/// Where the bag has what players wear, see `item.Bag`.
-const WORN: [(str, u64); 5] = [("feet", 36), ("legs", 37), ("chest", 38), ("head", 39), ("offhand", 40)]
-/// Items that Papercut does not know and whose place has got something else. Vanilla would lose them.
-const KEPT_ITEMS: str = "papercut:kept_items"
-const YELLOW_HEARTS: str = "AbsorptionAmount"
 
 fn player_path(uuid: (u64, u64)) -> str { "$PLAYER_FILES${uuid_text(uuid)}.dat" }
 
@@ -54,7 +48,7 @@ pub fn Store.player(s: Store, uuid: (u64, u64)) -> Remembered needs { std.sys.Fs
     if !is_of_this_version(c) {
         return .Refused("Your data in this world is from another version of Minecraft. Join the world once with vanilla $VERSION_NAME, which updates it.")
     }
-    let known = s.with_names { n => n.read_player(c, s.spawn) }
+    let known = s.with_names { n => world.read_player(n, c, s.spawn) }
     // Somewhere else the same numbers are another place.
     if c.text("Dimension") is .Some(name) && full_name(name) != s.dimension_name {
         known.x = s.spawn.x
@@ -87,200 +81,6 @@ fn Store.player_file(s: Store, uuid: (u64, u64)) -> PlayerFile needs { std.sys.F
     found
 }
 
-fn Names.read_player(n: Names, c: nbt.Compound, spawn: entity.Spot) -> world.Belongings {
-    let b = world.Belongings { x: spawn.x, y: spawn.y, z: spawn.z }
-    if numbers_of(c, "Pos", 3) is .Some(at) {
-        b.x = std.num.clamp(at[0], -FARTHEST, FARTHEST)
-        b.y = std.num.clamp(at[1], -20000000.0, 20000000.0)
-        b.z = std.num.clamp(at[2], -FARTHEST, FARTHEST)
-    }
-    if numbers_of(c, "Rotation", 2) is .Some(turn) {
-        b.yaw = turn[0].to_f32()
-        b.pitch = std.num.clamp(turn[1], -90.0, 90.0).to_f32()
-    }
-    b.fall = c.number("fall_distance") ?? 0.0
-    b.mode = mode_of(c.whole("playerGameType") ?? 0)
-    let (values, modifiers) = read_attributes(c, { place => entity.usual_of_player(place) })
-    b.values = values
-    b.modifiers = modifiers
-    b.effects = read_effects(c)
-    b.health = std.num.clamp(c.number("Health") ?? 20.0, 0.0, value_of(b, .MaxHealth)).to_f32()
-    b.absorption = std.num.clamp(c.number(YELLOW_HEARTS) ?? 0.0, 0.0, value_of(b, .MaxAbsorption)).to_f32()
-    b.fire = ticks_of(c, "Fire", b.fire)
-    b.air = std.num.min(ticks_of(c, "Air", b.air), entity.FULL_AIR)
-    b.frost = ticks_of(c, "TicksFrozen", 0)
-    b.food = world.Food {
-        level: std.num.clamp(c.whole("foodLevel") ?? 20, 0, 20).to_u8(),
-        saturation: std.num.clamp(c.number("foodSaturationLevel") ?? 5.0, 0.0, 20.0).to_f32(),
-        exhaustion: std.num.clamp(c.number("foodExhaustionLevel") ?? 0.0, 0.0, 40.0).to_f32(),
-        timer: std.num.clamp(c.whole("foodTickTimer") ?? 0, 0, 80).to_u8(),
-    }
-    let bar = c.number("XpP") ?? 0.0
-    b.experience = world.Experience {
-        level: std.num.clamp(c.whole("XpLevel") ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
-        bar: if bar.is_finite() { std.num.clamp(bar, 0.0, 1.0).to_f32() } else { 0.0 },
-        total: std.num.clamp(c.whole("XpTotal") ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
-        seed: std.num.clamp(c.whole("XpSeed") ?? 0, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(),
-    }
-    if c.list("Inventory") is .Some(list) { n.read_slots(list, mut b.slots, SLOTS_IN_BAG) }
-    if c.list("EnderItems") is .Some(list) && !list.items().is_empty() {
-        b.ender_chest = Vec.filled(world.ENDER_CHEST_SIZE.to_u64(), item.Kept {})
-        n.read_slots(list, mut b.ender_chest, b.ender_chest.len())
-    }
-    if c.compound("equipment") is .Some(worn) {
-        for (name, slot) in WORN { if worn.compound(name) is .Some(fields) { b.slots[slot] = n.read_stack(fields) } }
-    }
-    let chosen = c.whole("SelectedItemSlot") ?? 0
-    b.chosen = if chosen >= 0 && chosen < 9 { chosen.to_u8() } else { 0 }
-    b
-}
-
-const FARTHEST: f64 = 30000000.0
-
-fn value_of(b: world.Belongings, attribute: entity.Attribute) -> f64 {
-    let tuning = entity.Tuning {}
-    tuning.take_back(b.values, b.modifiers, { place => entity.usual_of_player(place) })
-    tuning.value(attribute, entity.usual_of_player(attribute.place()))
-}
-
-fn numbers_of(c: nbt.Compound, name: str, count: u64) -> Option<Vec<f64>> {
-    let list = c.list(name)?
-    let numbers = [item.number() ?? 0.0 for item in list.items()]
-    if numbers.len() == count && std.slice.all(numbers, { number => number.is_finite() }) { .Some(numbers) } else { .None }
-}
-
-/// Nothing if Papercut does not know the item. Components that it does not know stay.
-fn Names.read_stack(n: Names, fields: nbt.Compound) -> item.Kept { n.items.read_saved(fields, .Keep) }
-
-/// The stack for a file. Where the file has the same one already, it keeps its form.
-fn Names.stack_fields(n: Names, stack: item.Kept, old: Option<nbt.Compound>) -> nbt.Compound {
-    if old is .Some(fields) {
-        let before = n.read_stack(fields)
-        let count = before.count
-        before.count = stack.count
-        if before == stack {
-            let same = fields.clone()
-            if count != stack.count { same.set("count", .Int(stack.count.to_i32())) }
-            return same
-        }
-    }
-    n.items.saved(stack)
-}
-
-/// Whether the file says something here that Papercut would lose.
-fn Names.is_unknown(n: Names, fields: nbt.Compound) -> bool { fields.has("id") && n.read_stack(fields).is_empty() }
-
-/// The file of a player: what `c` had, and over it what the game knows better.
-fn Names.write_player(n: Names, mut c: nbt.Compound, b: world.Belongings, uuid: (u64, u64), dimension: str) {
-    let was: Option<world.Belongings> = if c.fields.is_empty() { .None } else { .Some(n.read_player(c, entity.Spot {})) }
-    c.set("DataVersion", .Int(DATA_VERSION))
-    c.set("UUID", uuid_value(uuid))
-    c.set("Dimension", .of(dimension))
-    c.set("Pos", .List(nbt.List.of([.Double(b.x), .Double(b.y), .Double(b.z)])))
-    c.set("Rotation", .List(nbt.List.of([.Float(b.yaw), .Float(b.pitch)])))
-    c.set("fall_distance", .Double(b.fall))
-    if was.map({ move old => old.mode }) != .Some(b.mode) { change_mode(mut c, b.mode) }
-    c.set("Health", .Float(b.health))
-    if b.absorption != 0.0 || c.has(YELLOW_HEARTS) { c.set(YELLOW_HEARTS, .Float(b.absorption)) }
-    c.set("Fire", short_value(b.fire))
-    c.set("Air", short_value(b.air))
-    write_frost(mut c, b.frost)
-    c.set("foodLevel", .Int(b.food.level.to_i32()))
-    c.set("foodSaturationLevel", .Float(b.food.saturation))
-    c.set("foodExhaustionLevel", .Float(b.food.exhaustion))
-    c.set("foodTickTimer", .Int(b.food.timer.to_i32()))
-    c.set("XpLevel", .Int(b.experience.level))
-    c.set("XpP", .Float(b.experience.bar))
-    c.set("XpTotal", .Int(b.experience.total))
-    c.set("XpSeed", .Int(b.experience.seed))
-    c.set("SelectedItemSlot", .Int(b.chosen.to_i32()))
-    write_attributes(mut c, b.values, b.modifiers, { place => entity.usual_of_player(place) })
-    write_effects(mut c, b.effects)
-    n.write_bag(mut c, b)
-}
-
-fn Names.read_slots(n: Names, list: nbt.List, mut into: Vec<item.Kept>, size: u64) {
-    for one in list.items() {
-        let .Compound(fields) = one else { continue }
-        let slot = fields.whole("Slot") ?? 0
-        if slot >= 0 && slot.to_u64() < size { into[slot.to_u64()] = n.read_stack(fields) }
-    }
-}
-
-/// What the file gets in each slot. Unknown items stay until something else lies there, and then they go to `lost`.
-fn Names.slots_for_file(n: Names, c: nbt.Compound, name: str, stacks: [item.Kept], mut lost: Vec<nbt.Compound>) -> Vec<(u64, nbt.Compound)> {
-    let old: Map<u64, nbt.Compound> = Map.new()
-    let slots: Vec<(u64, nbt.Compound)> = []
-    if c.list(name) is .Some(list) {
-        for one in list.items() {
-            let .Compound(fields) = one else { continue }
-            let slot = fields.whole("Slot") ?? 0
-            if slot < 0 || slot.to_u64() >= stacks.len() { slots.push((slot.to_u64(), fields.clone())) } else { old.insert(slot.to_u64(), fields.clone()) }
-        }
-    }
-    for slot in 0..stacks.len() {
-        let before = old.remove(slot)
-        let is_unknown = if before is .Some(fields) { n.is_unknown(fields) } else { false }
-        if !stacks[slot].is_empty() {
-            let new = n.stack_fields(stacks[slot], if is_unknown { .None } else { before.clone() })
-            slots.push((slot, new))
-            if is_unknown && move before is .Some(fields) { lost.push(move fields) }
-        } else if is_unknown && move before is .Some(fields) { slots.push((slot, move fields)) }
-    }
-    slots
-}
-
-fn slot_list(move slots: Vec<(u64, nbt.Compound)>) -> nbt.Value {
-    slots.sort_by { x, y => x.0.cmp(y.0) }
-    let list: Vec<nbt.Value> = []
-    for (slot, fields) in move slots {
-        fields.set("Slot", .Byte(slot.to_i8()))
-        list.push(.Compound(move fields))
-    }
-    .List(nbt.List.of(list))
-}
-
-fn Names.write_bag(n: Names, mut c: nbt.Compound, b: world.Belongings) {
-    let lost: Vec<nbt.Compound> = []
-    if c.list(KEPT_ITEMS) is .Some(list) { for one in list.items() { if one is .Compound(fields) { lost.push(fields.clone()) } } }
-    if !b.ender_chest.is_empty() {
-        let kept = n.slots_for_file(c, "EnderItems", b.ender_chest, mut lost)
-        c.set("EnderItems", slot_list(kept))
-    }
-    c.change("equipment", { mut worn =>
-        for (name, slot) in WORN {
-            let before: Option<nbt.Compound> = if worn.compound(name) is .Some(fields) { .Some(fields.to_owned()) } else { .None }
-            if !b.slots[slot].is_empty() {
-                if before is .Some(fields) && n.is_unknown(fields) { lost.push(fields.clone()) }
-                worn.set(name, .Compound(n.stack_fields(b.slots[slot], before)))
-            } else if before is .Some(fields) && !n.is_unknown(fields) { worn.remove(name) }
-        }
-    })
-    let slots = n.slots_for_file(c, "Inventory", b.slots[..SLOTS_IN_BAG], mut lost)
-    for slot in 0..SLOTS_IN_BAG {
-        if std.slice.any(slots, { taken => taken.0 == slot }) { continue }
-        let .Some(one) = move lost.try_remove(0) else { break }
-        slots.push((slot, one))
-    }
-    c.set("Inventory", slot_list(slots))
-    if lost.is_empty() { c.remove(KEPT_ITEMS) } else { c.set(KEPT_ITEMS, .List(nbt.List.of([.Compound(fields.clone()) for fields in lost]))) }
-}
-
-fn change_mode(mut c: nbt.Compound, mode: world.Mode) {
-    if c.whole("playerGameType") is .Some(old) { c.set("previousPlayerGameType", .Int(old.to_i32())) }
-    c.set("playerGameType", .Int(mode_number(mode)))
-    let (flies, creates) = (mode == .Creative || mode == .Spectator, mode == .Creative)
-    c.change("abilities", { mut a =>
-        a.set("flying", yes_or_no(mode == .Spectator || flies && (a.whole("flying") ?? 0) != 0))
-        a.set("mayfly", yes_or_no(flies))
-        a.set("instabuild", yes_or_no(creates))
-        a.set("invulnerable", yes_or_no(flies))
-        a.set("mayBuild", yes_or_no(mode == .Survival || creates))
-        if !a.has("flySpeed") { a.set("flySpeed", .Float(0.05)) }
-        if !a.has("walkSpeed") { a.set("walkSpeed", .Float(0.1)) }
-    })
-}
-
 /// The files of one player: his own, and copies of what nobody can read. Who is in the game got in because his file was fine
 /// or missing, so it broke since then, and the game has everything that was in it.
 fn Store.pack_player(s: Store, uuid: (u64, u64), b: world.Belongings, is_new: bool, stamp: str) -> Vec<NewFile> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -296,7 +96,7 @@ fn Store.pack_player(s: Store, uuid: (u64, u64), b: world.Belongings, is_new: bo
         let mark = if name == path { "" } else { "_old" }
         files.push(NewFile { path: "${path[..path.len() - 4]}_corrupted_$stamp$mark.dat", bytes: std.sys.Fs.read("${s.folder}/$name")? })
     }
-    s.with_names { n => n.write_player(mut c, b, uuid, s.dimension_name) }
+    s.with_names { n => world.write_player(n, mut c, b, uuid, s.dimension_name) }
     files.push(NewFile { path, bytes: pack_file(c) })
     files
 }

@@ -1,4 +1,4 @@
-/// Feeding, love, young ones, and how they grow up.
+/// Feeding, partners and births.
 namespace entity
 
 const LOVE_TICKS: i32 = 600
@@ -8,28 +8,40 @@ const MUNCHING_TICKS: i32 = 40
 const HEARTS: u8 = 18
 /// The points for a birth are between 1 and this.
 const MOST_FOR_BIRTH: i32 = 7
-/// How far a mob looks for a partner, and how near both have to be for a birth.
+/// How far a mob looks for a partner.
 const PARTNER_RANGE: f64 = 8.0
-const PARTNER_REACH: f64 = 3.0
-/// In passes over the goals.
-const COURTSHIP: i32 = 30
-const LONGEST_COURTSHIP: i32 = 60
-const FOLLOW_PAUSE: i32 = 5
-/// A young one goes to an adult that is so far away, looks for it so far up and down, and gives up beyond the last.
-const LONELY_DISTANCE: f64 = 3.0
+/// A young one looks for an adult only so far up and down.
 const PARENT_HEIGHT: f64 = 4.0
-const LOST_DISTANCE: f64 = 16.0
-const HAIRBREADTH: f64 = 0.000001
 
 /// The size of a young one of a kind. `half` and `height` of the kind are for adults.
-@derive(Copy)
-pub struct Small { pub half: f64, pub height: f64, pub eye_height: f64 }
+pub struct Small {
+    pub half: f64, pub height: f64, pub eye_height: f64,
+    /// What it has only as long as it is young, by the places of `ATTRIBUTES`. No file keeps them.
+    modifiers: Vec<(u8, Modifier)> = [],
+}
 
-/// Somebody of the same kind, as it is before the turn of the one who looks at it.
+/// A player or another mob, as it is before the turn of the one who looks at it.
 @derive(Copy)
-struct Other { id: i32, at: Spot, eyes: Spot, is_alive: bool, is_ready: bool }
+struct Other {
+    id: i32,
+    /// As `Kind.type`.
+    type: u16,
+    at: Spot, eyes: Spot, half: f64, height: f64, is_alive: bool,
+    /// How much of a rider, from his feet on, is not above his seat.
+    hidden: f64 = 0.0,
+    /// For a partner.
+    is_ready: bool,
+    is_young: bool = false,
+    is_wet: bool = false,
+    /// Whether one may attack him at all.
+    is_fair: bool = true,
+    /// How far away one sees him, as a part of the range.
+    shows: f64 = 1.0,
+    /// Some mobs see him still worse with the right head.
+    on_head: item.Stack = item.Stack {},
+}
 
-/// Whom a mob may go to: the one it goes to already, and the nearest one that fits.
+/// Those of its own kind to whom a mob may go: the one it goes to already, and the nearest one that fits.
 @derive(Copy)
 struct Company { known: Option<Other> = .None, nearest: Option<Other> = .None }
 
@@ -41,7 +53,7 @@ struct Labour { partner: i32, at: Spot }
 @derive(Copy, Eq, Show)
 pub enum Meal { Refused, Love, Growth }
 
-pub fn Life.is_young(l: Life) -> bool { l.growth < 0 }
+pub fn Life.is_young(l: Life) -> bool { l.parts.is_young() }
 
 pub fn Life.eye_height(l: Life, kind: Kind) -> f64 {
     if l.is_young() && kind.small is .Some(small) { small.eye_height } else { kind.eye_height }
@@ -51,7 +63,7 @@ fn Kind.size(k: Kind, is_young: bool) -> (f64, f64) {
     if is_young && k.small is .Some(small) { (small.half, small.height) } else { (k.half, k.height) }
 }
 
-fn Goal.is_company(g: Goal) -> bool { g.task is .Breed | .FollowParent }
+fn Goal.is_company(g: Goal) -> bool { g.task is .Breed(_) | .FollowParent(_) }
 
 fn Company.of(c: Company, id: i32) -> Option<Other> {
     for found in [c.known, c.nearest] { if found is .Some(other) && other.id == id { return found } }
@@ -59,38 +71,65 @@ fn Company.of(c: Company, id: i32) -> Option<Other> {
 }
 
 /// Gives a mob its food, between two ticks.
-pub fn Entities.feed(mut e: Entities, i: u64) -> Meal {
-    if !e.lives[i].is_alive() || e.lives[i].growth > 0 || e.lives[i].love > 0 { return .Refused }
-    let growth = e.lives[i].growth
-    if growth == 0 {
-        e.lives[i].love = LOVE_TICKS
+pub fn Entities.feed(mut e: Entities, rules: Rules, i: u64) -> Meal {
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    let growth = e.lives[i].parts.growth
+    if !e.lives[i].is_alive() || growth.ticks > 0 || growth.ticks < 0 && growth.is_locked || e.lives[i].parts.love.ticks > 0 { return .Refused }
+    if growth.ticks == 0 {
+        if !kind.has(.Love) { return .Refused }
+        e.lives[i].parts.love.ticks = LOVE_TICKS
         e.events.push(.Status { id: e.lives[i].id, code: HEARTS })
+        e.lives[i].munch(e.bodies[i], kind, mut e.events)
         return .Love
     }
     // A tenth of the whole seconds that are left, so the last ten have to pass.
-    e.lives[i].growth += ((-growth / 20).to_f32() * 0.1).to_i32() * 20
-    if e.lives[i].munching == 0 { e.lives[i].munching = MUNCHING_TICKS }
+    let seconds = ((-growth.ticks / 20).to_f32() * 0.1).to_i32()
+    e.lives[i].parts.growth.ticks += seconds * 20
+    e.lives[i].parts.growth.fed += seconds
+    if growth.munching == 0 { e.lives[i].parts.growth.munching = MUNCHING_TICKS }
+    e.lives[i].munch(e.bodies[i], kind, mut e.events)
     .Growth
 }
 
-/// A young one of the same kind at the feet of this mob.
-pub fn Entities.add_young(mut e: Entities, rules: Rules, i: u64) -> i32 {
-    // Which of the parents it takes after. There is only one variant yet.
-    let _ = e.lives[i].random.bool()
-    e.add_newborn(rules, i, e.bodies[i].at)
+fn Life.munch(mut l: Life, body: Body, kind: Kind, mut events: Vec<Event>) { if kind.cries(l.parts).eat is .Some(sound) { l.cry(sound, body, kind, mut events) } }
+
+/// Out of a spawn egg that somebody uses on this mob: a young one of the same kind at its feet. `random` is the source of the world, and `strain` as
+/// in `Place`.
+pub fn Entities.add_young(mut e: Entities, rules: Rules, i: u64, strain: f32, mut random: Random) -> i32 {
+    let kind = rules.kinds[e.lives[i].kind.to_u64()]
+    let parts = e.heir_of(rules, i, i, mut random)
+    // As in vanilla, the one that was there draws for the new one.
+    for draw in kind.births { if draw is .PicksUp(d) && kind.has(.Zombie) { parts.basics.picks_up = e.lives[i].random.float() < d.by_strain * strain } }
+    e.add_newborn(rules, i, e.bodies[i].at, parts)
 }
 
-fn Entities.add_newborn(mut e: Entities, rules: Rules, i: u64, at: Spot) -> i32 {
-    let seed = e.seed_of(e.next_id)
-    e.add(rules, Birth { kind: e.lives[i].kind, at, seed, growth: NEWBORN, is_born: true })
+/// What the young one of these two is like.
+fn Entities.heir_of(mut e: Entities, rules: Rules, mother: u64, father: u64, mut random: Random) -> Parts {
+    let kind = rules.kinds[e.lives[mother].kind.to_u64()]
+    let heir = Parts {}
+    if kind.has(.Growth) { heir.growth.ticks = NEWBORN }
+    if kind.has(.Zombie) { heir.zombie.is_young = true }
+    let (a, b) = (e.lives[mother].parts, e.lives[father].parts)
+    if kind.has(.Variant) { heir.variant.look = if e.lives[mother].random.bool() { a.variant.look } else { b.variant.look } }
+    if kind.has(.Wool) { heir.wool.color = rules.blend(a.wool.color, b.wool.color) ?? (if random.bool() { a.wool.color } else { b.wool.color }) }
+    heir
 }
 
-fn Entities.give_birth(mut e: Entities, rules: Rules, i: u64, labour: Labour) {
-    let _ = e.lives[i].random.bool()
+/// The color that a recipe makes of these two.
+fn Rules.blend(r: Rules, a: u8, b: u8) -> Option<u8> { r.blends.get_cloned(a.to_u64() * 16 + b.to_u64()) ?? .None }
+
+fn Entities.add_newborn(mut e: Entities, rules: Rules, i: u64, at: Spot, parts: Parts) -> i32 {
+    let seed = e.take_seed()
+    e.add(rules, Birth { kind: e.lives[i].kind, at, seed, parts, is_born: true })
+}
+
+fn Entities.give_birth(mut e: Entities, rules: Rules, i: u64, labour: Labour, mut random: Random) {
+    let partner = e.find(labour.partner)
+    let parts = e.heir_of(rules, i, partner ?? i, mut random)
     e.tire_parent(i)
-    if e.find(labour.partner) is .Some(k) { e.tire_parent(k) }
+    if partner is .Some(k) { e.tire_parent(k) }
     e.events.push(.Status { id: e.lives[i].id, code: HEARTS })
-    let _ = e.add_newborn(rules, i, labour.at)
+    let _ = e.add_newborn(rules, i, labour.at, parts)
     if e.has_loot {
         e.gifts.push(Gift { id: e.next_id, at: e.bodies[i].at, points: 1 + e.lives[i].random.below(MOST_FOR_BIRTH) })
         e.next_id += 1
@@ -98,8 +137,8 @@ fn Entities.give_birth(mut e: Entities, rules: Rules, i: u64, labour: Labour) {
 }
 
 fn Entities.tire_parent(mut e: Entities, i: u64) {
-    e.lives[i].growth = TIRED_PARENT
-    e.lives[i].love = 0
+    e.lives[i].parts.growth.ticks = TIRED_PARENT
+    e.lives[i].parts.love.ticks = 0
 }
 
 fn Entities.other(e: Entities, rules: Rules, k: u64) -> Other {
@@ -107,8 +146,30 @@ fn Entities.other(e: Entities, rules: Rules, k: u64) -> Other {
     let kind = rules.kinds[l.kind.to_u64()]
     let at = e.bodies[k].at
     Other {
-        id: l.id, at, eyes: Spot { y: at.y + l.eye_height(kind), ..at }, is_alive: l.is_alive(),
-        is_ready: l.love > 0 && l.is_alive() && !e.minds[k].is_panicking(kind),
+        id: l.id, type: kind.type, at, eyes: Spot { y: at.y + l.eye_height(kind), ..at }, half: e.bodies[k].half, height: e.bodies[k].height,
+        hidden: if e.rides.is_empty() || e.rides.vehicle_of(l.id).is_none() { 0.0 } else { kind.riding.point(l.is_young()) },
+        is_alive: l.is_alive(), is_young: l.is_young(), is_wet: l.is_wet,
+        is_ready: l.parts.love.ticks > 0 && l.is_alive() && !e.minds[k].is_panicking(kind), on_head: l.worn_at(item.HEAD_PLACE),
+    }
+}
+
+/// Finds the mobs that this one attacks or may attack, see `Thinker`.
+fn Entities.find_enemies(mut e: Entities, rules: Rules, i: u64) {
+    for id in [e.lives[i].target, e.lives[i].known_foe()] { if id != 0 && e.find(id) is .Some(k) { e.rivals.push(e.other(rules, k)) } }
+    if !e.lives[i].is_pass() { return }
+    let hunts = rules.kinds[e.lives[i].kind.to_u64()].targets.view_of()
+    if !hunts.any({ goal => if goal.task is .Nearest(hunt) { hunt.can_exist(rules) } else { false } }) { return }
+    let range = e.lives[i].value(.FollowRange)
+    let reach = Spot { x: range, y: range, z: range }
+    let box = e.bodies[i].box()
+    let area = Box { low: box.low.minus(reach), high: box.high.plus(reach) }
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for number in e.near {
+        let k = number.to_u64()
+        if k == i || !e.lives[k].is_alive() || !e.bodies[k].box().touches(area) { continue }
+        let type = rules.kinds[e.lives[k].kind.to_u64()].type
+        if hunts.any({ goal => if goal.task is .Nearest(hunt) { hunt.wants_type(type) } else { false } }) { e.prey.push(e.other(rules, k)) }
     }
 }
 
@@ -117,11 +178,15 @@ fn Entities.company(mut e: Entities, rules: Rules, i: u64) -> Company {
     let kind = rules.kinds[e.lives[i].kind.to_u64()]
     let is_young = e.lives[i].is_young()
     let who: Option<i32> = .None
-    if e.minds[i].running != 0 {
-        for g in 0..kind.goals.len() { if kind.goals[g].is_company() && e.minds[i].runs(g) { who = .Some(e.minds[i].memos[g].who) } }
+    let wants = e.minds[i].wants
+    if wants.running != 0 {
+        for g in 0..kind.goals.len() { if kind.goals[g].is_company() && wants.runs(g) { who = .Some(wants.memos[g].who) } }
     }
+    e.rivals.clear()
+    e.prey.clear()
+    if !kind.targets.is_empty() { e.find_enemies(rules, i) }
     let found = Company {}
-    if !is_young && e.lives[i].love == 0 && who.is_none() { return found }
+    if !is_young && e.lives[i].parts.love.ticks == 0 && who.is_none() { return found }
     if who is .Some(id) { if e.find(id) is .Some(k) { found.known = .Some(e.other(rules, k)) } }
     let at = e.bodies[i].at
     let reach = Spot { x: PARTNER_RANGE, y: if is_young { PARENT_HEIGHT } else { PARTNER_RANGE }, z: PARTNER_RANGE }
@@ -142,79 +207,4 @@ fn Entities.company(mut e: Entities, rules: Rules, i: u64) -> Company {
         found.nearest = .Some(other)
     }
     found
-}
-
-/// What comes after the last step of a tick: the sparks of a meal, growth and hearts.
-fn Scene.grow<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, mut solids: Vec<Box>, mut events: Vec<Event>) {
-    if !l.is_alive() { return }
-    if l.munching > 0 {
-        if l.munching % 4 == 0 {
-            let width = body.half * 2.0
-            let x = body.at.x + (2.0 * l.random.double() - 1.0) * width
-            let y = body.at.y + l.random.double() * body.height + 0.5
-            let z = body.at.z + (2.0 * l.random.double() - 1.0) * width
-            events.push(.Spark { at: Spot { x, y, z } })
-        }
-        l.munching -= 1
-    }
-    if l.growth != 0 { l.love = 0 }
-    if l.growth > 0 { l.growth -= 1 } else if l.growth < 0 {
-        l.growth += 1
-        if l.growth == 0 { s.grow_up(mut body, kind, mut solids) }
-    }
-    if l.love > 0 {
-        l.love -= 1
-        if l.love % 10 == 0 {
-            // For hearts that no server shows.
-            for _ in 0..3u8 { let _ = l.random.normal() }
-            for _ in 0..3u8 { let _ = l.random.double() }
-        }
-    }
-}
-
-/// The body gets its full size. Where it has no room, it moves as far as the difference allows.
-fn Scene.grow_up<T: Terrain>(s: Scene<T>, mut body: Body, kind: Kind, mut solids: Vec<Box>) {
-    let (half, height) = (body.half, body.height)
-    let wish = Spot { y: body.at.y + height / 2.0, ..body.at }
-    body.half = kind.half
-    body.height = kind.height
-    body.rest = Rest {}
-    let side = std.num.max(kind.half - half, 0.0) + HAIRBREADTH
-    let up = std.num.max(kind.height - height, 0.0) / 2.0 + HAIRBREADTH
-    if s.free_middle(wish, Spot { x: side, y: up, z: side }, kind.half, kind.height, mut solids) is .Some(middle) {
-        body.at = Spot { y: middle.y - kind.height / 2.0, ..middle }
-    } else if s.free_middle(wish, Spot { x: side, y: HAIRBREADTH, z: side }, kind.half, height, mut solids) is .Some(middle) {
-        // Vanilla lifts it here, recorded in a hole of one block.
-        body.at = Spot { y: middle.y - height / 2.0 + HAIRBREADTH, ..middle }
-    }
-}
-
-/// The point nearest to `wish`, and at most `reach` away from it, around which a box of this size touches no block.
-fn Scene.free_middle<T: Terrain>(s: Scene<T>, wish: Spot, reach: Spot, half: f64, height: f64, mut solids: Vec<Box>) -> Option<Spot> {
-    let size = Spot { x: half, y: height / 2.0, z: half }
-    let (low, high) = (wish.minus(reach), wish.plus(reach))
-    solids.clear()
-    s.gather(Box { low: low.minus(size), high: high.plus(size) }, mut solids)
-    // The middle must stay out of the blocks, grown by the size. So the nearest point has each coordinate from the wish
-    // or from a side of one of them.
-    for b in mut solids { b = Box { low: b.low.minus(size), high: b.high.plus(size) } }
-    let (xs, ys, zs): (Vec<f64>, Vec<f64>, Vec<f64>) = ([wish.x], [wish.y], [wish.z])
-    for b in solids {
-        for x in [b.low.x, b.high.x] { if x >= low.x && x <= high.x { xs.push(x) } }
-        for y in [b.low.y, b.high.y] { if y >= low.y && y <= high.y { ys.push(y) } }
-        for z in [b.low.z, b.high.z] { if z >= low.z && z <= high.z { zs.push(z) } }
-    }
-    let best: Option<(f64, Spot)> = .None
-    for x in xs { for y in ys { for z in zs {
-        let at = Spot { x, y, z }
-        let square = at.minus(wish).square()
-        if best is .Some((nearest, _)) && square >= nearest { continue }
-        if !std.slice.any(solids, { b => b.holds(at) }) { best = .Some((square, at)) }
-    } } }
-    match best { .Some((_, at)) => .Some(at), .None => .None }
-}
-
-/// Whether the point is inside, not on a side.
-fn Box.holds(b: Box, at: Spot) -> bool {
-    b.low.x < at.x && at.x < b.high.x && b.low.y < at.y && at.y < b.high.y && b.low.z < at.z && at.z < b.high.z
 }

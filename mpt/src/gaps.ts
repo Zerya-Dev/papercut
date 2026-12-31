@@ -7,8 +7,12 @@ import type { Finished } from "./reporter.ts"
 
 const MPT = dirname(DEFAULT_TESTS)
 const SUPPORTED: Outcome[] = ["pass", "fail", "flaky"]
+const FAILS = "fails: "
 
-/** The tests that an engine is known not to support, one `file > test` in each line. The list may only get shorter. */
+/**
+ * The tests that an engine is known not to support, one `file > test` in each line, and with `fails: ` in front those
+ * that it is known to fail. The list may only get shorter.
+ */
 export class Gaps {
   readonly #lists = new Map<string, { path: string; tests: string[] }>()
   readonly #folder: string
@@ -28,16 +32,24 @@ export class Gaps {
   }
 
   isKnown({ file, name, report }: Finished): boolean {
-    return report.outcome === "unsupported" && (this.#lists.get(report.engine)?.tests.includes(this.#key(file, name, report.engine)) ?? false)
+    const { outcome, engine } = report
+    if (outcome !== "unsupported" && outcome !== "fail") return false
+    const line = `${outcome === "fail" ? FAILS : ""}${this.#key(file, name, engine)}`
+    return this.#lists.get(engine)?.tests.includes(line) ?? false
   }
 
   problems(finished: readonly Finished[]): string[] {
     return [...this.#lists].flatMap(([engine, { path, tests }]) => {
       const ran = new Map(finished.filter(({ report }) => report.engine === engine).map((test) => [this.#key(test.file, test.name, engine), test.report.outcome]))
-      return tests.flatMap((test) => {
+      return tests.flatMap((line) => {
+        const isFailure = line.startsWith(FAILS)
+        const test = isFailure ? line.slice(FAILS.length) : line
         const outcome = ran.get(test)
-        if (!outcome && this.#isWhole && this.#belongsHere(test)) return [`remove "${test}" from ${basename(path)}: there is no such test`]
-        return outcome && SUPPORTED.includes(outcome) ? [`remove "${test}" from ${basename(path)}: the test is supported now (${outcome})`] : []
+        const remove = `remove "${line}" from ${basename(path)}`
+        if (!outcome) return this.#isWhole && this.#belongsHere(test) ? [`${remove}: there is no such test`] : []
+        if (!isFailure) return SUPPORTED.includes(outcome) ? [`${remove}: the test is supported now (${outcome})`] : []
+        if (outcome === "pass") return [`${remove}: the test passes now (pass)`]
+        return outcome === "unsupported" ? [`${remove}: the test does not fail now (unsupported)`] : []
       })
     })
   }

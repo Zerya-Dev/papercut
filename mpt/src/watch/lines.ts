@@ -43,8 +43,10 @@ export function followAsText(watch: Watch, changed?: (code: number) => void): ()
   })
 
   function expected(): string {
-    const known = watch.visible().filter((entry) => watch.verdictOf(entry) === "known").length
-    return known ? `, ${known} unsupported as expected` : ""
+    const known = watch.visible().filter((entry) => watch.verdictOf(entry) === "known")
+    const failing = known.filter(({ report }) => report.outcome === "fail").length
+    const unsupported = known.length - failing
+    return `${unsupported ? `, ${unsupported} unsupported as expected` : ""}${failing ? `, ${failing} fail as expected` : ""}`
   }
 
   function end(round: Round, status: string, ms: number): void {

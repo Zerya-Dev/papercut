@@ -23,6 +23,8 @@ fn Cost.at(c: Cost, level: i32) -> i32 { c.base + c.step * (level - 1) }
 /// From the same file, also of an enchantment whose effects Papercut does not understand.
 pub fn Enchantment.read_offer(mut e: Enchantment, value: std.json.Value, names: Names) {
     let fits = names.marks(value, "item", "supported_items")
+    let title = value.get("description") ?? .Null
+    e.title = if text(title, "translate") is .Some(key) { .Key { key } } else { .Text { value: value_of(title) ?? nbt.Value.of(e.name), is_own: false } }
     e.offer = Offer {
         weight: counted(number(value, "weight") ?? 1.0), levels: counted(number(value, "max_level") ?? 1.0),
         from: read_cost(value, "min_cost"), to: read_cost(value, "max_cost"),
@@ -53,6 +55,29 @@ fn Items.go_together(items: Items, a: u32, b: u32) -> bool {
     a != b && !is_marked(items.offer(a).excludes, b) && !is_marked(items.offer(b).excludes, a)
 }
 
+pub fn Items.most_levels(items: Items, enchantment: u32) -> i32 { items.offer(enchantment).levels }
+
+/// What clients call it, its color, and the level if it says something.
+pub fn Items.called_charm(items: Items, enchantment: u32, level: i32) -> (Called, str, Option<i32>) {
+    let is_curse = std.slice.any(items.components.registries.members("enchantment", "minecraft:curse") ?? [], { curse => curse == enchantment })
+    let title = items.enchantments[enchantment.to_u64()].title.clone()
+    (title, if is_curse { "red" } else { "gray" }, if level == 1 && items.most_levels(enchantment) == 1 { .None } else { .Some(level) })
+}
+
+/// Whether the item can have it, beside all that it has already.
+pub fn Shelf.can_have(s: Shelf, stack: Stack, enchantment: u32) -> bool {
+    is_marked(s.items.offer(enchantment).fits, stack.item.to_u32()) && s.get(stack).charms.all({ one => s.items.go_together(one.number, enchantment) })
+}
+
+/// What changes on a stack that gets it.
+pub fn Shelf.charm(s: Shelf, stack: Stack, enchantment: u32, level: i32) -> Vec<Part> {
+    if level <= 0 { return [] }
+    let levels = s.charms(stack)
+    levels.set(s.items.enchantments[enchantment.to_u64()].name, .Int(level))
+    [Part { number: s.items.components.find(CHARMS_FIELD) ?? UNKNOWN, name: CHARMS_FIELD.clone(), value: .Some(.Compound(levels)) }]
+}
+
+const CHARMS_FIELD: str = "minecraft:enchantments"
 const PLAIN_BOOK: str = "minecraft:book"
 
 fn Items.is_book(items: Items, item: u16) -> bool { items.get(item).name == PLAIN_BOOK }
@@ -69,40 +94,89 @@ fn Gift.enchant_randomly(mut g: Gift, items: Items, charms: [u32], mut r: rng.Ra
 
 /// What an enchanting table would give for so many levels.
 fn Gift.enchant_for(mut g: Gift, items: Items, charms: [u32], levels: i32, mut r: rng.Random) {
-    let worth = items.enchantability(g.item)
-    if worth <= 0 { return }
+    let chosen = items.luck_of(g.item, charms).draw(levels, mut r)
+    if !chosen.is_empty() { g.enchant(items, chosen) }
+}
+
+/// What an enchanting table could do with one sort of item, for those who know nothing else about items.
+pub struct Luck { item: u16, worth: i32, charms: Vec<Chance>, field: u32 }
+
+/// Those of all items, by their full names and by their numbers.
+pub struct Lucks { priv numbers: Map<str, u16>, priv list: Vec<Luck> }
+
+pub fn Lucks.new() -> Lucks { Lucks { numbers: Map.new(), list: [] } }
+
+/// One item after the other, from number 0.
+pub fn Lucks.put(mut l: Lucks, name: str, move luck: Luck) {
+    l.numbers.insert(name.clone(), luck.item)
+    l.list.push(luck)
+}
+
+pub fn Lucks.number(l: Lucks, name: str) -> Option<u16> { l.numbers.get_cloned_str(name) }
+
+/// One of the item with this name, or nothing.
+pub fn Lucks.plain(l: Lucks, name: str) -> Kept { if l.number(name) is .Some(item) { Kept { item, count: 1 } } else { Kept {} } }
+
+pub fn Lucks.of(l: Lucks, one: Kept) -> Option<view Luck> from { l } { if one.item.to_u64() < l.list.len() { .Some(l.list[one.item.to_u64()]) } else { .None } }
+
+/// `excludes` counts in `Luck.charms`.
+struct Chance { number: u32, name: str, weight: i32, levels: i32, from: Cost, to: Cost, excludes: Vec<bool> }
+
+/// `charms` are those that may come, in the order of vanilla.
+pub fn Items.luck_of(items: Items, item: u16, charms: [u32]) -> Luck {
+    let fitting = [c for c in charms if items.is_book(item) || is_marked(items.offer(c).offered, item.to_u32())]
+    let known: Vec<Chance> = []
+    for c in fitting {
+        let o = items.offer(c)
+        known.push(Chance { number: c, name: items.enchantments[c.to_u64()].name.clone(), weight: o.weight, levels: o.levels, from: o.from, to: o.to, excludes: [!items.go_together(c, other) for other in fitting] })
+    }
+    Luck { item, worth: items.enchantability(item), charms: known, field: items.components.find(CHARMS_FIELD) ?? UNKNOWN }
+}
+
+/// One of this item, new and as an enchanting table would give it for so many levels.
+pub fn Luck.enchanted(l: Luck, levels: i32, mut r: rng.Random) -> Kept {
+    let plain = Kept { item: l.item, count: 1 }
+    if l.charms.is_empty() { return plain }
+    let chosen = l.draw(levels, mut r)
+    if chosen.is_empty() { return plain }
+    let written = nbt.Compound.new()
+    for (number, level) in chosen { for charm in l.charms { if charm.number == number { written.set(charm.name, .Int(level)) } } }
+    Kept { parts: pack_parts([Part { number: l.field, name: CHARMS_FIELD.clone(), value: .Some(.Compound(written)) }]), ..plain }
+}
+
+/// The numbers of enchantments, each with its level.
+fn Luck.draw(l: Luck, levels: i32, mut r: rng.Random) -> Vec<(u32, i32)> {
+    let worth = l.worth
+    if worth <= 0 { return [] }
     let cost = levels + 1 + r.below(worth / 4 + 1) + r.below(worth / 4 + 1)
     let share = (r.float() + r.float() - 1.0) * 0.15f32
     cost = std.num.max(1, (cost.to_f32() + cost.to_f32() * share + 0.5).floor().to_i32())
-    let is_book = items.is_book(g.item)
-    let open: Vec<(u32, i32)> = []
-    for c in charms {
-        let charm = items.offer(c)
-        if !is_book && !is_marked(charm.offered, g.item.to_u32()) { continue }
-        let level = charm.levels
-        while level > 0 && !charm.costs(level, cost) { level -= 1 }
-        if level > 0 { open.push((c, level)) }
+    let open: Vec<(u64, i32)> = []
+    for i in 0..l.charms.len() {
+        let level = l.charms[i].levels
+        while level > 0 && !l.charms[i].costs(level, cost) { level -= 1 }
+        if level > 0 { open.push((i, level)) }
     }
-    if open.is_empty() { return }
-    let chosen: Vec<(u32, i32)> = [items.pick_charm(open, mut r)]
+    if open.is_empty() { return [] }
+    let chosen: Vec<(u64, i32)> = [l.pick(open, mut r)]
     while r.below(50) <= cost {
         let last = chosen[chosen.len() - 1].0
-        open.retain { one => items.go_together(one.0, last) }
+        open.retain { one => !l.charms[last].excludes[one.0] }
         if open.is_empty() { break }
-        chosen.push(items.pick_charm(open, mut r))
+        chosen.push(l.pick(open, mut r))
         cost /= 2
     }
-    g.enchant(items, chosen)
+    [(l.charms[i].number, level) for (i, level) in chosen]
 }
 
-fn Offer.costs(c: Offer, level: i32, cost: i32) -> bool { cost >= c.from.at(level) && cost <= c.to.at(level) }
+fn Chance.costs(c: Chance, level: i32, cost: i32) -> bool { cost >= c.from.at(level) && cost <= c.to.at(level) }
 
-fn Items.pick_charm(items: Items, open: [(u32, i32)], mut r: rng.Random) -> (u32, i32) {
+fn Luck.pick(l: Luck, open: [(u64, i32)], mut r: rng.Random) -> (u64, i32) {
     let sum: i32 = 0
-    for (c, _) in open { sum += items.offer(c).weight }
+    for (i, _) in open { sum += l.charms[i].weight }
     let left = if sum > 0 { r.below(sum) } else { 0 }
     for one in open {
-        left -= items.offer(one.0).weight
+        left -= l.charms[one.0].weight
         if left < 0 { return one }
     }
     open[open.len() - 1]
@@ -117,7 +191,7 @@ fn Items.enchantability(items: Items, item: u16) -> i32 {
 
 /// A book becomes another item with it.
 fn Gift.enchant(mut g: Gift, items: Items, charms: [(u32, i32)]) {
-    let field = "minecraft:enchantments"
+    let field = CHARMS_FIELD
     if items.is_book(g.item) && items.find("minecraft:enchanted_book") is .Some(book) { g.item = book }
     if items.get(g.item).name == "minecraft:enchanted_book" { field = "minecraft:stored_enchantments" }
     let levels = nbt.Compound.new()

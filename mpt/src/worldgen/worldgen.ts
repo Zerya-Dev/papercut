@@ -6,8 +6,8 @@ import { findEngine } from "../engines.ts"
 import { Failure } from "../failure.ts"
 import { bench } from "./bench.ts"
 import { chooseChunks } from "./choose.ts"
-import { describeDifference, describeLines, differenceIn } from "./compare.ts"
-import { Generator, isDecorated, isText, type Layer, LAYERS, type PlacedFeature } from "./generator.ts"
+import { describeDifference, describeLines, describeMobs, differenceIn } from "./compare.ts"
+import { Generator, isDecorated, isMobs, isText, type Layer, LAYERS, type PlacedFeature } from "./generator.ts"
 import { live, show } from "./live.ts"
 import { readResults, type Results, shorten, writeResults } from "./results.ts"
 import { save } from "./save.ts"
@@ -43,9 +43,11 @@ const HELP = `mpt worldgen: compare the chunks that two servers make, layer by l
 
   For the layer "features" a chunk and the eight around it are decorated in a fixed order. The first feature that places
   something else is named. This layer is slow, so use "live --layer features" for many chunks.
+  "mobs" and "structure-mobs" are not recorded. With "live --layer mobs" the chunks are drawn where mobs are tried.
 
   --layer <name>...         Only these layers: ${LAYERS.slice(0, 5).join(", ")},
-                            ${LAYERS.slice(5).join(", ")}.
+                            ${LAYERS.slice(5, 11).join(", ")},
+                            ${LAYERS.slice(11).join(", ")}.
   --threads <n>             For each generator. Default: half of what the machine has.
 
 The exit code is 0 only if every chunk is the same in every layer that was asked for.
@@ -155,6 +157,7 @@ class Reference {
 }
 
 async function test({ worlds, folder }: Recorded, options: Options): Promise<number> {
+  if (options.layers?.every(isMobs)) throw new Failure("error", `nothing is recorded for mobs, use: mpt worldgen live --layer ${options.layers.join(" --layer ")}`)
   if (options.engines.length > 1) throw new Failure("error", "compare one engine at a time with the recorded results, or use: mpt worldgen live")
   const tested = await Generator.start(findEngine(options.engines[0] ?? "papercut"))
   const reference = new Reference()
@@ -236,7 +239,8 @@ const unlikeItself = (right: Generator, tested: Generator) =>
 export async function lookAtBoth(chunk: Chunk, layer: Layer, right: Generator, tested: Generator): Promise<string> {
   if (isText(layer)) {
     const [expected, actual] = await Promise.all([right.lines(chunk, layer), tested.lines(chunk, layer)])
-    return describeLines(expected, actual, [right.name, tested.name]) ?? `both show the same lines. ${unlikeItself(right, tested)}`
+    const describe = isMobs(layer) ? describeMobs : describeLines
+    return describe(expected, actual, [right.name, tested.name]) ?? `both show the same lines. ${unlikeItself(right, tested)}`
   }
   if (layer === "features") return lookAtFeature(chunk, await firstWrongFeature(chunk, right, tested), right, tested)
   const difference = differenceIn(await right.look(chunk, layer), await tested.look(chunk, layer))
@@ -285,7 +289,7 @@ export function again({ dimension, preset, seed, packs, structures }: World, chu
 /** The terrain says whether a structure or a feature is to blame. The density can depend on the order of two structures. */
 function recordedLayers({ decorated, structures }: RecordedWorld): Layer[] {
   if (structures) return ["starts", "references", "terrain", "features", "block-entities", "updates"]
-  return LAYERS.filter((layer) => (decorated ? isDecorated(layer) : !isText(layer) && !isDecorated(layer)))
+  return LAYERS.filter((layer) => !isMobs(layer) && (decorated ? isDecorated(layer) : !isText(layer) && !isDecorated(layer)))
 }
 
 async function record({ worlds, folder }: Recorded, { threads }: Options, choose: boolean): Promise<number> {

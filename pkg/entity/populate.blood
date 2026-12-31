@@ -1,0 +1,205 @@
+/// Mobs that appear by themselves while the game goes on. `pkg/world` decides which chunks have their turn.
+namespace entity
+
+const GROUPS: u8 = 3
+const MOST_TRIES: f32 = 4.0
+const STEP: i32 = 6
+const NEAREST_PLAYER: f64 = 24.0
+/// Of the draws for small fish in a river so many end with nothing.
+const FISHLESS: f32 = 0.98
+
+/// The cells that a group tries, one after the other.
+@derive(Copy)
+struct Walk { at: Cell, taken: i32 = 0, length: i32 }
+
+/// Those who come on one walk. The first cell that is open to mobs decides what they are.
+@derive(Copy)
+struct Party { walk: Walk, troop: Option<Troop> = .None, group: Group = Group {} }
+
+/// One chunk and one category: vanilla tries three groups around one place. All draws are from `random`, the source of the world.
+/// `born` gets everybody, in the order in which they come into the world, also those of `Rules.sketches`, who stay outside.
+pub fn Entities.populate<T: Terrain + Site>(
+    mut e: Entities, s: Scene<T>, season: Season, chunk: (i32, i32), category: Category, mut random: rng.Random, mut born: Vec<Birth>,
+) {
+    let .Some(first) = s.first_cell(chunk, mut random) else { return }
+    let made: i32 = 0
+    for _ in 0..GROUPS {
+        let party = Party { walk: Walk { at: first, length: (random.float() * MOST_TRIES).ceil().to_i32() } }
+        while party.walk.next(mut random) is .Some(c) {
+            let birth = e.arrival(s, season, chunk, category, c, mut party, mut random) ?? continue
+            let most = s.rules.any_kind(birth.kind).haunt.most
+            e.enter(s.rules, birth, mut born)
+            made += 1
+            if made >= most { return }
+            if party.group.is_full { party.walk.stop() }
+        }
+    }
+}
+
+/// Where all groups of a chunk set out, unless that is in a solid block or at the very bottom.
+fn Scene.first_cell<T: Terrain + Site>(s: Scene<T>, chunk: (i32, i32), mut random: rng.Random) -> Option<Cell> {
+    let (x, z) = (chunk.0 * 16 + random.below(16), chunk.1 * 16 + random.below(16))
+    let (lowest, _) = s.heights()
+    let c = Cell { x, y: lowest + random.below(Site.surface<T>(s.terrain, x, z) + 1 - lowest), z }
+    if c.y == lowest || perch_at<T>(s.rules, s.terrain, c).is_solid { .None } else { .Some(c) }
+}
+
+fn Walk.next(mut w: Walk, mut random: rng.Random) -> Option<Cell> {
+    if w.taken >= w.length { return .None }
+    w.taken += 1
+    w.at.x += random.below(STEP) - random.below(STEP)
+    w.at.z += random.below(STEP) - random.below(STEP)
+    .Some(w.at)
+}
+
+fn Walk.stop(mut w: Walk) { w.length = 0 }
+
+/// Whoever comes at this cell of the walk, if anybody does.
+fn Entities.arrival<T: Terrain + Site>(
+    mut e: Entities, s: Scene<T>, season: Season, chunk: (i32, i32), category: Category, c: Cell, mut party: Party, mut random: rng.Random,
+) -> Option<Birth> {
+    let at = Spot { y: c.y.to_f64(), ..c.middle() }
+    let square = s.square_to_player(at)?
+    if square <= NEAREST_PLAYER * NEAREST_PLAYER || !s.is_open_to_mobs(season, chunk, c, at) { return .None }
+    let troop = party.troop_at(s, category, c, mut random)?
+    let kind = s.rules.any_kind(troop.kind)
+    if !kind.comes_from(square) || !s.has_place_for(kind, troop, season, category, c, at, mut random, mut e.solids) { return .None }
+    let birth = Birth { kind: troop.kind, at, yaw: random.float() * 360.0, seed: 0 }
+    if !kind.stays_at<T>(s.rules, s.terrain, at, { (c: Cell, least: u8) -> bool => s.is_lit(c, least) }) || !e.has_nobody_in(s, kind.box_at(at)) { return .None }
+    let place = season.place<T>(s.terrain, c)
+    if kind.wide_mount(s.rules) is .Some(mount) { place.has_room_for_mount = s.is_free(s.rules.any_kind(mount).box_at(at), mut e.solids) }
+    s.rules.bear(mut birth, .Natural, place, mut party.group, mut random)
+    .Some(birth)
+}
+
+/// What they are. The troop says anew how long the walk is, and without one it ends.
+fn Party.troop_at<T: Terrain + Site>(mut p: Party, s: Scene<T>, category: Category, c: Cell, mut random: rng.Random) -> Option<Troop> {
+    if p.troop.is_none() {
+        p.troop = s.draw_troop(category, c, mut random)
+        if p.troop is .Some(troop) { p.walk.length = troop.size(mut random) } else { p.walk.stop() }
+    }
+    p.troop
+}
+
+/// A real one comes into the world, with those it came with. Of the others `shadows` keeps the room that they would take.
+fn Entities.enter(mut e: Entities, rules: Rules, move birth: Birth, mut born: Vec<Birth>) {
+    let (first, is_real) = (born.len(), rules.has_kind(birth.kind))
+    let own = birth.list(mut born)
+    for one in born[first..] { if !is_real || !rules.has_kind(one.kind) { e.shadows.push(rules.any_kind(one.kind).box_of(one)) } }
+    let seeks = birth.finds.is_some()
+    if e.add_tower(rules, move birth) is .Some(id) { if seeks && e.rides.vehicle_of(id).is_some() { born[own].vehicle = .Some(WAS_HERE) } }
+}
+
+pub fn Entities.forget_shadows(mut e: Entities) { e.shadows.clear() }
+
+fn Kind.box_of(kind: Kind, b: Birth) -> Box {
+    if b.parts.is_young() && kind.small is .Some(small) { return Box.around(b.at, small.half, small.height) }
+    Box.around(b.at, kind.half * b.bulk, kind.height * b.bulk)
+}
+
+/// Everybody of a tower in the order in which they come into the world. Returns the place of `b` itself.
+fn Birth.list(b: Birth, mut into: Vec<Birth>) -> u64 {
+    let below = b.list_mounts(mut into)
+    b.list_riders(mut into, below)
+}
+
+/// The place of the first mount of `b`. What a rider of `b` came on stays behind without him.
+fn Birth.list_mounts(b: Birth, mut into: Vec<Birth>) -> Option<i32> {
+    for rider in b.riders { let _ = rider.list_mounts(mut into) }
+    let first: Option<i32> = .None
+    for mount in b.mounts {
+        let at = mount.list(mut into)
+        if first.is_some() { into[at].vehicle = first } else { first = .Some(at.to_i32()) }
+    }
+    first
+}
+
+fn Birth.list_riders(b: Birth, mut into: Vec<Birth>, vehicle: Option<i32>) -> u64 {
+    let own = into.len()
+    into.push(Birth { vehicle, ..b.clone() })
+    for rider in b.riders { let _ = rider.list_riders(mut into, .Some(own.to_i32())) }
+    own
+}
+
+/// Spectators do not count.
+fn Scene.square_to_player<T>(s: Scene<T>, at: Spot) -> Option<f64> {
+    let nearest: Option<f64> = .None
+    for p in s.everybody() {
+        if p.is_spectator { continue }
+        let square = p.at.minus(at).square()
+        nearest = .Some(if nearest is .Some(known) { std.num.min(known, square) } else { square })
+    }
+    nearest
+}
+
+fn Scene.is_open_to_mobs<T: Terrain>(s: Scene<T>, season: Season, chunk: (i32, i32), c: Cell, at: Spot) -> bool {
+    if season.origin is .Some(origin) {
+        let middle = Spot { x: origin.x.to_f64() + 0.5, y: origin.y.to_f64() + 0.5, z: origin.z.to_f64() + 0.5 }
+        if middle.minus(at).square() < NEAREST_PLAYER * NEAREST_PLAYER { return false }
+    }
+    (c.x >> 4, c.z >> 4) == chunk || s.is_active(c.x, c.z)
+}
+
+fn Scene.draw_troop<T: Terrain + Site>(s: Scene<T>, category: Category, c: Cell, mut random: rng.Random) -> Option<Troop> {
+    if category == .WaterAmbient {
+        let biome = Site.biome<T>(s.terrain, c).to_u64()
+        if biome < s.rules.habitats.len() && s.rules.habitats[biome].has_few_fish && random.float() < FISHLESS { return .None }
+    }
+    let roster = s.rules.roster_at<T>(s.terrain, c, category)?
+    if roster.weights <= 0 { .None } else { .Some(roster.at(random.below(roster.weights))) }
+}
+
+/// Whether this kind appears by itself at all, and so far from the nearest player.
+fn Kind.comes_from(kind: Kind, square: f64) -> bool {
+    let reach = kind.category.reach()
+    kind.category != .Misc && (kind.haunt.from_afar || square <= reach * reach)
+}
+
+/// Whether the ground, the biome, the rule of the kind and the room let it begin here. Only a cell with the right ground and biome costs draws.
+fn Scene.has_place_for<T: Terrain + Site>(
+    s: Scene<T>, kind: Kind, troop: Troop, season: Season, category: Category, c: Cell, at: Spot, mut random: rng.Random, mut solids: Vec<Box>,
+) -> bool {
+    let is_at_home = kind.may_begin_in<T>(s.rules, s.terrain, c)
+        && s.rules.roster_at<T>(s.terrain, c, category) is .Some(roster) && roster.troops.any({ other => other.is_like(troop) })
+    is_at_home && kind.finds_right(s, season, c, .Natural, mut random) && s.is_free(kind.room_at(at), mut solids)
+}
+
+/// Whether no living thing is in this box.
+fn Entities.has_nobody_in<T>(mut e: Entities, s: Scene<T>, area: Box) -> bool {
+    if e.shadows.any({ other => other.touches(area) }) { return false }
+    for p in s.everybody() { if p.is_in(area) { return false } }
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for i in e.near { if !e.lives[i.to_u64()].is_out && e.bodies[i.to_u64()].box().touches(area) { return false } }
+    true
+}
+
+/// The light that a spawner block asks for instead of the rule of the kind, each with both ends.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub lamps: (u8, u8), pub sky: (u8, u8) }
+
+/// Whether a spawner block may put this kind here, before there is a mob.
+pub fn Entities.may_leave_spawner<T: Terrain + Site>(
+    mut e: Entities, s: Scene<T>, season: Season, kind: Kind, at: Spot, limits: Option<Limits>, mut random: rng.Random,
+) -> bool {
+    if !s.is_free(kind.room_at(at), mut e.solids) { return false }
+    let .Some(Limits { lamps, sky }) = limits else { return kind.finds_right(s, season, at.cell(), .Spawner, mut random) }
+    if !kind.minds_no_peace(season) { return false }
+    let (c, night) = (at.cell(), s.sky.darkness)
+    s.has_lamps(c, lamps.0) && !s.has_lamps(c, lamps.1 + 1) && (sky.0 == 0 || s.has_sky(c, sky.0 + night)) && !s.has_sky(c, sky.1 + night + 1)
+}
+
+/// The same for the one that stands there now.
+pub fn Entities.may_stay_at_spawner<T: Terrain + Site>(mut e: Entities, s: Scene<T>, kind: Kind, at: Spot, has_limits: bool) -> bool {
+    kind.is_dry_at<T>(s.rules, s.terrain, at) && (has_limits || kind.likes<T>(s.rules, s.terrain, at.cell(), { (c: Cell, least: u8) -> bool => s.is_lit(c, least) }))
+        && e.has_nobody_in(s, kind.box_at(at))
+}
+
+/// How many living ones of a kind touch this box.
+pub fn Entities.count_in(mut e: Entities, kind: u16, area: Box) -> i32 {
+    let count: i32 = 0
+    e.near.clear()
+    e.sections.gather(area, mut e.near)
+    for i in e.near { if e.lives[i.to_u64()].kind == kind && !e.lives[i.to_u64()].is_out && e.bodies[i.to_u64()].box().touches(area) { count += 1 } }
+    count
+}

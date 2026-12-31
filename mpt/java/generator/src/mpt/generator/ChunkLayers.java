@@ -81,6 +81,8 @@ final class ChunkLayers {
                 case LIGHT -> finished().light();
                 case BLOCK_ENTITIES -> new Lines(finished().blockEntities());
                 case UPDATES -> new Lines(finished().updates());
+                case STRUCTURE_MOBS -> new Lines(finished().structureMobs());
+                case MOBS -> new Lines(finished().mobs());
             };
             made.put(layer, known);
         }

@@ -766,3 +766,128 @@ test "whoever has something in the world that cannot be used is not let in" {
         }
     }
 }
+
+/// What clients hear of a tower: `vehicle[riders]`, `!` for a whole place, `-` for a mere turn.
+priv fn seats_told(seen: Vec<PlayOut>) -> str {
+    let found: Vec<str> = []
+    for packet in seen {
+        match packet {
+            .SetPassengers { vehicle, riders } => found.push("$vehicle[${std.text.join(["$r" for r in riders], ",")}]"),
+            .EntityPositionSync { entity, .. } => found.push("!$entity"),
+            .MoveEntityRot { entity, .. } => found.push("-$entity"),
+            _ => (),
+        }
+    }
+    std.text.join(found, " ")
+}
+
+test "clients learn who sits on whom, once with each of them and then when it changes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample_with([("mob/cow", COW)])?, 0)?
+        let cow = world.Spawn { kind: "cow", x: 1.5, y: 66.0, z: 1.5, has_ai: false }
+        let low = engine.spawn(world.Spawn { riders: [cow.clone()], ..cow })? ?? 0
+        let top = low + 1
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.None } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let inputs = network.take_inputs(counts(0, 0))
+            let ticks: Vec<str> = []
+            for tick in 1..=6 {
+                let command = match tick { 4 => "execute as @e[type=cow] on passengers run ride @s dismount", _ => "" }
+                if !command.is_empty() { inputs = [.Command { player: world.PlayerId { raw: 1 }, text: command }] }
+                engine.tick(inputs)?
+                inputs = []
+                network.publish(engine, engine.take_outputs())
+                let (seen, _) = alice.tick(data)?
+                let told = seats_told(seen)
+                if !told.is_empty() { ticks.push("$tick: $told") }
+            }
+            assert ticks == ["1: $low[$top] $low[$top]", "4: $low[] !$top"]
+        }
+    }
+}
+
+test "a tower born in front of a client is there once, and so is whoever came after it" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample_with([("mob/cow", COW)])?, 0)?
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.None } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            let inputs = network.take_inputs(counts(0, 0))
+            let known: Vec<str> = []
+            for tick in 1..=6 {
+                if tick == 3 {
+                    // Whoever comes on a mount has the lower number, but is behind it in the news.
+                    for _ in 0..2u8 {
+                        let mount = entity.Birth { kind: 0, at: entity.Spot { x: 1.5, y: 66.0, z: 1.5 }, seed: 1 }
+                        let _ = engine.world.herd.add_tower(engine.blocks.entities, entity.Birth { mounts: [mount], kind: 0, at: entity.Spot { x: 1.5, y: 66.0, z: 1.5 }, seed: 1 })
+                    }
+                }
+                engine.tick(inputs)?
+                inputs = []
+                network.publish(engine, engine.take_outputs())
+                let (seen, _) = alice.tick(data)?
+                for packet in seen {
+                    match packet {
+                        .AddEntity { entity, .. } => known.push("$entity"),
+                        .RemoveEntities { entities } => for gone in entities { known.retain({ id => id != "$gone" }) },
+                        _ => (),
+                    }
+                }
+            }
+            assert known.len() == 4
+            for life in engine.world.herd.lives { assert known.contains("${life.id}") }
+        }
+    }
+}
+
+test "clients know whether the dead come back at once, when they join and when it changes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, world.Journal.Off } {
+        let data = fake_data()?
+        let network = Network.open(std.sys.SocketAddr.localhost(0), Options { view: 1, kick_silent: false, follow_pace: false })?
+        defer Network.close(move network)
+        let engine = world.Engine.new(world.Blocks.sample()?, 0)?
+        scope {
+            network.load(data.clone(), false)
+            let io = fork { provide { Memories.None } { network.run() ?? () } }
+            defer std.tasks.Task.join_ok(move io)
+            defer network.stop()
+            let alice = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move alice.fd)
+            let bob = Client.open(network.port)?
+            defer std.sys.Net.close_quiet(move bob.fd)
+            alice.enter(data, "Alice")?
+            wait_for_players(network, 1)
+            engine.tick(network.take_inputs(counts(0, 0)))?
+            network.publish(engine, engine.take_outputs())
+            assert alice.tick(data)?.0.any({ p => p is .Login { shows_death: true, .. } })
+
+            engine.tick([.Command { player: world.PlayerId { raw: 1 }, text: "gamerule immediate_respawn true" }])?
+            network.publish(engine, engine.take_outputs())
+            assert alice.tick(data)?.0.any({ p => p == .GameEvent { event: 11, value: 1.0 } })
+            bob.enter(data, "Bob")?
+            wait_for_players(network, 2)
+            engine.tick(network.take_inputs(counts(0, 0)))?
+            network.publish(engine, engine.take_outputs())
+            assert bob.tick(data)?.0.any({ p => p is .Login { shows_death: false, .. } })
+        }
+    }
+}

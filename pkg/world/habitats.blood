@@ -1,0 +1,88 @@
+/// Reads which mobs live where, for `entity.Rules`.
+namespace world
+
+const BIOME_FILES: str = "worldgen/biome"
+const LISTS: str = "minecraft:gameplay/natural_mob_spawns"
+const NEW_CHUNK_CHANCE: str = "minecraft:gameplay/creature_world_gen_spawn_probability"
+const FEW_FISH: str = "#minecraft:reduce_water_ambient_spawns"
+const LARGEST_TROOP: i64 = 128
+/// Vanilla takes this one for whatever does not count as a mob.
+const STAND_IN: str = "pig"
+
+/// After the mobs. The files of biomes that clients do not know do not count.
+fn Blocks.read_habitats(mut blocks: Blocks, packs: pack.Packs, mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
+    blocks.plains = (blocks.items.components.registries.number(item.BIOMES, "minecraft:plains") ?? 0).to_u16()
+    let few = blocks.items.components.registries.called(item.BIOMES, FEW_FISH)
+    for id in packs.list(BIOME_FILES) {
+        let .Some(number) = blocks.items.components.registries.number(item.BIOMES, pack.full_id(id)) else { continue }
+        let file = packs.read(BIOME_FILES, id)?
+        blocks.sign_text(file.text)
+        let root = file.json()?.root().to_value()
+        let habitat = entity.Habitat { rosters: [entity.Roster {} for _ in 0..entity.CATEGORIES.len()], has_few_fish: few.contains(number) }
+        if root.get_view("attributes") is .Some(attributes) {
+            if attributes.get_view(NEW_CHUNK_CHANCE) is .Some(chance) {
+                habitat.chance = (chance.as_f64() ?? fail file.bad("$NEW_CHUNK_CHANCE is no number")).to_f32()
+                if habitat.chance < 0.0 || habitat.chance >= 1.0 { fail file.bad("$NEW_CHUNK_CHANCE has to be from 0 to 1, and with 1 there would be no end to the mobs") }
+            }
+            if attributes.get_view(LISTS) is .Some(given) {
+                let lists = given.get_view("argument") ?? given
+                if lists.get_view("spawns_by_category") is .Some(all) {
+                    for category in entity.CATEGORIES { if all.get_view(category_name(category)) is .Some(list) { habitat.rosters[category.index()] = blocks.read_roster(file, list, mut notes)? } }
+                }
+            }
+        }
+        while blocks.entities.habitats.len() <= number.to_u64() { blocks.entities.habitats.push(entity.Habitat { rosters: [entity.Roster {} for _ in 0..entity.CATEGORIES.len()] }) }
+        blocks.entities.habitats[number.to_u64()] = habitat
+    }
+    blocks.read_dens(packs, mut notes)?
+}
+
+fn category_name(category: entity.Category) -> str { std.json.encode(category).replace("\"", "") }
+
+fn Blocks.read_dens(mut blocks: Blocks, packs: pack.Packs, mut notes: Vec<str>) needs { std.sys.Fs } fails { pack.BadPack } {
+    for id in packs.list(STRUCTURES) {
+        let file = packs.read(STRUCTURES, id)?
+        blocks.sign_text(file.text)
+        let root = file.json()?.root().to_value()
+        let .Some(overrides) = root.get_view("spawn_overrides") else { continue }
+        let den = entity.Den { structure: pack.full_id(id), rosters: [], spans: [] }
+        for category in entity.CATEGORIES {
+            let own = overrides.get_view(category_name(category))
+            den.spans.push(if own is .Some(one) { .Some(json_text(one, "bounding_box") == "full") } else { .None })
+            let roster = entity.Roster {}
+            if own is .Some(one) { if one.get_view("spawns") is .Some(spawns) { roster = blocks.read_roster(file, spawns, mut notes)? } }
+            den.rosters.push(roster)
+        }
+        if den.spans.any({ span => span.is_some() }) { blocks.entities.dens.push(den) }
+    }
+}
+
+fn Blocks.read_roster(blocks: Blocks, file: pack.File, list: std.json.Value, mut notes: Vec<str>) -> entity.Roster fails { pack.BadPack } {
+    let .List { items } = list else { fail file.bad("a list of mobs is no list") }
+    let troops: Vec<entity.Troop> = []
+    for i in 0..items.len() {
+        let one = items[i]
+        let name = json_text(one, "type")
+        let kind = blocks.entities.find_any(pack.short_id(name))
+        if kind.is_none() {
+            let note = "Missing among the mobs that appear by themselves: $name"
+            if !notes.contains(note) { notes.push(note) }
+        }
+        let known = if kind is .Some(number) && blocks.entities.any_kind(number).category != .Misc { number } else { blocks.entities.find_any(STAND_IN) ?? { continue } }
+        let weight = whole_of(file, one.get_view("weight"), 0, 1000000)?
+        let (least, sizes): (i32, Option<i32>) = (0, .None)
+        let .Some(count) = one.get_view("count") else { fail file.bad("$name has no count") }
+        if count.get_view("type").is_some() {
+            if json_text(count, "type") != "minecraft:uniform" { fail file.bad("of the counts of mobs we only know minecraft:uniform") }
+            least = whole_of(file, count.get_view("min_inclusive"), 0, LARGEST_TROOP)?
+            sizes = .Some(whole_of(file, count.get_view("max_inclusive"), least.to_i64(), LARGEST_TROOP)? - least + 1)
+        } else { least = whole_of(file, .Some(count), 0, LARGEST_TROOP)? }
+        troops.push(entity.Troop { kind: known, weight, least, sizes })
+    }
+    entity.Roster.of(troops)
+}
+
+fn whole_of(file: pack.File, value: Option<view std.json.Value>, least: i64, most: i64) -> i32 fails { pack.BadPack } {
+    let number: Option<i64> = if value is .Some(given) { given.as_i64() } else { .None }
+    if number is .Some(n) && n >= least && n <= most { n.to_i32() } else { fail file.bad("the count or weight of a mob is not from $least to $most") }
+}

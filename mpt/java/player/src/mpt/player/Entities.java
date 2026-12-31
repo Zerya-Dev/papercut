@@ -236,6 +236,10 @@ final class Entities {
         var told = new JsonObject();
         packet.packedItems().forEach(value -> Details.read(entity.type, value, told));
         told.entrySet().removeIf(detail -> detail.getValue().equals(entity.state.get(detail.getKey())));
+        // Every mob has its flags, so the arms are only news once they were up.
+        if (!entity.state.has("aggressive") && told.has("aggressive") && !told.get("aggressive").getAsBoolean()) {
+            told.remove("aggressive");
+        }
         if (!told.isEmpty()) {
             JsonObject probe = change(entity.name, "state");
             told.entrySet().forEach(detail -> {

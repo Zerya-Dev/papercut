@@ -7,20 +7,23 @@ import type { Chunk, World } from "./worlds.ts"
 
 /** In the order in which a chunk is made. */
 export const LAYERS = [
-  "starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps", "features", "light",
-  "block-entities", "updates",
+  "starts", "references", "noise-biomes", "biomes", "density", "substances", "carving-mask", "terrain", "fluid-updates", "heightmaps", "structure-mobs",
+  "features", "light", "block-entities", "updates", "mobs",
 ] as const
 export type Layer = (typeof LAYERS)[number]
 
 /** These are only there in a world with structures. */
 export const isLayout = (layer: Layer): layer is "starts" | "references" => layer === "starts" || layer === "references"
 /** These are lines of text, the others are boxes of values. */
-export type TextLayer = "starts" | "references" | "block-entities" | "updates"
+export type TextLayer = "starts" | "references" | "block-entities" | "updates" | MobLayer
+/** One line for each entity, of the features stage and of the stage for mobs. */
+export type MobLayer = "mobs" | "structure-mobs"
+export const isMobs = (layer: Layer): layer is MobLayer => layer === "mobs" || layer === "structure-mobs"
 export const isText = (layer: Layer): layer is TextLayer => isLayout(layer) || (isDecorated(layer) && !isAround(layer))
 /** One box for a chunk and the eight around it. */
 export const isAround = (layer: Layer): boolean => layer === "features" || layer === "light"
 /** These need the chunks around a chunk, too. */
-export const isDecorated = (layer: Layer): boolean => isAround(layer) || layer === "block-entities" || layer === "updates"
+export const isDecorated = (layer: Layer): boolean => isAround(layer) || layer === "block-entities" || layer === "updates" || isMobs(layer)
 
 /** A place in a stack trace. Blood shows only addresses, and the ones of Java hide the error above them. */
 const ADDRESS = /^\s*#\d+ 0x|\sat \S+\(.*\)$/
@@ -61,6 +64,7 @@ const STRUCTURES = "vanilla:structures"
 const TIES = "vanilla:ties"
 const TRAITS = "vanilla:traits"
 const LIGHT = "vanilla:light"
+const SPAWNING = "vanilla:spawning"
 
 /** A program that makes chunks without a server, see "World generation" in docs/protocol.md. */
 export class Generator {
@@ -151,6 +155,15 @@ export class Generator {
 
   async milliseconds(chunks: Chunk[], threads: number): Promise<number> {
     return (await this.#rpc.request<{ nanoseconds: number }>("time", { chunks, threads })).nanoseconds / 1e6
+  }
+
+  get canFindSpawning(): boolean {
+    return this.hello.extensions.includes(SPAWNING)
+  }
+
+  /** For each chunk, whether the stage for mobs tries at least one group there. */
+  spawning(chunks: Chunk[], threads: number): Promise<boolean[]> {
+    return this.#rpc.request(SPAWNING, { chunks, threads })
   }
 
   get canFindTies(): boolean {

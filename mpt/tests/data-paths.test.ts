@@ -83,3 +83,38 @@ test("storage: paths and data with mistakes", async (context) => {
 test("data of players", async (context) => {
   context.check("answers", await answers(context, ["data merge entity @s {}", "data get entity @s Health", "data get entity @s XpLevel 2", "data remove entity @s Health"]))
 })
+
+test("data of entities: what /data get reads", async (context) => {
+  const { player, step, check } = context
+  await context.scene.floor("stone", { size: 7 })
+  await player.command("gamemode survival")
+  await player.moveTo("0.5 1 0.5", { ground: true })
+  const one = (type: string): string => `data get entity @e[type=${type},limit=1]`
+  await answers(context, [
+    "summon cow 3.5 1 3.5 {NoAI:1b}", "summon zombie -2.5 1 3.5 {NoAI:1b}", "summon sheep 2.5 1 -2.5 {NoAI:1b,Color:14b}", "summon chicken -2.5 1 -2.5 {NoAI:1b,IsChickenJockey:1b}",
+    "summon item 2.5 1 2.5 {Item:{id:stone,count:2},PickupDelay:32767}", "give @s stick 2",
+  ])
+  await step(20)
+  check("paths", await answers(context, [
+    ...["Health", "Health 2", "Age", "variant", "attributes[0].base", "attributes[0].base 100", "Pos", "NoAI", "Brain", "id", "nothing"].map((path) => `${one("cow")} ${path}`),
+    ...["IsBaby", "DrownedConversionTime", "CanBreakDoors"].map((path) => `${one("zombie")} ${path}`),
+    `${one("sheep")} Color`, `${one("sheep")} Sheared`, `${one("chicken")} IsChickenJockey`,
+    ...["Item", "Item.count", "PickupDelay"].map((path) => `${one("item")} ${path}`),
+    ...["SelectedItem", "Inventory[0].count", "Dimension", "XpLevel"].map((path) => `data get entity @s ${path}`),
+    "data modify storage mpt:rules copy set from entity @e[type=sheep,limit=1] Color", "data get storage mpt:rules copy",
+    "data get entity @e[type=creeper,limit=1]", "data get entity @e[type=!player]",
+  ], true))
+})
+
+test("data of entities: what a spawn egg puts over the mob", async (context) => {
+  const { player, step, check } = context
+  await context.scene.floor("stone", { size: 7 })
+  await player.command("gamemode survival")
+  await player.moveTo("0.5 1 0.5", { ground: true })
+  await player.command('give @s cow_spawn_egg[custom_name="Bela",entity_data={id:"minecraft:cow",variant:"cold",Age:-24000,NoAI:1b}]')
+  await step()
+  await player.use("2 0 2", { face: "up" })
+  await step()
+  check("cow", await answers(context, ["variant", "Age", "CustomName", "Pos", "Health"].map((path) => `data get entity @e[type=cow,limit=1] ${path}`), true))
+  check("left", await answers(context, ["data get entity @s Inventory"], true))
+})

@@ -62,7 +62,7 @@ export class TextReporter implements Reporter {
     const reasons = new Map<string, number>()
     for (const test of this.finished.toSorted((a, b) => a.file.localeCompare(b.file))) {
       const { file, name, report } = test
-      if (this.#gaps?.isKnown(test) || ["pass", "recorded", "explored", "unconfirmed"].includes(report.outcome)) continue
+      if ((report.outcome === "unsupported" && this.#gaps?.isKnown(test)) || ["pass", "recorded", "explored", "unconfirmed"].includes(report.outcome)) continue
       const reason = `${report.outcome} ${report.reason}`
       const count = (reasons.get(reason) ?? 0) + 1
       reasons.set(reason, count)
@@ -77,8 +77,14 @@ export class TextReporter implements Reporter {
     }
     const notes = new Set(this.finished.flatMap(({ report }) => report.notes ?? []))
     if (notes.size) lines.push(...[...notes].map((note) => `note: ${note}`), "")
-    const known = this.finished.filter((test) => this.#gaps?.isKnown(test)).length
-    if (known > 0) lines.push(`${known} unsupported ${known === 1 ? "test is" : "tests are"} on the engine's list of known gaps. They do not count as passes.`, "")
+    const known = this.finished.filter((test) => this.#gaps?.isKnown(test)).map(({ report }) => report.outcome)
+    if (known.length > 0) {
+      const count = (outcome: Outcome, what: string) => {
+        const number = known.filter((other) => other === outcome).length
+        return `${number} ${what} ${number === 1 ? "test" : "tests"}`
+      }
+      lines.push(`The engine's list of known gaps covers ${count("unsupported", "unsupported")} and ${count("fail", "failing")}. They do not count as passes.`, "")
+    }
     for (const problem of this.problems) lines.push(`error: ${problem}`, "")
     lines.push(this.#summary())
     return printableLines(lines.join("\n"))

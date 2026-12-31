@@ -1,7 +1,5 @@
 namespace entity
 
-/// How many cells one search looks at.
-const MOST_CELLS: u64 = 255
 /// Guesses are this much too high, so a search goes straight for its target. Paths need not be the shortest.
 const EAGERNESS: f32 = 1.5
 /// How much higher the floor of the next cell may be, with a jump.
@@ -9,8 +7,11 @@ const JUMP_HEIGHT: f64 = 1.125
 const DEEPEST_DROP: i32 = 3
 const NOBODY: u16 = 65535
 
-/// Cells are looked up by their lowest 6 bits in each direction. A search stays within 17 cells of its start.
+/// Cells are looked up by their lowest 6 bits in each direction, if they are nearer to the start than this.
 const WINDOW: u64 = 262144
+const WINDOW_HALF: i32 = 31
+/// How far a search may lead that never leaves the window, with a step down at its end.
+const SHORT_RANGE: f32 = 20.0
 
 /// Cells one after the other, from the one where the mob stood to the last one it can reach.
 pub struct Path {
@@ -19,12 +20,23 @@ pub struct Path {
     pub next: u64 = 0,
     pub target: Cell,
     pub is_whole: bool,
+    /// How many cells before the target it may end.
+    reach: i32 = 1,
 }
 
 pub fn Path.is_done(p: Path) -> bool { p.next >= p.nodes.len() }
 
 /// Whoever looks for a path.
-struct Walker { half: f64, height: f64, costs: [f32; 23], start: Cell, at: Spot, on_rail: bool }
+struct Walker {
+    half: f64, height: f64, costs: [f32; 23], start: Cell, at: Spot, on_rail: bool,
+    /// The longest way, and how many cells one search looks at.
+    range: f32, most_cells: u64,
+    /// How many cells it goes down at once.
+    drop: i32 = DEEPEST_DROP,
+    /// Whoever does not float walks on the ground of the water.
+    floats: bool = true,
+    breaks_doors: bool = false,
+}
 
 @derive(Copy)
 struct Node {
@@ -43,13 +55,17 @@ pub struct Finder {
     priv kinds: Vec<u32> = [],
     priv search: u32 = 0,
     priv solids: Vec<Box> = [],
+    /// The same for cells out of the window, which only a long search has.
+    priv far_places: Map<u64, u16> = Map.new(),
+    priv start: Cell = Cell { x: 0, y: 0, z: 0 },
+    priv is_long: bool = false,
 }
 
-const LAST_SEARCH: u32 = 1048575
+const LAST_SEARCH: u32 = 524287
 
 fn window_slot(c: Cell) -> u64 { ((c.y & 63) << 12 | (c.z & 63) << 6 | c.x & 63).to_u64() }
 
-fn Finder.begin(mut f: Finder) {
+fn Finder.begin(mut f: Finder, w: Walker) {
     if f.places.is_empty() || f.search == LAST_SEARCH {
         f.places = Vec.filled(WINDOW, 0)
         f.kinds = Vec.filled(WINDOW, 0)
@@ -58,18 +74,27 @@ fn Finder.begin(mut f: Finder) {
     f.search += 1
     f.nodes.clear()
     f.heap.clear()
+    f.start = w.start
+    f.is_long = w.range > SHORT_RANGE
+    if !f.far_places.is_empty() { f.far_places.clear() }
+}
+
+@inline
+fn Finder.is_far(f: Finder, c: Cell) -> bool {
+    f.is_long && ((c.x - f.start.x).abs() > WINDOW_HALF || (c.y - f.start.y).abs() > WINDOW_HALF || (c.z - f.start.z).abs() > WINDOW_HALF)
 }
 
 fn Finder.node_at(f: Finder, c: Cell) -> Option<u16> {
+    if f.is_far(c) { return f.far_places.lookup(section_key(c.x, c.y, c.z)) }
     let known = f.places[window_slot(c)]
-    if known >> 12 == f.search { .Some((known & 4095).to_u16()) } else { .None }
+    if known >> 13 == f.search { .Some((known & 8191).to_u16()) } else { .None }
 }
 
 /// The node of this cell, made if it is new.
 fn Finder.node(mut f: Finder, c: Cell, step: Step, cost: f32) -> u16 {
     if f.node_at(c) is .Some(known) { return known }
     let number = f.nodes.len().to_u16()
-    f.places[window_slot(c)] = f.search << 12 | number.to_u32()
+    if f.is_far(c) { f.far_places.insert(section_key(c.x, c.y, c.z), number) } else { f.places[window_slot(c)] = f.search << 13 | number.to_u32() }
     f.nodes.push(Node { cell: c, step, cost })
     number
 }
@@ -123,11 +148,11 @@ fn Cell.distance(a: Cell, b: Cell) -> f32 {
     (x * x + y * y + z * z).sqrt()
 }
 
-fn Cell.is_beside(a: Cell, b: Cell) -> bool { (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() <= 1 }
+fn Cell.is_within(a: Cell, b: Cell, reach: i32) -> bool { (a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs() <= reach }
 
-/// The nearest way to `target`, or to the cell that is nearest to it. `range` is the longest one.
-fn Scene.find_path<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, target: Cell, range: f32) -> Path {
-    f.begin()
+/// The nearest way to within `reach` cells of `target`, or to the cell that is nearest to it.
+fn Scene.find_path<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, target: Cell, reach: i32) -> Path {
+    f.begin(w)
     let (step, _) = s.step_for(mut f, w, w.start)
     let first = f.node(w.start, step, std.num.max(w.costs[step.index()], 0.0))
     let nearest = w.start.distance(target)
@@ -136,18 +161,18 @@ fn Scene.find_path<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, target: Ce
     f.heap.push(first)
     let (best, is_whole) = (first, false)
     let count: u64 = 0
-    while count < MOST_CELLS {
+    while count < w.most_cells {
         let .Some(number) = f.take_best() else { break }
         count += 1
         let node = f.nodes[number.to_u64()]
         f.nodes[number.to_u64()].is_done = true
         f.nodes[number.to_u64()].is_open = false
-        if node.cell.is_beside(target) {
+        if node.cell.is_within(target, reach) {
             best = number
             is_whole = true
             break
         }
-        if node.cell.distance(w.start) >= range { continue }
+        if node.cell.distance(w.start) >= w.range { continue }
         for next in s.neighbours(mut f, w, node) {
             if next == NOBODY { continue }
             let known = f.nodes[next.to_u64()]
@@ -156,7 +181,7 @@ fn Scene.find_path<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, target: Ce
             let spent = node.spent + way + known.cost
             // Vanilla notes the length even for a cell that has a cheaper way already, and hands it on from there.
             f.nodes[next.to_u64()].walked = walked
-            if walked >= range || known.is_open && spent >= known.spent { continue }
+            if walked >= w.range || known.is_open && spent >= known.spent { continue }
             let left = known.cell.distance(target)
             if left < nearest {
                 nearest = left
@@ -179,7 +204,7 @@ fn Scene.find_path<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, target: Ce
         number = f.nodes[number.to_u64()].from
     }
     nodes.reverse()
-    Path { nodes, target, is_whole }
+    Path { nodes, target, is_whole, reach }
 }
 
 const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
@@ -191,7 +216,7 @@ fn Scene.neighbours<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, node: Nod
     let found = [NOBODY; 8]
     let (above, above_cost) = s.step_for(mut f, w, node.cell.plus(0, 1, 0))
     let can_rise = above_cost >= 0.0 && above != .Sticky && node.step != .Sticky
-    let floor = s.floor_of(node.cell)
+    let floor = s.floor_of(node.cell, w.floats)
     let sides = [NOBODY; 4]
     for i in 0..4u64 {
         let (x, z) = SIDES[i]
@@ -220,8 +245,8 @@ fn Finder.lets_pass(f: Finder, side: u16, from: Node) -> bool {
 }
 
 /// The height on which one stands in this cell.
-fn Scene.floor_of<T: Terrain>(s: Scene<T>, c: Cell) -> f64 {
-    if s.facts_at(c).water > 0 { return c.y.to_f64() + 0.5 }
+fn Scene.floor_of<T: Terrain>(s: Scene<T>, c: Cell, floats: bool) -> f64 {
+    if floats && s.facts_at(c).water > 0 { return c.y.to_f64() + 0.5 }
     let top: f64 = 0.0
     let solid = s.rules.ground.solid(s.state(c.x, c.y - 1, c.z))
     if solid.is_empty() { return c.y.to_f64() }
@@ -231,16 +256,17 @@ fn Scene.floor_of<T: Terrain>(s: Scene<T>, c: Cell) -> f64 {
 
 /// Where one gets by going to the cell `c` beside `from`: there, onto it, or down behind it.
 fn Scene.neighbour<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, from: Node, c: Cell, can_rise: bool, floor: f64) -> u16 {
-    if s.floor_of(c) - floor > JUMP_HEIGHT { return NOBODY }
+    if s.floor_of(c, w.floats) - floor > JUMP_HEIGHT { return NOBODY }
     let (step, cost) = s.step_for(mut f, w, c)
     if step == .Open { return s.landing(mut f, w, c) }
+    if step == .Water && !w.floats { return s.sunk(mut f, w, c, cost) }
     if cost >= 0.0 {
         if (from.step == .Fence || from.step == .ClosedDoor) && !s.can_leave(mut f, w, c) { return NOBODY }
         return f.node(c, step, cost)
     }
     if !can_rise || step == .Fence || step == .ClosedRail || step == .PowderSnow { return NOBODY }
     let above = c.plus(0, 1, 0)
-    if s.floor_of(above) - floor > JUMP_HEIGHT { return NOBODY }
+    if s.floor_of(above, w.floats) - floor > JUMP_HEIGHT { return NOBODY }
     let (upper, upper_cost) = s.step_for(mut f, w, above)
     if upper == .Open { return s.landing(mut f, w, above) }
     if upper_cost < 0.0 { return NOBODY }
@@ -251,20 +277,34 @@ fn Scene.neighbour<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, from: Node
 /// The first cell below an open one that is not open.
 fn Scene.landing<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, c: Cell) -> u16 {
     let (lowest, _) = s.heights()
-    for depth in 1..=DEEPEST_DROP {
+    for depth in 1..=w.drop {
         let below = c.plus(0, -depth, 0)
         if below.y < lowest { return f.node(c, .Blocked, NO_WAY) }
         let (step, cost) = s.step_for(mut f, w, below)
         if step != .Open { return f.node(below, step, cost) }
     }
-    f.node(c.plus(0, -DEEPEST_DROP - 1, 0), .Blocked, NO_WAY)
+    f.node(c.plus(0, -w.drop - 1, 0), .Blocked, NO_WAY)
+}
+
+/// The lowest cell of the water below this one.
+fn Scene.sunk<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, c: Cell, cost: f32) -> u16 {
+    let (lowest, _) = s.heights()
+    let (deepest, spent) = (c, cost)
+    while deepest.y > lowest {
+        let below = deepest.plus(0, -1, 0)
+        let (step, cost) = s.step_for(mut f, w, below)
+        if step != .Water { break }
+        deepest = below
+        spent = cost
+    }
+    f.node(deepest, .Water, spent)
 }
 
 /// Whether there is room for the jump from one cell onto the next, which is one higher.
 fn Scene.can_jump<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, from: Cell, to: Cell) -> bool {
     let (x, z) = (from.x.to_f64() + 0.5, from.z.to_f64() + 0.5)
-    let low = Spot { x: x - w.half, y: s.floor_of(from.plus(0, 1, 0)) + 0.001, z: z - w.half }
-    let high = Spot { x: x + w.half, y: s.floor_of(to) + w.height - 0.002, z: z + w.half }
+    let low = Spot { x: x - w.half, y: s.floor_of(from.plus(0, 1, 0), w.floats) + 0.001, z: z - w.half }
+    let high = Spot { x: x + w.half, y: s.floor_of(to, w.floats) + w.height - 0.002, z: z + w.half }
     s.is_free(Box { low, high }, mut f.solids)
 }
 
@@ -315,12 +355,13 @@ fn Scene.step_for<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, c: Cell) ->
 fn Scene.own_step<T: Terrain>(s: Scene<T>, mut f: Finder, w: Walker, c: Cell) -> Step {
     let slot = window_slot(c)
     let known = f.kinds[slot]
-    let step = if known >> 8 == f.search { STEP_LIST[(known & 255).to_u64()] } else {
+    let step = if f.is_far(c) { s.step_at(c) } else if known >> 8 == f.search { STEP_LIST[(known & 255).to_u64()] } else {
         let found = s.step_at(c)
         f.kinds[slot] = f.search << 8 | found.index().to_u32()
         found
     }
-    if step == .Rail && !w.on_rail { .ClosedRail } else { step }
+    if step == .Rail && !w.on_rail { return .ClosedRail }
+    if step == .ClosedDoor && w.breaks_doors && s.facts_at(c).opens_by_hand { .OpenDoor } else { step }
 }
 
 /// What a single cell is.

@@ -80,11 +80,30 @@ test.concurrent("a list of unsupported tests keeps a run green, until it is wron
   }
   const [first, ...others] = [...new Set(names)]
   const known = await test([first!, ...others], "unsupported", "blocks")
-  expect(known).toMatchObject({ code: 0, text: expect.stringMatching(/^2 unsupported tests are on the engine's list of known gaps. They do not count as passes.\n\n2 pass, 2 unsupported on /) })
+  expect(known).toMatchObject({ code: 0, text: expect.stringMatching(/^The engine's list of known gaps covers 2 unsupported tests and 0 failing tests. They do not count as passes.\n\n2 pass, 2 unsupported on /) })
   expect(await test(others, "unsupported", "blocks")).toMatchObject({ code: 1, text: expect.stringContaining(`unsupported: ${first!.split(" > ")[1]}`) })
   expect(await test([first!], "correct", "blocks")).toMatchObject({ code: 1, text: expect.stringContaining(`remove "${first}" from gaps.txt: the test is supported now (pass)`) })
   expect(await test(["blocks.test.ts > gone"], "correct", "blocks")).toMatchObject({ code: 0 })
   expect((await test(["blocks.test.ts > gone"], "correct")).text).toContain(`remove "blocks.test.ts > gone" from gaps.txt: there is no such test`)
+})
+
+test.concurrent("a known failure keeps a run green and still counts as a fail, until the list is wrong", async () => {
+  const project = new Project()
+  project.takeResults(recorded)
+  const lever = "a lever turns a lamp on and off"
+  const test = (list: string[], behaviour: "wrong" | "correct" | "unsupported", ...args: string[]) => {
+    writeFileSync(join(project.folder, "gaps.txt"), list.join("\n"))
+    project.engine("listed", behaviour, { unsupported: "gaps.txt" })
+    return project.mpt("test", "redstone", "-t", lever, ...args, "-e", "listed", "-e", "correct")
+  }
+  const known = [`fails: redstone.test.ts > ${lever}`]
+  const red = await test(known, "wrong")
+  expect(red).toMatchObject({ code: 0, text: expect.stringContaining(`fail: ${lever}`) })
+  expect(red.text).toMatch(/covers 0 unsupported tests and 1 failing test\. They do not count as passes\.\n\n1 pass, 1 fail on listed/)
+  expect((await test([`redstone.test.ts > ${lever}`], "wrong")).code).toBe(1)
+  const remove = `remove "fails: redstone.test.ts > ${lever}" from gaps.txt: the test`
+  expect(await test(known, "correct")).toMatchObject({ code: 1, text: expect.stringContaining(`${remove} passes now (pass)`) })
+  expect(await test(known, "unsupported")).toMatchObject({ code: 1, text: expect.stringContaining(`${remove} does not fail now (unsupported)`) })
 })
 
 test.concurrent("a test after one that broke the server gets a new server", async () => {

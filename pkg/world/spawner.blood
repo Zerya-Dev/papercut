@@ -1,0 +1,247 @@
+/// Spawner blocks. TODO: `SpawnData.equipment` names a loot table for what the mob wears, once trial chambers work.
+namespace world
+
+const NEXT_FIELD: str = "SpawnData"
+const POTENTIALS_FIELD: str = "SpawnPotentials"
+/// The effect at the block, and that of the mob.
+const SPAWNER_BURNS: i32 = 2004
+const APPEARS: u8 = 20
+const WAITS_AGAIN: u8 = 1
+/// The player of an egg needs it to lay more than the kind into a spawner.
+const EGG_LEVEL: u8 = 2
+
+/// Its numbers, as whole ones.
+@derive(Copy)
+struct Cage { least: i32, most: i32, count: i32, crowd: i32, reach: i32, range: i32 }
+
+fn Cage.of(type: DataType, kept: nbt.Compound) -> Cage {
+    let all = type.whole(kept)
+    Cage {
+        least: all.count("MinSpawnDelay") ?? 0, most: all.count("MaxSpawnDelay") ?? 0, count: all.count("SpawnCount") ?? 0,
+        crowd: all.count("MaxNearbyEntities") ?? 0, reach: all.count("RequiredPlayerRange") ?? 0, range: all.count("SpawnRange") ?? 0,
+    }
+}
+
+/// Data that name only the next mob mean that it is the only choice.
+fn add_only_choice(mut fields: nbt.Compound) {
+    if fields.compound(NEXT_FIELD) is .Some(next) { fields.set(POTENTIALS_FIELD, .List(nbt.List.of([.Compound(choice_of(next.to_owned()))]))) }
+}
+
+fn choice_of(move data: nbt.Compound) -> nbt.Compound {
+    let choice = nbt.Compound.new()
+    choice.set("data", .Compound(data))
+    choice.set("weight", .Int(1))
+    choice
+}
+
+fn World.run_spawner(mut w: World, blocks: Blocks, pos: BlockPos, now: i64) -> Option<i64> {
+    let .Some(type) = blocks.data_types.of(w.chunks.get(pos)) else { return .None }
+    let data = w.chunks.data_of_block(pos)
+    let cage = Cage.of(type, data.fields)
+    let wait = data.job.wait()
+    if !w.runs_spawners || !w.has_company(pos, cage.reach) {
+        if wait is .Runs { .. } {
+            data.job = Wait.Stands { ticks: wait.at(now - 1) }.job()
+            let _ = w.keep_data(blocks, pos, data)
+        }
+        return .Some(now + 1)
+    }
+    let left = wait.at(now - 1)
+    if left > 0 && wait is .Runs { .. } { return .Some(now + 1) }
+    if left == -1 { left = w.wait_again(blocks, pos, cage, mut data) }
+    if left > 0 {
+        data.job = .Spawner { wait: .Runs { until: now + left.to_i64() - 1 } }
+    } else {
+        let ticks = if w.bring_mobs(blocks, pos, cage, mut data) { w.wait_again(blocks, pos, cage, mut data) } else { 0 }
+        data.job = .Spawner { wait: .Runs { until: now + ticks.to_i64() } }
+    }
+    let _ = w.keep_data(blocks, pos, data)
+    .Some(now + 1)
+}
+
+/// Whether somebody who lives is nearer to the middle of the block than this.
+fn World.has_company(w: World, pos: BlockPos, reach: i32) -> bool {
+    let (x, y, z) = (pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    std.slice.any(w.players, { p =>
+        let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z)
+        p.mode != .Spectator && p.health > 0.0 && dx * dx + dy * dy + dz * dz < (reach * reach).to_f64()
+    })
+}
+
+/// The new time until the next mobs, which are chosen now.
+fn World.wait_again(mut w: World, blocks: Blocks, pos: BlockPos, cage: Cage, mut data: BlockData) -> i32 {
+    let ticks = if cage.most > cage.least { cage.least + w.random.below(cage.most - cage.least) } else { cage.least }
+    w.choose_next(blocks, pos, mut data)
+    w.outputs.push(.BlockActed { pos, state: w.chunks.get(pos), action: WAITS_AGAIN, value: 0 })
+    ticks
+}
+
+fn World.choose_next(mut w: World, blocks: Blocks, pos: BlockPos, mut data: BlockData) {
+    let .Some(type) = blocks.data_types.of(w.chunks.get(pos)) else { return }
+    let all = type.whole(data.fields)
+    let .Some(choices) = all.list(POTENTIALS_FIELD) else { return }
+    let weights: i64 = 0
+    for one in choices.items() { if one is .Compound(choice) { weights += std.num.max(choice.whole("weight") ?? 0, 0) } }
+    if weights <= 0 || weights > std.i32.MAX.to_i64() { return }
+    let left = w.random.below(weights.to_i32()).to_i64()
+    for one in choices.items() {
+        let .Compound(choice) = one else { continue }
+        left -= std.num.max(choice.whole("weight") ?? 0, 0)
+        if left >= 0 { continue }
+        let next = choice.copy_of("data")
+        if data.fields.compound(NEXT_FIELD) is .Some(old) && old == next { return }
+        data.fields.set(NEXT_FIELD, .Compound(next))
+        return w.mark_changed(pos)
+    }
+}
+
+/// What a spawner brings in one turn.
+struct Brood {
+    kind: u16, id: str, range: i32, crowd: i32,
+    /// Where others of the kind count for the crowd.
+    area: entity.Box,
+    limits: Option<entity.Limits>,
+    /// Without data of its own it is born like any other.
+    traits: Option<nbt.Compound>,
+    at: Option<entity.Spot>,
+}
+
+/// Nothing if there is no such mob.
+fn World.brood_of(mut w: World, blocks: Blocks, pos: BlockPos, cage: Cage, next: nbt.Compound) -> Option<Brood> {
+    let wanted = next.copy_of("entity")
+    let id = wanted.text("id")?
+    let .Some(kind) = blocks.entities.find_kind(short_name(pack.full_id(id))) else {
+        w.lack("spawners of $id")
+        return .None
+    }
+    if next.has("equipment") { w.lack("spawners with equipment") }
+    let limits: Option<entity.Limits> = if next.compound("custom_spawn_rules") is .Some(rules) {
+        .Some(entity.Limits { lamps: range_in(rules, "block_light_limit"), sky: range_in(rules, "sky_light_limit") })
+    } else { .None }
+    let corner = entity.Spot { x: pos.x.to_f64(), y: pos.y.to_f64(), z: pos.z.to_f64() }
+    let reach = cage.range.to_f64()
+    let area = entity.Box { low: corner.minus(entity.Spot { x: reach, y: reach, z: reach }), high: corner.plus(entity.Spot { x: reach + 1.0, y: reach + 1.0, z: reach + 1.0 }) }
+    let at: Option<entity.Spot> = if wanted.get("Pos") is .Some(given) && numbers_in(given, 3) is .Some(p) { .Some(entity.Spot { x: p[0], y: p[1], z: p[2] }) } else { .None }
+    let traits: Option<nbt.Compound> = if wanted.fields.len() == 1 { .None } else {
+        let own = wanted.clone()
+        own.remove("id")
+        own.remove("Pos")
+        .Some(own)
+    }
+    .Some(Brood { kind, id: id.clone(), range: cage.range, crowd: cage.crowd, area, limits, traits, at })
+}
+
+/// How one attempt of a spawner ends.
+@derive(Copy, Eq, Show)
+enum Birth { Skipped, Born, GivenUp }
+
+fn World.try_birth(mut w: World, blocks: Blocks, pos: BlockPos, brood: Brood) -> Birth {
+    let kind = brood.kind
+    let at = brood.at ?? w.draw_beside(pos, brood.range)
+    if !w.may_leave_spawner(blocks, kind, at, brood.limits) { return .Skipped }
+    let mob = Spawn { kind: blocks.entities.kinds[kind.to_u64()].name.clone(), x: at.x, y: at.y, z: at.z }
+    if brood.traits is .Some(traits) {
+        try { blocks.read_mob_data(mut mob, traits)? } catch { BadField { name, .. } => {
+            w.lack("spawners of ${brood.id} with $name")
+            return .GivenUp
+        } }
+    } else { mob.way = .Some(.Spawner) }
+    if w.herd.count_in(kind, brood.area) >= brood.crowd { return .GivenUp }
+    mob.yaw = w.random.float() * 360.0
+    if !w.may_stay_at_spawner(blocks, kind, at, brood.limits.is_some()) { return .Skipped }
+    let .Some(born) = w.spawn(blocks, mob) else { return .GivenUp }
+    w.outputs.push(.Happened { pos, event: SPAWNER_BURNS, detail: 0 })
+    w.herd.note(.Status { id: born, code: APPEARS })
+    w.collect_events()
+    .Born
+}
+
+/// One turn. True if it has to wait again, because somebody came or nobody else may.
+fn World.bring_mobs(mut w: World, blocks: Blocks, pos: BlockPos, cage: Cage, mut data: BlockData) -> bool {
+    if data.fields.compound(NEXT_FIELD).is_none() { w.choose_next(blocks, pos, mut data) }
+    let .Some(brood) = w.brood_of(blocks, pos, cage, data.fields.copy_of(NEXT_FIELD)) else { return true }
+    w.see_people()
+    let has_brought = false
+    for _ in 0..cage.count {
+        match w.try_birth(blocks, pos, brood) {
+            .Skipped => {},
+            .Born => has_brought = true,
+            .GivenUp => return true,
+        }
+    }
+    has_brought
+}
+
+/// Where the next one would stand.
+fn World.draw_beside(mut w: World, pos: BlockPos, range: i32) -> entity.Spot {
+    let x = pos.x.to_f64() + (w.random.source.double() - w.random.source.double()) * range.to_f64() + 0.5
+    let y = (pos.y + w.random.below(3) - 1).to_f64()
+    let z = pos.z.to_f64() + (w.random.source.double() - w.random.source.double()) * range.to_f64() + 0.5
+    entity.Spot { x, y, z }
+}
+
+/// A single number, a list of both ends or an object with them.
+fn range_in(rules: nbt.Compound, name: str) -> (u8, u8) {
+    let .Some(given) = rules.get(name) else { return (0, 15) }
+    match given {
+        .Compound(ends) => (level(ends.whole("min_inclusive") ?? 0), level(ends.whole("max_inclusive") ?? 15)),
+        .List(ends) => {
+            let all = ends.items()
+            if all.len() == 2 { (level(all[0].whole() ?? 0), level(all[1].whole() ?? 15)) } else { (0, 15) }
+        },
+        .Ints(ends) => if ends.len() == 2 { (level(ends[0].to_i64()), level(ends[1].to_i64())) } else { (0, 15) },
+        _ => if given.whole() is .Some(only) { (level(only), level(only)) } else { (0, 15) },
+    }
+}
+
+fn level(number: i64) -> u8 { std.num.clamp(number, 0, 15).to_u8() }
+
+fn World.may_leave_spawner(mut w: World, blocks: Blocks, kind: u16, at: entity.Spot, limits: Option<entity.Limits>) -> bool {
+    let (now, season) = (w.moment(), w.season())
+    let land = Land { chunks: w.chunks, plains: blocks.plains, sea_level: w.climate.sea_level }
+    let scene = entity.Scene<Land> {
+        terrain: land, rules: blocks.entities, people: w.people, tick: now.tick, version: now.version, has_loot: now.has_loot, fast_lava: now.fast_lava, sky: now.sky,
+        difficulty: now.difficulty, mobs_grief: now.mobs_grief, moving: w.pistons.solids,
+    }
+    w.herd.may_leave_spawner(scene, season, blocks.entities.kinds[kind.to_u64()], at, limits, mut w.random.source)
+}
+
+fn World.may_stay_at_spawner(mut w: World, blocks: Blocks, kind: u16, at: entity.Spot, has_limits: bool) -> bool {
+    let now = w.moment()
+    let land = Land { chunks: w.chunks, plains: blocks.plains, sea_level: w.climate.sea_level }
+    let scene = entity.Scene<Land> {
+        terrain: land, rules: blocks.entities, people: w.people, tick: now.tick, version: now.version, has_loot: now.has_loot, fast_lava: now.fast_lava, sky: now.sky,
+        difficulty: now.difficulty, mobs_grief: now.mobs_grief, moving: w.pistons.solids,
+    }
+    w.herd.may_stay_at_spawner(scene, blocks.entities.kinds[kind.to_u64()], at, has_limits)
+}
+
+/// Lays the mob of an egg into a spawner. False if the block is something else.
+fn World.set_spawner(mut w: World, blocks: Blocks, pos: BlockPos, egg: Egg, kind: str, is_trusted: bool) -> bool {
+    if blocks.trade_of(w.chunks.get(pos)) != .Spawner { return false }
+    let data = w.chunks.data_of_block(pos)
+    if data.fields.compound(NEXT_FIELD).is_none() { w.choose_next(blocks, pos, mut data) }
+    let old = data.fields.copy_of(NEXT_FIELD)
+    let next = old.clone()
+    next.change("entity", { mut entity =>
+        if is_trusted && !egg.data.fields.is_empty() { entity.merge(egg.data) }
+        entity.set("id", nbt.Value.of(pack.full_id(kind)))
+    })
+    // As in vanilla the choice that it came from is the same thing and changes with it.
+    let .Some(type) = blocks.data_types.of(w.chunks.get(pos)) else { return true }
+    if type.whole(data.fields).list(POTENTIALS_FIELD) is .Some(choices) {
+        let (all, has_changed) = (Vec.new<nbt.Value>(), false)
+        for one in choices.items() {
+            if !has_changed && one is .Compound(choice) && choice.copy_of("data") == old {
+                let changed = choice.clone()
+                changed.set("data", .Compound(next.clone()))
+                all.push(.Compound(changed))
+                has_changed = true
+            } else { all.push(one.clone()) }
+        }
+        data.fields.set(POTENTIALS_FIELD, .List(nbt.List.of(all)))
+    }
+    data.fields.set(NEXT_FIELD, .Compound(next))
+    if w.put_data(blocks, pos, data) { w.mark_changed(pos) }
+    true
+}

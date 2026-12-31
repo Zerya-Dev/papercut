@@ -20,6 +20,7 @@ export type DriverRequest =
   // A driver may answer `unsupported` to the ones below.
   | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string } }
   | { id: number; method: "entities"; params: Record<string, never> }
+  | { id: number; method: "spawn_in_chunk"; params: SpawnInChunk }
   | { id: number; method: "give"; params: { player: string; slot: string; item: string; count: number } }
   | { id: number; method: "connect"; params: Record<string, never> }
   | { id: number; method: "stop"; params: Record<string, never> }
@@ -36,8 +37,9 @@ export interface Hello {
   engineVersion: string
   minecraft: string
   /**
-   * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `no-probe:sound` or another kind that this
-   * server never sends, and `no-item:water_bucket` or another item that it does not know.
+   * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `spawn-in-chunk`,
+   * `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
+   * does not know.
    */
   capabilities: string[]
   /** Engine-specific methods, for example `papercut:hash`. They never count towards the ranking. */
@@ -275,6 +277,8 @@ export interface EntityState {
   variant?: string
   size?: number
   sheared?: boolean
+  /** A mob shows that it is about to hit: a zombie raises its arms. */
+  aggressive?: boolean
   sitting?: boolean
   markings?: string
   profession?: string
@@ -291,6 +295,34 @@ export interface MoveStep {
 }
 
 // ---- Capability `entities`
+
+export type SpawnCategory =
+  | "monster" | "creature" | "ambient" | "axolotls" | "underground_water_creature" | "water_creature" | "water_ambient"
+
+export interface SpawnInChunk {
+  chunk: [x: number, z: number]
+  category: SpawnCategory
+  seed: string
+  times: number
+  keep: boolean
+}
+
+export interface SpawnedInChunk {
+  /** In the order in which they are added. `time` counts from 0, `pos` is from the origin of the tests. */
+  mobs: {
+    time: number
+    kind: string
+    pos: string
+    yaw: number
+    is_baby: boolean
+    /** Saved fields as vanilla's text of NBT, left out without any. */
+    equipment?: string
+    drop_chances?: string
+    can_pick_up_loot?: boolean
+  }[]
+  /** The state of the world's source after the last time. */
+  random: string
+}
 
 /** What a server knows about one entity between two ticks. What it cannot tell is left out. */
 export interface InnerEntity {
@@ -318,6 +350,12 @@ export interface InnerEntity {
   love?: number
   /** What it is doing, the most important first: `stroll`, `panic`, `tempt` ... */
   goals?: string[]
+  /** How it looks for someone to fight: `hurt_by_target`, `player`, `villager`, `iron_golem`, `turtle`. */
+  targets?: string[]
+  /** The number of the entity that it fights, or 0. */
+  target?: number
+  /** A zombie holds its arms up. */
+  aggressive?: boolean
   /** The cells of its way, and the index of the one it walks to. */
   path?: { nodes: Pos[]; next: number } | null
   /** The state of its random numbers in decimal. */
@@ -390,6 +428,7 @@ export type Operation = { source?: Source } & (
   | { tick: number; kind: "join" | "leave"; player: string }
   | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string }
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
+  | ({ tick: number; kind: "spawn-in-chunk" } & SpawnInChunk)
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
   /** The same in two parts, so that the test could look into the world in between. A killed server could not save. */

@@ -1,0 +1,56 @@
+namespace measure
+
+const WILD_SEED: i64 = 42
+const WILD_TICKS: u64 = 1000
+const MIDNIGHT: i64 = 18000
+
+/// What it costs in a generated world that mobs appear, with one player at night. Without `is_full` the monsters go away
+/// before each stretch, so that there is always room for more.
+fn measure_wild(at: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { pack.BadPack, std.sys.IoError } {
+    let notes: Vec<str> = []
+    let packs = pack.Packs.open_builtin(".", mut notes)?
+    let blocks = world.Blocks.load(packs, mut notes)?
+    let source = std.sync.Shared.new(terrain.Source.open(terrain.kind_of(packs, "minecraft:overworld")?, WILD_SEED, blocks, packs, mut notes)?)
+    defer terrain.release(move source)
+    provide { world.Journal.Off, world.ChunkSource.Opened(source) } {
+        let e = world.Engine.streamed(move blocks, WILD_SEED, world.Distances { view: 10, simulation: 10 })?
+        let loader = world.Loader.new()
+        defer world.Loader.release(move loader)
+        scope {
+            let makers = fork { std.tasks.par_for(Vec.from_fn(6, { i => i }), { _ => loader.run() }) }
+            defer std.tasks.Task.join_ok(move makers)
+            defer loader.stop()
+            let player = world.PlayerId { raw: 0 }
+            let ticks = Ticks { samples: [] }
+            ticks.run(mut e, loader, [
+                .Join { player, uuid_high: 0, uuid_low: 1, name: "Player", level: 4 }, .Command { player, text: "gamemode creative" },
+                .Command { player, text: "gamerule advance_time false" }, .Command { player, text: "time set $MIDNIGHT" }, .Command { player, text: "tp @s $at" },
+            ])?
+            let quiet: u8 = 0
+            while quiet < 3 {
+                let before = e.world.chunks.count_loaded()
+                loader.wait()
+                ticks.run(mut e, loader, [])?
+                quiet = if e.world.chunks.count_loaded() == before { quiet + 1 } else { 0 }
+            }
+            for _ in 0..WARM_UP { ticks.run(mut e, loader, [])? }
+            for (name, is_full) in [("room for monsters", false), ("no room left", true)] {
+                if is_full { for _ in 0..WILD_TICKS * 3 { ticks.run(mut e, loader, [])? } }
+                e.start_profile(0)
+                for i in 0..WILD_TICKS {
+                    if !is_full && i % 20 == 0 { e.tick([.Command { player, text: "kill @e[type=zombie]" }])? }
+                    e.begin_tick()
+                    ticks.run(mut e, loader, [])?
+                    e.end_tick()
+                }
+                let zombies = e.world.herd.lives.len()
+                let profile = e.end_profile()
+                std.sys.Stdio.write_out("$name, $zombies mobs at the end:\n")?
+                for line in profile.lines {
+                    if !line.work.is_part() { continue }
+                    std.sys.Stdio.write_out("  ${line.work}: ${line.cost.total.ns / WILD_TICKS / 1000}.${line.cost.total.ns / WILD_TICKS % 1000 / 100} us, ${line.cost.total.bytes / WILD_TICKS} bytes in ${line.cost.total.allocs / WILD_TICKS} pieces a tick\n")?
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,259 @@
+namespace world
+
+@derive(Copy)
+struct Drawn { bonus: f64, is_left_handed: bool }
+
+fn drawn_basics(mut r: rng.Random) -> Drawn {
+    let bonus = 0.11485000000000001 * (r.double() - r.double())
+    Drawn { bonus, is_left_handed: r.float() < 0.05 }
+}
+
+fn assert_basics(b: entity.Birth, wanted: Drawn) needs { std.test.Asserts } {
+    assert b.modifiers == [(entity.Attribute.FollowRange.place(), entity.Modifier { id: "minecraft:random_spawn_bonus", amount: wanted.bonus, operation: .AddMultipliedBase })]
+    assert b.parts.basics.is_left_handed == wanted.is_left_handed
+}
+
+fn Blocks.unborn(blocks: Blocks, kind: str) -> entity.Birth { entity.Birth { kind: blocks.entities.find_kind(kind) ?? 0, at: entity.Spot {}, seed: 0 } }
+
+fn Blocks.biome(blocks: Blocks, name: str) -> entity.Place { entity.Place { biome: blocks.items.components.registries.called(item.BIOMES, "minecraft:$name")[0].to_u16() } }
+
+fn Blocks.look_of(blocks: Blocks, b: entity.Birth) -> str { blocks.entities.names[b.parts.variant.look.at.to_u64()].clone() }
+
+@tag("minecraft")
+test "a birth draws in the order of vanilla, and those of one group after the other" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let rules = blocks.entities
+        for seed in 0..300i64 {
+            let (r, by_hand) = (rng.Random.xoroshiro(seed), rng.Random.xoroshiro(seed))
+            let group = entity.Group.new()
+            for (kind, voices, place, look) in [("cow", 2i32, "plains", "temperate"), ("pig", 3, "snowy_plains", "cold"), ("chicken", 2, "desert", "warm")] {
+                let b = blocks.unborn(kind)
+                rules.bear(mut b, .Generation, blocks.biome(place), mut group, mut r)
+                let _ = by_hand.below(1)
+                let voice = by_hand.below(voices).to_u64()
+                let is_young = kind != "cow" && by_hand.float() <= 0.05
+                assert blocks.look_of(b) == "minecraft:$look"
+                assert b.parts.variant.voice.at == rules.kinds[b.kind.to_u64()].voices[voice].name
+                assert b.parts.growth.ticks == (if is_young { -24000 } else { 0 })
+                assert_basics(b, drawn_basics(mut by_hand))
+            }
+            let sheep = blocks.unborn("sheep")
+            rules.bear(mut sheep, .Natural, blocks.biome("plains"), mut entity.Group.new(), mut r)
+            let roll = by_hand.below(100)
+            let color: u8 = if roll < 5 { 15 } else if roll < 10 { 7 } else if roll < 15 { 8 } else if roll < 18 { 12 } else if by_hand.below(500) == 499 { 6 } else { 0 }
+            assert sheep.parts.wool.color == color
+            assert_basics(sheep, drawn_basics(mut by_hand))
+            assert r.long() == by_hand.long()
+        }
+    }
+}
+
+@tag("minecraft")
+test "the first zombie decides whether its group is young, and what it holds is drawn after that" {
+    provide { std.sys.Host } {
+        let blocks = load_builtin()?
+        let young: u32 = 0
+        for seed in 0..400i64 {
+            let (r, by_hand) = (rng.Random.xoroshiro(seed), rng.Random.xoroshiro(seed))
+            let group = entity.Group.new()
+            let is_young = false
+            for i in 0..2u8 {
+                let b = blocks.unborn("zombie")
+                blocks.entities.bear(mut b, .Natural, blocks.biome("plains"), mut group, mut r)
+                assert_basics(b, drawn_basics(mut by_hand))
+                let _ = by_hand.float()
+                if i == 0 { is_young = by_hand.float() < 0.05 }
+                assert b.parts.zombie.is_young == is_young && !b.parts.basics.picks_up && !b.parts.zombie.breaks_doors
+                if is_young && by_hand.float() >= 0.05 && by_hand.float() < 0.05 {
+                    let _ = by_hand.below(1)
+                    let _ = by_hand.below(2)
+                    let _ = drawn_basics(mut by_hand)
+                }
+                for _ in 0..2u8 { let _ = by_hand.float() }
+                let is_armed = by_hand.float() < 0.01
+                if is_armed { let _ = (by_hand.below(6), by_hand.float()) }
+                assert is_armed != b.gear.is_empty()
+            }
+            if is_young { young += 1 }
+            assert r.long() == by_hand.long()
+        }
+        assert young > 5 && young < 40
+    }
+}
+
+fn Engine.last_mob(e: Engine) -> u64 { e.world.herd.len() - 1 }
+
+/// The names of the items that lie around, sorted.
+fn Engine.lying(e: Engine) -> Vec<str> {
+    let names = [e.blocks.items.get(drop.stack.item).name.clone() for drop in e.world.drops.list]
+    names.sort()
+    names
+}
+
+@tag("minecraft")
+test "a command without data makes a mob as chance wants it, and with data as it says" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = meadow()?
+        let _ = e.take_outputs()
+        for kind in ["cow", "sheep", "pig", "chicken", "zombie"] {
+            assert after(mut e, "summon $kind 3.5 64 2")? == "commands.summon.success <entity.minecraft.$kind>"
+            assert e.world.herd.lives[e.last_mob()].tuning.list.len() >= 1
+            assert after(mut e, "summon $kind 3.5 64 2 {}")? == "commands.summon.success <entity.minecraft.$kind>"
+            let plain = e.world.herd.lives[e.last_mob()]
+            assert plain.tuning.list.is_empty() && !plain.parts.basics.is_left_handed
+        }
+        let _ = after(mut e, "summon sheep 3.5 64 2 {Color:14b,Sheared:1b,Age:-100}")?
+        let sheep = e.world.herd.lives[e.last_mob()].parts
+        assert sheep.wool.color == 14 && sheep.wool.is_shorn && sheep.is_young()
+        let _ = after(mut e, "summon pig 3.5 64 2 {variant:cold,sound_variant:\"minecraft:mini\"}")?
+        assert e.world.herd.lives[e.last_mob()].parts.variant.look.at.to_u64() == (e.blocks.entities.names.find_index({ name => name == "minecraft:cold" }) ?? 0)
+        let _ = after(mut e, "summon pig 3.5 64 2 {variant:purple}")?
+        assert e.world.herd.lives[e.last_mob()].parts.variant == e.blocks.entities.kinds[(e.blocks.entities.find_kind("pig") ?? 0).to_u64()].usual_parts().variant
+        let _ = after(mut e, "summon pig 3.5 64 2 {item_based_steering:{boost_time:3}}")?
+        assert e.world.herd.lives[e.last_mob()].parts.steering == entity.Steering { ticks: 3 }
+        assert after(mut e, "summon pig 3.5 64 2 {Wings:1b}")? == "Papercut has no /summon pig with Wings yet"
+        let _ = after(mut e, "summon zombie 3.5 64 2 {IsBaby:1b}")?
+        assert e.world.herd.lives[e.last_mob()].value(.MovementSpeed) == 0.23000000417232513 * 1.5
+    }
+}
+
+@tag("minecraft")
+test "a chicken of a world without borders is one of the plains, on the ground and above the world" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = meadow()?
+        for y in [64i32, 1000] {
+            let _ = after(mut e, "summon chicken 3.5 $y 2")?
+            assert e.blocks.entities.names[e.world.herd.lives[e.last_mob()].parts.variant.look.at.to_u64()] == "minecraft:temperate"
+        }
+    }
+}
+
+@tag("minecraft")
+test "a sheep eats grass and its plants, but takes no block where mobs may not" {
+    provide { std.sys.Host, Journal.Off } {
+        for (plant, griefs, ground, feet) in [("air", true, "dirt", "air"), ("short_grass", true, "grass_block", "air"), ("fern", false, "grass_block", "fern")] {
+            let e = meadow()?
+            let _ = after(mut e, "gamerule mob_griefing $griefs")?
+            for x in 1..5u8 { for z in 1..5u8 { for (y, block) in [(63u8, "grass_block"), (64, plant.clone())] { let _ = after(mut e, "setblock $x $y $z $block")? } } }
+            let _ = after(mut e, "summon sheep 3 64 3 {Age:-24000,Sheared:1b}")?
+            let ticks: u32 = 0
+            while e.world.herd.lives[0].parts.wool.is_shorn && ticks < 2000 {
+                e.tick([])?
+                ticks += 1
+            }
+            let at = e.world.herd.bodies[0].at
+            let pos = BlockPos { x: at.x.floor().to_i32(), y: 64, z: at.z.floor().to_i32() }
+            assert e.blocks.name_of(e.blocks.block_of(e.block(pos.step(.Down)))) == ground
+            assert e.blocks.name_of(e.blocks.block_of(e.block(pos))) == feet
+        }
+    }
+}
+
+@tag("minecraft")
+test "a zombie burns by the hour of the day" {
+    provide { std.sys.Host, Journal.Off } {
+        for (hour, burns) in [(6000i32, true), (12300, true), (12542, false), (18000, false), (23459, false)] {
+            let e = meadow()?
+            let _ = after(mut e, "time set $hour")?
+            let _ = after(mut e, "summon zombie 3.5 64 2 {NoAI:1b}")?
+            let has_burned = false
+            for _ in 0..400u32 {
+                e.tick([])?
+                has_burned = has_burned || e.world.herd.len() == 0 || e.world.herd.lives[0].plight.fire > 0
+            }
+            assert (hour, has_burned) == (hour, burns)
+        }
+    }
+}
+
+test "the sky gets dark in the evening and light in the morning" {
+    for (hour, darkness) in [(0i64, 0u8), (6000, 0), (11867, 0), (12542, 4), (13670, 11), (18000, 11), (22330, 11), (23960, 1)] { assert (hour, darkness_at(hour)) == (hour, darkness) }
+}
+
+@tag("minecraft")
+test "shears and dyes work on sheep, and the wool that comes off has their color" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = meadow()?
+        let _ = after(mut e, "gamemode survival")?
+        let _ = after(mut e, "summon sheep 2.5 64 0.5 {NoAI:1b}")?
+        let sheep = e.world.herd.lives[0].id
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with red_dye 2")?
+        for _ in 0..2u8 { e.tick([.Interact { player: CLICKER, entity: sheep, is_off_hand: false }])? }
+        assert e.world.herd.lives[0].parts.wool.color == 14 && e.world.players[0].bag.held().count == 1
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with shears")?
+        for _ in 0..2u8 { e.tick([.Interact { player: CLICKER, entity: sheep, is_off_hand: false }])? }
+        assert e.world.herd.lives[0].parts.wool.is_shorn
+        let wool = e.lying()
+        assert wool.len() >= 1 && wool.len() <= 3 && wool.all({ name => name == "minecraft:red_wool" })
+        assert e.blocks.shelf(e.world.variants).component(e.world.players[0].bag.held(), "minecraft:damage") == .Some(.Int(1))
+        let _ = after(mut e, "item replace entity @s weapon.mainhand with blue_dye")?
+        e.tick([.Interact { player: CLICKER, entity: sheep, is_off_hand: false }])?
+        assert e.world.herd.lives[0].parts.wool.color == 14
+        let blends = e.blocks.entities.blends
+        assert blends[14 * 16 + 4] == .Some(1) && blends[14 * 16 + 14] == .None
+    }
+}
+
+@tag("minecraft")
+test "a dispenser shears sheep and lets mobs out of eggs" {
+    provide { std.sys.Host, Journal.Off } {
+        for (thing, facing) in [("shears", "east"), ("zombie_spawn_egg", "east"), ("zombie_spawn_egg", "up")] {
+            let e = meadow()?
+            if thing == "shears" { let _ = after(mut e, "summon sheep 4.5 64 3.5 {NoAI:1b}")? }
+            let _ = after(mut e, "setblock 3 64 3 dispenser[facing=$facing]{Items:[{Slot:0b,id:$thing,count:1}]}")?
+            let _ = after(mut e, "setblock 2 64 3 redstone_block")?
+            for _ in 0..5u8 { e.tick([])? }
+            let life = e.world.herd.lives[0]
+            if thing == "shears" { assert life.parts.wool.is_shorn && e.lying()[0] == "minecraft:white_wool" } else {
+                assert e.world.herd.bodies[0].at.x == (if facing == "up" { 3.5 } else { 4.5 }) && !life.tuning.list.is_empty()
+            }
+        }
+    }
+}
+
+@tag("minecraft")
+test "a chicken lays the egg of its look, floats down and hurts nothing" {
+    provide { std.sys.Host, Journal.Off } {
+        for (look, egg) in [("temperate", "egg"), ("warm", "brown_egg"), ("cold", "blue_egg")] {
+            let e = meadow()?
+            let _ = after(mut e, "summon chicken 4.5 90 4.5 {variant:$look,EggLayTime:200}")?
+            assert e.world.herd.lives[0].parts.eggs.timer == 199
+            for _ in 0..100u8 { e.tick([])? }
+            assert e.world.herd.bodies[0].velocity.y > -0.13 && e.lying().is_empty()
+            for _ in 0..200u8 { e.tick([])? }
+            assert e.lying() == ["minecraft:$egg"]
+            assert e.world.herd.lives[0].health == 4.0 && e.world.herd.lives[0].parts.eggs.timer > 5000
+        }
+    }
+}
+
+@tag("minecraft")
+test "young zombies leave something, and calves nothing" {
+    provide { std.sys.Host, Journal.Off } {
+        for (name, data, is_worth) in [("zombie", "{IsBaby:1b,Health:0.1f}", true), ("cow", "{Age:-100,Health:0.1f}", false)] {
+            let e = meadow()?
+            for z in 0..12u8 { let _ = after(mut e, "summon $name 2.5 64 0.${z % 10} $data")? }
+            for life in e.world.herd.lives.clone() {
+                e.tick([.Attack { player: CLICKER, entity: life.id }])?
+            }
+            for _ in 0..25u8 { e.tick([])? }
+            assert e.world.herd.is_empty() && !e.lying().is_empty() == is_worth
+            assert (!e.world.orbs.list.is_empty() || e.world.players[0].experience.total > 0) == is_worth
+        }
+    }
+}
+
+@tag("minecraft")
+test "in a world with another seed a mob draws other numbers" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = meadow()?
+        let states: Vec<i64> = []
+        for seed in [1i64, 2, 1] {
+            e.reset(seed)?
+            let _ = after(mut e, "summon cow 3.5 64 2 {NoAI:1b}")?
+            states.push(e.world.herd.seed_of(e.world.herd.lives[0].id))
+        }
+        assert states[0] == states[2] && states[0] != states[1]
+    }
+}

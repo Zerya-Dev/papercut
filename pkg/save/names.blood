@@ -1,7 +1,7 @@
 namespace save
 
 /// The version of the game whose worlds Papercut reads and writes.
-pub const DATA_VERSION: i32 = 5141
+pub const DATA_VERSION: i32 = world.DATA_VERSION
 
 /// What the numbers of the running server are called in files. Threads share it, and other packs need a new one.
 pub struct Names {
@@ -16,9 +16,10 @@ pub struct Names {
     priv biomes: Vec<str>,
     priv by_biome: Map<str, u16>,
     priv items: item.Items,
-    /// With what each kind has if nobody says something else.
-    priv mobs: Vec<(str, [f64; 14])> = [],
+    priv mobs: Vec<world.MobForm> = [],
     priv by_mob: Map<str, u16> = Map.new(),
+    /// The names behind `entity.Named`.
+    priv variants: Vec<str> = [""],
     priv forms: world.DataForms,
 }
 
@@ -28,7 +29,7 @@ struct PropertyName { name: str, values: Vec<str>, stride: u16 }
 
 /// `biomes` are the names in the order of the numbers that chunks have.
 pub fn Names.new(blocks: world.Blocks, biomes: [str]) -> Names {
-    let names = Names { blocks: [], by_name: Map.new(), block_of: [], fluids: [], counting: counting_blocks(blocks), lighting: blocks.light_table(), biomes: [full_name(b) for b in biomes], by_biome: Map.new(), forms: blocks.data_forms(), items: blocks.items.clone() }
+    let names = Names { blocks: [], by_name: Map.new(), block_of: [], fluids: [], counting: counting_blocks(blocks), lighting: blocks.light_table(), biomes: [full_name(b) for b in biomes], by_biome: Map.new(), forms: blocks.data_forms(), items: blocks.items.clone(), variants: blocks.entities.names.clone() }
     for b in blocks.list() {
         let name = full_name(b.name)
         names.by_name.insert(name.clone(), names.blocks.len().to_u16())
@@ -44,12 +45,14 @@ pub fn Names.new(blocks: world.Blocks, biomes: [str]) -> Names {
     }
     for i in 0..blocks.entities.kinds.len() {
         let kind = blocks.entities.kinds[i]
-        names.mobs.push((full_name(kind.name), kind.base))
+        names.mobs.push(world.MobForm { name: full_name(kind.name), base: kind.base, parts: kind.parts.clone() })
         names.by_mob.insert(full_name(kind.name), i.to_u16())
     }
     for i in 0..names.biomes.len() { names.by_biome.insert(names.biomes[i].clone(), i.to_u16()) }
     names
 }
+
+pub fn short_name(name: str) -> str { if name.starts_with("minecraft:") { name["minecraft:".len()..].clone() } else { name.clone() } }
 
 fn full_name(name: str) -> str { if name.contains(":") { name.clone() } else { "minecraft:$name" } }
 
@@ -97,24 +100,29 @@ fn Names.default_state(n: Names, name: str) -> u16 fails { Unreadable } {
     n.blocks[(n.block(full_name(name)) ?? { fail Unreadable { why: "Papercut does not know the block $name" } }).to_u64()].default
 }
 
-/// The same for a value that is in memory already.
-fn Names.state_in(n: Names, value: nbt.Value) -> Option<u16> {
-    let name = match value { .Text(text) => text.to_str(), .Compound(c) => c.text("id")?, _ => return .None }
-    let block = n.blocks[n.block(full_name(name))?.to_u64()]
-    let state = block.default
-    if value is .Compound(c) && c.compound("properties") is .Some(written) {
-        for field in written.fields { if field.value is .Text(text) { state = block.with(state, field.name.to_str(), text.to_str()) } }
+impl world.EntityNames for Names {
+    fn item_list(names: Names) -> view item.Items { names.items }
+    fn variant_names(names: Names) -> view Vec<str> { names.variants }
+    fn mob_named(n: Names, name: str) -> Option<u16> { n.by_mob.lookup_str(name) }
+    fn mob_form(n: Names, kind: u16) -> world.MobForm { n.mobs[kind.to_u64()].clone() }
+    fn state_in(n: Names, value: nbt.Value) -> Option<u16> {
+        let name = match value { .Text(text) => text.to_str(), .Compound(c) => c.text("id")?, _ => return .None }
+        let block = n.blocks[n.block(full_name(name))?.to_u64()]
+        let state = block.default
+        if value is .Compound(c) && c.compound("properties") is .Some(written) {
+            for field in written.fields { if field.value is .Text(text) { state = block.with(state, field.name.to_str(), text.to_str()) } }
+        }
+        .Some(state)
     }
-    .Some(state)
-}
-
-fn Names.state_value(n: Names, state: u16) -> nbt.Value {
-    let b = n.blocks[n.block_of[state.to_u64()].to_u64()]
-    if state == b.default { return .of(b.name) }
-    let written = nbt.Compound.new()
-    written.set("id", .of(b.name))
-    written.change("properties", { mut c => for p in b.properties { c.set(p.name, .of(p.values[((state - b.first) / p.stride).to_u64() % p.values.len()])) } })
-    .Compound(written)
+    fn state_value(n: Names, state: u16) -> nbt.Value {
+        let b = n.blocks[n.block_of[state.to_u64()].to_u64()]
+        if state == b.default { return .of(b.name) }
+        let written = nbt.Compound.new()
+        written.set("id", .of(b.name))
+        written.change("properties", { mut c => for p in b.properties { c.set(p.name, .of(p.values[((state - b.first) / p.stride).to_u64() % p.values.len()])) } })
+        .Compound(written)
+    }
+    fn block_name(n: Names, state: u16) -> str { n.name_of(state).to_owned() }
 }
 
 fn Names.read_biome(n: Names, mut r: nbt.Reader, kind: nbt.Kind) -> u16 fails { nbt.BadNbt, Unreadable } {

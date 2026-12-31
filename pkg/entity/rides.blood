@@ -1,0 +1,203 @@
+/// Who sits on whom. It knows only the numbers of entities, so it holds for players and for everybody else.
+namespace entity
+
+/// Both sides of the relation. Only this file changes them, and always together.
+@derive(std.Default)
+pub struct Rides {
+    /// By the number of the rider.
+    priv vehicles: Map<i32, i32> = Map.new(),
+    /// By the number of the vehicle, in the order in which they sit. No list is empty.
+    priv riders: Map<i32, Vec<i32>> = Map.new(),
+}
+
+/// Why somebody cannot get on: how the two sit already, what is wrong with the vehicle, and what with the rider.
+@derive(Copy, Eq, Show)
+pub enum Refusal { SitsThere, Loop, CarriesNobody, Full, Sneaks }
+
+/// How somebody gets on. `Forced` asks neither whether he wants to nor whether there is room.
+@derive(Copy, Eq, Show)
+pub enum Mounting { Forced, Free { sneaks: bool } }
+
+@inline(always)
+pub fn Rides.is_empty(r: Rides) -> bool { r.vehicles.is_empty() }
+
+pub fn Rides.vehicle_of(r: Rides, id: i32) -> Option<i32> { r.vehicles.lookup(id) }
+
+pub fn Rides.riders_of(r: Rides, id: i32) -> Vec<i32> { r.riders.get_cloned(id) ?? [] }
+
+pub fn Rides.carries_somebody(r: Rides, id: i32) -> bool { r.riders.contains(id) }
+
+/// The one who decides where the vehicle goes, if anybody does.
+pub fn Rides.first_on(r: Rides, id: i32) -> Option<i32> { r.riders_of(id).get_cloned(0) }
+
+/// The lowest vehicle below him, or he himself.
+pub fn Rides.root_of(r: Rides, id: i32) -> i32 {
+    let root = id
+    while r.vehicle_of(root) is .Some(below) { root = below }
+    root
+}
+
+/// Whoever sits on it and above, each before those who sit on him.
+pub fn Rides.above(r: Rides, id: i32) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for rider in r.riders_of(id) {
+        all.push(rider)
+        all.append_move(r.above(rider))
+    }
+    all
+}
+
+fn Rides.is_above(r: Rides, id: i32, below: i32) -> bool {
+    let at = id
+    while r.vehicle_of(at) is .Some(vehicle) {
+        if vehicle == below { return true }
+        at = vehicle
+    }
+    false
+}
+
+/// `place` is where he comes in the list. He gets off what he sat on.
+fn Rides.join(mut r: Rides, rider: i32, vehicle: i32, place: u64) {
+    let _ = r.part(rider)
+    r.vehicles.insert(rider, vehicle)
+    let riders = r.riders_of(vehicle)
+    let _ = riders.insert(std.num.min(place, riders.len()), rider) ?? ()
+    r.riders.insert(vehicle, riders)
+}
+
+/// Whom he sat on.
+fn Rides.part(mut r: Rides, rider: i32) -> Option<i32> {
+    let vehicle = r.vehicles.remove(rider)?
+    let left = r.riders_of(vehicle)
+    left.retain { id => id != rider }
+    if left.is_empty() { let _ = r.riders.remove(vehicle) } else { r.riders.insert(vehicle, left) }
+    .Some(vehicle)
+}
+
+/// Lets somebody get on. Where he sits he is only in his next turn.
+pub fn Entities.mount(mut e: Entities, rider: i32, vehicle: i32, how: Mounting) -> Option<Refusal> {
+    let refuses: Option<Refusal> = if how is .Free { sneaks } && sneaks { .Some(.Sneaks) } else { .None }
+    for why in [e.rides.refusal(rider, vehicle), e.refusal_of_vehicle(vehicle, how), refuses] {
+        if why.is_some() { return why }
+    }
+    let is_ahead = e.is_player(rider) && !(e.rides.first_on(vehicle) is .Some(first) && e.is_player(first))
+    e.rides.join(rider, vehicle, if is_ahead { 0 } else { std.u64.MAX })
+    .None
+}
+
+fn Rides.refusal(r: Rides, rider: i32, vehicle: i32) -> Option<Refusal> {
+    if r.vehicle_of(rider) == .Some(vehicle) { .Some(.SitsThere) } else if rider == vehicle || r.is_above(vehicle, rider) { .Some(.Loop) } else { .None }
+}
+
+fn Entities.refusal_of_vehicle(e: Entities, vehicle: i32, how: Mounting) -> Option<Refusal> {
+    // Players cannot be saved with a chunk, so nobody sits on them.
+    if e.find(vehicle).is_none() { return .Some(.CarriesNobody) }
+    if how != .Forced && e.rides.carries_somebody(vehicle) { .Some(.Full) } else { .None }
+}
+
+/// Whether the first of its riders is a mob.
+fn Entities.carries_mob(e: Entities, id: i32) -> bool {
+    let riders = e.rides.riders_of(id)
+    !riders.is_empty() && !e.is_player(riders[0])
+}
+
+/// Every number that is not here belongs to a player.
+fn Entities.is_player(e: Entities, id: i32) -> bool { e.find(id).is_none() }
+
+/// A player who got off, and whom only the world can put down.
+@derive(Copy, Eq, Show)
+pub struct Landed {
+    pub person: i32,
+    pub vehicle: i32,
+    pub at: Spot,
+    /// An event says that his vehicle is gone, see `Event.Unseated`.
+    pub is_told: bool = false,
+}
+
+/// Lets him get off and puts him down. For a player it is in `landed` where that is.
+@cold
+pub fn Entities.dismount<T: Terrain>(mut e: Entities, s: Scene<T>, rider: i32) {
+    let .Some(vehicle) = e.rides.part(rider) else { return }
+    let below: Option<Beside> = if e.find(vehicle) is .Some(v) { .Some(s.beside(e.bodies[v], s.rules.kinds[e.lives[v].kind.to_u64()])) } else { .None }
+    if e.find(rider) is .Some(i) {
+        if !e.lives[i].is_alive() { return }
+        let body = e.bodies[i]
+        let at = s.put_down(below, Shape { at: body.at, half: body.half, heights: [body.height] }, mut e.solids)
+        e.move_to(i, at)
+    } else if s.everybody().find_index({ p => p.id == rider }) is .Some(k) {
+        let p = s.everybody()[k]
+        let at = if p.is_dead { p.at } else { s.put_down(below, Shape { at: p.at, half: PERSON_HALF, heights: PERSON_HEIGHTS }, mut e.solids) }
+        e.landed.push(Landed { person: rider, vehicle, at })
+    }
+}
+
+/// It is on its way out: whoever sits on it gets off, and it gets off itself.
+@cold
+fn Entities.leave_tower<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
+    let id = e.lives[i].id
+    let _ = e.rides.part(id)
+    for rider in e.rides.riders_of(id) {
+        let landings = e.landed.len()
+        e.dismount(s, rider)
+        if e.landed.len() > landings {
+            e.landed[landings].is_told = true
+            events.push(.Unseated { person: rider, vehicle: id, riders: e.rides.riders_of(id) })
+        }
+        // He came into the list after it, so his own turn is still ahead.
+        if e.find(rider) is .Some(k) && e.lives[k].born_on == id { e.waiting.push(rider) }
+    }
+}
+
+/// Clients see somebody new on his vehicle at once, even if he gets off before their next news.
+pub fn Entities.seat_newborn(e: Entities, mut event: Event) {
+    let .Appeared { birth } = event else { return }
+    let vehicle: Option<(i32, Vec<i32>)> = if e.rides.vehicle_of(birth.id) is .Some(below) { .Some((below, e.rides.riders_of(below))) } else { .None }
+    event = .Appeared { birth: Newborn { riders: e.rides.riders_of(birth.id), vehicle, ..birth.clone() } }
+}
+
+fn Entities.seat_box(e: Entities, i: u64) -> Option<Box> { .Some(e.bodies[e.find(e.rides.vehicle_of(e.lives[i].id)?)?].box()) }
+
+/// The vehicle that this mob leads with its goals: it sits on it as the first, and both can.
+pub fn Entities.led_by(e: Entities, rules: Rules, i: u64) -> Option<u64> {
+    let v = e.find(e.rides.vehicle_of(e.lives[i].id)?)?
+    let leads = e.lives[v].has_ai && !rules.kinds[e.lives[i].kind.to_u64()].traits.never_steers && e.rides.first_on(e.lives[v].id) == .Some(e.lives[i].id)
+    if leads { .Some(v) } else { .None }
+}
+
+/// He gets off, and somebody else decides where he is then.
+pub fn Rides.leave(mut r: Rides, rider: i32) { let _ = r.part(rider) }
+
+/// They leave the world together, so nobody is put down.
+pub fn Rides.forget(mut r: Rides, id: i32) {
+    let _ = r.part(id)
+    for rider in r.riders_of(id) { let _ = r.part(rider) }
+}
+
+/// A command puts it there with all mobs above it. It stands, and forgets where it wanted to go. `turn` is its new yaw and pitch.
+pub fn Entities.put_at(mut e: Entities, i: u64, at: Spot, turn: Option<(f32, f32)>) {
+    let way = at.minus(e.bodies[i].at)
+    let turned = if turn is .Some((yaw, pitch)) { (yaw - e.bodies[i].yaw, pitch - e.bodies[i].pitch) } else { (0.0f32, 0.0f32) }
+    e.move_to(i, at)
+    e.bodies[i].velocity.y = 0.0
+    e.bodies[i].on_ground = true
+    e.minds[i].course.path = .None
+    if turn is .Some((yaw, pitch)) {
+        e.bodies[i].yaw = yaw
+        e.bodies[i].pitch = pitch
+        e.minds[i].head = yaw
+    }
+    for id in e.rides.above(e.lives[i].id) {
+        let .Some(k) = e.find(id) else { continue }
+        e.move_to(k, e.bodies[k].at.plus(way))
+        e.bodies[k].yaw += turned.0
+        if turn.is_some() { e.minds[k].head = e.bodies[k].yaw }
+        e.bodies[k].pitch += turned.1
+    }
+}
+
+/// Puts it somewhere else between two moves.
+pub fn Entities.move_to(mut e: Entities, i: u64, at: Spot) {
+    let from = e.bodies[i].at
+    e.bodies[i].at = at
+    if at != from { e.sections.moved(i.to_u32(), from, at) }
+}
