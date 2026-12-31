@@ -58,36 +58,41 @@ fn World.teleport_all(
 ) -> i64 fails { Failure, Missing } {
     let goal = location.seen_from(source)
     if !goal.is_reachable() { fail Failure { key: "commands.teleport.invalidPosition" } }
-    need_living("/teleport", who)?
-    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, goal, aim, (location.place.x.is_relative, location.place.y.is_relative, location.place.z.is_relative)) } }
-    w.answer_moved(blocks, source, "location", who, place_words(goal))
+    need_living_or_crossing(who, source.place)?
+    let words: Vec<Word> = [w.words_for(blocks, who)]
+    for word in place_words(goal) { words.push(word.clone()) }
+    let follows = (location.place.x.is_relative, location.place.y.is_relative, location.place.z.is_relative)
+    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, source.place, goal, aim, follows) } }
+    w.answer_moved(source, "location", who.len(), words)
 }
 
-/// Others need a way to jump that tells their players about it.
-fn need_living(command: str, who: Few<Found>) fails { Missing } {
-    for k in 0..who.len() { 
-        match (who.at(k) ?? continue).entity {
+/// Within a dimension others need a way to jump that tells their players about it.
+fn need_living_or_crossing(who: Few<Found>, place: u8) fails { Missing } {
+    for k in 0..who.len() {
+        let one = who.at(k) ?? continue
+        if one.place != place { continue }
+        match one.entity {
             .Player { .. } | .Mob { .. } => (),
-            .Item { .. } => fail Missing { what: "$command for items" },
-            .Orb { .. } => fail Missing { what: "$command for orbs of experience" },
-            .FallingBlock { .. } => fail Missing { what: "$command for falling blocks" },
-            .Tnt { .. } => fail Missing { what: "$command for TNT" },
-            .Projectile { .. } => fail Missing { what: "$command for projectiles" },
+            .Item { .. } => fail Missing { what: "/teleport for items" },
+            .Orb { .. } => fail Missing { what: "/teleport for orbs of experience" },
+            .FallingBlock { .. } => fail Missing { what: "/teleport for falling blocks" },
+            .Tnt { .. } => fail Missing { what: "/teleport for TNT" },
+            .Projectile { .. } => fail Missing { what: "/teleport for projectiles" },
         }
     }
 }
 
 fn World.teleport_to(mut w: World, blocks: Blocks, source: Source, who: Few<Found>, goal: Found) -> i64 fails { Missing } {
-    need_living("/teleport", who)?
-    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, goal.feet(), .To { yaw: goal.yaw, pitch: goal.pitch }) } }
-    w.answer_moved(blocks, source, "entity", who, [w.name_of(blocks, goal.entity)])
+    need_living_or_crossing(who, goal.place)?
+    let words: Vec<Word> = [w.words_for(blocks, who), w.name_of(blocks, goal.entity)]
+    for k in 0..who.len() { if who.at(k) is .Some(e) { w.teleport(blocks, source, e.entity, goal.place, goal.feet(), .To { yaw: goal.yaw, pitch: goal.pitch }) } }
+    w.answer_moved(source, "entity", who.len(), words)
 }
 
-fn World.answer_moved(mut w: World, blocks: Blocks, source: Source, goal: str, who: Few<Found>, move goal_words: Vec<Word>) -> i64 {
-    let words: Vec<Word> = [w.words_for(blocks, who)]
-    words.append_move(move goal_words)
-    w.answer(source, "commands.teleport.success.$goal.${if who.len() == 1 { "single" } else { "multiple" }}", words)
-    who.len().to_i64()
+/// The words come from before the move, because who crosses gets a new number.
+fn World.answer_moved(mut w: World, source: Source, goal: str, count: u64, move words: Vec<Word>) -> i64 {
+    w.answer(source, "commands.teleport.success.$goal.${if count == 1 { "single" } else { "multiple" }}", words)
+    count.to_i64()
 }
 
 /// The name of one entity, or how many there are.
@@ -98,7 +103,10 @@ fn World.words_for(w: World, blocks: Blocks, who: Few<Found>) -> Word {
 const ON_NO_AXIS: (bool, bool, bool) = (false, false, false)
 
 /// `follows` says on which axes the goal counts from him. As in vanilla a mob gets off first, and then goes just as far from there.
-fn World.teleport(mut w: World, blocks: Blocks, source: Source, entity: Entity, goal: Spot, aim: Aim, follows: (bool, bool, bool) = ON_NO_AXIS) {
+fn World.teleport(
+    mut w: World, blocks: Blocks, source: Source, entity: Entity, dimension: u8, goal: Spot, aim: Aim, follows: (bool, bool, bool) = ON_NO_AXIS,
+) {
+    w.go_after(entity)
     let place = goal
     if w.player_of(entity) is .Some(i) { w.slip_off(i) } else if w.herd.rides.vehicle_of(entity.number()).is_some() && w.find(entity) is .Some(before) {
         w.let_off(blocks, entity.number())
@@ -109,7 +117,14 @@ fn World.teleport(mut w: World, blocks: Blocks, source: Source, entity: Entity, 
             }
         }
     }
-    w.put_at(blocks, source, entity, place, aim)
+    if w.place == dimension { return w.put_at(blocks, source, entity, place, aim) }
+    let turn: Option<(f32, f32)> = match aim {
+        .Keep => .None,
+        .To { yaw, pitch } => .Some((yaw, pitch)),
+        // As in vanilla the client of a player turns, and the server forgets where he looked.
+        .Towards { .. } | .TowardsEntity { .. } => if entity is .Player { .. } { .Some((0.0, 0.0)) } else { w.look_after(blocks, source, entity, place, aim) },
+    }
+    let _ = w.cross(blocks, entity, dimension, place, turn)
 }
 
 /// The same for somebody who does not have to get off.
@@ -129,7 +144,7 @@ fn World.put_at(mut w: World, blocks: Blocks, source: Source, entity: Entity, pl
 
 fn World.put_player(mut w: World, i: u64, goal: Spot) {
     w.place_player(i, goal)
-    w.outputs.push(.PlayerTeleported { player: w.players[i].id })
+    w.game.outputs.push(.PlayerTeleported { player: w.players[i].id })
 }
 
 /// The same, and something else tells his client.

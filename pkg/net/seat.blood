@@ -16,7 +16,7 @@ fn Ride.packet(r: Ride) -> PlayOut { .SetPassengers { vehicle: VarInt(r.vehicle)
 
 /// What a client has to hear in order when the server moves its player.
 @derive(Eq, Show)
-enum Jump { To { teleport: Teleport }, Riders { ride: Ride } }
+enum Jump { To { teleport: Teleport }, Riders { ride: Ride }, Across }
 
 @derive(Copy, Eq, Show)
 pub struct Teleport { pub id: i32, pub place: Place, pub look: Look }
@@ -25,6 +25,8 @@ pub struct Teleport { pub id: i32, pub place: Place, pub look: Look }
 /// decides which chunks the player gets, so the outcome depends only on the packets, never on threads.
 pub struct Seat {
     pub player: world.PlayerId,
+    /// The place of its dimension in `Blocks`.
+    pub within: u8 = world.OVERWORLD_PLACE,
     pub place: Place,
     pub look: Look,
     pub in_world: bool,
@@ -45,6 +47,8 @@ pub struct Seat {
     pub vanished: bool,
     /// It came back in this tick, and sees the others from the next one on.
     pub is_back: bool,
+    /// Whoever crosses or respawns first sees what was there before when it leaves this section, walks, or somebody else arrives.
+    waits_in: Option<(i32, i32, i32)> = .None,
     /// This player may see others now, or no longer.
     pub looks_anew: bool,
     /// What others last saw of this player.
@@ -166,9 +170,15 @@ pub fn Seat.ignore_until_teleport(mut s: Seat) {
     s.touched = true
 }
 
+/// Where the seats of this dimension look. A dimension that has closed has nobody any more.
+fn world_of(engine: world.Engine, place: u8) -> view world.World from { engine } {
+    if place != world.OVERWORLD_PLACE && engine.world_at(place) is .Some(w) { return w }
+    engine.world
+}
+
 /// The world knows how he plays and what he has in his hand.
 fn Seat.take_up(mut s: Seat, engine: world.Engine) {
-    for p in engine.world.players {
+    for p in world_of(engine, s.within).players {
         if p.id != s.player { continue }
         if p.mode != s.mode { s.change_mode(p.mode) }
         s.selected = p.bag.chosen.to_i32()
@@ -191,8 +201,9 @@ fn Seat.distrust(mut s: Seat) {
 
 /// What the client has to learn about its bag.
 pub fn Seat.look_into_bag(mut s: Seat, engine: world.Engine) -> Option<BagNews> {
-    for i in 0..engine.world.players.len() {
-        let p = engine.world.players[i]
+    let players = world_of(engine, s.within).players
+    for i in 0..players.len() {
+        let p = players[i]
         if p.id != s.player { continue }
         s.selected = p.bag.chosen.to_i32()
         let outfit = p.bag.outfit()
@@ -207,7 +218,8 @@ pub fn Seat.look_into_bag(mut s: Seat, engine: world.Engine) -> Option<BagNews> 
 
 /// `i` is the place of the player. While something else is open, the client hears nothing of its own window.
 fn Seat.look_into_window(mut s: Seat, engine: world.Engine, i: u64) -> Option<BagNews> {
-    let p = engine.world.players[i]
+    let w = world_of(engine, s.within)
+    let p = w.players[i]
     let number: u8 = if p.window is .Some(window) { window.number } else { 0 }
     let open = std.mem.take(mut s.open)
     if open is .Some(old) && old.window != number {
@@ -218,7 +230,7 @@ fn Seat.look_into_window(mut s: Seat, engine: world.Engine, i: u64) -> Option<Ba
     let news: Option<BagNews> = if p.window is .Some(window) {
         let is_new = open.is_none()
         let pockets = move open ?? Pockets.of(number, window.layout)
-        let (stacks, values) = engine.world.window_shown(engine.blocks, i)
+        let (stacks, values) = w.window_shown(engine.blocks, i)
         let found = pockets.compare(p.bag, stacks, values)
         s.open = .Some(move pockets)
         // A new one always has something to tell.
@@ -232,7 +244,7 @@ fn Seat.look_into_window(mut s: Seat, engine: world.Engine, i: u64) -> Option<Ba
 
 /// Others see at once what is left after a meal, but the client itself hears of it with its bag.
 fn Seat.look_at_outfit(mut s: Seat, engine: world.Engine) {
-    for p in engine.world.players {
+    for p in world_of(engine, s.within).players {
         if p.id != s.player { continue }
         s.outfit = p.bag.outfit()
         s.touched = true
@@ -240,6 +252,14 @@ fn Seat.look_at_outfit(mut s: Seat, engine: world.Engine) {
 }
 
 fn Seat.is_blind(s: Seat) -> bool { s.vanished || s.is_back }
+
+fn Seat.section(s: Seat) -> (i32, i32, i32) { section_at(entity.Spot { x: s.place.x, y: s.place.y, z: s.place.z }) }
+
+fn Seat.stop_waiting(mut s: Seat) {
+    if s.waits_in.is_none() { return }
+    s.waits_in = .None
+    s.looks_anew = true
+}
 
 /// The client starts from nothing after a respawn, and gets everything again.
 pub fn Seat.start_anew(mut s: Seat) {
@@ -270,7 +290,7 @@ pub fn Seat.teleport(mut s: Seat, place: Place, look: Look) -> Teleport {
 pub fn Seat.follow(mut s: Seat, engine: world.Engine) -> Teleport {
     let place = s.place
     let look = s.look
-    for p in engine.world.players {
+    for p in world_of(engine, s.within).players {
         if p.id == s.player {
             place = Place { x: p.x, y: p.y, z: p.z }
             look = Look { yaw: p.yaw, pitch: p.pitch }
@@ -281,13 +301,14 @@ pub fn Seat.follow(mut s: Seat, engine: world.Engine) -> Teleport {
 
 /// Learns whom the player rides, and goes along.
 fn Seat.ride_along(mut s: Seat, engine: world.Engine) {
-    let vehicle = engine.world.shown_vehicle(s.player.raw.to_i32())
+    let w = world_of(engine, s.within)
+    let vehicle = w.shown_vehicle(s.player.raw.to_i32())
     if vehicle.is_none() && s.ride.is_none() { return }
     s.touched = true
     s.ride = .None
     let .Some(id) = vehicle else { return }
-    s.ride = .Some(Ride { vehicle: id, riders: engine.world.shown_riders(id) })
-    for p in engine.world.players {
+    s.ride = .Some(Ride { vehicle: id, riders: w.shown_riders(id) })
+    for p in world_of(engine, s.within).players {
         if p.id != s.player { continue }
         let place = Place { x: p.x, y: p.y, z: p.z }
         s.looks_anew = s.looks_anew || place != s.place
@@ -313,6 +334,7 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             if s.ignoring || !settled { return }
             // Whoever rides is where the world puts him.
             s.go(if s.ride.is_some() { s.place } else { place ?? s.place }, look ?? s.look, on_ground && s.ride.is_none())
+            s.stop_waiting()
             s.strides = 2
             rest.push(s.movement())
         },
@@ -457,14 +479,14 @@ pub fn Seat.return_anew(mut s: Seat) {
     s.budget = 0.0
 }
 
-fn experience_of(engine: world.Engine, player: world.PlayerId) -> world.Experience {
-    for p in engine.world.players { if p.id == player { return p.experience } }
+fn experience_of(w: world.World, player: world.PlayerId) -> world.Experience {
+    for p in w.players { if p.id == player { return p.experience } }
     world.Experience {}
 }
 
 fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {
     let found = Returned { player: s.player, mode: s.mode, selected: s.selected, health: 0.0 }
-    for p in engine.world.players {
+    for p in world_of(engine, s.within).players {
         if p.id == s.player {
             found.health = p.health
             found.food = p.food

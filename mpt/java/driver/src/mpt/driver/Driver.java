@@ -149,6 +149,9 @@ public final class Driver {
                 seed = parseSeed(params);
                 tick = 0;
                 world.reset();
+                if (params.has("dimensions") && params.get("dimensions").getAsBoolean()) {
+                    world.keepUnloaded();
+                }
                 sendMarkers();
                 yield Map.of();
             }
@@ -177,7 +180,8 @@ public final class Driver {
                 server.halt(false);
                 yield Map.of();
             }
-            case "entities" -> world.entities();
+            case "entities" -> world.entities(params);
+            case "block" -> world.block(params);
             case "spawn_in_chunk" -> world.spawnInChunk(params);
             case "world_random" -> world.random(params);
             case "vanilla:blocks" -> world.blocks(params);
@@ -212,7 +216,7 @@ public final class Driver {
             "engine", "vanilla",
             "engineVersion", version,
             "minecraft", version,
-            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "spawn-in-chunk", "world-random", "saves-world"),
+            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "spawn-in-chunk", "world-random", "saves-world", "dimensions"),
             "extensions", List.of("vanilla:blocks"));
     }
 

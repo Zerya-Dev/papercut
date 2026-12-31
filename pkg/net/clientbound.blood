@@ -65,14 +65,14 @@ fn vanilla_pack(data: GameData) -> KnownPack { KnownPack { space: "minecraft", i
 /// Everything a client needs to stand in the world, except its position and the chunks.
 fn put_enter(
     mut out: std.bytes.Bytes, data: GameData, who: Returned, level: u8, tick: i64, day_time: i64, difficulty: world.Difficulty, limits_crafting: bool, respawns_at_once: bool,
-    options: Options,
+    options: Options, spawn: world.SpawnPoint, within: u8,
 ) {
     let c = data.packets.play_out
     let id = who.player.raw.to_i32()
     c.put(mut out, .Login {
-        entity: id, is_hardcore: false, dimensions: [options.dimension.id()], max_players: VarInt(20), view: VarInt(options.view), simulation: VarInt(options.simulation),
+        entity: id, is_hardcore: false, dimensions: [d.id.clone() for d in options.dimensions], max_players: VarInt(20), view: VarInt(options.view), simulation: VarInt(options.simulation),
         hides_debug: false, shows_death: !respawns_at_once, limits_crafting,
-        spawn: spawn_info(data, options.dimension, who.mode, 0),
+        spawn: spawn_info(data, options.dimensions[within.to_u64()], who.mode, 0),
         is_online: false, secures_chat: false,
     })
     c.put(mut out, PlayOut.difficulty(difficulty))
@@ -84,23 +84,21 @@ fn put_enter(
     c.put(mut out, .ServerData { motd: Text.plain(options.motd), icon: .None })
     // Without this a client reaches half a block less far than vanilla lets a creative player.
     c.put(mut out, attributes_of(data, entity(who.player), if who.tuned.is_empty() { world.fresh_tuning().list } else { who.tuned.clone() }))
-    c.put(mut out, PlayOut.spawn_point(options.dimension))
+    c.put(mut out, PlayOut.spawn_point(options, spawn))
     c.put(mut out, PlayOut.time(data, tick, day_time))
     c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
 }
 
-fn Dimension.id(d: Dimension) -> str { "minecraft:${d.name}" }
-
 /// `before` is one more than the mode before, or 0.
 fn spawn_info(data: GameData, d: Dimension, mode: world.Mode, before: i32) -> SpawnInfo {
     SpawnInfo {
-        dimension_type: VarInt(data.dimension_types.get_cloned_str(d.name) ?? 0), dimension: d.id(), mode: mode_id(mode), previous_mode: VarInt(before),
+        dimension_type: VarInt(data.dimension_types.get_cloned_str(d.type) ?? 0), dimension: d.id.clone(), mode: mode_id(mode), previous_mode: VarInt(before),
         is_flat: d.is_flat, died_at: .None, portal_cooldown: VarInt(0), sea_level: VarInt(d.sea_level),
     }
 }
 
-fn PlayOut.spawn_point(d: Dimension) -> PlayOut {
-    .SetDefaultSpawnPosition { dimension: d.id(), pos: d.spawn, look: Look { yaw: 0.0, pitch: 0.0 } }
+fn PlayOut.spawn_point(options: Options, spawn: world.SpawnPoint) -> PlayOut {
+    .SetDefaultSpawnPosition { dimension: options.dimensions[spawn.place.to_u64()].id.clone(), pos: spawn.pos, look: Look { yaw: spawn.yaw, pitch: spawn.pitch } }
 }
 
 /// For a player who comes back after his death. His place, `put_return` and the bag follow.
@@ -110,18 +108,59 @@ fn put_respawn(mut out: std.bytes.Bytes, data: GameData, mode: world.Mode, dimen
     c.put(mut out, .Respawn { spawn: spawn_info(data, dimension, mode, 0), kept: 0 })
 }
 
-fn put_return(
-    mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, level: u8, experience: world.Experience, tick: i64, day_time: i64,
-    difficulty: world.Difficulty, dimension: Dimension,
-) {
+fn put_return(mut out: std.bytes.Bytes, data: GameData, options: Options, frame: Frame, player: world.PlayerId, level: u8, experience: world.Experience) {
     let c = data.packets.play_out
-    c.put(mut out, PlayOut.spawn_point(dimension))
-    c.put(mut out, PlayOut.difficulty(difficulty))
+    c.put(mut out, PlayOut.spawn_point(options, frame.spawn))
+    c.put(mut out, PlayOut.difficulty(frame.difficulty))
     c.put(mut out, PlayOut.experience(experience))
-    c.put(mut out, PlayOut.time(data, tick, day_time))
-    c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
-    c.put(mut out, .EntityEvent { entity: player.raw.to_i32(), event: RIGHTS + level })
+    c.put(mut out, .PostEffects { effects: [] })
+    put_surroundings(mut out, data, options, frame)
+    put_rights(mut out, data, player, level)
+    put_center(mut out, data, frame, player)
+}
+
+fn put_center(mut out: std.bytes.Bytes, data: GameData, frame: Frame, player: world.PlayerId) {
+    for v in frame.views { if v.0 == player && v.1.center is .Some(pos) { data.packets.play_out.put(mut out, .SetChunkCacheCenter { x: VarInt(pos.x), z: VarInt(pos.z) }) } }
+}
+
+fn put_rights(mut out: std.bytes.Bytes, data: GameData, player: world.PlayerId, level: u8) {
+    data.packets.play_out.put(mut out, .EntityEvent { entity: player.raw.to_i32(), event: RIGHTS + level })
     out.push_bytes(data.commands[level.to_u64()])
+}
+
+/// What belongs to a dimension besides its blocks.
+fn put_surroundings(mut out: std.bytes.Bytes, data: GameData, options: Options, frame: Frame) {
+    let c = data.packets.play_out
+    c.put(mut out, .InitializeBorder {
+        x: 0.0, z: 0.0, old_size: BORDER_SIZE, size: BORDER_SIZE, left: VarLong(0), limit: VarInt(WORLD_LIMIT),
+        warning_blocks: VarInt(BORDER_WARNING_BLOCKS), warning_time: VarInt(BORDER_WARNING_TIME),
+    })
+    c.put(mut out, PlayOut.spawn_point(options, frame.spawn))
+    c.put(mut out, PlayOut.time(data, frame.age, frame.day_time))
+    c.put(mut out, .GameEvent { event: LEVEL_CHUNKS_LOAD_START, value: 0.0 })
+    c.put(mut out, .TickingState { rate: 20.0, is_frozen: false })
+    c.put(mut out, .TickingStep { ticks: VarInt(0) })
+}
+
+/// For a player who came into another dimension. The bag and `put_effects` follow.
+fn put_crossing(mut out: std.bytes.Bytes, data: GameData, options: Options, frame: Frame, crossed: Crossed, level: u8, within: u8) {
+    let c = data.packets.play_out
+    let who = crossed.returned
+    c.put(mut out, .Respawn { spawn: spawn_info(data, options.dimensions[within.to_u64()], who.mode, 0), kept: KEPT_ATTRIBUTES | KEPT_DATA })
+    c.put(mut out, PlayOut.difficulty(frame.difficulty))
+    put_rights(mut out, data, who.player, level)
+    for id in crossed.seen { c.put(mut out, .RemoveEntities { entities: [VarInt(id)] }) }
+    c.put(mut out, PlayOut.position(crossed.teleport))
+    put_center(mut out, data, frame, who.player)
+    c.put(mut out, PlayOut.abilities(who.mode))
+    put_surroundings(mut out, data, options, frame)
+}
+
+fn put_effects(mut out: std.bytes.Bytes, data: GameData, who: Returned) {
+    let c = data.packets.play_out
+    c.put(mut out, .SetHeldSlot { slot: VarInt(who.selected) })
+    for (kind, dose) in who.effects { c.put(mut out, PlayOut.effect(data, who.player, kind, dose, false)) }
+    c.put(mut out, .PostEffects { effects: [] })
 }
 
 fn PlayOut.difficulty(difficulty: world.Difficulty) -> PlayOut {
@@ -163,6 +202,13 @@ fn attributes_of(data: GameData, who: VarInt, tuned: Vec<entity.Tuned>) -> PlayO
     }
     .UpdateAttributes { entity: who, attributes }
 }
+
+priv const KEPT_ATTRIBUTES: u8 = 1
+priv const KEPT_DATA: u8 = 2
+priv const BORDER_SIZE: f64 = 59999968.0
+priv const WORLD_LIMIT: i32 = 29999984
+priv const BORDER_WARNING_BLOCKS: i32 = 5
+priv const BORDER_WARNING_TIME: i32 = 300
 
 priv const HAS_PARTICLES: u8 = 2
 priv const HAS_ICON: u8 = 4

@@ -1,0 +1,88 @@
+namespace save
+
+const CELLAR: u8 = 1
+
+fn cellar_store() -> Store fails { pack.BadPack } {
+    let blocks = sample_blocks_with(world.WITH_CELLAR)?
+    Store.new("w", Room.all(blocks), Names.new(blocks, ["plains"]), world.SpawnPoint {})
+}
+
+/// How many cows of the overworld and of the cellar the disk has, and in which of them the player is.
+fn whereabouts(s: Store) -> (u64, u64, Option<u8>) needs { std.sys.Fs, std.sys.Stdio } {
+    let cows: Vec<u64> = [s.chunk(HOME, place, { => world.Chunk { pos: HOME, sections: [] } }).business.mobs.len() for place in [world.OVERWORLD_PLACE, CELLAR]]
+    (cows[0], cows[1], if s.player((0, 1)) is .Known(b) { .Some(b.place) } else { .None })
+}
+
+test "whoever crosses while a moment is copied is on the disk on one side only" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
+        let s = cellar_store()?
+        defer Store.release(move s)
+        let b = Bench.of(sample_blocks_with(world.WITH_CELLAR)?)?
+        b.tick(s, [joins()])?
+        b.run(s, [GO_HOME, "", ""])?
+        let _ = b.engine.spawn(world.Spawn { kind: "cow", x: 3.5, y: 120.0, z: 3.5, has_gravity: false })?
+        b.cut(s)?
+        b.write(s)
+        assert whereabouts(s) == (1, 0, .Some(0))
+
+        b.fill([high_in(i % 7 - 3, i / 7 - 3) for i in 0..49i32], "glass")?
+        b.run(s, ["save-all"])?
+        assert b.cutter.running.is_some()
+        b.run(s, ["execute in cellar run tp @e[type=cow] 3 120 3"])?
+        b.run(s, ["execute in cellar run tp @s 3 130 3"])?
+        while b.cutter.running.is_some() { b.run(s, [""])? }
+        assert b.engine.place_of(PLAYER) == .Some(CELLAR)
+        b.write(s)
+        assert whereabouts(s) == (1, 0, .Some(0))
+        b.cut(s)?
+        b.write(s)
+        assert whereabouts(s) == (0, 1, .Some(CELLAR))
+        assert std.sys.Fs.exists("w/dimensions/minecraft/cellar/region")?
+    } }
+}
+
+test "a player's file names his dimension, and one that is gone leads to the start place" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let s = cellar_store()?
+        defer Store.release(move s)
+        for file in s.pack_player(STEVE, world.Belongings { place: CELLAR, x: 100.5, y: 40.0, z: -7.5 }, true, "")? { put_file("w", file)? }
+        assert s.player(STEVE) is .Known(same) && same.place == CELLAR && same.x == 100.5
+        let without = a_store()?
+        defer Store.release(move without)
+        assert without.player(STEVE) is .Known(back) && back.place == world.OVERWORLD_PLACE && back.x == s.start().x
+    } }
+}
+
+test "a dimension with a flat generator is as its layers say" {
+    let fields = compound("{type: \"minecraft:overworld\", generator: {type: \"minecraft:flat\", settings: {biome: \"minecraft:plains\", layers: [{block: \"minecraft:stone\", height: 2}]}}}")?
+    assert flat_ground(fields) is .Some(.Flat { layers, .. }) && layers == [("minecraft:stone", 2)]
+    assert flat_ground(compound("{type: \"minecraft:the_end\", generator: {type: \"minecraft:noise\"}}")?) is .None
+}
+
+const CELLAR_TICKETS: str = "dimensions/minecraft/cellar/data/minecraft/chunk_tickets.dat"
+
+test "each dimension has a file for its forced chunks, in which tickets of other kinds stay" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let portal = "{chunk_pos: [I; 9, 9], level: 30, type: \"minecraft:portal\", ticks_left: 7L}"
+        let old = root_of(compound("{tickets: [$portal, {chunk_pos: [I; 0, 1], level: 31, type: \"minecraft:forced\"}]}")?)
+        put_file("w", NewFile { path: CELLAR_TICKETS, bytes: pack_file(old) })?
+        let ids: Vec<str> = ["minecraft:overworld", "minecraft:cellar"]
+        let l = start_some_world()?
+        l.settle("w", ids.clone())?
+        let was = l.state()
+        assert was.forced == [world.ForcedChunks { place: CELLAR, chunks: [world.ChunkPos { x: 0, z: 1 }] }]
+
+        l.changed.clear()
+        l.follow(was, world.GameState { forced: [world.ForcedChunks { place: CELLAR, chunks: [world.ChunkPos { x: 5, z: -6 }] }], ..was.clone() }, 0)
+        let files = l.take_changes()
+        std.test.assert_eq("only what changed", [f.path.clone() for f in files], [LEVEL, CELLAR_TICKETS])
+        for f in files { put_file("w", f)? }
+        let again = start_some_world()?
+        again.settle("w", ids.clone())?
+        assert again.state().forced == [world.ForcedChunks { place: CELLAR, chunks: [world.ChunkPos { x: 5, z: -6 }] }]
+        assert again.state_of(CELLAR_TICKETS).list("tickets") is .Some(tickets) && tickets.items().len() == 2 && tickets.items()[0].compact().contains("portal")
+
+        std.sys.Fs.write("w/$CELLAR_TICKETS", [1u8, 2])?
+        assert try { again.settle("w", ids)?; "" } catch { Refused { why } => why, _ => "" }.contains("chunk_tickets.dat")
+    } }
+}

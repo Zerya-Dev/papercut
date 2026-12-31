@@ -137,6 +137,19 @@ gateway`), which passes everything on to the game port.
   saying so.
 - When the player has lost the connection, `observe` answers at once, and its last event is `disconnect`.
 
+## Other dimensions
+
+With the capability `dimensions` a driver has `the_nether` and `the_end`, empty like the overworld after `reset`.
+
+- `scene`, `spawn` and `entities` take a `dimension`, such as `the_nether`. Positions are that dimension's own.
+- `block` takes `{ pos, dimension }` and answers `{ state }`.
+- `reset` with `dimensions: true` asks to keep the chunks that nobody is near. Such a server serves no other test.
+- No dimension has a dragon fight.
+
+A player who goes to another dimension sees every block of the old one as air, and the blocks of the new one arrive as
+block changes. The player also gets a `dimension` probe with the names of the packets of that tick, without those of
+the chunks: how many of those one tick holds depends on the machine.
+
 ## Spawning in one chunk
 
 With the capability `spawn-in-chunk` a driver knows the request `spawn_in_chunk`, between two ticks. It runs the part of

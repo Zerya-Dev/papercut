@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { rm } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
+import { PACK_FORMAT } from "../blocks.ts"
 import { Failure } from "../failure.ts"
 import { Supervised } from "../process.ts"
 import { get, SavedWorld } from "../saved/index.ts"
@@ -204,6 +205,19 @@ function prepareFolder(folder: string): void {
   mkdirSync(folder, { recursive: true })
   writeFileSync(join(folder, "server.properties"), serverProperties(keptByWorld(folder)))
   writeFileSync(join(folder, "eula.txt"), "eula=true\n")
+  writeEmptyDimensions(join(folder, "world", "datapacks", "mpt-dimensions"))
+}
+
+/** Like the overworld of the settings, the Nether and the End hold nothing but what a test puts there. */
+function writeEmptyDimensions(pack: string): void {
+  const stems = join(pack, "data", "minecraft", "dimension")
+  mkdirSync(stems, { recursive: true })
+  writeFileSync(join(pack, "pack.mcmeta"), JSON.stringify({ pack: { description: "", min_format: PACK_FORMAT, max_format: PACK_FORMAT } }))
+  for (const [dimension, biome] of [["the_nether", "minecraft:nether_wastes"], ["the_end", "minecraft:the_end"]]) {
+    const settings = { biome, layers: [], structure_overrides: [] }
+    const stem = { type: `minecraft:${dimension}`, generator: { type: "minecraft:flat", settings } }
+    writeFileSync(join(stems, `${dimension}.json`), JSON.stringify(stem))
+  }
 }
 
 /** With `MPT_READY` the server has the driver, without it this is plain vanilla. */

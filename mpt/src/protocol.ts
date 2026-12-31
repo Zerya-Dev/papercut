@@ -14,12 +14,13 @@ export type Face = "down" | "up" | "north" | "south" | "west" | "east"
 
 export type DriverRequest =
   | { id: number; method: "hello"; params: { protocol: number } }
-  | { id: number; method: "reset"; params: { seed: string } }
-  | { id: number; method: "scene"; params: { blocks: { pos: Pos; state: string }[] } }
+  | { id: number; method: "reset"; params: { seed: string; dimensions?: true } }
+  | { id: number; method: "scene"; params: { blocks: { pos: Pos; state: string }[]; dimension?: string } }
   | { id: number; method: "step"; params: { ticks: number; received: Record<string, number> } }
   // A driver may answer `unsupported` to the ones below.
-  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string } }
-  | { id: number; method: "entities"; params: Record<string, never> }
+  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string; dimension?: string } }
+  | { id: number; method: "entities"; params: { dimension?: string } }
+  | { id: number; method: "block"; params: { pos: Pos; dimension?: string } }
   | { id: number; method: "spawn_in_chunk"; params: SpawnInChunk }
   | { id: number; method: "world_random"; params: { seed?: string } }
   | { id: number; method: "give"; params: { player: string; slot: string; item: string; count: number } }
@@ -39,7 +40,7 @@ export interface Hello {
   minecraft: string
   /**
    * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `spawn-in-chunk`, `world-random`,
-   * `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
+   * `dimensions`, `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
    * does not know.
    */
   capabilities: string[]
@@ -236,6 +237,10 @@ export type Probe =
   /** How full the bar is, from 0 to 1, the level beside it, and the points of the player's whole life. */
   | { tick: number; kind: "experience"; bar: number; level: number; points: number }
   | { tick: number; kind: "gamemode"; mode: string }
+  /** The player was sent to the credits, and is nowhere until they respawn. */
+  | { tick: number; kind: "credits" }
+  /** The player has gone to another dimension. `packets` are the names of all that came in that tick, in their order. */
+  | { tick: number; kind: "dimension"; dimension: string; packets: string[] }
   | { tick: number; kind: "window"; window: string; change: "open"; type: string; title: string }
   | { tick: number; kind: "window"; window: string; change: "slot"; slot: number; item?: string; count?: number }
   /** A number that the window shows, such as the page of a lectern or how far a furnace is. */
@@ -460,7 +465,7 @@ export type Operation = { source?: Source } & (
   /** With `until`, the runner stepped one tick at a time until the player saw these blocks, `ticks` times in total. */
   | { tick: number; kind: "step"; ticks: number; until?: { player: string; blocks: { pos: Pos; state: string }[] } }
   | { tick: number; kind: "join" | "leave"; player: string }
-  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string }
+  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string; dimension?: string }
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   | ({ tick: number; kind: "spawn-in-chunk" } & SpawnInChunk)
   | { tick: number; kind: "world-random"; seed?: string }

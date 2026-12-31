@@ -194,6 +194,12 @@ final class TestPlayer {
     private int entityId;
     private int serverView;
     private PositionMoveRotation position;
+    /** Where the player looked and how they moved before a respawn that keeps it: a relative teleport builds on it. */
+    private PositionMoveRotation carried;
+    private String dimension;
+    private String changedDimension;
+    private boolean beenElsewhere;
+    private final PacketLog packets = new PacketLog();
     private boolean loaded;
     private boolean insideBatch;
     private Watch watch;
@@ -639,6 +645,7 @@ final class TestPlayer {
     }
 
     private void handlePlay(Packet<?> packet) {
+        packets.add(packet);
         if (chunks == null && needsWorld(packet)) {
             disconnect("the server sent " + packet.type().id() + " before the login packet");
             return;
@@ -647,6 +654,16 @@ final class TestPlayer {
             case ClientboundBundlePacket bundle -> bundle.subPackets().forEach(this::handlePlay);
             case ClientboundCustomPayloadPacket p -> {
                 if (p.payload() instanceof Tick tick) {
+                    if (changedDimension != null) {
+                        // How many chunks one tick holds depends on how fast the machine loads them.
+                    probes.changedDimension(changedDimension,
+                        packets.describe().stream().filter(name -> !name.contains("chunk_batch") && !name.startsWith("level_chunk")).toList());
+                        changedDimension = null;
+                    }
+                    packets.clear();
+                    if (tick.number() == 0) {
+                        beenElsewhere = false;
+                    }
                     probes.tickEnded(tick.number());
                     observations.tickEnded(tick.number());
                     if (tick.number() == 0) {
@@ -666,10 +683,22 @@ final class TestPlayer {
                 probes.entities.self(entityId, name);
                 probes.gameMode(p.commonPlayerSpawnInfo().gameType());
                 welcome.dimension = p.commonPlayerSpawnInfo().dimension().identifier().toShortString();
+                dimension = welcome.dimension;
+                if (!dimension.equals("overworld")) {
+                    probes.changedDimension(dimension, List.of());
+                }
                 welcome.gameMode = p.commonPlayerSpawnInfo().gameType().getName();
                 enterWorld(p.commonPlayerSpawnInfo().dimensionType().value());
             }
             case ClientboundRespawnPacket p -> {
+                String entered = p.commonPlayerSpawnInfo().dimension().identifier().toShortString();
+                PositionMoveRotation before = p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA) ? position : null;
+                if (!entered.equals(dimension)) {
+                    leaveWorld();
+                    probes.entities.forgetOthers();
+                    changedDimension = entered;
+                }
+                dimension = entered;
                 sneaking = false;
                 sprinting = false;
                 if (!p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA)) {
@@ -677,10 +706,15 @@ final class TestPlayer {
                 }
                 probes.gameMode(p.commonPlayerSpawnInfo().gameType());
                 enterWorld(p.commonPlayerSpawnInfo().dimensionType().value());
+                if (before != null) {
+                    carried = new PositionMoveRotation(Vec3.ZERO, before.deltaMovement(), before.yRot(), before.xRot());
+                }
             }
             case ClientboundPlayerPositionPacket p -> {
                 position = PositionMoveRotation.calculateAbsolute(
-                    position != null ? position : new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0), p.change(), p.relatives());
+                    position != null ? position : carried != null ? carried : new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0),
+                    p.change(), p.relatives());
+                carried = null;
                 probes.moved(name, position);
                 Vec3 at = position.position();
                 if (welcome.pos == null) {
@@ -694,6 +728,10 @@ final class TestPlayer {
             case ClientboundChunkBatchStartPacket p -> insideBatch = true;
             case ClientboundLevelChunkWithLightPacket p -> {
                 chunks.load(p);
+                // What the player finds in a dimension that they have gone to is news to them, unlike the scene at a join.
+                if (beenElsewhere) {
+                    chunks.solid(p.x(), p.z(), this::seen);
+                }
                 // Paper sends chunks one by one, without batches.
                 if (!insideBatch) {
                     checkLoaded();
@@ -726,6 +764,21 @@ final class TestPlayer {
                 probes.handle(packet);
             }
         }
+    }
+
+    private void leaveWorld() {
+        chunks.solid((pos, state) -> seen(pos, "minecraft:air"));
+        beenElsewhere = true;
+    }
+
+    private void seen(BlockPos pos, String state) {
+        var event = new JsonObject();
+        event.addProperty("kind", "block");
+        var at = new JsonArray();
+        List.of(pos.getX(), pos.getY(), pos.getZ()).forEach(at::add);
+        event.add("pos", at);
+        event.addProperty("state", state);
+        observations.add(event);
     }
 
     private void enterWorld(DimensionType dimension) {

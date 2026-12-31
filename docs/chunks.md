@@ -28,8 +28,9 @@ sees. `papercut status` counts the changes that got lost there.
 | Source    | Where                       | For                                                |
 | --------- | --------------------------- | -------------------------------------------------- |
 | `Nothing` | `pkg/world/source.blood`    | worlds that are loaded everywhere                  |
-| `Flat`    | the same                    | `--dimension flat`                                 |
-| `Opened`  | `pkg/terrain/source.blood`  | terrain of `pkg/worldgen`, and the tools           |
+| `Flat`    | the same                    | `--dimension flat`, dimensions of packs            |
+| `Opened`  | `pkg/terrain/source.blood`  | terrain of `pkg/worldgen`, for tools and replays   |
+| `OfAll`   | `pkg/terrain/sources.blood` | the server: every dimension, each opened when used |
 | `Kept`    | `pkg/save/store.blood`      | what the disk has, and for the rest another source |
 
 A new one implements the service. The same seed and place always have to give the same chunk, whatever anybody asked before.

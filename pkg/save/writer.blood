@@ -12,6 +12,8 @@ pub struct Cut {
 
 /// A chunk as the game has it in memory, with what is needed to go back to the moment of the cut.
 struct Sketch {
+    /// The dimension, see `Store.rooms`.
+    place: u8 = world.OVERWORLD_PLACE,
     copy: world.ChunkCopy,
     /// Blocks that changed between the cut and the copy, by `cell_number`, with what was there at the cut.
     undone: Vec<(u32, u16)> = [],
@@ -91,7 +93,7 @@ struct Writer {
     /// The hash of the last level.dat that got to its place.
     level_hash: u64 = 0,
     /// Chunks and players whose files cannot be read now. What is in them must not get lost, so they stay in memory.
-    waiting: Map<world.ChunkPos, Sketch> = Map.new(),
+    waiting: Map<(u8, world.ChunkPos), Sketch> = Map.new(),
     players: Map<(u64, u64), world.Belongings> = Map.new(),
     /// Why they wait.
     why: str = "",
@@ -104,8 +106,15 @@ struct Writer {
 struct Making {
     cut: Cut,
     /// What an earlier moment could not write, until the chunk comes again or the moment is whole.
-    old: Map<world.ChunkPos, Sketch>,
+    old: Map<(u8, world.ChunkPos), Sketch>,
     batch: Batch,
+    /// One for each of `Store.rooms`.
+    rooms: Vec<RoomWork>,
+}
+
+/// What goes to the files of one dimension.
+@derive(std.Default)
+struct RoomWork {
     /// Where light has to be worked out anew.
     changed: Vec<world.ChunkPos> = [],
     blocks: Vec<Put> = [],
@@ -147,19 +156,30 @@ fn Writer.receive(mut w: Writer, s: Store, is_end: bool) -> bool needs { std.sys
     }
     let left = [move old for (_, old) in move std.mem.take(mut making.old).into_entries()]
     w.add_chunks(s, mut making, move left)
-    s.light_up(mut making)
+    for i in 0..s.rooms.len() { s.light_up(mut making, i.to_u8()) }
     w.save(s, move making)
 }
 
 fn Writer.write_made(mut w: Writer, s: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let made = s.made.with { mut made => std.mem.take(mut made) }
+    if made.is_empty() { return }
+    let rooms: Vec<Vec<Put>> = [[] for _ in s.rooms]
+    for (place, put) in move made { rooms[place.to_u64()].push(move put) }
+    let place: u8 = 0
+    for puts in move rooms {
+        w.write_made_in(s, place, move puts)
+        place += 1
+    }
+}
+
+fn Writer.write_made_in(mut w: Writer, s: Store, place: u8, move made: Vec<Put>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     sort_by_region(mut made)
     for (from, to) in runs_of_regions(made) {
         try {
             // The disk may have got a changed one since the generator began.
             let new: Vec<Put> = []
-            for put in made[from..to] { if !s.has_record("region", put.pos)? { new.push(put.clone()) } }
-            finish_region(s.region_folder(), new)?
+            for put in made[from..to] { if !s.has_record("region", put.pos, place)? { new.push(put.clone()) } }
+            finish_region(s.region_folder(place), new)?
         } catch { std.sys.IoError { path, kind } => w.tell("New chunks are not saved, but they can be made again: $path $kind") }
     }
 }
@@ -238,16 +258,17 @@ fn Writer.begin(mut w: Writer, s: Store, move cut: Cut) {
         w.state = new.state()
         w.players = Map.new()
         old = Map.new()
-        batch.gone = ["${s.dimension}/region", "${s.dimension}/entities", "${s.dimension}/poi", "players"]
+        batch.gone = ["players"]
+        for room in s.rooms { for kind in ["region", "entities", "poi"] { batch.gone.push("${room.folder}/$kind") } }
     }
-    w.making = .Some(Making { cut, old, batch })
+    w.making = .Some(Making { cut, old, batch, rooms: [RoomWork.default() for _ in s.rooms] })
 }
 
 /// Reads what the disk has now and puts the changes over it.
 fn Writer.add_chunks(mut w: Writer, s: Store, mut making: Making, move chunks: Vec<Sketch>) needs { std.sys.Fs, std.tasks.Tasks } {
     if chunks.is_empty() { return }
     // What waits is as it was at an older moment. If it had changed since then, the game would have sent it again.
-    for sketch in mut chunks { if making.old.remove(sketch.copy.pos) is .Some(old) { sketch.follow(old) } }
+    for sketch in mut chunks { if making.old.remove((sketch.place, sketch.copy.pos)) is .Some(old) { sketch.follow(old) } }
     let (is_new, state, clock_ms) = (making.cut.level.is_some(), making.cut.state.clone(), making.cut.clock_ms)
     let packed = std.tasks.par_map_dynamic(chunks, PACKED_AT_ONCE, { sketch => try { Result.Ok(s.pack_chunk(sketch, state.age, clock_ms, is_new)?) } catch { bad => Result.Err(bad) } })
     let i: u64 = 0
@@ -258,29 +279,35 @@ fn Writer.add_chunks(mut w: Writer, s: Store, mut making: Making, move chunks: V
             .Ok(fine) => fine,
             .Err(std.sys.IoError { path, kind }) => {
                 w.why = "$path: $kind"
-                w.waiting.insert(sketch.copy.pos, sketch.clone())
+                w.waiting.insert((sketch.place, sketch.copy.pos), sketch.clone())
                 continue
             },
         }
-        if !one.blocks.is_empty() && (is_new || !sketch.has_same_blocks) { making.changed.push(sketch.copy.pos) }
+        let room = sketch.place.to_u64()
+        if !one.blocks.is_empty() && (is_new || !sketch.has_same_blocks) { making.rooms[room].changed.push(sketch.copy.pos) }
         let Packed { blocks, entities, places, broken } = move one
-        making.blocks.append_move(blocks)
-        making.entities.append_move(entities)
-        making.places.append_move(places)
+        making.rooms[room].blocks.append_move(blocks)
+        making.rooms[room].entities.append_move(entities)
+        making.rooms[room].places.append_move(places)
         making.batch.files.append_move(broken)
     }
 }
 
 /// With everything that is not a chunk.
 fn Writer.whole_batch(mut w: Writer, s: Store, move making: Making) -> Batch needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let Making { cut, batch, blocks, entities, places, .. } = move making
+    let Making { cut, batch, rooms, .. } = move making
     let is_new = cut.level.is_some()
     batch.before = try { hash_of_file("${s.folder}/$LEVEL")? } catch { std.sys.IoError { .. } => w.level_hash }
-    let kinds: Vec<(str, Vec<Put>)> = [("region", move blocks), ("entities", move entities), ("poi", move places)]
-    for (kind, puts) in move kinds {
-        if puts.is_empty() { continue }
-        sort_by_region(mut puts)
-        batch.regions.push(("${s.dimension}/$kind", move puts))
+    let i: u64 = 0
+    for work in move rooms {
+        let RoomWork { blocks, entities, places, .. } = move work
+        let kinds: Vec<(str, Vec<Put>)> = [("region", move blocks), ("entities", move entities), ("poi", move places)]
+        for (kind, puts) in move kinds {
+            if puts.is_empty() { continue }
+            sort_by_region(mut puts)
+            batch.regions.push(("${s.rooms[i].folder}/$kind", move puts))
+        }
+        i += 1
     }
     let stamp = stamp_of(std.sys.Clock.wall())
     let players = cut.players.clone()
@@ -306,40 +333,39 @@ fn Writer.whole_batch(mut w: Writer, s: Store, move making: Making) -> Batch nee
 struct Packed { blocks: Vec<Put> = [], entities: Vec<Put> = [], places: Vec<Put> = [], broken: Vec<NewFile> = [] }
 
 fn Store.pack_chunk(s: Store, sketch: Sketch, age: i64, clock_ms: i64, is_new: bool) -> Packed needs { std.sys.Fs } fails { std.sys.IoError } {
-    let pos = sketch.copy.pos
+    let (pos, place, heights) = (sketch.copy.pos, sketch.place, s.room(sketch.place).heights)
     let seconds = (clock_ms / 1000).to_u32()
     let packed = Packed {}
     if sketch.parts.blocks {
-        let bytes = s.replace_record("region", pos, is_new, mut packed.broken, { before =>
-            s.with_names { n => try { Result.Ok(.Some(n.write_chunk(sketch.picture(n, before, age, s.heights), s.heights, before)?.view_of().to_vec())) } catch { bad => Result.Err(bad) } }
+        let bytes = s.replace_record("region", pos, place, is_new, mut packed.broken, { before =>
+            s.with_names { n => try { Result.Ok(.Some(n.write_chunk(sketch.picture(n, before, age, heights), heights, before)?.view_of().to_vec())) } catch { bad => Result.Err(bad) } }
         })?
         if bytes.is_some() { packed.blocks.push(Put { pos, form: .Zlib, data: bytes, seconds }) }
-        if !is_new && !sketch.replaced.is_empty() && s.has_record("poi", pos)? {
-            let left = s.replace_record("poi", pos, false, mut packed.broken, { before =>
-                if before.is_empty() { Result.Ok(.None) } else { try { Result.Ok(without_places(before, sketch.replaced, s.heights.lowest)?) } catch { bad => Result.Err(bad) } }
+        if !is_new && !sketch.replaced.is_empty() && s.has_record("poi", pos, place)? {
+            let left = s.replace_record("poi", pos, place, false, mut packed.broken, { before =>
+                if before.is_empty() { Result.Ok(.None) } else { try { Result.Ok(without_places(before, sketch.replaced, heights.lowest)?) } catch { bad => Result.Err(bad) } }
             })?
             packed.places.push(Put { pos, form: .Zlib, data: left, seconds })
         }
     }
     if sketch.parts.entities {
-        let bytes = s.replace_record("entities", pos, is_new, mut packed.broken, { before =>
+        let bytes = s.replace_record("entities", pos, place, is_new, mut packed.broken, { before =>
             s.with_names { n => try { Result.Ok(n.write_guests(pos, sketch.business, before, sketch.is_away)?) } catch { bad => Result.Err(bad) } }
         })?
-        if bytes.is_some() || !is_new && s.has_record("entities", pos)? { packed.entities.push(Put { pos, form: .Zlib, data: bytes, seconds }) }
+        if bytes.is_some() || !is_new && s.has_record("entities", pos, place)? { packed.entities.push(Put { pos, form: .Zlib, data: bytes, seconds }) }
     }
     packed
 }
 
 /// Makes a record out of the one before, packed for its file. If nobody can read that one, it is copied and does not count.
 fn Store.replace_record(
-    s: Store, kind: str, pos: world.ChunkPos, is_new: bool, mut broken: Vec<NewFile>, write: ([u8]) -> Result<Option<Vec<u8>>, Unreadable>,
+    s: Store, kind: str, pos: world.ChunkPos, place: u8, is_new: bool, mut broken: Vec<NewFile>, write: ([u8]) -> Result<Option<Vec<u8>>, Unreadable>,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let place = "${s.dimension}/$kind"
-    let folder = "${s.folder}/$place"
+    let folder = "${s.room(place).folder}/$kind"
     let before: Vec<u8> = []
     let is_bad = false
     if !is_new {
-        try { if s.record(kind, pos)? is .Some((form, data)) { before = unpack_record(form, data)? } } catch {
+        try { if s.record(kind, pos, place)? is .Some((form, data)) { before = unpack_record(form, data)? } } catch {
             Unreadable { .. } => is_bad = true,
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
         }
@@ -350,8 +376,8 @@ fn Store.replace_record(
         written = write([])
     }
     if is_bad {
-        let raw = raw_record(folder, pos)?
-        broken.push(NewFile { path: "$place/c.${pos.x}.${pos.z}_corrupted_${std.hash.xxh64(raw, 0)}", bytes: raw })
+        let raw = raw_record("${s.folder}/$folder", pos)?
+        broken.push(NewFile { path: "$folder/c.${pos.x}.${pos.z}_corrupted_${std.hash.xxh64(raw, 0)}", bytes: raw })
     }
     match move written {
         .Ok(.Some(bytes)) => .Some(nbt.pack(bytes, .Zlib)),

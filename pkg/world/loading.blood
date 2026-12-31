@@ -4,6 +4,7 @@ namespace world
 @derive(Eq, Show)
 pub struct Orders {
     pub seed: i64,
+    pub place: u8 = OVERWORLD_PLACE,
     /// Every wanted chunk is at most this far from the center of a player.
     pub radius: i32 = 0,
     pub wanted: Vec<ChunkPos> = [],
@@ -15,24 +16,25 @@ pub struct Orders {
 /// What a source gave for a seed, with all that would take too long in a tick.
 pub struct Delivery {
     pub seed: i64,
+    pub place: u8,
     pub chunk: Chunk,
     pub hash: u64,
-    /// The whole chunk for the recording if the source cannot give it again.
+    /// The whole chunk for the recording if the source cannot give it again, or a replay does not have the source.
     priv packed: Vec<u8> = [],
 }
 
-pub fn Delivery.new(seed: i64, move chunk: Chunk) -> Delivery {
+pub fn Delivery.new(seed: i64, move chunk: Chunk, place: u8 = OVERWORLD_PLACE) -> Delivery {
     let hash = chunk.hash()
     let packed: Vec<u8> = []
-    if chunk.is_saved {
+    if chunk.is_saved || place != OVERWORLD_PLACE {
         let bytes: Vec<u8> = []
         chunk.pack(mut bytes.items)
         packed = std.compress.deflate.deflate_zlib(bytes)
     }
-    Delivery { seed, chunk, hash, packed }
+    Delivery { seed, place, chunk, hash, packed }
 }
 
-fn Delivery.unpack(seed: i64, packed: [u8]) -> Option<Delivery> {
+fn Delivery.unpack(seed: i64, place: u8, packed: [u8]) -> Option<Delivery> {
     let .Ok(bytes) = try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: LARGEST_CHUNK }) else { return .None }
     let read: Option<Chunk> = try {
         let r = bind.reader(bytes)?
@@ -42,7 +44,7 @@ fn Delivery.unpack(seed: i64, packed: [u8]) -> Option<Delivery> {
     }
     let .Some(chunk) = move read else { return .None }
     let hash = chunk.hash()
-    .Some(Delivery { seed, chunk, hash, packed: [] })
+    .Some(Delivery { seed, place, chunk, hash, packed: [] })
 }
 
 const LARGEST_CHUNK: u64 = 268435456
@@ -80,13 +82,15 @@ struct Loading {
     leaving: Vec<ChunkPos> = [],
     kept: Map<ChunkPos, KeptChunk> = Map.new(),
     strays: Strays = Strays {},
+    /// The forced chunks that count in `Column.loaders` already.
+    held: Vec<ChunkPos> = [],
     /// Since the last tick ended, and in it.
     passages: Vec<Passage> = [],
     last_passages: Vec<Passage> = [],
 }
 
 fn World.stream(mut w: World, heights: Heights, climate: Climate, distances: Distances, spawn: BlockPos) {
-    w.spawn = spawn
+    w.game.spawn = SpawnPoint { place: OVERWORLD_PLACE, pos: spawn }
     w.climate = climate.clone()
     w.chunks = Chunks { heights, is_endless: false }
     w.loading = Loading { distances }
@@ -138,7 +142,7 @@ fn Spot.chunk(s: Spot) -> ChunkPos { ChunkPos { x: s.x.floor().to_i32() >> 4, z:
 fn World.follow_players(mut w: World, blocks: Blocks) {
     if w.chunks.is_endless {
         let .Some(horizon) = w.chunks.horizon else { return }
-        w.chunks.horizon = .Some(Horizon { distances: horizon.distances, centers: [p.chunk() for p in w.players] })
+        w.chunks.horizon = .Some(Horizon { distances: horizon.distances, centers: [p.chunk() for p in w.players], forced: w.forced.clone() })
         w.welcome_strays(blocks)
         return
     }
@@ -149,18 +153,26 @@ fn World.follow_players(mut w: World, blocks: Blocks) {
         if before == .Some(here) { continue }
         if before is .Some(there) {
             let size = w.loading.distances.chunks_in_view()
-            let debt = std.num.max(w.players[i].view_debt, w.tick * size)
-            if debt > (w.tick + (VIEWS_AFTER_REST - 1) * VIEW_TICKS) * size { continue }
+            let debt = std.num.max(w.players[i].view_debt, w.game.tick * size)
+            if debt > (w.game.tick + (VIEWS_AFTER_REST - 1) * VIEW_TICKS) * size { continue }
             w.players[i].view_debt = debt + (size - w.loading.distances.chunks_in_both(there, here)) * VIEW_TICKS
         }
         w.players[i].anchor = .Some(here)
         w.loading.centers.push((w.players[i].id, .Some(here)))
-        w.move_anchor(before, .Some(here), mut left)
+        w.move_anchor(w.loading.distances, before, .Some(here), mut left)
         w.warn_of_closed(i)
     }
-    for anchor in std.mem.take(mut w.lost_anchors) { w.move_anchor(.Some(anchor), .None, mut left) }
+    for anchor in std.mem.take(mut w.lost_anchors) { w.move_anchor(w.loading.distances, .Some(anchor), .None, mut left) }
+    if w.loading.held != w.forced { w.hold_forced(mut left) }
     if !left.is_empty() { w.let_go(blocks, left) }
     w.welcome_strays(blocks)
+}
+
+/// Lets the chunks be near that `World.forced` names, and those go that it does not name any more.
+fn World.hold_forced(mut w: World, mut left: Vec<ChunkPos>) {
+    let before = std.mem.replace(mut w.loading.held, w.forced.clone())
+    for pos in w.forced.clone() { if !before.contains(pos) { w.move_anchor(FORCED, .None, .Some(pos), mut left) } }
+    for pos in before { if !w.forced.contains(pos) { w.move_anchor(FORCED, .Some(pos), .None, mut left) } }
 }
 
 /// For who is where the world cannot be shown, or wants to go there.
@@ -169,14 +181,14 @@ const CLOSED: str = "The world cannot be read here, so nobody can enter. The log
 const WARNING_REST: u64 = 100
 
 fn World.warn_of_closed(mut w: World, i: u64) {
-    if w.tick < w.players[i].warned_until || !w.chunks.is_beside_closed(w.players[i].chunk()) { return }
+    if w.game.tick < w.players[i].warned_until || !w.chunks.is_beside_closed(w.players[i].chunk()) { return }
     w.tell_closed(i)
 }
 
 fn World.tell_closed(mut w: World, i: u64) {
-    if w.tick < w.players[i].warned_until { return }
-    w.players[i].warned_until = w.tick + WARNING_REST
-    w.outputs.push(.Message { player: w.players[i].id, text: CLOSED.clone() })
+    if w.game.tick < w.players[i].warned_until { return }
+    w.players[i].warned_until = w.game.tick + WARNING_REST
+    w.game.outputs.push(.Message { player: w.players[i].id, text: CLOSED.clone() })
 }
 
 /// The game of a player does not move any more in a chunk that it does not have. So the way ends before it.
@@ -188,8 +200,7 @@ fn World.leads_into_closed(mut w: World, i: u64, to: Spot) -> bool {
 }
 
 /// Arrives everywhere before it leaves, so nothing is dropped that stays near. Appends to `left` what may be too far now.
-fn World.move_anchor(mut w: World, from: Option<ChunkPos>, to: Option<ChunkPos>, mut left: Vec<ChunkPos>) {
-    let d = w.loading.distances
+fn World.move_anchor(mut w: World, d: Distances, from: Option<ChunkPos>, to: Option<ChunkPos>, mut left: Vec<ChunkPos>) {
     if to is .Some(here) {
         for pos in square(here, d.loading(), from) { w.come_near(pos) }
         for pos in square(here, d.running(), from) {
@@ -250,7 +261,7 @@ fn World.let_go(mut w: World, blocks: Blocks, chunks: Vec<ChunkPos>) {
     for tick in w.flows.take(gone) { waiting.push((tick, true)) }
     waiting.sort_by { a, b => a.0.order.cmp(b.0.order) }
     for (tick, is_flow) in waiting {
-        let resting = RestingTick { pos: tick.pos, block: tick.block, rest: tick.tick.to_i64() - w.tick.to_i64(), priority: tick.priority, is_flow }
+        let resting = RestingTick { pos: tick.pos, block: tick.block, rest: tick.tick.to_i64() - w.game.tick.to_i64(), priority: tick.priority, is_flow }
         let _ = w.chunks.columns.modify(ChunkPos.of(tick.pos), { mut c =>
             c.resting.push(resting)
             c.is_changed = true
@@ -303,11 +314,11 @@ fn World.let_go(mut w: World, blocks: Blocks, chunks: Vec<ChunkPos>) {
 /// Entities rest with their chunk. If the source has it as it is, they are the reason to keep it.
 fn World.take_guests_of(mut w: World, blocks: Blocks, gone: Set<ChunkPos>, mut kept: Map<ChunkPos, KeptChunk>) {
     if !w.has_entities() { return }
-    for mob in w.herd.keep(blocks.entities, blocks.shelf(w.variants)) { let _ = kept.modify(chunk_at(mob.at), { mut k => k.business.mobs.push(mob.clone()) }) }
-    for drop in w.drops.keep(blocks.shelf(w.variants)) { let _ = kept.modify(chunk_at(drop.at), { mut k => k.business.drops.push(drop.clone()) }) }
+    for mob in w.herd.keep(blocks.entities, blocks.shelf(w.game.variants)) { let _ = kept.modify(chunk_at(mob.at), { mut k => k.business.mobs.push(mob.clone()) }) }
+    for drop in w.drops.keep(blocks.shelf(w.game.variants)) { let _ = kept.modify(chunk_at(drop.at), { mut k => k.business.drops.push(drop.clone()) }) }
     for orb in w.orbs.keep() { let _ = kept.modify(chunk_at(orb.at), { mut k => k.business.orbs.push(orb.clone()) }) }
     for one in w.tnt.keep() { let _ = kept.modify(chunk_at(one.at), { mut k => k.business.tnt.push(one.clone()) }) }
-    for one in w.projectiles.keep(blocks.shelf(w.variants)) { let _ = kept.modify(chunk_at(one.at), { mut k => k.business.projectiles.push(one.clone()) }) }
+    for one in w.projectiles.keep(blocks.shelf(w.game.variants)) { let _ = kept.modify(chunk_at(one.at), { mut k => k.business.projectiles.push(one.clone()) }) }
     for one in w.falling.keep() { let _ = kept.modify(chunk_at(one.at), { mut k => k.business.falling.push(one.clone()) }) }
     w.herd.take_out({ at => gone.contains(chunk_at(at)) })
     w.drops.take_out({ at => gone.contains(chunk_at(at)) })
@@ -383,6 +394,37 @@ fn World.take_over(mut w: World, blocks: Blocks, pos: ChunkPos, move business: B
     w.bring_guests(blocks, pos, mobs, drops, falling, orbs, tnt, projectiles)
 }
 
+fn World.take_number(mut w: World) -> i32 {
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    id
+}
+
+fn World.bring_drop(mut w: World, blocks: Blocks, drop: entity.KeptDrop) -> i32 {
+    let id = w.take_number()
+    let stack = w.game.variants.take(blocks.items, drop.stack)
+    w.drops.bring(id, drop, stack, blocks.shelf(w.game.variants), mix2(mix2(w.game.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64())
+    id
+}
+
+fn World.bring_orb(mut w: World, orb: entity.KeptOrb) -> i32 {
+    let id = w.take_number()
+    w.orbs.bring(id, orb, w.orb_seed(id))
+    id
+}
+
+fn World.bring_falling(mut w: World, one: entity.KeptFall) -> i32 {
+    let id = w.take_number()
+    w.falling.bring(id, one, w.falling_seed(id))
+    id
+}
+
+fn World.bring_tnt(mut w: World, one: entity.KeptTnt) -> i32 {
+    let id = w.take_number()
+    w.tnt.bring(id, one)
+    id
+}
+
 /// A server that was killed may leave somebody in two chunks. Whoever is here already does not come a second time, as in vanilla.
 fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity.KeptMob], drops: [entity.KeptDrop], falling: [entity.KeptFall], orbs: [entity.KeptOrb], tnt: [entity.KeptTnt], projectiles: [entity.KeptProjectile]) {
     if mobs.is_empty() && drops.is_empty() && falling.is_empty() && orbs.is_empty() && tnt.is_empty() && projectiles.is_empty() { return }
@@ -397,19 +439,14 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
             doubles.push(Double { uuid: drop.uuid, at: drop.at })
             continue
         }
-        let id = w.herd.next_id
-        w.herd.next_id += 1
-        let stack = w.variants.take(blocks.items, drop.stack)
-        w.drops.bring(id, drop, stack, blocks.shelf(w.variants), mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64())
+        let _ = w.bring_drop(blocks, drop)
     }
     for orb in orbs {
         if w.has_uuid(orb.uuid) {
             doubles.push(Double { uuid: orb.uuid, at: orb.at })
             continue
         }
-        let id = w.herd.next_id
-        w.herd.next_id += 1
-        w.orbs.bring(id, orb, w.orb_seed(id))
+        let _ = w.bring_orb(orb)
     }
     for one in falling {
         if one.state.to_u64() >= blocks.len() { continue }
@@ -417,9 +454,7 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
             doubles.push(Double { uuid: one.uuid, at: one.at })
             continue
         }
-        let id = w.herd.next_id
-        w.herd.next_id += 1
-        w.falling.bring(id, one, w.falling_seed(id))
+        let _ = w.bring_falling(one)
     }
     for one in tnt {
         if one.charge.state.to_u64() >= blocks.len() { continue }
@@ -427,8 +462,7 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
             doubles.push(Double { uuid: one.uuid, at: one.at })
             continue
         }
-        w.tnt.bring(w.herd.next_id, one)
-        w.herd.next_id += 1
+        let _ = w.bring_tnt(one)
     }
     for one in projectiles {
         if one.shot.kind.to_u64() >= blocks.entities.projectiles.len() { continue }
@@ -442,7 +476,9 @@ fn World.bring_guests(mut w: World, blocks: Blocks, pos: ChunkPos, mobs: [entity
     w.collect_events()
 }
 
-fn World.has_uuid(w: World, uuid: (u64, u64)) -> bool {
+fn World.has_uuid(w: World, uuid: (u64, u64)) -> bool { w.holds(uuid) || std.slice.any(w.game.away, { other => other.holds(uuid) }) }
+
+fn World.holds(w: World, uuid: (u64, u64)) -> bool {
     std.slice.any(w.players, { p => p.uuid() == uuid }) || std.slice.any(w.herd.lives, { l => l.uuid == uuid })
         || std.slice.any(w.drops.list, { d => d.uuid == uuid }) || std.slice.any(w.falling.list, { f => f.uuid == uuid })
         || std.slice.any(w.orbs.list, { o => o.uuid == uuid }) || std.slice.any(w.tnt.list, { t => t.uuid == uuid })
@@ -452,7 +488,7 @@ fn World.has_uuid(w: World, uuid: (u64, u64)) -> bool {
 /// Takes in a chunk that was ordered, unless nobody wants it any more. Between two ticks.
 fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
     let pos = delivery.chunk.pos
-    if delivery.seed != w.seed { return }
+    if delivery.seed != w.game.seed { return }
     if delivery.chunk.sections.is_empty() { return w.close(pos) }
     if delivery.chunk.sections.len() != w.chunks.heights.count.to_u64() { return }
     if w.chunks.is_endless { return w.accept_anywhere(blocks, move delivery) }
@@ -489,7 +525,7 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
 
 /// The rule `spawn_mobs` only counts in the moment in which a chunk comes for the first time.
 fn World.turn_away(w: World, newcomers: u32, mut business: Business) {
-    if !w.brings_mobs { business.mobs.truncate(business.mobs.len().saturating_sub(newcomers.to_u64())) }
+    if !w.game.brings_mobs { business.mobs.truncate(business.mobs.len().saturating_sub(newcomers.to_u64())) }
 }
 
 fn World.close(mut w: World, pos: ChunkPos) {
@@ -541,7 +577,7 @@ fn World.count_neighbour(mut w: World, pos: ChunkPos, came: bool) {
 }
 
 fn World.announce_ready(mut w: World, pos: ChunkPos, runs: bool) {
-    w.outputs.push(.ChunkReady { pos })
+    w.game.outputs.push(.ChunkReady { pos })
     if runs { w.start_chunk(pos) }
 }
 
@@ -588,7 +624,7 @@ fn World.settle(mut w: World, blocks: Blocks, pos: ChunkPos, marks: Marks, resti
     }
     for i in 0..resting.len() {
         let t = resting[i]
-        let time = std.num.max(w.tick.to_i64() + t.rest, 0).to_u64()
+        let time = std.num.max(w.game.tick.to_i64() + t.rest, 0).to_u64()
         if t.is_flow { w.flows.add(t.pos, t.block, time, t.priority, i) } else { w.schedule.add(t.pos, t.block, time, t.priority, i) }
     }
 }

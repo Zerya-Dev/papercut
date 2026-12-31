@@ -6,7 +6,7 @@ pub struct Engine { pub blocks: Blocks, priv functions: Functions, pub world: Wo
 pub fn Engine.new(move blocks: Blocks, seed: i64) -> Engine needs { Journal } fails { std.sys.IoError } {
     let start: Entry = .Start { format: RECORDING_FORMAT, blocks: blocks.fingerprint }
     let functions = Functions.of(blocks)
-    let e = Engine { blocks, functions, world: World { seed }, log: [] }
+    let e = Engine { blocks, functions, world: World { game: Game { seed } }, log: [] }
     start.write(mut e.log)
     e.reset(seed)?
     e
@@ -28,7 +28,7 @@ pub fn Engine.streamed(move blocks: Blocks, seed: i64, distances: Distances, spa
 {
     let start: Entry = .Start { format: RECORDING_FORMAT, blocks: blocks.fingerprint }
     let functions = Functions.of(blocks)
-    let e = Engine { blocks, functions, world: World { seed }, log: [] }
+    let e = Engine { blocks, functions, world: World { game: Game { seed } }, log: [] }
     start.write(mut e.log)
     e.world.stream(ChunkSource.heights(), ChunkSource.climate(), distances, spawn)
     e.record(.Streamed { source: ChunkSource.kind(), distances, spawn })
@@ -36,22 +36,38 @@ pub fn Engine.streamed(move blocks: Blocks, seed: i64, distances: Distances, spa
     e
 }
 
-/// The chunks that the world wants since the last call, for whoever asks the source. Nothing here waits for them.
-pub fn Engine.take_orders(mut e: Engine) -> Orders {
-    let wanted = [pos for pos in std.mem.take(mut e.world.loading.wanted) if e.world.chunks.column(pos) is .Some(c) && !c.is_loaded]
-    let cancelled = [pos for pos in std.mem.take(mut e.world.loading.cancelled) if e.world.chunks.column(pos).is_none()]
+/// Runs something in an open dimension between two ticks. It must not change what a recording repeats.
+pub fn Engine.in_world<R>(mut e: Engine, place: u8, run: (mut World, Blocks) -> R) -> R {
+    e.world.go_to(place)
+    let result = run(mut e.world, e.blocks)
+    e.world.go_to(OVERWORLD_PLACE)
+    result
+}
+
+/// The chunks that an open dimension wants since the last call, for whoever asks the source. Nothing here waits for them.
+pub fn Engine.take_orders(mut e: Engine, place: u8 = OVERWORLD_PLACE) -> Orders { e.in_world(place, { mut w, _ => w.take_orders() }) }
+
+fn World.take_orders(mut w: World) -> Orders {
+    let wanted = [pos for pos in std.mem.take(mut w.loading.wanted) if w.chunks.column(pos) is .Some(c) && !c.is_loaded]
+    let cancelled = [pos for pos in std.mem.take(mut w.loading.cancelled) if w.chunks.column(pos).is_none()]
     Orders {
-        seed: e.world.seed, radius: e.world.loading.distances.loading(), wanted, cancelled,
-        centers: std.mem.take(mut e.world.loading.centers),
+        seed: w.game.seed, place: w.place, radius: w.loading.distances.loading(), wanted, cancelled,
+        centers: std.mem.take(mut w.loading.centers),
     }
 }
 
 /// Puts chunks into the world between two ticks. The recording gets only the places and hashes of those that the source can
 /// give again.
 pub fn Engine.bring(mut e: Engine, move chunks: Vec<Delivery>) needs { Journal } fails { std.sys.IoError } {
-    for c in mut chunks { e.record(.Brought { seed: c.seed, pos: c.chunk.pos, hash: c.hash, packed: std.mem.take(mut c.packed) }) }
+    for c in mut chunks { e.record(.Brought { seed: c.seed, place: c.place, pos: c.chunk.pos, hash: c.hash, packed: std.mem.take(mut c.packed) }) }
     e.write_log()?
-    for c in move chunks { e.world.accept(e.blocks, move c) }
+    for c in move chunks { e.accept(move c) }
+}
+
+fn Engine.accept(mut e: Engine, move delivery: Delivery) {
+    e.world.visit(e.blocks, delivery.place)
+    e.world.accept(e.blocks, move delivery)
+    e.world.go_to(OVERWORLD_PLACE)
 }
 
 /// Empties the world. Players stay, back at the joining position, and every block that goes away is an output.
@@ -68,10 +84,12 @@ fn Engine.start(mut e: Engine, seed: i64, is_game: bool) needs { Journal } fails
 }
 
 /// Places blocks between two ticks without causing updates.
-pub fn Engine.place(mut e: Engine, changes: [(BlockPos, BlockState)]) needs { Journal } fails { std.sys.IoError } {
-    for (pos, state) in changes { e.record(.Placed { pos, state }) }
+pub fn Engine.place(mut e: Engine, changes: [(BlockPos, BlockState)], place: u8 = OVERWORLD_PLACE) needs { Journal } fails { std.sys.IoError } {
+    for (pos, state) in changes { e.record(.Placed { place, pos, state }) }
     e.write_log()?
+    e.world.visit(e.blocks, place)
     for (pos, state) in changes { e.world.put_block(e.blocks, pos, state) }
+    e.world.go_to(OVERWORLD_PLACE)
 }
 
 /// Goes on with the blocks and functions of other packs. They have to come from `Blocks.load_after` with the numbering of these ones.
@@ -82,37 +100,55 @@ pub fn Engine.reload(mut e: Engine, move blocks: Blocks, move functions: Functio
 }
 
 fn Engine.use_blocks(mut e: Engine, move blocks: Blocks, move functions: Functions) {
-    e.world.herd.change_rules(e.blocks.entities, blocks.entities)
-    e.world.renumber_books(e.blocks, blocks)
-    let lost = e.world.refit_windows(e.blocks, blocks)
+    // Dimensions stay what they were when the server started, as in vanilla.
+    blocks.dimensions = std.mem.take(mut e.blocks.dimensions)
+    let places = e.world.open_places()
+    let lost: Vec<Vec<u64>> = []
+    for place in places {
+        e.world.go_to(place)
+        e.world.herd.change_rules(e.blocks.entities, blocks.entities)
+        e.world.renumber_books(e.blocks, blocks)
+        lost.push(e.world.refit_windows(e.blocks, blocks))
+        e.world.forget_blocks()
+        e.world.workers.wake_all()
+    }
     e.blocks = blocks
     e.functions = functions
-    e.world.forget_blocks()
-    e.world.workers.wake_all()
-    e.world.variants.refresh(e.blocks.items)
-    for drop in mut e.world.drops.list {
-        let shelf = e.blocks.shelf(e.world.variants)
+    e.world.game.variants.refresh(e.blocks.items)
+    for k in 0..places.len() {
+        e.world.go_to(places[k])
+        e.world.heed_blocks(e.blocks, lost[k])
+    }
+    e.world.go_to(OVERWORLD_PLACE)
+}
+
+fn World.heed_blocks(mut w: World, blocks: Blocks, lost: [u64]) {
+    for drop in mut w.drops.list {
+        let shelf = blocks.shelf(w.game.variants)
         drop.most = shelf.most(drop.stack)
         drop.is_fireproof = shelf.withstands(drop.stack, "lava")
     }
-    for p in mut e.world.players { p.attire.is_outdated = true }
-    for i in lost { e.world.close_window(e.blocks, i, true) }
+    for p in mut w.players { p.attire.is_outdated = true }
+    for i in lost { w.close_window(blocks, i, true) }
     // Other items may be bait now.
-    for i in 0..e.world.players.len() { if e.world.players[i].bag_sum != 0 { e.world.bag_changed(e.blocks, i) } }
+    for i in 0..w.players.len() { if w.players[i].bag_sum != 0 { w.bag_changed(blocks, i) } }
 }
 
 /// Who asked for other packs since the last call. Whoever runs the engine answers them with `answer`.
-pub fn Engine.take_reload_wishes(mut e: Engine) -> Vec<Answers> { std.mem.take(mut e.world.reload_wishes) }
+pub fn Engine.take_reload_wishes(mut e: Engine) -> Vec<Answers> { std.mem.take(mut e.world.game.reload_wishes) }
 
 /// Lets a player know something with the next outputs. It does not change the world, so the recording leaves it out.
-pub fn Engine.tell(mut e: Engine, move output: Output) { e.world.outputs.push(output) }
+pub fn Engine.tell(mut e: Engine, move output: Output) { e.world.game.outputs.push(output) }
 
 /// Makes a mob between two ticks. It acts for the first time in the next one. Returns its number, or nothing if no pack
 /// has this kind of mob.
-pub fn Engine.spawn(mut e: Engine, spawn: Spawn) -> Option<i32> needs { Journal } fails { std.sys.IoError } {
-    e.record(.Spawned { spawn: spawn.clone() })
+pub fn Engine.spawn(mut e: Engine, spawn: Spawn, place: u8 = OVERWORLD_PLACE) -> Option<i32> needs { Journal } fails { std.sys.IoError } {
+    e.record(.Spawned { place, spawn: spawn.clone() })
     e.write_log()?
-    e.world.spawn(e.blocks, spawn)
+    e.world.visit(e.blocks, place)
+    let id = e.world.spawn(e.blocks, spawn)
+    e.world.go_to(OVERWORLD_PLACE)
+    id
 }
 pub fn Engine.answer(mut e: Engine, to: Answers, key: str, failed: bool) { e.world.reply(to, key, [], failed) }
 
@@ -124,6 +160,7 @@ pub fn Engine.let_in(mut e: Engine, inputs: [Input]) needs { Journal } fails { s
     for input in logins { e.record(.LetIn { input: input.clone() }) }
     e.write_log()?
     for input in logins { e.world.apply(e.blocks, e.functions, input) }
+    e.world.go_to(OVERWORLD_PLACE)
 }
 
 /// Puts this into a slot of a player's bag, between two ticks.
@@ -145,7 +182,7 @@ pub fn Engine.tick(mut e: Engine, inputs: [Input]) needs { Journal } fails { std
     let hashes = e.world.hashes()
     e.end()
     // Written together with the next inputs: losing it in a crash loses a check, not an input.
-    e.record(.Ticked { tick: e.world.tick, hashes })
+    e.record(.Ticked { tick: e.world.game.tick, hashes })
 }
 
 /// Hands over what is still in memory. Needed before the process ends or somebody reads the recording.
@@ -160,9 +197,15 @@ pub fn Engine.take_outputs(mut e: Engine) -> Vec<Output> {
 }
 
 /// To look up what a stack is.
-pub fn Engine.shelf(e: Engine) -> item.Shelf from { e } { e.blocks.shelf(e.world.variants) }
+pub fn Engine.shelf(e: Engine) -> item.Shelf from { e } { e.blocks.shelf(e.world.game.variants) }
 
-pub fn Engine.block(e: Engine, pos: BlockPos) -> BlockState { e.world.chunks.get(pos) }
+/// Air in a dimension that nobody has needed yet and that has no source.
+pub fn Engine.block(e: Engine, pos: BlockPos, place: u8 = OVERWORLD_PLACE) -> BlockState { if e.world.at(place) is .Some(w) { w.chunks.get(pos) } else { BlockState.AIR } }
+
+/// Whether this dimension has blocks at such a height.
+pub fn Engine.holds(e: Engine, pos: BlockPos, place: u8 = OVERWORLD_PLACE) -> bool {
+    if e.world.at(place) is .Some(w) { w.chunks.holds(pos) } else { e.blocks.dimension(place).heights.has(pos) }
+}
 
 pub fn Engine.hashes(e: Engine) -> Hashes { e.world.hashes() }
 
@@ -179,39 +222,56 @@ fn Engine.write_log(mut e: Engine) needs { Journal } fails { std.sys.IoError } {
 }
 
 pub fn World.hashes(w: World) -> Hashes {
+    let hashes = w.own_hashes(w.game)
+    // Their order in memory depends on who went where last.
+    for place in w.open_places() {
+        if place == w.place { continue }
+        let .Some(other) = w.at(place) else { continue }
+        let theirs = other.own_hashes(w.game)
+        let salt = place.to_u64()
+        hashes = Hashes {
+            blocks: mix2(mix2(hashes.blocks, theirs.blocks), salt), ticks: mix2(mix2(hashes.ticks, theirs.ticks), salt), players: mix2(mix2(hashes.players, theirs.players), salt),
+            entities: mix2(mix2(hashes.entities, theirs.entities), salt), time: hashes.time,
+        }
+    }
+    hashes
+}
+
+fn World.own_hashes(w: World, game: Game) -> Hashes {
     Hashes {
         blocks: w.chunks.hash,
         ticks: mix2(mix2(w.schedule.hash, w.flows.hash), mix2(w.redstone_hash(), w.random.state())),
         players: w.players_hash,
-        entities: w.entities_hash(),
-        time: w.time_hash(),
+        entities: w.entities_hash(game),
+        time: w.time_hash(game),
     }
 }
 
 fn World.has_entities(w: World) -> bool { !w.herd.is_empty() || !w.drops.is_empty() || !w.falling.is_empty() || !w.orbs.is_empty() || !w.tnt.is_empty() || !w.projectiles.is_empty() }
 
-fn World.entities_hash(w: World) -> u64 {
-    if !w.has_entities() { return w.loot.hash }
-    let hash = mix2(mix2(w.herd.hash(w.variants), w.drops.hash(w.variants)), mix2(w.random.state(), w.loot.hash))
+fn World.entities_hash(w: World, game: Game) -> u64 {
+    if !w.has_entities() { return game.loot.hash }
+    let hash = mix2(mix2(w.herd.hash(game.variants), w.drops.hash(game.variants)), mix2(w.random.state(), game.loot.hash))
     if !w.orbs.is_empty() { hash = mix2(hash, w.orbs.hash()) }
     if !w.tnt.is_empty() { hash = mix2(hash, w.tnt.hash()) }
     if !w.projectiles.is_empty() { hash = mix2(hash, w.projectiles.hash()) }
     if w.falling.is_empty() { hash } else { mix2(hash, w.falling.hash()) }
 }
 
-fn World.time_hash(w: World) -> u64 {
-    let hash = mix2(mix2(w.tick, w.seed.to_u64()), w.day_time.to_u64())
-    if w.storage_hash != 0 { hash = mix2(hash, w.storage_hash) }
+fn World.time_hash(w: World, game: Game) -> u64 {
+    let hash = mix2(mix2(game.tick, game.seed.to_u64()), game.day_time.to_u64())
+    if game.storage_hash != 0 { hash = mix2(hash, game.storage_hash) }
     if w.chunks.lived_hash != 0 { hash = mix2(hash, w.chunks.lived_hash) }
-    if w.age_before == 0 && w.first_mode == .Creative { return hash }
-    mix2(mix2(hash, w.age_before.to_u64()), match w.first_mode { .Creative => 0, .Spectator => 1, .Survival => 2, .Adventure => 3 })
+    if game.age_before == 0 && game.first_mode == .Creative { return hash }
+    mix2(mix2(hash, game.age_before.to_u64()), match game.first_mode { .Creative => 0, .Spectator => 1, .Survival => 2, .Adventure => 3 })
 }
 
 fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
+    w.close_others(blocks)
     let players = std.mem.take(mut w.players)
     let gone = std.mem.take(mut w.changed)
     let changes = std.mem.take(mut w.changes)
-    let chunks = Chunks { heights: w.chunks.heights, is_endless: w.chunks.is_endless, is_saved: w.chunks.is_saved, horizon: w.chunks.horizon.clone() }
+    let chunks = Chunks { heights: w.chunks.heights, is_endless: w.chunks.is_endless, is_saved: w.chunks.is_saved, horizon: w.chunks.horizon.clone().map({ move h => Horizon { distances: h.distances, centers: h.centers } }) }
     let loading = w.loading.start_over(w.chunks)
     if w.chunks.is_endless {
         let placed = w.chunks.placed()
@@ -221,48 +281,50 @@ fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
     for pos in w.unseen.items_view() { gone.push(pos) }
     w.herd.clear()
     w.collect_events()
-    let pending = std.mem.take(mut w.outputs)
-    let meter = std.mem.replace(mut w.meter, Meter {})
-    if w.day_time != NOON { pending.push(.TimeChanged) }
-    if w.difficulty != .Easy { pending.push(.DifficultyChanged) }
+    let pending = std.mem.take(mut w.game.outputs)
+    let meter = std.mem.replace(mut w.game.meter, Meter {})
+    if w.game.day_time != NOON { pending.push(.TimeChanged) }
+    if w.chunks.is_endless && w.game.spawn != (SpawnPoint {}) { pending.push(.SpawnMoved) }
+    if w.game.difficulty != .Easy { pending.push(.DifficultyChanged) }
     let random = entity.Random.new(mix2(seed.to_u64(), DROP_SALT).to_i64())
-    w = World {
-        seed, spawn: if w.chunks.is_endless { SPAWN } else { w.spawn }, chunks, climate: w.climate.clone(), loading, changes, outputs: pending, meter, is_loaded: w.is_loaded, saves_itself: w.saves_itself, random, variants: w.variants.start_anew(),
+    let game = Game {
+        seed, spawn: if w.chunks.is_endless { SpawnPoint {} } else { w.game.spawn }, outputs: pending, meter, is_loaded: w.game.is_loaded, saves_itself: w.game.saves_itself, variants: w.game.variants.start_anew(),
         drops_items: is_game, random_ticks: if is_game { RANDOM_TICKS } else { 0 }, brings_mobs: is_game, allows_monsters: is_game,
     }
+    w = World { game, chunks, climate: w.climate.clone(), loading, changes, random }
     for pos in gone { w.mark_changed(pos) }
     for player in move players {
         let Player { id, uuid_high, uuid_low, name, level, mode, book_sum, window, health, food, experience, knows_experience, shown_hand, tuning, told_tuning, attire, effects, aura, told_sight, .. } = move player
-        if health <= 0.0 { w.outputs.push(.PlayerRespawned { player: id }) }
-        if mode != .Creative { w.outputs.push(.ModeChanged { player: id, mode: .Creative }) }
-        let next = Player.new(id, uuid_high, uuid_low, name, level, w.spawn)
+        if health <= 0.0 { w.game.outputs.push(.PlayerRespawned { player: id }) }
+        if mode != .Creative { w.game.outputs.push(.ModeChanged { player: id, mode: .Creative }) }
+        let next = Player.new(id, uuid_high, uuid_low, name, level, w.game.spawn.pos)
         // The client keeps its attributes and effects, unless it hears of others.
         tuning.reset({ place => entity.usual_of_player(place) })
         tuning.lengthen_arm(true)
         // Otherwise the empty hand would be news in the first tick, and the first blow a weak one.
-        let _ = attire.notice([item.Stack {}; 8], blocks.shelf(w.variants), mut tuning, { place => entity.usual_of_player(place) }, { place => entity.use_for_players(place) != .None })
+        let _ = attire.notice([item.Stack {}; 8], blocks.shelf(w.game.variants), mut tuning, { place => entity.usual_of_player(place) }, { place => entity.use_for_players(place) != .None })
         entity.warm_up(mut tuning)
         next.tuning = tuning
         next.told_tuning = told_tuning
         next.attire = attire
         next.knows_experience = knows_experience && experience == (Experience {})
-        for effect in effects { w.outputs.push(.EffectEnded { player: id, kind: effect.kind }) }
-        if aura.is_seen() { w.outputs.push(.AuraChanged { player: id, aura: Aura {} }) }
-        if told_sight != (Sight {}) || health <= 0.0 { w.outputs.push(.PlightSeen { player: id, sight: Sight {} }) }
-        if aura.absorption != 0.0 { w.outputs.push(.AbsorptionChanged { player: id, left: 0.0 }) }
+        for effect in effects { w.game.outputs.push(.EffectEnded { player: id, kind: effect.kind }) }
+        if aura.is_seen() { w.game.outputs.push(.AuraChanged { player: id, aura: Aura {} }) }
+        if told_sight != (Sight {}) || health <= 0.0 { w.game.outputs.push(.PlightSeen { player: id, sight: Sight {} }) }
+        if aura.absorption != 0.0 { w.game.outputs.push(.AbsorptionChanged { player: id, left: 0.0 }) }
         w.players.push(next)
         w.open_book(blocks, w.players.len() - 1, book_sum)
         w.rehash_player(w.players.len() - 1)
-        w.outputs.push(.PlayerTeleported { player: id })
+        w.game.outputs.push(.PlayerTeleported { player: id })
         let fresh = FRESH_FOOD
         if health != FULL_HEALTH || food != fresh {
-            w.outputs.push(.HealthChanged { player: id, health: FULL_HEALTH, food: fresh.level, saturation: fresh.saturation })
+            w.game.outputs.push(.HealthChanged { player: id, health: FULL_HEALTH, food: fresh.level, saturation: fresh.saturation })
         }
-        if shown_hand != .None { w.outputs.push(.HandUsed { player: id, hand: .None, stack: item.Stack {} }) }
-        if window is .Some(open) { w.outputs.push(.WindowClosed { player: id, number: open.number }) }
+        if shown_hand != .None { w.game.outputs.push(.HandUsed { player: id, hand: .None, stack: item.Stack {} }) }
+        if window is .Some(open) { w.game.outputs.push(.WindowClosed { player: id, number: open.number }) }
         // Even if nothing was in them here: the client may have filled a slot that the server never heard of.
-        w.outputs.push(.SlotChosen { player: id, slot: 0 })
-        w.outputs.push(.BagChanged { player: id })
+        w.game.outputs.push(.SlotChosen { player: id, slot: 0 })
+        w.game.outputs.push(.BagChanged { player: id })
     }
     w.herd.next_id = FIRST_MOB + w.players.len().to_i32()
     w.herd.salt = mix2(seed.to_u64(), MOB_SALT)
@@ -271,53 +333,81 @@ fn World.reset(mut w: World, blocks: Blocks, seed: i64, is_game: bool) {
     w.follow_players(blocks)
 }
 
+/// Every dimension has its whole turn before the next one, and what players do has its place around that.
 fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [Input]) {
-    w.throws.clear()
-    w.late_rides.clear()
-    w.release_windows()
-    w.meter.begin(.Arrivals, 0, NO_PLACE)
-    w.start_young(blocks)
-    w.meter.end()
-    w.meter.begin(.Inputs, 0, NO_PLACE)
-    if w.variants.are_many() { w.forget_variants() }
-    if !w.herd.is_empty() { w.herd.begin_tick() }
-    w.begin_moves()
+    if w.game.variants.are_many() { w.forget_variants() }
+    for place in w.open_places() {
+        w.go_to(place)
+        w.begin_turn(blocks)
+    }
+    w.game.meter.begin(.Inputs, 0, NO_PLACE)
     // As in vanilla, a command overtakes the other packets that arrived with it.
     for pass in 0..3u8 {
         for input in inputs {
             if input_pass(input) == pass {
-                if w.meter.is_on { w.begin_input(blocks, input) }
+                if w.game.meter.is_on { w.begin_input(blocks, input) }
                 w.apply(blocks, functions, input)
-                w.meter.end()
+                w.game.meter.end()
             }
         }
     }
+    w.go_to(OVERWORLD_PLACE)
     w.run_server_functions(blocks, functions)
-    w.end_moves()
-    w.leave_loot(blocks)
-    w.meter.end()
-    w.tick += 1
-    w.meter.begin(.BlockTicks, 0, NO_PLACE)
+    for place in w.open_places() {
+        w.go_to(place)
+        w.end_moves()
+        w.leave_loot(blocks)
+    }
+    w.game.meter.end()
+    w.game.tick += 1
+    for place in w.open_places() {
+        w.go_to(place)
+        w.run_turn(blocks)
+    }
+    for place in w.open_places() {
+        w.go_to(place)
+        w.end_turn(blocks)
+    }
+    w.go_to(OVERWORLD_PLACE)
+}
+
+fn World.begin_turn(mut w: World, blocks: Blocks) {
+    w.throws.clear()
+    w.late_rides.clear()
+    w.release_windows()
+    w.game.meter.begin(.Arrivals, 0, NO_PLACE)
+    w.start_young(blocks)
+    w.game.meter.end()
+    if !w.herd.is_empty() { w.herd.begin_tick() }
+    w.begin_moves()
+}
+
+fn World.run_turn(mut w: World, blocks: Blocks) {
+    w.game.meter.begin(.BlockTicks, 0, NO_PLACE)
     w.run_scheduled(blocks)
-    w.meter.end()
-    w.meter.begin(.Flows, 0, NO_PLACE)
+    w.game.meter.end()
+    w.game.meter.begin(.Flows, 0, NO_PLACE)
     w.run_flows(blocks)
-    w.meter.end()
+    w.game.meter.end()
     w.run_chunks(blocks)
     w.run_random_ticks(blocks)
     // TODO: phantoms, patrols, cats, sieges and the wandering trader come here.
     // As in vanilla, players learn in the next tick what pistons do from here on.
     w.show_changes(blocks)
-    w.meter.begin(.Pistons, 0, NO_PLACE)
+    w.game.meter.begin(.Pistons, 0, NO_PLACE)
     w.run_piston_events(blocks)
     if !w.pistons.moving.is_empty() { w.outline_moving_blocks(blocks) }
-    w.meter.end()
+    w.game.meter.end()
     if w.has_entities() { w.run_entities(blocks) }
     if !w.pistons.moving.is_empty() {
-        w.meter.begin(.Pistons, 0, NO_PLACE)
+        w.game.meter.begin(.Pistons, 0, NO_PLACE)
         w.advance_moving_blocks(blocks)
-        w.meter.end()
+        w.game.meter.end()
     }
+}
+
+/// The connections come after all dimensions.
+fn World.end_turn(mut w: World, blocks: Blocks) {
     w.run_players(blocks)
     w.watch_windows(blocks)
     w.fit_bodies(blocks)
@@ -328,9 +418,9 @@ fn World.run_tick(mut w: World, blocks: Blocks, functions: Functions, inputs: [I
     std.mem.swap(mut w.loading.passages, mut w.loading.last_passages)
     w.loading.passages.clear()
     w.loading.strays.end_tick()
-    w.meter.begin(.Workers, 0, NO_PLACE)
+    w.game.meter.begin(.Workers, 0, NO_PLACE)
     w.run_workers(blocks)
-    w.meter.end()
+    w.game.meter.end()
 }
 
 @cold
@@ -338,7 +428,7 @@ fn World.begin_input(mut w: World, blocks: Blocks, input: Input) {
     match input {
         .UseBlock { pos, .. } => w.begin(blocks, .Click, pos),
         .BreakBlock { pos, .. } => w.begin(blocks, .Dig, pos),
-        _ => w.meter.begin(.OtherInput, 0, NO_PLACE),
+        _ => w.game.meter.begin(.OtherInput, 0, NO_PLACE),
     }
 }
 
@@ -359,13 +449,14 @@ fn World.can_act(w: World, input: Input) -> bool {
 }
 
 fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input) {
+    if input is .Join { .. } { w.visit(blocks, w.place_for(blocks, input)) } else if !w.game.away.is_empty() { w.go_to(w.place_for(blocks, input)) }
     if !w.can_act(input) { return }
     match input {
         .Join { player, uuid_high, uuid_low, name, level, saved } => {
-            let who = Player.new(player, uuid_high, uuid_low, name.clone(), level, w.spawn)
-            who.mode = w.first_mode
-            who.tuning.lengthen_arm(w.first_mode == .Creative)
-            for b in saved { who.take_up(b, blocks.items, mut w.variants) }
+            let who = Player.new(player, uuid_high, uuid_low, name.clone(), level, w.game.spawn.pos)
+            who.mode = w.game.first_mode
+            who.tuning.lengthen_arm(w.game.first_mode == .Creative)
+            for b in saved { who.take_up(b, blocks.items, mut w.game.variants) }
             w.join(move who)
             if !saved.is_empty() && w.find_player(player) is .Some(i) { w.bag_changed(blocks, i) }
             for b in saved { if b.ridden is .Some(ridden) && w.find_player(player) is .Some(i) { w.bring_ridden(blocks, i, ridden) } }
@@ -373,6 +464,8 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
         }
         .Leave { player } => if w.find_player(player) is .Some(i) { w.leave(blocks, i) },
         .Move { player, x, y, z, yaw, pitch, on_ground, flying } => if w.find_player(player) is .Some(i) {
+            // The first word of a client from there is that it accepts where it is.
+            w.players[i].is_crossing = false
             let flying = flying && !w.players[i].mode.is_mortal()
             let is_real = x.is_finite() && y.is_finite() && z.is_finite() && yaw.is_finite() && pitch.is_finite()
             if is_real { w.move_player(blocks, i, Arrival { spot: Spot { x, y, z }, yaw, pitch, on_ground, flying }) }
@@ -444,7 +537,7 @@ fn World.apply(mut w: World, blocks: Blocks, functions: Functions, input: Input)
             w.players[i].changed = w.players[i].changed || w.players[i].loading > 0
             w.players[i].loading = 0
         },
-        .Chat { player, text } => w.outputs.push(.Said { player, text: text.clone() }),
+        .Chat { player, text } => w.game.outputs.push(.Said { player, text: text.clone() }),
         .Command { player, text } => if w.find_player(player) is .Some(i) { w.run_command(blocks, functions, i, text) },
         .Complete { player, question, text } => if w.find_player(player) is .Some(i) { w.complete(blocks, i, question, text) },
         .ToolSetBlock { pos, state } => w.put_block(blocks, pos, state),
@@ -458,9 +551,9 @@ fn World.acknowledge(mut w: World, i: u64, sequence: i32) {
 fn World.show_changes(mut w: World, blocks: Blocks) {
     for pos in w.changed {
         let state = w.chunks.get(pos)
-        w.outputs.push(.BlockChanged { pos, state })
+        w.game.outputs.push(.BlockChanged { pos, state })
         if blocks.data_types.of(state) is .Some(type) && type.is_sent {
-            w.outputs.push(.DataTold { pos, kind: type.number, data: type.told(w.fields_at(blocks, pos)) })
+            w.game.outputs.push(.DataTold { pos, kind: type.number, data: type.told(w.fields_at(blocks, pos)) })
         }
     }
     w.changed.clear()
@@ -468,12 +561,20 @@ fn World.show_changes(mut w: World, blocks: Blocks) {
 }
 
 fn World.take_outputs(mut w: World) -> Vec<Output> {
+    for place in w.open_places() {
+        w.go_to(place)
+        w.tell_moves()
+    }
+    w.go_to(OVERWORLD_PLACE)
+    std.mem.take(mut w.game.outputs)
+}
+
+fn World.tell_moves(mut w: World) {
     for p in mut w.players {
-        if p.moved { w.outputs.push(.PlayerMoved { player: p.id }) }
-        if p.acknowledged >= 0 { w.outputs.push(.BlockAck { player: p.id, sequence: p.acknowledged }) }
+        if p.moved { w.game.outputs.push(.PlayerMoved { player: p.id }) }
+        if p.acknowledged >= 0 { w.game.outputs.push(.BlockAck { player: p.id, sequence: p.acknowledged }) }
         p.moved = false
         p.acknowledged = -1
     }
     w.throws.clear()
-    std.mem.take(mut w.outputs)
 }

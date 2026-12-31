@@ -4,6 +4,7 @@ pub const FULL_HEALTH: f32 = 20.0
 /// Ticks in which only a harder blow counts.
 const HURT_PAUSE: u8 = 20
 const PAUSE_THAT_COUNTS: u8 = 10
+const HARM_THAT_CROSSES: str = "ender_pearl"
 const VOID_DEPTH: f64 = 64.0
 /// A client that has not loaded the world yet cannot be hurt for so long.
 const LOADING_TICKS: u8 = 60
@@ -42,8 +43,8 @@ fn Culprit.origin(c: Culprit) -> entity.Origin {
 fn World.hurt_player_by(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, amount: f32, by: Culprit) -> bool {
     let p = w.players[i]
     let facts = blocks.entities.harm(harm)
-    if p.health <= 0.0 || !facts.ignores_mode && (!p.mode.is_mortal() || p.loading > 0) { return false }
-    let scaled = if facts.is_scaled || facts.is_scaled_by_mobs && by.by is .Some(.Mob { .. }) { w.difficulty.scale(amount) } else { amount }
+    if p.health <= 0.0 || !facts.ignores_mode && (!p.mode.is_mortal() || p.loading > 0) || p.is_crossing && facts.name != HARM_THAT_CROSSES { return false }
+    let scaled = if facts.is_scaled || facts.is_scaled_by_mobs && by.by is .Some(.Mob { .. }) { w.game.difficulty.scale(amount) } else { amount }
     if scaled <= 0.0 { return false }
     let (is_harder, last) = (p.pause > PAUSE_THAT_COUNTS && !facts.ignores_cooldown, p.last_blow)
     let damage = w.after_helmet(blocks, i, facts, scaled)
@@ -60,7 +61,7 @@ fn World.hurt_player_by(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm,
     w.players[i].changed = true
     if lost > 0.0 { w.players[i].tire(facts.exhaustion) }
     let player = w.players[i].id
-    if !is_harder { w.outputs.push(.PlayerHurt { player, harm, origin: by.origin(), is_deadly: w.players[i].health <= 0.0 }) }
+    if !is_harder { w.game.outputs.push(.PlayerHurt { player, harm, origin: by.origin(), is_deadly: w.players[i].health <= 0.0 }) }
     if !is_harder && facts.knocks_back { w.throw_player(blocks, i, by) }
     if w.players[i].health <= 0.0 { w.die(blocks, i, harm, by) }
     true
@@ -82,12 +83,12 @@ fn World.die(mut w: World, blocks: Blocks, i: u64, harm: entity.Harm, by: Culpri
     w.players[i].meal = .None
     w.give_up_dig(i)
     w.players[i].dig = Dig {}
-    w.outputs.push(.PlayerDied { player: w.players[i].id, key, words })
-    if w.players[i].keeps_all(w.keeps_inventory) { return }
+    w.game.outputs.push(.PlayerDied { player: w.players[i].id, key, words })
+    if w.players[i].keeps_all(w.game.keeps_inventory) { return }
     let p = w.players[i].person()
     let at = entity.Spot { y: p.at.y + p.eye_height - THROWN_BELOW_EYES, ..p.at }
     let points = w.players[i].points_lost()
-    let lost = [stack for stack in w.players[i].bag.take_lost() if !blocks.shelf(w.variants).vanishes(stack)]
+    let lost = [stack for stack in w.players[i].bag.take_lost() if !blocks.shelf(w.game.variants).vanishes(stack)]
     w.bag_changed(blocks, i)
     for stack in lost {
         if stack.is_empty() { continue }
@@ -103,17 +104,25 @@ fn World.lie_dead(mut w: World, i: u64) {
     w.players[i].dead_for += 1
     w.players[i].changed = true
     if w.players[i].dead_for == DEAD_TICKS {
-        w.outputs.push(.PlayerVanished { player: w.players[i].id })
+        w.game.outputs.push(.PlayerVanished { player: w.players[i].id })
         w.lose_seat(i)
     }
 }
 
 /// A dead player comes back where everybody joins, with nothing if the world does not let him keep it.
-fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
+fn World.respawn(mut w: World, blocks: Blocks, corpse: u64) {
+    let i = corpse
     if w.players[i].health > 0.0 { return }
     w.herd.rides.forget(w.players[i].id.number())
     for stack in w.players[i].bag.take_loose() { w.throw(blocks, i, stack) }
     for pos in w.lose_window(blocks, i) { w.look_at_lid(blocks, pos, false) }
+    let spawn = w.game.spawn
+    // Without a source, `/setworldspawn` changes only the dimension and the direction, see mpt/docs/protocol.md.
+    let goal = (if w.chunks.is_endless { SPAWN } else { spawn.pos }).standing()
+    if w.place != spawn.place {
+        w.cross_player(blocks, i, spawn.place, goal)
+        i = w.players.len() - 1
+    }
     let p = w.players[i].clone()
     p.tuning.die()
     p.tuning.lengthen_arm(p.mode == .Creative)
@@ -127,7 +136,7 @@ fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
     p.food = Food {}
     p.plight = entity.Plight.new()
     p.told_sight = UNSEEN
-    p.born = w.tick
+    p.born = w.game.tick
     p.is_new = true
     p.jumped = 0
     p.dead_for = 0
@@ -137,14 +146,14 @@ fn World.respawn(mut w: World, blocks: Blocks, i: u64) {
     p.loading = LOADING_TICKS
     p.chimed = 0
     p.knows_experience = false
-    if !p.keeps_all(w.keeps_inventory) {
+    if !p.keeps_all(w.game.keeps_inventory) {
         p.bag = item.Bag.new()
         p.experience.empty()
     }
+    p.face(spawn.yaw, spawn.pitch)
     w.players[i] = p
-    w.outputs.push(.PlayerRespawned { player: w.players[i].id })
-    let spawn = w.spawn
-    w.put_player(i, spawn.standing())
+    w.game.outputs.push(.PlayerRespawned { player: w.players[i].id })
+    w.put_player(i, goal)
     w.bag_changed(blocks, i)
 }
 
@@ -163,7 +172,7 @@ fn World.jar_player(mut w: World, blocks: Blocks, i: u64, matter: entity.Matter,
     let p = w.players[i]
     let damage = matter.hit(fall, p.value(.SafeFall), p.value(.FallDamage))
     if damage <= 0.0 { return }
-    w.outputs.push(.PlayerLanded { player: p.id, state: w.chunks.get(p.floor()), damage: damage.to_f32() })
+    w.game.outputs.push(.PlayerLanded { player: p.id, state: w.chunks.get(p.floor()), damage: damage.to_f32() })
     let _ = w.hurt_player(blocks, i, matter.harm_of_fall(), damage.to_f32())
 }
 
@@ -178,7 +187,7 @@ fn World.is_caught(w: World, blocks: Blocks, i: u64) -> bool {
 /// The part of the tick that players have as entities, after everybody else.
 fn World.run_players(mut w: World, blocks: Blocks) {
     let lowest = w.chunks.heights.min_y().to_f64() - VOID_DEPTH
-    let has_news = !w.drops.is_empty() || !w.orbs.is_empty() || !w.projectiles.is_empty() || w.difficulty == .Peaceful && w.heals
+    let has_news = !w.drops.is_empty() || !w.orbs.is_empty() || !w.projectiles.is_empty() || w.game.difficulty == .Peaceful && w.game.heals
     for i in 0..w.players.len() {
         if !has_news && !w.players[i].changed && w.players[i].rested == .Some(w.chunks.hash) { continue }
         if w.players[i].pause > 0 || w.players[i].loading > 0 {
@@ -192,7 +201,7 @@ fn World.run_players(mut w: World, blocks: Blocks) {
         w.dress(blocks, i)
         w.show_meal(i)
         w.leave_sign(i)
-        if w.difficulty == .Peaceful && w.heals { w.feed_in_peace(i) }
+        if w.game.difficulty == .Peaceful && w.game.heals { w.feed_in_peace(i) }
         if w.players[i].dig.is_going() { w.run_dig(blocks, i) }
         w.run_meal(blocks, i)
         if w.players[i].y < lowest && w.players[i].mode != .Spectator { let _ = w.hurt_player(blocks, i, .OutOfWorld, 4.0) }
@@ -206,7 +215,7 @@ fn World.run_players(mut w: World, blocks: Blocks) {
         let p = w.players[i]
         let is_dry = p.food.saturation == 0.0
         if p.health != p.told_health || p.food.level != p.told_food || is_dry != p.told_dry {
-            w.outputs.push(.HealthChanged { player: p.id, health: p.health, food: p.food.level, saturation: p.food.saturation })
+            w.game.outputs.push(.HealthChanged { player: p.id, health: p.health, food: p.food.level, saturation: p.food.saturation })
             w.players[i].told_health = w.players[i].health
             w.players[i].told_food = w.players[i].food.level
             w.players[i].told_dry = is_dry

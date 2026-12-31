@@ -1,20 +1,20 @@
 namespace world
 
 const DAY: i64 = 24000
-const MARKERS: [(str, i64); 4] = [("minecraft:day", 1000), ("minecraft:noon", 6000), ("minecraft:night", 13000), ("minecraft:midnight", 18000)]
-const CLOCK: str = "minecraft:overworld"
 const FEWEST_TICKS: i64 = -2147483648
 const MOST_TICKS: i64 = 2147483647
 const LONGEST_NUMBER: f64 = 9.0e18
 
 @derive(Eq, Show, Syntax)
-@Syntax(usage: "time", level: 2, lacks: "of, pause, rate, resume, query <timeline>")
+@Syntax(usage: "time", level: 2, lacks: "of, pause, rate, resume")
 enum Time {
     @Syntax(usage: "add <time>") Add { time: Ticks }
     @Syntax(usage: "set <time>") Set { time: TicksFromNoon }
     @Syntax(usage: "set <timemarker>") SetMarker { timemarker: TimeMarker }
     @Syntax(usage: "query time") Query
     @Syntax(usage: "query gametime") QueryGametime
+    @Syntax(usage: "query <timeline>") QueryTimeline { timeline: TimelineName }
+    @Syntax(usage: "query <timeline> repetition") QueryRepetition { timeline: TimelineName }
 }
 
 /// `100`, `5t`, `2.5s` or `1d`.
@@ -27,6 +27,9 @@ struct TicksFromNoon { ticks: i64 }
 
 @derive(Eq, Show)
 struct TimeMarker { id: str }
+
+@derive(Eq, Show)
+struct TimelineName { id: str }
 
 impl Syntax for Ticks {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Time { least: .None }, mut ends) }
@@ -41,9 +44,22 @@ impl Syntax for TicksFromNoon {
 impl Syntax for TimeMarker {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.asking(from, name, .ResourceLocation, mut ends) }
 
-    fn read(mut line: Line, _blocks: Blocks) -> TimeMarker fails { Confusion, Missing } {
-        for (marker, _) in MARKERS { line.offer(line.at, marker) }
+    fn read(mut line: Line, blocks: Blocks) -> TimeMarker fails { Confusion, Missing } {
+        for timeline in blocks.timelines { for marker in timeline.markers { if marker.is_offered { line.offer(line.at, marker.id) } } }
         TimeMarker { id: line.id()? }
+    }
+}
+
+impl Syntax for TimelineName {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.asking(from, name, .Resource { registry: "minecraft:timeline" }, mut ends) }
+
+    fn read(mut line: Line, blocks: Blocks) -> TimelineName fails { Confusion, Missing } {
+        for timeline in blocks.timelines { line.offer(line.at, timeline.id) }
+        let id = line.id()?
+        if !blocks.timelines.any({ t => t.id == id }) {
+            fail Confusion { key: "argument.resource.not_found", words: [text_word(id), text_word("minecraft:timeline")], at: line.at }
+        }
+        TimelineName { id }
     }
 }
 
@@ -66,40 +82,55 @@ fn Line.ticks(mut line: Line, least: i64) -> i64 fails { Confusion, Missing } {
 }
 
 impl Command for Time {
-    fn run(c: Time, mut w: World, _blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+    fn run(c: Time, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        if c == .QueryGametime {
+            w.answer(source, "commands.time.query.gametime", [number_word(w.age())])
+            return w.age()
+        }
+        let dimension = blocks.dimension(source.place)
+        let clock = dimension.clock.clone() ?? fail Failure { key: "commands.time.no_default_clock", words: [text_word(dimension.id.clone())] }
+        let now = w.game.time_of(clock)
         match c {
             .Add { time } => {
-                w.set_time(w.day_time + time.ticks)
-                w.answer_time(source, "commands.time.set.absolute", number_word(w.day_time))
+                w.set_clock(clock, now + time.ticks)
+                w.answer(source, "commands.time.set.absolute", [text_word(clock), number_word(now + time.ticks)])
+                now + time.ticks
             },
             .Set { time } => {
-                if time.ticks == w.day_time { fail Failure { key: "commands.time.set.already_at_time", words: [text_word(CLOCK), number_word(time.ticks)] } }
-                w.set_time(time.ticks)
-                w.answer_time(source, "commands.time.set.absolute", number_word(w.day_time))
+                if time.ticks == now { fail Failure { key: "commands.time.set.already_at_time", words: [text_word(clock), number_word(now)] } }
+                w.set_clock(clock, time.ticks)
+                w.answer(source, "commands.time.set.absolute", [text_word(clock), number_word(time.ticks)])
+                time.ticks
             },
-            .SetMarker { timemarker } => {
-                let marker = timemarker.id
-                let ticks: Option<i64> = .None
-                for (name, at) in MARKERS { if name == marker { ticks = .Some(at) } }
-                let goal = ticks ?? fail Failure { key: "commands.time.no_time_marker_found", words: [text_word(marker), text_word(CLOCK)] }
-                let ahead = (goal - w.day_time) % DAY
-                if ahead == 0 { fail Failure { key: "commands.time.set.already_at_time_marker", words: [text_word(CLOCK), text_word(marker)] } }
-                w.set_time(w.day_time + (if ahead < 0 { ahead + DAY } else { ahead }))
-                w.answer_time(source, "commands.time.set.time_marker", text_word(marker))
+            .SetMarker { timemarker: marker } => {
+                let next = blocks.next_marker(clock, marker.id, now) ?? fail Failure { key: "commands.time.no_time_marker_found", words: [text_word(marker.id), text_word(clock)] }
+                if next == now { fail Failure { key: "commands.time.set.already_at_time_marker", words: [text_word(clock), text_word(marker.id)] } }
+                w.set_clock(clock, next)
+                w.answer(source, "commands.time.set.time_marker", [text_word(clock), text_word(marker.id)])
+                next
             },
-            .Query => w.answer_time(source, "commands.time.query.absolute", number_word(w.day_time)),
-            .QueryGametime => {
-                w.answer(source, "commands.time.query.gametime", [number_word(w.age())])
-                return w.age()
+            .QueryTimeline { timeline: asked } => {
+                let (hour, _) = blocks.timeline_at(asked, clock, now)?
+                w.answer(source, "commands.time.query.timeline", [text_word(asked.id), number_word(hour)])
+                hour
+            },
+            .QueryRepetition { timeline: asked } => {
+                let (_, count) = blocks.timeline_at(asked, clock, now)?
+                w.answer(source, "commands.time.query.timeline.repetitions", [text_word(asked.id), number_word(count)])
+                count
+            },
+            .Query | .QueryGametime => {
+                w.answer(source, "commands.time.query.absolute", [text_word(clock), number_word(now)])
+                now
             },
         }
-        w.day_time
     }
 }
 
-fn World.answer_time(mut w: World, source: Source, key: str, move what: Word) { w.answer(source, key, [text_word(CLOCK), what]) }
-
-fn World.set_time(mut w: World, ticks: i64) {
-    w.day_time = ticks
-    w.outputs.push(.TimeChanged)
+/// Where the clock stands in the timeline, and how often that has ended.
+fn Blocks.timeline_at(blocks: Blocks, asked: TimelineName, clock: str, now: i64) -> (i64, i64) fails { Failure } {
+    for t in blocks.timelines {
+        if t.id == asked.id && t.clock == clock { return if t.period is .Some(period) { (rest_of(now, period), now.div_floor(period)) } else { (now, 0) } }
+    }
+    fail Failure { key: "commands.time.wrong_timeline_for_clock", words: [text_word(asked.id), text_word(clock)] }
 }

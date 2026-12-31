@@ -1,0 +1,291 @@
+namespace world
+
+/// Between two ticks the server is in the overworld, and the other open dimensions wait in `Game.away`. Rules know only the
+/// world that they get, so whoever has to do with another dimension goes there first. See docs/dimensions.md.
+fn World.go_to(mut w: World, place: u8) {
+    if w.place == place { return }
+    let game = std.mem.replace(mut w.game, Game {})
+    for other in mut game.away {
+        if other.place != place { continue }
+        w.herd.lend_counters(mut other.herd)
+        std.mem.swap(mut w, mut other)
+        break
+    }
+    w.game = game
+    w.game.tell_within(place)
+}
+
+/// Marks nothing while nothing happens between two visits.
+fn Game.tell_within(mut g: Game, place: u8) {
+    let count = g.outputs.len()
+    if count > 0 && g.outputs[count - 1] is .Within { .. } { g.outputs.truncate(count - 1) }
+    let last = g.outputs.len()
+    let before = if last > 0 && g.outputs[last - 1] is .Within { place: before } { before } else if last == 0 { OVERWORLD_PLACE } else { place + 1 }
+    if before != place { g.outputs.push(.Within { place }) }
+}
+
+/// The dimensions that somebody has needed so far, in the order in which they have their turns.
+fn World.open_places(w: World) -> Vec<u8> {
+    let places = [w.place]
+    for other in w.game.away { places.push(other.place) }
+    places.sort()
+    places
+}
+
+/// An open dimension, to look at it.
+fn World.at(w: World, place: u8) -> Option<view World> from { w } {
+    if w.place == place { return .Some(w) }
+    for other in w.game.away { if other.place == place { return .Some(other) } }
+    .None
+}
+
+/// Before the first call for a dimension there is nothing of it, neither chunks nor memory.
+fn World.open(mut w: World, blocks: Blocks, place: u8) {
+    if w.at(place).is_some() { return }
+    let dimension = blocks.dimension(place)
+    let horizon: Option<Horizon> = if w.chunks.horizon is .Some(own) { .Some(Horizon { distances: own.distances }) } else { .None }
+    let world = World {
+        game: Game {}, place,
+        chunks: Chunks { heights: dimension.heights, is_endless: w.chunks.is_endless, is_saved: w.chunks.is_saved, horizon },
+        climate: Climate { damp: w.climate.damp.clone(), ..dimension.climate.clone() },
+        loading: Loading { distances: w.loading.distances },
+        random: entity.Random.new(mix2(mix2(w.game.seed.to_u64(), DROP_SALT), place.to_u64()).to_i64()),
+    }
+    w.game.away.push(world)
+}
+
+/// The dimension in which an entity is. Its number is never the one of another entity.
+fn World.holder(w: World, entity: Entity) -> view World from { w } {
+    if w.game.away.is_empty() || w.has(entity) { return w }
+    for other in w.game.away { if other.has(entity) { return other } }
+    w
+}
+
+fn World.has(w: World, entity: Entity) -> bool {
+    match entity {
+        .Player { id } => w.find_player(id).is_some(),
+        .Mob { id } => w.herd.find(id).is_some(),
+        .Item { id } => w.drops.find(id).is_some(),
+        .FallingBlock { id } => w.falling.find(id).is_some(),
+        .Orb { id } => w.orbs.find(id).is_some(),
+        .Tnt { id } => w.tnt.find(id).is_some(),
+        .Projectile { id } => w.projectiles.find(id).is_some(),
+    }
+}
+
+/// Goes where this entity is.
+fn World.go_after(mut w: World, entity: Entity) {
+    if w.game.away.is_empty() { return }
+    let place = w.holder(entity).place
+    w.go_to(place)
+}
+
+/// Goes to a player and returns the place in `players`. Nothing for other entities.
+fn World.reach_player(mut w: World, entity: Entity) -> Option<u64> {
+    let .Player { id } = entity else { return .None }
+    w.go_after(entity)
+    w.find_player(id)
+}
+
+/// So many players are in all dimensions.
+fn World.count_players(w: World) -> u64 {
+    let count = w.players.len()
+    for other in w.game.away { count += other.players.len() }
+    count
+}
+
+pub fn Engine.count_players(e: Engine) -> u64 { e.world.count_players() }
+
+/// All of them, in the order in which they joined.
+fn World.all_players(w: World) -> Vec<(PlayerId, u8)> {
+    let found = [(p.id, w.place) for p in w.players]
+    for other in w.game.away { for p in other.players { found.push((p.id, other.place)) } }
+    found.sort_by { a, b => a.0.raw.cmp(b.0.raw) }
+    found
+}
+
+/// The dimension with this place, and nothing while nobody has needed it. Its `game` is empty unless it is the overworld,
+/// because all share the one of `Engine.world`.
+pub fn Engine.world_at(e: Engine, place: u8) -> Option<view World> from { e } { e.world.at(place) }
+
+/// The places of all open dimensions in `Blocks.dimensions`, the overworld first.
+pub fn Engine.places(e: Engine) -> Vec<u8> { e.world.open_places() }
+
+/// The dimension of a player.
+pub fn Engine.place_of(e: Engine, player: PlayerId) -> Option<u8> {
+    if e.world.find_player(player).is_some() { return .Some(e.world.place) }
+    for other in e.world.game.away { if other.find_player(player).is_some() { return .Some(other.place) } }
+    .None
+}
+
+/// Goes to a dimension and opens it first if nobody has needed it yet.
+fn World.visit(mut w: World, blocks: Blocks, place: u8) {
+    w.open(blocks, place)
+    w.go_to(place)
+}
+
+/// Where the player of an input is, or begins.
+fn World.place_for(w: World, blocks: Blocks, input: Input) -> u8 {
+    let .Some(id) = input.player() else { return OVERWORLD_PLACE }
+    if w.find_player(id).is_some() { return w.place }
+    for other in w.game.away { if other.find_player(id).is_some() { return other.place } }
+    let .Join { saved, .. } = input else { return OVERWORLD_PLACE }
+    let place = if saved.is_empty() { w.game.spawn.place } else { saved[0].place }
+    if place.to_u64() < blocks.dimensions.len() { place } else { OVERWORLD_PLACE }
+}
+
+/// Brings everybody home and forgets the other dimensions.
+fn World.close_others(mut w: World, blocks: Blocks) {
+    if w.game.away.is_empty() { return }
+    for place in w.open_places() {
+        if place == OVERWORLD_PLACE { continue }
+        w.go_to(place)
+        while !w.players.is_empty() {
+            w.cross_player(blocks, 0, OVERWORLD_PLACE, w.game.spawn.pos.standing())
+            w.go_to(place)
+        }
+    }
+    w.go_to(OVERWORLD_PLACE)
+    w.players.sort_by_key { p => p.id.number() }
+    w.game.away.clear()
+}
+
+/// Moves an entity with all who ride it into another dimension, and returns what it is there: everybody but a player gets a new
+/// number. Portals will come through here too. Whoever calls it is in the dimension of the entity before, and in the new one after it.
+fn World.cross(mut w: World, blocks: Blocks, entity: Entity, place: u8, goal: Spot, turn: Option<(f32, f32)>) -> Option<Entity> {
+    match entity {
+        .Player { id } => {
+            w.cross_player(blocks, w.find_player(id)?, place, goal)
+            let i = w.players.len() - 1
+            if turn is .Some((yaw, pitch)) { w.players[i].face(yaw, pitch) }
+            .Some(entity)
+        }
+        .Mob { id } => .Some(.Mob { id: w.cross_tower(blocks, id, place, goal, turn)? }),
+        .Item { id } => {
+            let kept = w.drops.keep_one(blocks.shelf(w.game.variants), id)?
+            w.drops.take_out_one(id)
+            w.visit(blocks, place)
+            kept.at = goal.point()
+            kept.velocity.y = 0.0
+            kept.on_ground = true
+            if turn is .Some((yaw, _)) { kept.yaw = yaw }
+            .Some(.Item { id: w.bring_drop(blocks, kept) })
+        }
+        .Orb { id } => {
+            let kept = w.orbs.keep_one(id)?
+            w.orbs.take_out_one(id)
+            w.visit(blocks, place)
+            kept.at = goal.point()
+            kept.velocity.y = 0.0
+            .Some(.Orb { id: w.bring_orb(kept) })
+        }
+        .FallingBlock { id } => {
+            let kept = w.falling.keep_one(id)?
+            w.falling.take_out_one(id)
+            w.visit(blocks, place)
+            kept.at = goal.point()
+            kept.velocity.y = 0.0
+            .Some(.FallingBlock { id: w.bring_falling(kept) })
+        }
+        .Tnt { id } => {
+            let kept = w.tnt.keep_one(id)?
+            w.tnt.take_out_one(id)
+            w.visit(blocks, place)
+            kept.at = goal.point()
+            kept.velocity.y = 0.0
+            .Some(.Tnt { id: w.bring_tnt(kept) })
+        }
+        .Projectile { id } => {
+            let kept = w.projectiles.keep_one(blocks.shelf(w.game.variants), id)?
+            w.projectiles.take_out_one(id)
+            w.visit(blocks, place)
+            kept.at = goal.point()
+            kept.velocity.y = 0.0
+            let i = w.add_projectile(blocks, kept, w.herd.seed_of(w.herd.next_id))
+            .Some(.Projectile { id: w.projectiles.list[i].id })
+        }
+    }
+}
+
+/// Riders arrive before what they ride. Players among them stay who they are and sit down again.
+fn World.cross_tower(mut w: World, blocks: Blocks, id: i32, place: u8, goal: Spot, turn: Option<(f32, f32)>) -> Option<i32> {
+    let kept = w.herd.keep_one(blocks.entities, blocks.shelf(w.game.variants), id)?
+    let old = kept.at
+    let (yaw, pitch) = turn ?? (kept.yaw, kept.pitch)
+    let turned = (yaw - kept.yaw, pitch - kept.pitch)
+    let persons: Vec<(PlayerId, (u64, u64), Spot)> = []
+    for person in w.herd.rides.above(id) {
+        let .Some(i) = w.players.find_index({ p => p.id.number() == person }) else { continue }
+        let .Some(v) = w.herd.find(w.vehicle_of(w.players[i].id) ?? continue) else { continue }
+        let p = w.players[i]
+        persons.push((p.id, w.herd.lives[v].uuid, Spot { x: goal.x + p.x - old.x, y: goal.y + p.y - old.y, z: goal.z + p.z - old.z }))
+    }
+    let from = w.place
+    for (person, _, spot) in persons {
+        w.go_to(from)
+        let .Some(i) = w.find_player(person) else { continue }
+        let (own_yaw, own_pitch) = (w.players[i].yaw + turned.0, std.num.clamp(w.players[i].pitch + turned.1, -90.0, 90.0))
+        if w.vehicle_of(person).is_some() {
+            w.slip_off(i)
+            w.game.outputs.push(.PlayerTeleported { player: person })
+        }
+        w.cross_player(blocks, i, place, spot)
+        let k = w.players.len() - 1
+        w.players[k].face(wrap_degrees(own_yaw.to_f64()).to_f32(), own_pitch)
+    }
+    w.go_to(from)
+    w.herd.take_tower(id)
+    w.herd.sweep()
+    w.collect_events()
+    w.visit(blocks, place)
+    let root = w.herd.bring_across(blocks.entities, kept)
+    w.clothe(blocks)
+    if w.herd.find(root) is .Some(k) { w.herd.put_at(k, goal.point(), turn) }
+    let tower = w.herd.rides.above(root)
+    tower.push(root)
+    for (person, vehicle, _) in persons {
+        let .Some(i) = w.find_player(person) else { continue }
+        for one in tower { if w.herd.find(one) is .Some(k) && w.herd.lives[k].uuid == vehicle { let _ = w.get_on(blocks, i, one, .Forced) } }
+    }
+    w.collect_events()
+    .Some(root)
+}
+
+/// He keeps everything but what belongs to the dimension that he leaves. In the new one he is the last of `players`.
+fn World.cross_player(mut w: World, blocks: Blocks, i: u64, place: u8, goal: Spot) {
+    w.slip_off(i)
+    w.close_window(blocks, i, true)
+    let .Some(player) = w.players.try_remove(i) else { return }
+    w.players_hash = replaced(w.players_hash, player.hash, 0)
+    if player.anchor is .Some(anchor) {
+        w.lost_anchors.push(anchor)
+        w.loading.centers.push((player.id, .None))
+    }
+    w.visit(blocks, place)
+    let id = player.id
+    player.anchor = .None
+    player.view_debt = 0
+    player.warned_until = 0
+    player.section = .None
+    player.came = w.herd.next_id - 1
+    player.drift = entity.Spot {}
+    player.ride_start = .None
+    player.rested = .None
+    player.writes = .None
+    player.dig = Dig {}
+    player.fitted = Fitted { version: 0, at: goal, mode: player.mode }
+    player.is_crossing = true
+    player.hash = player.entry()
+    w.players_hash = replaced(w.players_hash, 0, player.hash)
+    w.players.push(move player)
+    w.place_player(w.players.len() - 1, goal)
+    w.game.outputs.push(.PlayerCrossed { player: id })
+}
+
+fn Player.face(mut p: Player, yaw: f32, pitch: f32) {
+    p.yaw = yaw
+    p.head_yaw = yaw
+    p.pitch = pitch
+}
+
+fn Spot.point(s: Spot) -> entity.Spot { entity.Spot { x: s.x, y: s.y, z: s.z } }

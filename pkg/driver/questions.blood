@@ -25,6 +25,7 @@ pub struct PlayerView {
     pub pitch: f32,
     @std.Json(rename: "onGround") pub on_ground: bool,
     pub held: str,
+    pub dimension: str,
 }
 
 /// Hashes are text, because JSON numbers lose the low bits of 64.
@@ -47,10 +48,24 @@ pub fn answer_question(engine: world.Engine, line: [u8]) -> str {
 
 fn unknown_method(method: str) -> Refusal { Refusal { code: .Unsupported, message: "unknown method $method" } }
 
+@derive(std.Json)
+struct Found { state: str }
+
+/// The dimension of a request, or the overworld if it names none.
+fn place_in(engine: world.Engine, params: std.json.Cursor) -> u8 fails { Refusal, std.json.Bad } {
+    let .Some(name) = params.opt_str("dimension")? else { return world.OVERWORLD_PLACE }
+    engine.blocks.find_dimension(name) ?? { fail Refusal { code: .Invalid, message: "there is no dimension $name" } }
+}
+
 /// The result, or `.None` when the method is not a question.
 fn question(engine: world.Engine, method: str, params: std.json.Cursor) -> Option<str> fails { Refusal, std.json.Bad } {
     match method {
-        "entities" => .Some(entity_list(engine)),
+        "entities" => .Some(entity_list(engine, place_in(engine, params)?)),
+        "block" => {
+            let place = place_in(engine, params)?
+            let pos = position(engine, params.field("pos")?.decode<Vec<i32>>()?, place)?
+            .Some(std.json.encode(Found { state: engine.blocks.format(engine.block(pos, place)) }))
+        }
         "papercut:block" => {
             let pos = position(engine, params.field("pos")?.decode<Vec<i32>>()?)?
             .Some(std.json.encode(placed(engine, pos)))
@@ -69,21 +84,15 @@ fn question(engine: world.Engine, method: str, params: std.json.Cursor) -> Optio
             }
             for t in engine.scheduled()
         ])),
-        "papercut:players" => .Some(std.json.encode([
-            PlayerView {
-                name: p.name.clone(),
-                pos: [p.x, p.y, p.z],
-                yaw: p.yaw,
-                pitch: p.pitch,
-                on_ground: p.on_ground,
-                held: engine.blocks.format(p.held),
-            }
-            for p in engine.world.players
-        ])),
+        "papercut:players" => {
+            let found: Vec<PlayerView> = []
+            for place in engine.places() { add_players(engine, place, mut found) }
+            .Some(std.json.encode(found))
+        }
         "papercut:hash" => {
             let h = engine.hashes()
             .Some(std.json.encode(StateHash {
-                tick: engine.world.tick,
+                tick: engine.world.game.tick,
                 blocks: hex(h.blocks),
                 ticks: hex(h.ticks),
                 players: hex(h.players),
@@ -92,6 +101,21 @@ fn question(engine: world.Engine, method: str, params: std.json.Cursor) -> Optio
             }))
         }
         _ => .None,
+    }
+}
+
+fn add_players(engine: world.Engine, place: u8, mut found: Vec<PlayerView>) {
+    let .Some(w) = engine.world_at(place) else { return }
+    for p in w.players {
+        found.push(PlayerView {
+            name: p.name.clone(),
+            pos: [p.x, p.y, p.z],
+            yaw: p.yaw,
+            pitch: p.pitch,
+            on_ground: p.on_ground,
+            held: engine.blocks.format(p.held),
+            dimension: engine.blocks.dimension(place).id.clone(),
+        })
     }
 }
 
@@ -122,8 +146,9 @@ fn place(mut engine: world.Engine, params: std.json.Cursor)
     needs { world.Journal } fails { Refusal, std.json.Bad, std.sys.IoError }
 {
     let changes: Vec<(world.BlockPos, world.BlockState)> = []
+    let place = place_in(engine, params)?
     for block in params.decode<Area>()?.blocks {
-        let pos = position(engine, block.pos)?
+        let pos = position(engine, block.pos, place)?
         let state = try { engine.blocks.parse(block.state)? } catch {
             world.BadState { message } => fail Refusal { code: .Invalid, message }
         }
@@ -133,7 +158,7 @@ fn place(mut engine: world.Engine, params: std.json.Cursor)
         }
         changes.push((pos, state))
     }
-    engine.place(changes)?
+    engine.place(changes, place)?
 }
 
 fn placed(engine: world.Engine, pos: world.BlockPos) -> Placed {
@@ -146,10 +171,10 @@ fn hex(value: u64) -> str {
     std.enc.hex_str(bytes)
 }
 
-fn position(engine: world.Engine, at: [i32]) -> world.BlockPos fails { Refusal } {
+fn position(engine: world.Engine, at: [i32], place: u8 = world.OVERWORLD_PLACE) -> world.BlockPos fails { Refusal } {
     if at.len() != 3 { fail Refusal { code: .Invalid, message: "a position has three coordinates" } }
     let pos = world.BlockPos { x: at[0], y: at[1], z: at[2] }
-    if !engine.world.chunks.holds(pos) { fail Refusal { code: .Invalid, message: "${at[0]} ${at[1]} ${at[2]} is outside the world" } }
+    if !engine.holds(pos, place) { fail Refusal { code: .Invalid, message: "${at[0]} ${at[1]} ${at[2]} is outside the world" } }
     pos
 }
 

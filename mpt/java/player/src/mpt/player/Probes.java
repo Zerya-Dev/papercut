@@ -61,6 +61,14 @@ final class Probes {
         }
     }
 
+    void changedDimension(String dimension, List<String> packets) {
+        JsonObject probe = add("dimension");
+        probe.addProperty("dimension", dimension);
+        var sent = new JsonArray();
+        packets.forEach(sent::add);
+        probe.add("packets", sent);
+    }
+
     void moving(Vec3 from, Vec3 to) {
         leftFrom = from;
         wanted = to;
@@ -161,6 +169,7 @@ final class Probes {
             }
             case ClientboundGameEventPacket p when p.getEvent() == ClientboundGameEventPacket.CHANGE_GAME_MODE ->
                 gameMode(GameType.byId(Math.round(p.getParam())));
+            case ClientboundGameEventPacket p when p.getEvent() == ClientboundGameEventPacket.WIN_GAME -> add("credits");
             default -> {}
         }
     }

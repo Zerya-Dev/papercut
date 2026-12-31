@@ -38,6 +38,8 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkTrackingView;
@@ -85,7 +87,7 @@ public final class World {
     private final Map<ServerPlayer, Views> settledViews = new IdentityHashMap<>();
 
     /** What the player sees, and what vanilla loads. A piston moves only the first one over a chunk border, until the player moves. */
-    private record Views(ChunkTrackingView seen, ChunkTrackingView loaded) {}
+    private record Views(ServerLevel level, ChunkTrackingView seen, ChunkTrackingView loaded) {}
 
     public static boolean isResetting() {
         return resetting;
@@ -99,23 +101,47 @@ public final class World {
             resetRules();
         }
         neverSave();
+        // The End would start its fight around every player who comes, with a dragon and a portal of its own.
+        server.getAllLevels().forEach(level -> level.setDragonFight(null));
+    }
+
+    private ServerLevel level(JsonObject params) throws RequestError {
+        if (!params.has("dimension")) {
+            return overworld;
+        }
+        Identifier name = Identifier.parse(params.get("dimension").getAsString());
+        ServerLevel level = server.getLevel(ResourceKey.create(Registries.DIMENSION, name));
+        if (level == null) {
+            throw RequestError.invalid("there is no dimension " + name);
+        }
+        return level;
+    }
+
+    /** Chunks that nobody is near unload, and without saving they come back as they were made. */
+    void keepUnloaded() {
+        server.getAllLevels().forEach(level -> level.noSave = false);
+    }
+
+    Object block(JsonObject params) throws RequestError {
+        return Map.of("state", describe(level(params).getBlockState(position(params.getAsJsonArray("pos")))));
     }
 
     // ---- scene
 
     void place(JsonObject params) throws RequestError {
+        ServerLevel level = level(params);
         Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
         for (JsonElement element : params.getAsJsonArray("blocks")) {
             JsonObject block = element.getAsJsonObject();
             BlockPos pos = position(block.getAsJsonArray("pos"));
-            if (!overworld.isInWorldBounds(pos)) {
+            if (!level.isInWorldBounds(pos)) {
                 throw RequestError.invalid(pos.toShortString() + " is outside the world");
             }
             blocks.put(pos, parseState(block.get("state").getAsString()));
         }
         blocks.forEach((pos, state) -> {
-            overworld.setBlock(pos, state, QUIETLY);
-            overworld.getChunkSource().blockChanged(pos);
+            level.setBlock(pos, state, QUIETLY);
+            level.getChunkSource().blockChanged(pos);
         });
         settle();
     }
@@ -143,10 +169,12 @@ public final class World {
     void spawn(JsonObject params) throws RequestError {
         JsonArray at = params.getAsJsonArray("pos");
         String data = params.has("data") ? params.get("data").getAsString() : "{}";
-        Set<Entity> before = Set.copyOf(Mobs.in(overworld));
-        run("summon %s %s %s %s %s".formatted(params.get("type").getAsString(), exact(at.get(0)), exact(at.get(1)), exact(at.get(2)), data));
+        ServerLevel level = level(params);
+        Set<Entity> before = Set.copyOf(Mobs.in(level));
+        String dimension = level.dimension().identifier().toString();
+        run("execute in %s run summon %s %s %s %s %s".formatted(dimension, params.get("type").getAsString(), exact(at.get(0)), exact(at.get(1)), exact(at.get(2)), data));
         if (params.has("seed")) {
-            Mobs.seed(overworld, before, Driver.parseSeed(params));
+            Mobs.seed(level, before, Driver.parseSeed(params));
         }
     }
 
@@ -155,8 +183,8 @@ public final class World {
         return BigDecimal.valueOf(number.getAsDouble()).toPlainString();
     }
 
-    Object entities() {
-        return Mobs.describe(overworld);
+    Object entities(JsonObject params) throws RequestError {
+        return Mobs.describe(level(params));
     }
 
     Object random(JsonObject params) throws RequestError {
@@ -245,7 +273,7 @@ public final class World {
     void settle() {
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             var loaded = ChunkTrackingView.of(player.getLastSectionPos().chunk(), server.getPlayerList().getViewDistance());
-            var views = new Views(player.getChunkTrackingView(), loaded);
+            var views = new Views(player.level(), player.getChunkTrackingView(), loaded);
             if (!views.equals(settledViews.get(player))) {
                 loadChunks(player.level(), views);
                 settledViews.put(player, views);

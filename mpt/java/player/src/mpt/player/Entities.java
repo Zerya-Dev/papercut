@@ -101,6 +101,11 @@ final class Entities {
     }
 
     /** After a reset only players are left, and counting starts again. */
+    /** A client drops the entities of the world that it leaves, and keeps itself. */
+    void forgetOthers() {
+        known.keySet().removeIf(id -> id != selfId);
+    }
+
     void startCountingAgain() {
         counts.clear();
     }

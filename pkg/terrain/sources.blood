@@ -1,0 +1,114 @@
+namespace terrain
+
+/// The sources of all dimensions of a server. Each opens with the first chunk that somebody wants from it, so one that nobody
+/// visits takes neither time nor memory.
+pub struct Sources {
+    seed: i64,
+    shelf: pack.Shelf,
+    /// Of the blocks at the start. More may have come since, but none has another number.
+    numbering: world.Numbering,
+    /// By the places of the dimensions. Nobody can make one without a kind.
+    kinds: Vec<Option<world.SourceKind>>,
+    slots: Vec<Mutex<Slot>>,
+}
+
+linear struct Slot { source: Option<std.sync.Shared<Source>>, is_broken: bool }
+
+/// `kinds` have to come from the packs of this shelf, and `blocks` too.
+pub fn Sources.new(seed: i64, move shelf: pack.Shelf, blocks: world.Blocks, move kinds: Vec<Option<world.SourceKind>>) -> Sources {
+    let slots: Vec<Mutex<Slot>> = []
+    for _ in kinds { slots.push(Mutex.new(Slot { source: .None, is_broken: false })) }
+    Sources { seed, shelf, numbering: blocks.numbering(), kinds, slots }
+}
+
+pub fn Sources.release(move sources: Sources) {
+    let Sources { slots, .. } = move sources
+    for slot in move slots {
+        let Slot { source, .. } = Mutex.into_inner(move slot)
+        release_any(move source)
+    }
+}
+
+/// For a server that starts, which has the packs and the blocks already and wants to know at once what is wrong.
+pub fn Sources.try_open(s: Sources, place: u8, blocks: world.Blocks, packs: pack.Packs, mut notes: Vec<str>) -> Result<(), pack.BadPack> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let .Some(kind) = s.kinds[place.to_u64()] else { fail pack.BadPack { place: "", why: "Papercut cannot make this dimension" } }
+        s.slots[place.to_u64()].with { mut slot =>
+            if slot.source.is_none() { slot.put(Source.open(kind, s.seed, blocks, packs, mut notes)?) }
+        }
+        .Ok(())
+    } catch { bad => .Err(bad) }
+}
+
+/// Other threads that want the same dimension wait while one opens it.
+fn Sources.get(s: Sources, place: u8) -> Option<std.sync.Shared<Source>> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let i = place.to_u64()
+    if i >= s.kinds.len() { return .None }
+    let .Some(kind) = s.kinds[i] else { return .None }
+    s.slots[i].with { mut slot =>
+        if slot.source.is_none() && !slot.is_broken {
+            try {
+                let notes: Vec<str> = []
+                let packs = s.shelf.open(mut notes)?
+                let blocks = world.Blocks.load_after(s.numbering, packs, mut notes)?
+                slot.put(Source.open_again(kind, s.seed, blocks, packs, mut [])?)
+            } catch {
+                pack.BadPack { place: file, why } => {
+                    slot.is_broken = true
+                    std.sys.Stdio.eprintln("A dimension has no new chunks until the server starts again: ${pack.BadPack { place: file, why }.text()}")
+                }
+            }
+        }
+        slot.handle()
+    }
+}
+
+fn Slot.put(mut slot: Slot, move source: Source) { release_any(std.mem.replace(mut slot.source, .Some(std.sync.Shared.new(move source)))) }
+
+fn release_any(move source: Option<std.sync.Shared<Source>>) {
+    match move source {
+        .Some(open) => release(move open),
+        .None => {}
+    }
+}
+
+fn Slot.handle(slot: Slot) -> Option<std.sync.Shared<Source>> { if slot.source is .Some(open) { .Some(std.sync.Shared.share(open)) } else { .None } }
+
+pub layer world.ChunkSource.OfAll(sources: std.sync.Shared<Sources>): world.ChunkSource needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    fn chunk(seed: i64, pos: world.ChunkPos, place: u8) -> world.Chunk {
+        let .Some(source) = sources.with({ s => s.get(place) }) else { return world.Chunk { pos, sections: [] } }
+        defer release(move source)
+        source.with { s => s.chunk(seed, pos) }
+    }
+    fn heights() -> world.Heights { sources.with { s => s.of_overworld({ one => one.heights }) ?? world.OVERWORLD } }
+    fn climate() -> world.Climate { sources.with { s => s.of_overworld({ one => one.climate.clone() }) ?? world.Climate {} } }
+    fn kind() -> world.SourceKind { sources.with { s => s.kinds[world.OVERWORLD_PLACE.to_u64()].clone() ?? .Nothing } }
+    fn memory() -> Vec<world.Holder> { sources.with { s => s.memory() } }
+    fn stay_near(centers: Vec<world.ChunkPos>, radius: i32, place: u8) {
+        let _ = sources.with { s => s.if_open(place, { one => one.garden.stay_near(centers.clone(), radius) }) }
+    }
+}
+
+fn Sources.if_open<R>(s: Sources, place: u8, run: Source -> R) -> Option<R> {
+    let i = place.to_u64()
+    if i >= s.slots.len() { return .None }
+    let .Some(source) = s.slots[i].with({ mut slot => slot.handle() }) else { return .None }
+    defer release(move source)
+    .Some(source.with { one => run(one) })
+}
+
+fn Sources.of_overworld<R>(s: Sources, run: Source -> R) -> Option<R> { s.if_open(world.OVERWORLD_PLACE, run) }
+
+/// The overworld's is always open, so the parts are always the same.
+fn Sources.memory(s: Sources) -> Vec<world.Holder> {
+    let parts: Vec<world.Holder> = []
+    for place in 0..s.slots.len() {
+        for holder in s.if_open(place.to_u8(), { one => one.memory() }) ?? [] {
+            match parts.find_index({ known => known.part == holder.part }) {
+                .Some(i) => parts[i].room.add(holder.room),
+                .None => parts.push(holder.clone()),
+            }
+        }
+    }
+    parts
+}
