@@ -1,23 +1,54 @@
 /// How the server uses the world on the disk.
 namespace papercut
 
-/// The world of a normal server under a name that is free: what vanilla's folder calls its dimensions.
-fn dimension_id(name: str) -> str { if name == FLAT { "minecraft:$OVERWORLD" } else { "minecraft:$name" } }
+const DIMENSION_FILES: str = "dimension"
 
 /// The dimensions of a normal new world of vanilla, as world_gen_settings.dat has them.
 fn normal_dimensions(packs: pack.Packs) -> nbt.Compound needs { std.sys.Fs } fails { pack.BadPack } {
     let file = packs.read("worldgen/world_preset", "minecraft:normal")?
+    let known = fields_of(file)?
+    let all = known.compound("dimensions") ?? fail file.bad("it has no dimensions")
+    let dimensions = all.to_owned()
+    for id in packs.list(DIMENSION_FILES) { dimensions.set(id, .Compound(fields_of(packs.read(DIMENSION_FILES, id)?)?)) }
+    dimensions
+}
+
+fn fields_of(file: pack.File) -> nbt.Compound fails { pack.BadPack } {
     let json = std.json.Value.parse_bytes(file.text) ?? fail file.bad("it is not JSON")
     let bytes = std.bytes.Bytes.new()
     nbt.begin_file(mut bytes)
-    if json is .Object { keys, values } {
-        for i in 0..keys.len() { if keys[i] == "dimensions" { nbt.put_json(mut bytes, "dimensions", values[i]) } }
-    }
+    if json is .Object { keys, values } { for i in 0..keys.len() { nbt.put_json(mut bytes, keys[i], values[i]) } }
     nbt.end_compound(mut bytes)
     let root = nbt.read_file(bytes.view_of(), 16777216) ?? fail file.bad("it is no NBT")
-    let .Some(all) = root.fields.compound("dimensions") else { fail file.bad("it has no dimensions") }
-    all.to_owned()
+    root.fields
 }
+
+/// How each dimension of the packs is made, by its place. A file of a pack goes before what the level says, as in vanilla. Of the
+/// overworld we have to know it, and without another one the server still runs.
+fn grounds_of(blocks: world.Blocks, packs: pack.Packs, level: save.Level, normal: nbt.Compound, mut notes: Vec<str>) -> Vec<Option<save.Ground>> fails { save.Refused } {
+    let own = packs.list(DIMENSION_FILES)
+    let found: Vec<Option<save.Ground>> = []
+    for d in blocks.dimensions {
+        if own.contains(d.id) {
+            found.push(.Some(if normal.compound(d.id) is .Some(fields) { save.flat_ground(fields) ?? .Normal } else { .Normal }))
+        } else if found.is_empty() || level.has_ground(d.id) {
+            let ground: Result<save.Ground, save.Refused> = try { .Ok(level.ground(d.id, normal)?) } catch { bad => .Err(bad) }
+            match ground {
+                .Ok(known) => found.push(.Some(known)),
+                .Err(bad) => {
+                    if found.is_empty() { fail bad }
+                    notes.push(bad.why)
+                    found.push(.None)
+                }
+            }
+        } else {
+            found.push(.Some(.Normal))
+        }
+    }
+    found
+}
+
+fn ids_of(blocks: world.Blocks) -> Vec<str> { [d.id.clone() for d in blocks.dimensions] }
 
 fn names_of(blocks: world.Blocks, biomes: [str]) -> save.Names { save.Names.new(blocks, biomes) }
 
@@ -68,7 +99,8 @@ layer driver.Keeper.Disk(keeping: view Mutex<Keeping>): driver.Keeper needs { wo
     fn recall(mut engine: world.Engine, mut inputs: Vec<world.Input>) { keeping.with { mut k => k.cutter.recall(mut engine, mut inputs) } }
     fn after_tick(mut engine: world.Engine) fails { std.sys.IoError } { keeping.with { mut k => k.after_tick(mut engine)? } }
     fn start_over(mut engine: world.Engine) fails { std.sys.IoError } {
-        let level = test_level(engine.world.seed, engine.world.game_state())
+        let level = test_level(engine.world.game.seed, engine.world.game_state())
+        level.dimensions = ids_of(engine.blocks)
         keeping.with { mut k => k.start_over(level) }
     }
     fn stop(mut engine: world.Engine) -> bool fails { std.sys.IoError } { keeping.with { mut k => k.save_now(mut engine)? } }
@@ -89,7 +121,7 @@ fn test_level(seed: i64, state: world.GameState) -> save.Level {
         ("minecraft:advance_time", off.clone()), ("minecraft:advance_weather", off.clone()), ("minecraft:spawn_mobs", off.clone()),
         ("minecraft:show_advancement_messages", off), ("minecraft:random_tick_speed", .Int(0)),
     ]
-    save.Level.new("test", seed, dimension_id(OVERWORLD), save.flat_overworld([], "minecraft:plains"), false, rules, state)
+    save.Level.new("test", seed, OVERWORLD, save.flat_overworld([], "minecraft:plains"), false, rules, state)
 }
 
 /// The network reads the files of players from here.

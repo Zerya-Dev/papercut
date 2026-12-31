@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.RegistryAccess;
@@ -182,26 +183,37 @@ final class Chunks {
 
     List<Map<String, Object>> solid() {
         List<Map<String, Object>> blocks = new ArrayList<>();
-        loaded.forEach((chunk, sections) -> {
-            for (int i = 0; i < sections.length; i++) {
-                if (sections[i].hasOnlyAir()) {
-                    continue;
-                }
-                for (int at = 0; at < 4096; at++) {
-                    int x = at & 15;
-                    int z = at >> 4 & 15;
-                    int y = at >> 8;
-                    BlockState state = sections[i].getBlockState(x, y, z);
-                    if (!state.isAir()) {
-                        int[] pos = {
-                            (ChunkPos.getX(chunk) << 4) + x, ((minSection + i) << 4) + y, (ChunkPos.getZ(chunk) << 4) + z
-                        };
-                        blocks.add(Map.of("pos", pos, "state", describe(state)));
-                    }
+        loaded.keySet().forEach(chunk -> solid(chunk, (pos, state) ->
+            blocks.add(Map.of("pos", new int[] {pos.getX(), pos.getY(), pos.getZ()}, "state", state))));
+        return blocks;
+    }
+
+    void solid(BiConsumer<BlockPos, String> found) {
+        loaded.keySet().forEach(chunk -> solid(chunk, found));
+    }
+
+    void solid(int x, int z, BiConsumer<BlockPos, String> found) {
+        solid(ChunkPos.pack(x, z), found);
+    }
+
+    private void solid(long chunk, BiConsumer<BlockPos, String> found) {
+        var sections = loaded.get(chunk);
+        for (int i = 0; i < sections.length; i++) {
+            if (sections[i].hasOnlyAir()) {
+                continue;
+            }
+            for (int at = 0; at < 4096; at++) {
+                int x = at & 15;
+                int z = at >> 4 & 15;
+                int y = at >> 8;
+                BlockState state = sections[i].getBlockState(x, y, z);
+                if (!state.isAir()) {
+                    var pos = new BlockPos(
+                        (ChunkPos.getX(chunk) << 4) + x, ((minSection + i) << 4) + y, (ChunkPos.getZ(chunk) << 4) + z);
+                    found.accept(pos, describe(state));
                 }
             }
-        });
-        return blocks;
+        }
     }
 
     /**

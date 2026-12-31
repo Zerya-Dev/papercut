@@ -12,6 +12,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.util.StringRepresentable;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.entity.item.PrimedTnt;
 import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.Entity;
@@ -77,6 +78,10 @@ final class Details {
                 state.addProperty("charged", charged);
             case Boolean lit when entity == Creeper.class && value.id() == idOf(entity, "DATA_IS_IGNITED") ->
                 state.addProperty("lit", lit);
+            case Boolean rowing when AbstractBoat.class.isAssignableFrom(entity) && value.id() == idOf(AbstractBoat.class, "DATA_ID_PADDLE_LEFT") ->
+                state.addProperty("left_paddle", rowing);
+            case Boolean rowing when AbstractBoat.class.isAssignableFrom(entity) && value.id() == idOf(AbstractBoat.class, "DATA_ID_PADDLE_RIGHT") ->
+                state.addProperty("right_paddle", rowing);
             case Integer boost when value.id() == idOf(entity, "DATA_BOOST_TIME") -> state.addProperty("boost", boost);
             case Boolean baby when value.id() == idOf(entity, "DATA_BABY_ID") -> state.addProperty("baby", baby);
             case Integer size when value.id() == idOf(entity, "ID_SIZE") -> state.addProperty("size", size);

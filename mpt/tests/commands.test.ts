@@ -468,3 +468,24 @@ test("command: modes", async (context) => {
     "gamemode survival", "gamemode adventure", "gamemode adventure @a", "execute if entity @a[gamemode=adventure]", "execute if entity @a[gamemode=!adventure]", "execute if entity @a[gamemode=survival]", "gamemode survival Guest", "execute if entity @a[gamemode=!survival,gamemode=!adventure]", "gamemode Survival", "gamemode 0", "gamemode creative @a",
   ]))
 })
+
+test("command: the day goes on while advance_time holds", async ({ player, step, check }) => {
+  const ask = async () => { for (const what of ["time", "gametime"]) await player.command(`time query ${what}`) }
+  await player.command("time set 23990")
+  await step(1)
+  await player.command("gamerule advance_time true")
+  await ask()
+  await step(1)
+  await ask()
+  await step(44)
+  await ask()
+  await player.command("gamerule advance_time false")
+  await ask()
+  await step(1)
+  await ask()
+  await step(30)
+  await player.command("gamerule advance_time")
+  await ask()
+  await step(1)
+  check("answers", player.messages())
+})

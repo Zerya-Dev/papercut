@@ -3,7 +3,7 @@
 
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -12,6 +12,7 @@ import { TestPlayers } from "../src/session.ts"
 import { Generator } from "../src/worldgen/generator.ts"
 import { readResults } from "../src/worldgen/results.ts"
 import { type Chunk, RESULTS, WORLDS } from "../src/worldgen/worlds.ts"
+import { linkGame } from "./server.ts"
 
 interface Place {
   dimension: string
@@ -54,8 +55,7 @@ function readPlaces(): Place[] {
 /** The chunks as a player gets them from a server of its own. */
 async function visit(dimension: string, chunks: Chunk[]): Promise<Column[]> {
   const folder = mkdtempSync(join(tmpdir(), "generated-world-"))
-  mkdirSync(join(folder, ".papercut"))
-  for (const name of [".mc", "packs", ".papercut/minecraft"]) symlinkSync(resolve(engine.cwd, name), join(folder, name))
+  linkGame(folder, engine.cwd)
   const { server: [program] } = engine.measured as Engine
   const options = ["--port", "0", "--dimension", dimension, "--seed", SEED, "--view", `${VIEW}`, "--simulation", `${SIMULATION}`]
   const server = spawn(resolve(engine.cwd, program!), options, { cwd: folder, stdio: ["ignore", "ignore", "pipe"] })

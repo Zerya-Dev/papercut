@@ -72,7 +72,7 @@ impl Command for Function {
         for k in 0..numbers.len() { if numbers.at(k) is .Some(n) { w.call(blocks, n, source) } }
         if source.answers != .Nobody {
             let names = [blocks.functions.list[(numbers.at(k) ?? 0).to_u64()].id.clone() for k in 0..numbers.len()]
-            w.answer(source, "commands.function.scheduled.${if names.len() == 1 { "single" } else { "multiple" }}", [.Names { names }])
+            w.answer(blocks, source, "commands.function.scheduled.${if names.len() == 1 { "single" } else { "multiple" }}", [.Names { names }])
         }
         numbers.len().to_i64()
     }
@@ -95,38 +95,41 @@ fn unknown_tag(id: str) -> Failure { Failure { key: "arguments.function.tag.unkn
 
 fn World.call(mut w: World, blocks: Blocks, function: u32, source: Source) {
     if blocks.functions.list[function.to_u64()].lines.is_empty() { return }
-    w.calls.push(Call { function, source: Source { answers: .Nobody, ..source } })
+    w.game.calls.push(Call { function, source: Source { answers: .Nobody, ..source } })
 }
 
 /// Runs what the last command called. Functions that call functions take no stack.
 fn World.finish_calls(mut w: World, blocks: Blocks, functions: Functions) {
-    w.calls.reverse()
-    while !w.calls.is_empty() {
-        let call = w.calls.pop() ?? { return }
+    let home = w.place
+    defer w.go_to(home)
+    w.game.calls.reverse()
+    while !w.game.calls.is_empty() {
+        let call = w.game.calls.pop() ?? { return }
         let commands = functions.bodies[call.function.to_u64()]
         if !w.may_begin(commands[call.at.to_u64()]) {
-            w.calls.clear()
+            w.game.calls.clear()
             return
         }
-        if call.at.to_u64() + 1 < commands.len() { w.calls.push(Call { at: call.at + 1, ..call }) }
-        let first = w.calls.len()
+        if call.at.to_u64() + 1 < commands.len() { w.game.calls.push(Call { at: call.at + 1, ..call }) }
+        let first = w.game.calls.len()
         w.run_silently(blocks, commands[call.at.to_u64()], call.source)
         w.turn_round(first)
-        if w.calls.len() > 2 * MOST_COMMANDS { w.forget_late_calls() }
+        if w.game.calls.len() > 2 * MOST_COMMANDS { w.forget_late_calls() }
     }
 }
 
 /// `/execute` counts by itself: once for each step, and at the end once for everybody.
-fn World.may_begin(mut w: World, command: AnyCommand) -> bool { if command is .Execute(_) { w.commands_left > 0 } else { w.may_run_one_more() } }
+fn World.may_begin(mut w: World, command: AnyCommand) -> bool { if command is .Execute(_) { w.game.commands_left > 0 } else { w.may_run_one_more() } }
 
 fn World.may_run_one_more(mut w: World) -> bool {
-    if w.commands_left == 0 { return false }
-    w.commands_left -= 1
+    if w.game.commands_left == 0 { return false }
+    w.game.commands_left -= 1
     true
 }
 
 /// Players learn nothing from a function, except what Papercut cannot do.
 fn World.run_silently(mut w: World, blocks: Blocks, command: AnyCommand, source: Source) {
+    w.go_to(source.place)
     try { let _ = CommandList.run_any<AnyCommand>(command, mut w, blocks, source)? } catch {
         Failure { .. } => return,
         Missing { what } => w.say_lack(source, what),
@@ -135,31 +138,34 @@ fn World.run_silently(mut w: World, blocks: Blocks, command: AnyCommand, source:
 
 /// What was called first runs first, so it has to be the last one of the list.
 fn World.turn_round(mut w: World, first: u64) {
-    let (low, high) = (first, w.calls.len())
+    let (low, high) = (first, w.game.calls.len())
     while low + 1 < high {
         high -= 1
-        w.calls.swap(low, high)
+        w.game.calls.swap(low, high)
         low += 1
     }
 }
 
 /// Every call runs a command, so those below the ones that are still possible never get their turn.
 fn World.forget_late_calls(mut w: World) {
-    let from = w.calls.len() - std.num.min(w.commands_left, w.calls.len())
-    w.calls = [w.calls[i] for i in from..w.calls.len()]
+    let from = w.game.calls.len() - std.num.min(w.game.commands_left, w.game.calls.len())
+    w.game.calls = [w.game.calls[i] for i in from..w.game.calls.len()]
 }
 
 /// Tells whoever is behind a command, once. For functions that the server starts, that is everybody who may start them.
 fn World.say_lack(mut w: World, source: Source, what: str) {
     let lack = (source.asker, what.clone())
-    if w.told_lacks.contains(lack) { return }
-    w.told_lacks.push(lack)
+    if w.game.told_lacks.contains(lack) { return }
+    w.game.told_lacks.push(lack)
     let text = "$LACKS$what yet"
     if source.asker is .Player { id } {
-        w.outputs.push(.Message { player: id, text })
+        w.game.outputs.push(.Message { player: id, text })
         return
     }
-    for i in 0..w.players.len() { if w.players[i].level >= FUNCTION_LEVEL { w.outputs.push(.Message { player: w.players[i].id, text: text.clone() }) } }
+    for (player, place) in w.all_players() {
+        let is_told = if w.at(place) is .Some(there) && there.find_player(player) is .Some(i) { there.players[i].level >= FUNCTION_LEVEL } else { false }
+        if is_told { w.game.outputs.push(.Message { player, text: text.clone() }) }
+    }
 }
 
 /// Something in the world itself needs what Papercut has not got.
@@ -167,14 +173,16 @@ fn World.lack(mut w: World, what: str) { w.say_lack(Source { x: 0.0, y: 0.0, z: 
 
 /// The functions of the tags `load`, after the packs were read, and `tick`.
 fn World.run_server_functions(mut w: World, blocks: Blocks, functions: Functions) {
-    if std.mem.replace(mut w.is_loaded, true) == false { w.start_functions(blocks, functions, blocks.functions.at_load) }
+    if std.mem.replace(mut w.game.is_loaded, true) == false { w.start_functions(blocks, functions, blocks.functions.at_load) }
     if !blocks.functions.every_tick.is_empty() { w.start_functions(blocks, functions, blocks.functions.every_tick) }
 }
 
 fn World.start_functions(mut w: World, blocks: Blocks, functions: Functions, numbers: [u32]) {
-    let source = Source { x: w.spawn.x.to_f64(), y: w.spawn.y.to_f64(), z: w.spawn.z.to_f64(), level: FUNCTION_LEVEL, answers: .Nobody, asker: .Nobody }
+    let at = w.game.spawn.pos
+    let source = Source { x: at.x.to_f64(), y: at.y.to_f64(), z: at.z.to_f64(), place: w.game.spawn.place, level: FUNCTION_LEVEL, answers: .Nobody, asker: .Nobody }
+    if !numbers.is_empty() { w.open(blocks, source.place) }
     for n in numbers {
-        w.commands_left = MOST_COMMANDS
+        w.game.commands_left = MOST_COMMANDS
         w.call(blocks, n, source)
         w.finish_calls(blocks, functions)
     }

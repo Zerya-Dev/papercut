@@ -1,0 +1,91 @@
+// Chunks that stay loaded although nobody is near, a file for each dimension.
+namespace save
+
+const FORCED: str = "minecraft:forced"
+const FORCED_LEVEL: i32 = 31
+const PORTAL: str = "minecraft:portal"
+const PORTAL_LEVEL: i32 = 30
+
+fn dimension_folder(dimension: str) -> str { "dimensions/${std.text.replace(dimension, ":", "/")}" }
+
+fn tickets_of(dimension: str) -> str { "${dimension_folder(dimension)}/data/minecraft/chunk_tickets.dat" }
+
+/// Names the dimensions by their places in `world.Blocks.dimensions`, and reads what `folder` has for each of them.
+pub fn Level.settle(mut l: Level, folder: str, move dimensions: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    l.dimensions = move dimensions
+    for id in l.dimensions.clone() { l.read_file(folder, tickets_of(id))? }
+}
+
+fn kind_of(ticket: nbt.Compound) -> str { full_name(ticket.text("type") ?? "") }
+
+/// Those that the game itself has. All others only pass through.
+fn is_ours(ticket: nbt.Value) -> bool { ticket is .Compound(c) && (kind_of(c) == FORCED || kind_of(c) == PORTAL) }
+
+fn chunk_of(ticket: nbt.Compound) -> Option<world.ChunkPos> {
+    if ticket.get("chunk_pos") is .Some(.Ints(at)) && at.len() == 2 { return .Some(world.ChunkPos { x: at[0], z: at[1] }) }
+    .None
+}
+
+fn make_ticket(kind: str, level: i32, pos: world.ChunkPos) -> nbt.Compound {
+    let ticket = nbt.Compound.new()
+    ticket.set("chunk_pos", .Ints([pos.x, pos.z]))
+    ticket.set("level", .Int(level))
+    ticket.set("type", .of(kind))
+    ticket
+}
+
+fn Level.saved_tickets(l: Level, place: u64) -> Vec<nbt.Compound> {
+    let data = l.state_of(tickets_of(l.dimensions[place]))
+    let found: Vec<nbt.Compound> = []
+    if data.list("tickets") is .Some(all) { for one in all.items() { if one is .Compound(ticket) { found.push(ticket.clone()) } } }
+    found
+}
+
+fn Level.forced(l: Level) -> Vec<world.ForcedChunks> {
+    let all: Vec<world.ForcedChunks> = []
+    for i in 0..l.dimensions.len() {
+        let chunks: Vec<world.ChunkPos> = []
+        for ticket in l.saved_tickets(i) { if kind_of(ticket) == FORCED && chunk_of(ticket) is .Some(pos) { chunks.push(pos) } }
+        if !chunks.is_empty() { all.push(world.ForcedChunks { place: i.to_u8(), chunks }) }
+    }
+    all
+}
+
+/// Files have the ticks that are left, for a world of this `age`.
+fn Level.portal_tickets(l: Level, age: i64) -> Vec<world.KeptTicket> {
+    let all: Vec<world.KeptTicket> = []
+    for i in 0..l.dimensions.len() {
+        for ticket in l.saved_tickets(i) {
+            if kind_of(ticket) != PORTAL { continue }
+            let chunk = chunk_of(ticket) ?? continue
+            let left = std.num.clamp(ticket.whole("ticks_left") ?? 0, 0, std.i32.MAX.to_i64())
+            all.push(world.KeptTicket { place: i.to_u8(), chunk, until: age + left })
+        }
+    }
+    all
+}
+
+fn forced_in(state: world.GameState, place: u64) -> Vec<world.ChunkPos> {
+    for forced in state.forced { if forced.place.to_u64() == place { return forced.chunks.clone() } }
+    []
+}
+
+fn Level.follow_tickets(mut l: Level, was: world.GameState, now: world.GameState) {
+    for i in 0..l.dimensions.len() {
+        let chunks = forced_in(now, i)
+        let portals = [t for t in now.tickets if t.place.to_u64() == i]
+        // Every file with a portal is written, as the ticks that are left go down.
+        if portals.is_empty() && !was.tickets.any({ t => t.place.to_u64() == i }) && chunks == forced_in(was, i) { continue }
+        l.change_file(tickets_of(l.dimensions[i]), { mut data =>
+            let tickets: Vec<nbt.Value> = []
+            if data.list("tickets") is .Some(old) { for t in old.items() { if !is_ours(t) { tickets.push(t.clone()) } } }
+            for one in portals {
+                let ticket = make_ticket(PORTAL, PORTAL_LEVEL, one.chunk)
+                ticket.set("ticks_left", .Long(one.until - now.age))
+                tickets.push(.Compound(move ticket))
+            }
+            for pos in chunks { tickets.push(.Compound(make_ticket(FORCED, FORCED_LEVEL, pos))) }
+            data.set("tickets", .List(nbt.List.of(tickets)))
+        })
+    }
+}

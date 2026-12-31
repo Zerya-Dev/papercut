@@ -54,6 +54,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
 - `drive` is what a client says about the vehicle that it steers itself, such as a saddled pig under a player with a carrot
   on a stick: where the vehicle is now (`to`, its feet), where it looks and whether it stands. The player has no physics,
   so the test says the way. A player turns in the saddle with `move` and `yaw`; its place in that `move` counts for nothing.
+- `paddle` says which paddles of the steered boat move (`left`, `right`). `keys` says which movement keys are `held` from
+  now on: `forward`, `backward`, `left`, `right`, `jump`.
 - `write` sends the four `lines` of a sign, for its front or, with `back: true`, its back.
 - `press` presses a button of a window by its number, `choose` picks one item of the bundle in `slot`, `shut` closes a slot
   of a crafter.
@@ -66,6 +68,8 @@ test.ts ── mpt ──┬── driver, inside the tested server      (JSON l
   shows its own guess. The probe `acknowledged` holds what the player had been told about the block at that moment.
 - `player:received` lists what breaks these rules although it can be read: a chunk that comes twice or was never there, a
   wrong count of blocks, light for other sections than announced, an entity that appears twice. `reset` empties the list.
+- A player keeps what it sees until a tick marker and an `observe` take it. From more than 200 000 blocks and probes on,
+  which a generated world reaches in a change of dimension, `observe` is an error until tick 0.
 - `player:column` returns every block of the chunk `chunk: [x, z]` that this player has, y fastest, then z, then x: `states`,
   and in `runs` a number of a state and how often it follows, in turns. `light` has such runs of the
   light that the server told, that of blocks plus 16 times that of the sky. All are empty for a chunk that is not there.
@@ -137,6 +141,19 @@ gateway`), which passes everything on to the game port.
   saying so.
 - When the player has lost the connection, `observe` answers at once, and its last event is `disconnect`.
 
+## Other dimensions
+
+With the capability `dimensions` a driver has `the_nether` and `the_end`, empty like the overworld after `reset`.
+
+- `scene`, `spawn` and `entities` take a `dimension`, such as `the_nether`. Positions are that dimension's own.
+- `block` takes `{ pos, dimension }` and answers `{ state }`.
+- `reset` with `dimensions: true` asks to keep the chunks that nobody is near. Such a server serves no other test.
+- No dimension has a dragon fight.
+
+A player who goes to another dimension sees every block of the old one as air, and the blocks of the new one arrive as
+block changes. The player also gets a `dimension` probe with the names of the packets of that tick, without those of
+the chunks: how many of those one tick holds depends on the machine.
+
 ## Spawning in one chunk
 
 With the capability `spawn-in-chunk` a driver knows the request `spawn_in_chunk`, between two ticks. It runs the part of
@@ -169,6 +186,13 @@ While mobs do not spawn and `random_tick_speed` is 0, nothing but the doings of 
 world's source in a tick, so that a test can say what it gives later. Vanilla draws the order of its chunks from it, and
 its driver leaves that out then.
 
+## Rights
+
+A driver makes every player an operator of level 4. With the capability `rights` it knows the request
+`set_rights { player, level }`, between two ticks: 0 takes the rights away, 1 to 4 make the player an operator of that
+level. A player who is online is told, as after `/op` and `/deop`. `reset` gives everyone level 4 again, and a restart
+does too.
+
 ## Probes
 
 Everything here is optional. A player or driver that cannot do it says so, and a test that needs it is `unsupported`.
@@ -188,6 +212,9 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - `recipe` tells what comes into the recipe book and goes out of it, by what it makes. `announced` is whether the client
   shows a message. A `ghost` is a recipe that the player clicked and could not lay out.
 - Items are written as in the command `give`: `diamond_sword[damage=5]`, without the prefix `minecraft:`.
+- `advancements` is every `update_advancements` as it came, and `advancement-tab` the server's choice of a tab of that
+  screen, which the action `advancement-tab` asks for. Times of criteria are left out, they differ from run to run.
+- `waypoint` is every `waypoint` packet. Several of one tick may come in any order: vanilla goes through a set.
 - The player has no physics. It is not pushed and does not fall.
 - An entity that moves is told every few ticks. `steps` in such a `move` are the places in between, when the server sent
   them. `ground` is only there when it changed, and `velocity` is what the server said last, not what one could work out.
@@ -206,6 +233,7 @@ Everything here is optional. A player or driver that cannot do it says so, and a
 - `fuse` in `state` is the ticks until primed TNT explodes, when the client is told.
 - `swelling`, `charged` and `lit` in `state` are of a creeper: the way it swells (1 or -1), and whether it is charged or
   has been lit. They are told when they are others than before, at first when they are not -1 and false.
+- `left_paddle` and `right_paddle` in `state` say whether a boat rows with them.
 - `boost` in `state` is the ticks that the boost of a ridden pig takes, 0 when it is over.
 - `refused` means that the server put the player back after a `move`. The runner ends the test there, because the rest of
   it would happen in the wrong place. It goes on when the last `move` of this player has `mayBeRefused`.

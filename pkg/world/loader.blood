@@ -7,7 +7,7 @@ const MAX_ARRIVALS: u64 = 128
 const MAX_CALLS: u64 = 64
 
 /// Where a player looks, and how many of the places around it were given out already.
-struct Viewer { id: PlayerId, center: ChunkPos, next: u64 = 0 }
+struct Viewer { id: PlayerId, center: ChunkPos, place: u8, next: u64 = 0 }
 
 struct LoaderState {
     seed: i64 = 0,
@@ -19,16 +19,19 @@ struct LoaderState {
     turn: u64 = 0,
     /// The chunks that are not finished, and the number of the job that works on each. An older job for the same chunk may
     /// have read a file that was replaced since.
-    wanted: Map<ChunkPos, Option<u64>> = Map.new(),
+    wanted: Map<(u8, ChunkPos), Option<u64>> = Map.new(),
     jobs: u64 = 0,
-    done: Map<ChunkPos, Delivery> = Map.new(),
-    /// Where the viewers are now and the radius, until a thread told the source.
-    moved: Option<(Vec<ChunkPos>, i32)> = .None,
+    done: Map<(u8, ChunkPos), Delivery> = Map.new(),
+    /// Wanted and finished chunks that no viewer reaches, which take a turn like one more viewer. An entry may be stale.
+    far: std.VecDeque<(u8, ChunkPos)> = std.VecDeque.new(),
+    ready: std.VecDeque<(u8, ChunkPos)> = std.VecDeque.new(),
+    /// The dimensions in which the viewers are somewhere else now, until a thread told the source.
+    moved: Vec<u8> = [],
     is_telling: bool = false,
 }
 
 /// Asks the source for chunks on the threads that call `run`, for one player after the other, the nearest
-/// first. What nobody wants any more is dropped.
+/// first. What no player reaches takes a turn too, and what nobody wants any more is dropped.
 pub struct Loader {
     priv state: Mutex<LoaderState>,
     /// An item wakes a thread, which then works until nothing is left.
@@ -45,8 +48,8 @@ pub fn Loader.new() -> Loader {
 pub fn Loader.run(l: Loader) needs { ChunkSource } {
     while true {
         l.tell_source()
-        while l.state.with({ mut s => s.next() }) is .Some((seed, pos, job)) {
-            let delivery = Delivery.new(seed, ChunkSource.chunk(seed, pos))
+        while l.state.with({ mut s => s.next() }) is .Some((seed, (place, pos), job)) {
+            let delivery = Delivery.new(seed, ChunkSource.chunk(seed, pos, place), place)
             l.state.with { mut s => s.finish(job, move delivery) }
             let _ = l.news.try_send(())
             l.tell_source()
@@ -58,46 +61,71 @@ pub fn Loader.run(l: Loader) needs { ChunkSource } {
 /// The source may need a while to throw away what is far now, so this is nothing for the tick. Only one thread does it, so
 /// that the last news stay the last.
 fn Loader.tell_source(l: Loader) needs { ChunkSource } {
-    while l.state.with({ mut s => s.take_moved() }) is .Some((centers, radius)) {
-        ChunkSource.stay_near(centers, radius)
+    while l.state.with({ mut s => s.take_moved() }) is .Some((place, centers, radius)) {
+        ChunkSource.stay_near(centers, radius, place)
         l.state.with { mut s => s.is_telling = false }
     }
 }
 
-fn LoaderState.take_moved(mut s: LoaderState) -> Option<(Vec<ChunkPos>, i32)> {
+fn LoaderState.take_moved(mut s: LoaderState) -> Option<(u8, Vec<ChunkPos>, i32)> {
     if s.is_telling { return .None }
-    let moved = std.mem.take(mut s.moved)
-    s.is_telling = moved.is_some()
-    moved
+    let place = s.moved.try_pop()?
+    s.is_telling = true
+    .Some((place, [v.center for v in s.viewers if v.place == place], s.radius))
 }
 
-fn LoaderState.next(mut s: LoaderState) -> Option<(i64, ChunkPos, u64)> {
-    for _ in 0..s.viewers.len() {
-        let i = s.turn % s.viewers.len()
+fn LoaderState.next(mut s: LoaderState) -> Option<(i64, (u8, ChunkPos), u64)> {
+    for _ in 0..s.viewers.len() + 1 {
+        let i = s.turn % (s.viewers.len() + 1)
         s.turn = i + 1
-        while s.viewers[i].next < s.steps.len() {
-            let pos = s.place(i, s.viewers[i].next)
-            s.viewers[i].next += 1
-            if s.wanted.lookup(pos) is .Some(job) && job.is_none() {
-                s.jobs += 1
-                s.wanted.insert(pos, .Some(s.jobs))
-                return .Some((s.seed, pos, s.jobs))
-            }
+        let found = if i < s.viewers.len() { s.next_near(i) } else { s.next_far() }
+        if found is .Some(pos) {
+            s.jobs += 1
+            s.wanted.insert(pos, .Some(s.jobs))
+            return .Some((s.seed, pos, s.jobs))
         }
     }
     .None
 }
 
-fn LoaderState.place(s: LoaderState, viewer: u64, step: u64) -> ChunkPos {
+fn LoaderState.next_near(mut s: LoaderState, viewer: u64) -> Option<(u8, ChunkPos)> {
+    while s.viewers[viewer].next < s.steps.len() {
+        let pos = s.place(viewer, s.viewers[viewer].next)
+        s.viewers[viewer].next += 1
+        if s.is_open(pos) { return .Some(pos) }
+    }
+    .None
+}
+
+fn LoaderState.next_far(mut s: LoaderState) -> Option<(u8, ChunkPos)> {
+    while s.far.pop_front() is .Some(pos) {
+        if s.is_open(pos) && !s.is_reached(pos) { return .Some(pos) }
+    }
+    .None
+}
+
+/// Wanted, and no job works on it.
+fn LoaderState.is_open(s: LoaderState, key: (u8, ChunkPos)) -> bool { s.wanted.lookup(key) is .Some(job) && job.is_none() }
+
+fn LoaderState.is_reached(s: LoaderState, key: (u8, ChunkPos)) -> bool { std.slice.any(s.viewers, { v => v.reaches(key, s.radius) }) }
+
+fn Viewer.reaches(v: Viewer, key: (u8, ChunkPos), radius: i32) -> bool {
+    let (place, pos) = key
+    v.place == place && v.center.distance(pos) <= radius.to_u32()
+}
+
+fn LoaderState.place(s: LoaderState, viewer: u64, step: u64) -> (u8, ChunkPos) {
     let (x, z) = s.steps[step]
-    ChunkPos { x: s.viewers[viewer].center.x + x, z: s.viewers[viewer].center.z + z }
+    (s.viewers[viewer].place, ChunkPos { x: s.viewers[viewer].center.x + x, z: s.viewers[viewer].center.z + z })
 }
 
 fn LoaderState.finish(mut s: LoaderState, job: u64, move delivery: Delivery) {
-    let is_awaited = s.wanted.lookup(delivery.chunk.pos) is .Some(now) && now == .Some(job)
+    let key = (delivery.place, delivery.chunk.pos)
+    let is_awaited = s.wanted.lookup(key) is .Some(now) && now == .Some(job)
     if delivery.seed != s.seed || !is_awaited { return }
-    let _ = s.wanted.remove(delivery.chunk.pos)
-    s.done.insert(delivery.chunk.pos, move delivery)
+    let _ = s.wanted.remove(key)
+    s.done.insert(key, move delivery)
+    if !s.is_reached(key) { s.ready.push_back(key) }
 }
 
 pub fn Loader.order(l: Loader, orders: Orders) {
@@ -110,9 +138,12 @@ fn LoaderState.order(mut s: LoaderState, orders: Orders) {
     if orders.seed != s.seed {
         s.wanted.clear()
         s.done.clear()
+        s.far.clear()
+        s.ready.clear()
         s.seed = orders.seed
     }
-    if orders.radius != s.radius {
+    let is_resized = orders.radius != s.radius
+    if is_resized {
         s.radius = orders.radius
         let middle = ChunkPos { x: 0, z: 0 }
         let places = square(middle, orders.radius, .None)
@@ -120,30 +151,65 @@ fn LoaderState.order(mut s: LoaderState, orders: Orders) {
         s.steps = [(pos.x, pos.z) for pos in places]
     }
     for pos in orders.cancelled {
-        let _ = s.wanted.remove(pos)
-        let _ = s.done.remove(pos)
+        let _ = s.wanted.remove((orders.place, pos))
+        let _ = s.done.remove((orders.place, pos))
     }
-    for pos in orders.wanted { if !s.done.contains(pos) { s.wanted.insert(pos, .None) } }
+    let left: Vec<(ChunkPos, Option<ChunkPos>)> = []
     for (id, center) in orders.centers {
-        s.viewers.retain { v => v.id != id }
-        if center is .Some(place) { s.viewers.push(Viewer { id, center: place }) }
+        for v in s.viewers { if v.id == id && v.place == orders.place { left.push((v.center, center)) } }
+        s.viewers.retain { v => v.id != id || v.place != orders.place }
+        if center is .Some(pos) { s.viewers.push(Viewer { id, center: pos, place: orders.place }) }
     }
-    if !orders.centers.is_empty() { s.moved = .Some(([v.center for v in s.viewers], s.radius)) }
+    if !orders.centers.is_empty() && !s.moved.contains(orders.place) { s.moved.push(orders.place) }
+    for pos in orders.wanted { s.want((orders.place, pos)) }
+    for (old, new) in left { for pos in square(old, s.radius, new) { s.leave((orders.place, pos)) } }
+    if is_resized {
+        for key in [key for key in s.wanted.keys()] { s.leave(key) }
+        for key in [key for key in s.done.keys()] { s.leave(key) }
+    }
 }
 
-/// Up to `limit` finished chunks. When there are more, every player gets as many as the others.
+fn LoaderState.want(mut s: LoaderState, key: (u8, ChunkPos)) {
+    if s.done.contains(key) { return }
+    s.wanted.insert(key, .None)
+    let is_reached = false
+    for i in 0..s.viewers.len() {
+        if !s.viewers[i].reaches(key, s.radius) { continue }
+        is_reached = true
+        // Its cursor may be past the chunk already.
+        s.viewers[i].next = 0
+    }
+    if !is_reached { s.far.push_back(key) }
+}
+
+/// For a chunk that a viewer may have left behind.
+fn LoaderState.leave(mut s: LoaderState, key: (u8, ChunkPos)) {
+    if s.is_open(key) && !s.is_reached(key) { s.far.push_back(key) }
+    if s.done.contains(key) && !s.is_reached(key) { s.ready.push_back(key) }
+}
+
+/// Up to `limit` finished chunks. When there are more, every player gets as many as the others, and so do
+/// the chunks that no player reaches, all together.
 pub fn Loader.take(l: Loader, limit: u64 = MAX_ARRIVALS) -> Vec<Delivery> { l.state.with { mut s => s.take(limit) } }
 
 fn LoaderState.take(mut s: LoaderState, limit: u64) -> Vec<Delivery> {
     let taken: Vec<Delivery> = []
     if s.done.len() <= limit {
         for (_, delivery) in move std.mem.take(mut s.done).into_entries() { taken.push(move delivery) }
+        s.ready.clear()
         return taken
     }
     let next: Vec<u64> = Vec.filled(s.viewers.len(), 0u64)
     let has_more = true
     while has_more {
         has_more = false
+        while taken.len() < limit && s.ready.pop_front() is .Some(pos) {
+            if s.done.remove(pos) is .Some(delivery) {
+                taken.push(move delivery)
+                has_more = true
+                break
+            }
+        }
         for i in 0..s.viewers.len() {
             while next[i] < s.steps.len() && taken.len() < limit {
                 let pos = s.place(i, next[i])

@@ -1,0 +1,60 @@
+namespace worldgen
+
+/// A spawner with data, one without and a second one with data, in a row along x.
+priv const ROOM: str = "{DataVersion:4700,size:[3,1,1],entities:[],palette:[{Name:\"minecraft:spawner\"}],blocks:[{pos:[0,0,0],state:0,nbt:{id:\"minecraft:mob_spawner\",Delay:20s,SpawnData:{entity:{id:\"minecraft:skeleton\",NoAI:1b},weights:[1,2]}}},{pos:[1,0,0],state:0},{pos:[2,0,0],state:0,nbt:{Delay:7s}}]}"
+
+priv const ANY: str = "\"location_predicate\":{\"predicate_type\":\"minecraft:always_true\"},\"input_predicate\":{\"predicate_type\":\"minecraft:block_match\",\"block\":\"minecraft:spawner\"},\"output_state\":{\"Name\":\"minecraft:spawner\"}"
+
+priv fn appending(data: str) -> str { "{\"processor_type\":\"minecraft:rule\",\"rules\":[{$ANY,\"block_entity_modifier\":{\"type\":\"minecraft:append_static\",\"data\":$data}}]}" }
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? path)?
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+@tag("minecraft")
+test "a rule appends data to what the block has" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move folder)?
+        let root = "${folder.path()}/data/own"
+        std.sys.write_text("${folder.path()}/pack.mcmeta", "{\"pack\":{\"description\":\"\",\"min_format\":1,\"max_format\":1000}}")?
+        let husk = appending("{\"SpawnData\":{\"entity\":{\"id\":\"minecraft:husk\"},\"weights\":[3]}}")
+        // Only a change of data: a capped list has to count it.
+        let capped = "{\"processor_type\":\"minecraft:capped\",\"limit\":3,\"delegate\":${appending("{\"MaxNearbyEntities\":2}")}}"
+        write_file("$root/worldgen/processor_list/room.json", std.bytes.of_str("{\"processors\":[$husk,$capped]}"))?
+        write_file("$root/worldgen/feature/room.json", std.bytes.of_str("{\"type\":\"minecraft:template\",\"templates\":[{\"weight\":1,\"data\":{\"id\":\"own:room\",\"rotations\":[\"none\"]}}],\"processors\":\"own:room\"}"))?
+        let .Compound(fields) = nbt.Value.parse(ROOM)? else { return }
+        write_file("$root/structure/room.nbt", nbt.write_file(nbt.Root { fields }))?
+
+        let notes: Vec<str> = []
+        let packs = pack.Packs.new([pack.Pack.open("vanilla", ".papercut/minecraft", true, mut notes)?, pack.Pack.open("own", folder.path(), false, mut notes)?], mut notes)
+        let blocks = Blocks.read(BLOCK_REPORT)?
+        let g = Generator.new(Dimension.load(packs, blocks, "minecraft:normal", "minecraft:the_nether")?, 42)
+        let d = Decorator.load_with(packs, blocks, g.dimension, ["own:room"])?
+        let w = Worker.new(g)
+        let chunks: Vec<Chunk> = []
+        for i in 0..9i32 {
+            w.generate(g, i / 3, i % 3)
+            chunks.push(w.take_chunk(g, i / 3, i % 3))
+        }
+        let area = Area.new(chunks)
+        let _ = area.begin(g)
+        assert d.run(mut area, d.named.get("own:room") ?? 0, Pos { x: 20, y: 64, z: 20 })
+
+        let found: Vec<str> = []
+        for own in d.contents_of(area.chunks[4]) {
+            let kind = d.kinds()[own.kind.to_u64()]
+            let fields = kind.fields.clone()
+            d.add_own(own, mut fields)
+            found.push(nbt.Value.Compound(fields).compact())
+        }
+        // Sorted, because the order in which a template writes its blocks is not what this is about.
+        found.sort()
+        std.test.assert_eq("with data", found, [
+            "{Delay:20s,MaxNearbyEntities:2,SpawnData:{entity:{NoAI:1b,id:\"minecraft:husk\"},weights:[3]}}",
+            "{Delay:7s,MaxNearbyEntities:2,SpawnData:{entity:{id:\"minecraft:husk\"},weights:[3]}}",
+            "{MaxNearbyEntities:2,SpawnData:{entity:{id:\"minecraft:husk\"},weights:[3]}}",
+        ])
+    }
+}

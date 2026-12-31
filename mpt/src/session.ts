@@ -182,13 +182,21 @@ export class Session {
     return this.#probes.get(player)
   }
 
-  async spawn(type: string, pos: Place, data?: string, seed?: string): Promise<void> {
-    await this.#drive("spawn", { type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }) })
+  async spawn(type: string, pos: Place, data?: string, seed?: string, dimension?: string): Promise<void> {
+    await this.#drive("spawn", { type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }), ...(dimension !== undefined && { dimension }) })
   }
 
   /** What is inside every entity that is not a player, by rising id. */
-  async entities(): Promise<InnerEntity[]> {
-    return ((await this.#drive("entities", {})) as { entities: InnerEntity[] }).entities
+  async entities(dimension?: string): Promise<InnerEntity[]> {
+    return ((await this.#drive("entities", dimension === undefined ? {} : { dimension })) as { entities: InnerEntity[] }).entities
+  }
+
+  async blockState(pos: Pos, dimension?: string): Promise<string> {
+    return ((await this.#drive("block", { pos, ...(dimension !== undefined && { dimension }) })) as { state: string }).state
+  }
+
+  async setRights(player: string, level: number): Promise<void> {
+    await this.#drive("set_rights", { player, level })
   }
 
   async worldRandom(seed?: string): Promise<string> {
@@ -419,10 +427,12 @@ export class Session {
   }
 
   /** An empty world at tick 0, with all players back at the joining position. */
-  async reset(seed: string, test: string): Promise<void> {
+  async reset(seed: string, test: string, dimensions = false): Promise<void> {
     const start: TestStart = { at: Date.now(), test }
     if (this.#ports.tests) appendFileSync(this.#ports.tests, `${JSON.stringify(start)}\n`)
-    await this.#drive("reset", { seed })
+    // Only a new server restores the other dimensions.
+    if (dimensions) this.worn = true
+    await this.#drive("reset", { seed, ...(dimensions && { dimensions: true as const }) })
     this.tick = 0
     await this.#observe()
     for (const player of this.players) {
@@ -431,8 +441,8 @@ export class Session {
     }
   }
 
-  async scene(blocks: { pos: Pos; state: string }[]): Promise<void> {
-    await this.#drive("scene", { blocks })
+  async scene(blocks: { pos: Pos; state: string }[], dimension?: string): Promise<void> {
+    await this.#drive("scene", { blocks, ...(dimension !== undefined && { dimension }) })
   }
 
   /** With `counts` the driver handles exactly these packets, and later ones in a later step. */

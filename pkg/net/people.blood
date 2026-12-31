@@ -38,6 +38,7 @@ pub struct Body {
     pub sprinting: bool,
     pub flying: bool,
     pub is_alight: bool = false,
+    pub is_invisible: bool = false,
     pub mode: world.Mode,
     pub settings: Settings,
     /// The hand that eats or drinks. Changes of it go out on their own.
@@ -50,8 +51,6 @@ pub struct Person {
     pub player: world.PlayerId,
     pub old: Body,
     pub now: Body,
-    /// The hand of an arm that begins to move.
-    pub swung: Option<Hand>,
     /// What those have to know who see them from now on.
     pub tuned: Vec<entity.Tuned> = [],
     pub aura: world.Aura = world.Aura {},
@@ -68,47 +67,73 @@ pub struct People { pub present: Vec<Person>, pub gone: Vec<(world.PlayerId, wor
 /// Who sees whom after this tick. Costs nothing while nobody moves or does anything others see.
 pub fn look_around(mut seats: Vec<Seat>) -> People {
     let people = People { present: [], gone: [] }
-    if !seats.any({ s => s.touched || s.looks_anew }) { return people }
+    if !seats.any({ s => s.touched || s.asks || s.is_asked || s.swing_age > 0 }) { return people }
+    let setting_out: Vec<world.PlayerId> = []
+    for s in mut seats {
+        if !s.put_back { continue }
+        if s.shown is .Some(shown) && shown.place != s.place {
+            s.put_back = false
+            s.stir()
+            setting_out.push(s.player)
+        }
+    }
     for b in 0..seats.len() {
         if !seats[b].in_world { continue }
         let player = seats[b].player
         let touched = seats[b].touched
         let now = seats[b].body()
         let old = seats[b].shown ?? now
-        let changed = touched && (seats[b].swung.is_some() || old != now)
-        let person = Person { player, old, now, swung: seats[b].swung, appears_to: [], seen_by: [] }
+        // Vanilla shows them where they were put, and only then the step that ends the wait.
+        let sets_out = setting_out.any({ p => p == player })
+        if sets_out { now = Body { place: old.place, look: old.look, on_ground: old.on_ground, ..now } }
+        let changed = touched && old != now
+        let person = Person { player, old, now, appears_to: [], seen_by: [] }
         for v in 0..seats.len() {
-            if v == b || !seats[v].in_world || !(touched || seats[v].looks_anew) { continue }
-            let sees = !seats[b].vanished && !seats[v].is_blind() && seats[v].can_see(now)
-            if seats[v].seen.contains(player.raw) {
-                if !sees {
-                    seats[v].seen.remove(player.raw)
-                    people.gone.push((seats[v].player, player))
-                } else if changed { person.seen_by.push(seats[v].player) }
-            } else if sees {
+            let asks = seats[v].asks || seats[b].is_asked
+            if v == b || !seats[v].in_world || !(changed || asks) { continue }
+            let knows = seats[v].seen.contains(player.raw)
+            let sees = if asks { !(seats[v].put_back && seats[b].put_back) && !seats[b].vanished && seats[v].within == seats[b].within && seats[v].can_see(now) } else { knows }
+            if knows && !sees {
+                seats[v].seen.remove(player.raw)
+                people.gone.push((seats[v].player, player))
+            } else if knows && changed {
+                person.seen_by.push(seats[v].player)
+            } else if sees && !knows {
                 seats[v].seen.insert(player.raw)
                 person.appears_to.push(seats[v].player)
             }
         }
-        if !person.appears_to.is_empty() {
-            person.tuned = seats[b].tuned.clone()
-            person.aura = seats[b].aura.clone()
-            person.sight = seats[b].sight
-            person.ride = seats[b].ride.clone()
-        }
+        if !person.appears_to.is_empty() { person.introduce(seats[b]) }
         if touched { seats[b].shown = .Some(now) }
         if !person.appears_to.is_empty() || !person.seen_by.is_empty() { people.present.push(move person) }
     }
     for s in mut seats {
-        s.touched = false
-        s.looks_anew = false
+        s.touched = setting_out.any({ p => p == s.player })
         s.swing_age = if s.swung.is_some() { 1 } else if s.swing_age == 0 || s.swing_age > HALF_WHACK { 0 } else { s.swing_age + 1 }
         s.swung = .None
     }
     people
 }
 
+/// Adds what only those have to know who have not seen him.
+priv fn Person.introduce(mut p: Person, seat: Seat) {
+    p.tuned = seat.tuned.clone()
+    p.aura = seat.aura.clone()
+    p.sight = seat.sight
+    p.ride = seat.ride.clone()
+}
+
+/// He as this viewer sees him for a moment, before the viewer goes elsewhere in the same tick.
+fn Seat.glimpse(s: Seat, viewer: Seat) -> Option<Person> {
+    let now = s.body()
+    if s.vanished || s.within != viewer.within || !viewer.can_see(now) { return .None }
+    let person = Person { player: s.player, old: now, now, appears_to: [viewer.player], seen_by: [] }
+    person.introduce(s)
+    .Some(move person)
+}
+
 priv fn Seat.can_see(s: Seat, body: Body) -> bool {
+    if s.vanished { return false }
     if body.mode == .Spectator && s.mode != .Spectator { return false }
     let x = body.place.x - s.place.x
     let z = body.place.z - s.place.z
@@ -146,14 +171,20 @@ fn aura_fields(data: GameData, aura: world.Aura) -> Vec<DataField> {
 
 fn absorption_field(left: f32) -> DataField { DataField { number: FIELD_ABSORPTION, value: .Float { value: left } } }
 
-pub fn put_changes(mut out: std.bytes.Bytes, data: GameData, looks: ItemLooks, person: Person) {
-    let c = data.packets.play_out
-    let Person { player, old, now, swung, .. } = person
+/// All but what he wears, which is told after everything about creatures.
+pub fn put_changes(mut out: std.bytes.Bytes, data: GameData, person: Person) {
+    let Person { player, old, now, .. } = person
     let id = entity(player)
     put_movement(mut out, data, id, old, now)
-    if has_other_looks(old, now) { c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields: shape_of(now) } }) }
-    put_outfit(mut out, data, looks, player.raw.to_i32(), old.outfit, now.outfit)
-    if swung is .Some(hand) { c.put(mut out, swing_of(player, hand)) }
+    if has_other_looks(old, now) { data.packets.play_out.put(mut out, .SetEntityData { entity: id, data: EntityData { fields: shape_of(now) } }) }
+}
+
+/// Vanilla also says where somebody stands who came from another dimension, and always that it is on the ground.
+fn put_arrival(mut out: std.bytes.Bytes, data: GameData, person: Person) {
+    let now = person.now
+    data.packets.play_out.put(mut out, .EntityPositionSync {
+        entity: entity(person.player), route: .Straight { place: now.place }, look: now.look, head_yaw: now.look.yaw, on_ground: true,
+    })
 }
 
 /// What nobody knows who sees the player for the first time.
@@ -167,7 +198,7 @@ fn breath_and_frost(sight: world.Sight) -> Vec<DataField> {
 /// The fields that are different now, for those who knew the player as he was.
 fn sight_fields(body: Body, old: world.Sight, now: world.Sight) -> Vec<DataField> {
     let fields: Vec<DataField> = []
-    if old.is_alight != now.is_alight { fields.push(flags_field(body)) }
+    if (old.is_alight, old.is_invisible) != (now.is_alight, now.is_invisible) { fields.push(flags_field(body.flags())) }
     if old.air != now.air { fields.push(air_field(now.air)) }
     if old.frost != now.frost { fields.push(frost_field(now.frost)) }
     if old.health != now.health { fields.push(health_field(now.health)) }
@@ -216,17 +247,20 @@ priv fn has_other_looks(a: Body, b: Body) -> bool {
         || a.settings.skin != b.settings.skin || a.settings.left_handed != b.settings.left_handed
 }
 
-priv fn flags_field(body: Body) -> DataField {
-    let flags: u8 = (if body.sneaking { SNEAKING } else { 0 }) | (if body.sprinting { SPRINTING } else { 0 })
-        | (if body.mode == .Spectator { INVISIBLE } else { 0 }) | (if body.is_alight { ALIGHT } else { 0 })
-    DataField { number: FIELD_FLAGS, value: .Byte { value: flags } }
+fn Body.flags(body: Body) -> u8 {
+    (if body.sneaking { SNEAKING } else { 0 }) | (if body.sprinting { SPRINTING } else { 0 })
+        | (if body.mode == .Spectator || body.is_invisible { INVISIBLE } else { 0 }) | (if body.is_alight { ALIGHT } else { 0 })
 }
+
+fn flags_of(sight: world.Sight) -> u8 { (if sight.is_alight { ALIGHT } else { 0 }) | (if sight.is_invisible { INVISIBLE } else { 0 }) }
+
+fn flags_field(flags: u8) -> DataField { DataField { number: FIELD_FLAGS, value: .Byte { value: flags } } }
 
 /// The entity data that can change.
 priv fn shape_of(body: Body) -> Vec<DataField> {
     let pose = if body.sneaking && !body.flying { CROUCHING } else { STANDING }
     [
-        flags_field(body),
+        flags_field(body.flags()),
         DataField { number: FIELD_POSE, value: .Pose { value: VarInt(pose) } },
         DataField { number: FIELD_MAIN_HAND, value: .Arm { value: VarInt(if body.settings.left_handed { 0 } else { 1 }) } },
         DataField { number: FIELD_SKIN, value: .Byte { value: body.settings.skin } },

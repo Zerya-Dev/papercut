@@ -2,9 +2,9 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome,
+  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, GameMode, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome, Key
 } from "./protocol.ts"
-import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract } from "./blocks.ts"
+import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract, PACK_FORMAT } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
 import { RpcError } from "./rpc.ts"
 import { Digest } from "./result.ts"
@@ -36,6 +36,8 @@ export interface Options<Name extends string = string> {
   timeout?: number
   /** For what is random in vanilla too: plays the test this often and compares the numbers it checks by distribution. */
   repeat?: number
+  /** For a test that leaves the overworld. Its server keeps chunks that nobody is near, and serves no other test. */
+  dimensions?: boolean
 }
 
 /** An entity as a player sees it, with its place in the scene. */
@@ -128,8 +130,16 @@ export interface Player {
   respawn(): Promise<void>
   sneak(on?: boolean): Promise<void>
   fly(on?: boolean): Promise<void>
+  /** Asks for a game mode, as the switcher that F3+F4 opens does. */
+  switchMode(mode: GameMode): Promise<void>
+  /** `tab` is the id of a root advancement, such as `minecraft:story/root`. */
+  openAdvancements(tab: string): Promise<void>
   /** Steers the vehicle that the player sits on to a place, as a client does in every tick. */
   drive(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
+  /** Rows the boat that the player steers, as a client tells the server which paddles move. */
+  paddle(left: boolean, right: boolean): Promise<void>
+  /** Holds these movement keys and no others, until the next call. */
+  keys(...held: Key[]): Promise<void>
   sprint(on?: boolean): Promise<void>
   /** Leaving takes no time, joining takes a tick. */
   leave(): Promise<void>
@@ -148,6 +158,8 @@ export interface Player {
   readonly gameMode: string
   /** Whether anything has hurt this player in this test. */
   readonly wasHurt: boolean
+  /** Where the player is, such as "overworld" or "the_nether". */
+  dimension(): string
 }
 
 /** Somebody who comes for a while and is not part of the test. What they see is only known when a test asks for it. */
@@ -169,7 +181,7 @@ export type Condition = Record<string, string> | (() => boolean)
 export interface Context<Name extends string = string> {
   scene: {
     /** Adds blocks to the scene. The server gets the whole scene at once, before the first action. */
-    place(blocks: Record<string, string>): Promise<void>
+    place(blocks: Record<string, string>, options?: { in?: string }): Promise<void>
     /**
      * Adds the blocks of a .schem, .litematic or structure .nbt file, by its path from the test file. Its lowest corner
      * comes to `at`, "0 0 0" by default.
@@ -181,7 +193,7 @@ export interface Context<Name extends string = string> {
      * Adds an entity between two ticks and returns the name under which a player will see it. `data` is written as in
      * the command `summon`. With a `seed`, a signed 64-bit integer, its random numbers are the same every time.
      */
-    spawn(type: string, pos: string, data?: string, options?: { seed?: string }): Promise<string>
+    spawn(type: string, pos: string, data?: string, options?: { seed?: string; in?: string }): Promise<string>
   }
   server: {
     /** Stops the server and starts it again with the same world. Afterwards nobody is in it. */
@@ -217,7 +229,9 @@ export interface Context<Name extends string = string> {
      * What the server knows about every entity but players at this moment, with all digits, by rising id. It is made to
      * find out why a mob goes another way, and few servers can tell it.
      */
-    entities(type?: string): Promise<InnerEntity[]>
+    entities(type?: string, options?: { in?: string }): Promise<InnerEntity[]>
+    /** The state of a block as the server knows it, in any dimension, such as "the_nether". */
+    block(pos: string, options?: { in?: string }): Promise<string>
     /**
      * Lets the game try to spawn one category of mobs in one chunk, `times` times in a row, from the world's source with
      * this seed. No caps and no rules are asked, and no tick passes. Without `keep`, each time's mobs are taken away.
@@ -225,6 +239,8 @@ export interface Context<Name extends string = string> {
     spawnInChunk(chunk: [x: number, z: number], category: SpawnCategory, options: { seed: string; times: number; keep?: boolean }): Promise<SpawnedInChunk>
     /** The state of the world's source in decimal. With a `seed` it gets that seed first, as `setSeed` of Java's `Random` does. */
     worldRandom(seed?: string): Promise<string>
+    /** Makes a player an operator of this level, from 1 to 4, or no operator with 0. Everyone starts with 4. */
+    rights(player: string, level: 0 | 1 | 2 | 3 | 4): Promise<void>
   }
   player: Player
   players: Record<Name, Player>
@@ -354,11 +370,13 @@ export class Run {
   readonly #names: readonly string[]
   readonly #seed: string
   readonly #room: RoomName | undefined
+  readonly #dimensions: boolean
   readonly #pause: Pause
   readonly #scene = new Map<string, { pos: Pos; state: string }>()
   readonly #present = new Set<string>()
   #clock: { stop(): void; start(): void } | undefined
   readonly #spawned = new Map<string, number>()
+  readonly #elsewhere: { dimension: string; blocks: { pos: Pos; state: string }[] }[] = []
   /** Slots that were filled since the last tick, which the player does not know yet. */
   readonly #given = new Set<string>()
   /** Players whose last move may be refused. */
@@ -381,6 +399,7 @@ export class Run {
     this.#names = options.players ?? DEFAULT_PLAYERS
     this.#seed = options.seed ?? "0"
     this.#room = options.room
+    this.#dimensions = options.dimensions ?? false
     this.#pause = pause
     forgetPlaces()
   }
@@ -460,7 +479,7 @@ export class Run {
   }
 
   async begin(): Promise<void> {
-    await this.#session.reset(this.#seed, this.#file.test.name)
+    await this.#session.reset(this.#seed, this.#file.test.name, this.#dimensions)
     for (const player of this.#names) {
       this.#begin({ tick: 0, kind: "join", player })
       this.#file.observed[player] = []
@@ -487,12 +506,12 @@ export class Run {
     const players = Object.fromEntries(this.#names.map((name) => [name, this.#player(name)]))
     return {
       scene: {
-        place: async (blocks) => this.place(blocks),
+        place: async (blocks, options) => this.place(blocks, options?.in),
         load: async (file, { at = "0 0 0" } = {}) => this.load(resolve(dirname(this.#file.test.file), file), parsePos(at)),
         floor: async (state, { size, y = 0 }) => this.place(square(state, size, y)),
-        spawn: (type, pos, data, { seed } = {}) => {
+        spawn: (type, pos, data, { seed, in: dimension } = {}) => {
           const call = new Call()
-          return this.#do(`spawn of ${type}`, () => this.#spawn(type, parsePlace(pos), data, seed, call))
+          return this.#do(`spawn of ${type}`, () => this.#spawn(type, parsePlace(pos), data, seed, call, dimension))
         },
       },
       server: {
@@ -540,10 +559,19 @@ export class Run {
             this.#begin({ tick: this.#session.tick, kind: "pack", name, files: texts }, call)
           })
         },
-        entities: (type) => this.#do("a look into the entities", () => this.#inside(type)),
+        entities: (type, options) => this.#do("a look into the entities", () => this.#inside(type, options?.in)),
+        block: (pos, options) => this.#do(`the block at ${pos}`, () => this.#blockAt(parsePos(pos), options?.in)),
         spawnInChunk: (chunk, category, { seed, times, keep = false }) => {
           const call = new Call()
           return this.#do(`spawning of ${category}`, () => this.#spawnInChunk({ chunk, category, seed, times, keep }, call))
+        },
+        rights: (player, level) => {
+          const call = new Call()
+          return this.#do(`the rights of ${player}`, async () => {
+            this.#require("rights", "cannot change the rights of a player")
+            this.#begin({ tick: this.#session.tick, kind: "rights", player, level }, call)
+            await this.#session.setRights(player, level)
+          })
         },
         worldRandom: (seed) => {
           const call = new Call()
@@ -588,7 +616,11 @@ export class Run {
       respawn: () => act({ kind: "respawn" }),
       sneak: (on = true) => act({ kind: "sneak", on }),
       fly: (on = true) => act({ kind: "fly", on }),
+      switchMode: (mode) => act({ kind: "switch-mode", mode }),
+      openAdvancements: (tab) => act({ kind: "advancement-tab", tab }),
       drive: async (place, look) => act({ kind: "drive", to: parsePlace(place), ...look }),
+      paddle: (left, right) => act({ kind: "paddle", left, right }),
+      keys: (...held) => act({ kind: "keys", held }),
       sprint: (on = true) => act({ kind: "sprint", on }),
       leave: () => {
         const call = new Call()
@@ -598,6 +630,7 @@ export class Run {
         const call = new Call()
         return this.#do(`${name} joining`, () => this.#join(name, call))
       },
+      dimension: () => view("entity").dimension,
       entities: (type) => [...view("entity").entities.values()].filter((entity) => !type || entity.type === type).map(shown),
       entity: (wanted) => {
         const entity = view("entity").entities.get(wanted)
@@ -683,9 +716,15 @@ export class Run {
     return view!
   }
 
-  async #inside(type?: string): Promise<InnerEntity[]> {
+  async #blockAt(pos: Pos, dimension: string | undefined): Promise<string> {
+    this.#require("dimensions", "cannot tell the blocks of a dimension")
+    return this.#session.blockState(add(pos, ORIGIN), dimension)
+  }
+
+  async #inside(type?: string, dimension?: string): Promise<InnerEntity[]> {
     this.#require("entities", "cannot show what is inside its entities")
-    const all = await this.#session.entities()
+    if (dimension !== undefined) this.#require("dimensions", "has one dimension only")
+    const all = await this.#session.entities(dimension)
     return all.filter((entity) => !type || entity.type === type).map(({ pos, path, ...entity }) => ({
       ...entity,
       pos: subtract(pos, ORIGIN),
@@ -710,10 +749,11 @@ export class Run {
     if (!capabilities.includes(capability)) throw new Failure("unsupported", `${engine} ${missing}`)
   }
 
-  async #spawn(type: string, pos: Place, data: string | undefined, seed: string | undefined, call: Call): Promise<string> {
+  async #spawn(type: string, pos: Place, data: string | undefined, seed: string | undefined, call: Call, dimension?: string): Promise<string> {
+    if (dimension !== undefined) this.#require("dimensions", "has one dimension only")
     if (seed !== undefined) this.#require("seeded-mobs", "cannot give an entity a seed")
-    this.#begin({ tick: this.#session.tick, kind: "spawn", type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }) }, call)
-    await this.#session.spawn(type, add(pos, ORIGIN), data, seed)
+    this.#begin({ tick: this.#session.tick, kind: "spawn", type, pos, ...(data !== undefined && { data }), ...(seed !== undefined && { seed }), ...(dimension !== undefined && { dimension }) }, call)
+    await this.#session.spawn(type, add(pos, ORIGIN), data, seed, dimension)
     const seen = (this.#file.probes?.[this.#names[0]!] ?? []).filter(
       (probe) => probe.kind === "entity" && probe.change === "appear" && probe.type === type,
     )
@@ -872,9 +912,12 @@ export class Run {
     return result
   }
 
-  place(blocks: Record<string, string>): void {
+  place(blocks: Record<string, string>, dimension?: string): void {
     if (this.#ready) throw new Failure("error", "place the whole scene before the first action")
-    this.#add(Object.entries(blocks).map(([position, state]) => ({ pos: parsePos(position), state: normalizeState(state) })))
+    const placed = Object.entries(blocks).map(([position, state]) => ({ pos: parsePos(position), state: normalizeState(state) }))
+    if (dimension === undefined) return this.#add(placed)
+    this.#require("dimensions", "has one dimension only")
+    this.#elsewhere.push({ dimension, blocks: placed })
   }
 
   load(path: string, at: Pos): void {
@@ -904,6 +947,9 @@ export class Run {
         if (error instanceof RpcError && error.code === "invalid") throw new Failure("setup-failed", `scene refused: ${error.message}`)
         throw error
       }
+    }
+    for (const { dimension, blocks } of this.#elsewhere) {
+      await this.#session.scene(blocks.map(({ pos, state }) => ({ pos: add(pos, ORIGIN), state })), dimension)
     }
     const loose = looseWires(Object.fromEntries(blocks.map(({ pos, state }) => [formatPos(pos), state])))
     if (loose.length) this.#file.notes = [...(this.#file.notes ?? []), noteOnWires(this.#file.test.name, loose)]
@@ -1124,9 +1170,6 @@ function noteOnWires(test: string, [first, ...others]: string[]): string {
   const more = others.length ? ` and ${others.length} more` : ""
   return `${test}: the wire at ${first}${more} has an open side towards something that it connects to in a game. Name its sides, such as "east=side", or "east=none" if the test needs that`
 }
-
-/** The data pack format of the Minecraft version that the tests are for. */
-const PACK_FORMAT = 129
 
 function packFiles(files: Readonly<Record<string, unknown>>): Record<string, string> {
   const usual = { "pack.mcmeta": { pack: { description: "", min_format: PACK_FORMAT, max_format: PACK_FORMAT } } }

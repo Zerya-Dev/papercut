@@ -1,0 +1,141 @@
+/// Reads which dimensions there are, for `Blocks.dimensions`.
+namespace world
+
+const DIMENSION_FILES: str = "dimension"
+const DIMENSION_TYPES: str = "dimension_type"
+const PRESETS: str = "worldgen/world_preset"
+const NORMAL_PRESET: str = "minecraft:normal"
+const NOISE_SETTINGS: str = "worldgen/noise_settings"
+const DAYLIGHT: str = "minecraft:day"
+/// Vanilla has them in this order, and others follow by name.
+const FIRST_DIMENSIONS: [str; 3] = ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"]
+/// The place of the overworld among them.
+pub const OVERWORLD_PLACE: u8 = 0
+
+@derive(Eq, Show)
+pub struct Dimension {
+    pub id: str,
+    /// Clients know what it looks like by this name.
+    pub type: str,
+    pub heights: Heights,
+    /// Without `damp`: a source knows that, and a world without a source has one biome.
+    pub climate: Climate,
+    /// So many blocks of the overworld are one here.
+    pub scale: f64 = 1.0,
+    /// Portals are built below this many blocks above the lowest one.
+    pub logical_height: i32 = 384,
+    pub is_flat: bool = false,
+    /// What `/time` tells and sets here.
+    pub clock: Option<str> = .None,
+}
+
+fn Dimension.overworld() -> Dimension {
+    Dimension { id: FIRST_DIMENSIONS[0].clone(), type: FIRST_DIMENSIONS[0].clone(), heights: OVERWORLD, climate: Climate {}, clock: .Some(OVERWORLD_CLOCK.clone()) }
+}
+
+pub fn Blocks.find_dimension(blocks: Blocks, id: str) -> Option<u8> {
+    let full = pack.full_id(id)
+    if blocks.dimensions.find_index({ d => d.id == full }) is .Some(i) { .Some(i.to_u8()) } else { .None }
+}
+
+/// What a dimension without a source consists of.
+// TODO: mobs, loot and clients still take all of them for plains.
+fn Blocks.bare_biome(blocks: Blocks, place: u8) -> u16 {
+    let name = match blocks.dimension(place).id { "minecraft:the_nether" => "minecraft:nether_wastes", "minecraft:the_end" => "minecraft:the_end", _ => return blocks.plains }
+    if blocks.items.components.registries.number(item.BIOMES, name) is .Some(number) { number.to_u16() } else { blocks.plains }
+}
+
+/// The overworld for a number that no dimension has.
+pub fn Blocks.dimension(blocks: Blocks, place: u8) -> view Dimension from { blocks } {
+    if place.to_u64() < blocks.dimensions.len() { blocks.dimensions[place.to_u64()] } else { blocks.dimensions[0] }
+}
+
+/// A file of a pack goes before the one with the same name in the preset, as in vanilla.
+fn Blocks.read_dimensions(mut blocks: Blocks, packs: pack.Packs) needs { std.sys.Fs } fails { pack.BadPack } {
+    let found: Vec<Dimension> = []
+    if packs.list(PRESETS).contains(NORMAL_PRESET) {
+        let file = packs.read(PRESETS, NORMAL_PRESET)?
+        blocks.sign_text(file.text)
+        let root = file.json()?.root().to_value()
+        if root.get_view("dimensions") is .Some(.Object { keys, values }) { for i in 0..keys.len() { found.push(blocks.read_dimension(packs, file, pack.full_id(keys[i]), values[i])?) } }
+    }
+    for id in packs.list(DIMENSION_FILES) {
+        let file = packs.read(DIMENSION_FILES, id)?
+        blocks.sign_text(file.text)
+        let one = blocks.read_dimension(packs, file, id, file.json()?.root().to_value())?
+        found.retain { d => d.id != id }
+        found.push(one)
+    }
+    if !found.any({ d => d.id == FIRST_DIMENSIONS[0] }) { found.push(Dimension.overworld()) }
+    found.sort_by { a, b => if a.rank() != b.rank() { a.rank().cmp(b.rank()) } else { pack.compare_ids(a.id, b.id) } }
+    if found.len() > MAX_DIMENSIONS { fail pack.BadPack { place: "", why: "there are ${found.len()} dimensions, and the most is $MAX_DIMENSIONS" } }
+    blocks.dimensions = found
+}
+
+const MAX_DIMENSIONS: u64 = 255
+/// The light in packets has a bit for each section and for one more at each end, which we keep in 64.
+const MOST_SECTIONS: i32 = 62
+
+fn Dimension.rank(d: Dimension) -> u64 { std.slice.find_index(FIRST_DIMENSIONS, { id => id == d.id }) ?? FIRST_DIMENSIONS.len() }
+
+fn Blocks.read_dimension(mut blocks: Blocks, packs: pack.Packs, file: pack.File, id: str, given: std.json.Value) -> Dimension needs { std.sys.Fs } fails { pack.BadPack } {
+    let type_id = pack.full_id(json_text(given, "type"))
+    if type_id == "minecraft:" { fail file.bad("$id has no type") }
+    let type_file = packs.read(DIMENSION_TYPES, type_id)?
+    blocks.sign_text(type_file.text)
+    let type = type_file.json()?.root().to_value()
+    let (bottom, height) = (whole_of(type_file, type.get_view("min_y"), -2032, 2031)?, whole_of(type_file, type.get_view("height"), 16, 4064)?)
+    if height > MOST_SECTIONS * 16 { fail type_file.bad("height is $height, and the most that we can tell clients about is ${MOST_SECTIONS * 16}") }
+    if bottom % 16 != 0 || height % 16 != 0 { fail type_file.bad("min_y and height have to be multiples of 16") }
+    let scale: f64 = if type.get_view("coordinate_scale") is .Some(n) { n.as_f64() ?? 1.0 } else { 1.0 }
+    if !(scale >= 0.00001 && scale <= 30000000.0) { fail type_file.bad("coordinate_scale is not from 0.00001 to 30000000") }
+    let climate = Climate {
+        has_sky: json_flag(type, "has_skylight"), has_days: has_day(type, packs)?, fast_lava: has_trait(type, "minecraft:gameplay/fast_lava"),
+        dries_water: has_trait(type, "minecraft:gameplay/water_evaporates"), eternal: json_text(type, "infiniburn").replace("#", ""),
+        gloom: gloom_of(type_file, type)?,
+    }
+    if given.get_view("generator") is .Some(generator) && generator.get_view("settings") is .Some(.Str { value }) {
+        let settings = packs.read(NOISE_SETTINGS, pack.full_id(value.clone()))?
+        blocks.sign_text(settings.text)
+        climate.sea_level = whole_of(settings, settings.json()?.root().to_value().get_view("sea_level"), -2032, 2032)?
+    }
+    let clock: Option<str> = if type.get_view("default_clock").is_some() { .Some(pack.full_id(json_text(type, "default_clock"))) } else { .None }
+    let is_flat = given.get_view("generator") is .Some(generator) && pack.full_id(json_text(generator, "type")) == "minecraft:flat"
+    let logical_height = if type.get_view("logical_height").is_some() { whole_of(type_file, type.get_view("logical_height"), 0, height.to_i64())? } else { height }
+    Dimension { id: id.clone(), type: type_id, is_flat, clock, heights: Heights { lowest: bottom >> 4, count: (height / 16).to_u32() }, climate, scale, logical_height }
+}
+
+fn json_flag(value: std.json.Value, name: str) -> bool { value.get_view(name) is .Some(field) && (field.as_bool() ?? false) }
+
+fn has_trait(type: std.json.Value, name: str) -> bool { type.get_view("attributes") is .Some(attributes) && json_flag(attributes, name) }
+
+fn gloom_of(file: pack.File, type: std.json.Value) -> entity.Gloom fails { pack.BadPack } {
+    let lamps = whole_of(file, type.get_view("monster_spawn_block_light_limit"), 0, 15)?.to_u8()
+    let .Some(level) = type.get_view("monster_spawn_light_level") else { fail file.bad("there is no monster_spawn_light_level") }
+    if level.get_view("type").is_none() { return entity.Gloom { lamps, least: whole_of(file, .Some(level), 0, 15)?, levels: .None } }
+    if json_text(level, "type") != "minecraft:uniform" { fail file.bad("of the light levels we only know minecraft:uniform") }
+    let least = whole_of(file, level.get_view("min_inclusive"), 0, 15)?
+    entity.Gloom { lamps, least, levels: .Some(whole_of(file, level.get_view("max_inclusive"), least.to_i64(), 15)? - least + 1) }
+}
+
+/// `timelines` is a tag, a name or a list of names.
+fn has_day(type: std.json.Value, packs: pack.Packs) -> bool needs { std.sys.Fs } fails { pack.BadPack } {
+    match type.get_view("timelines") {
+        .Some(.List { items }) => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(name) && pack.full_id(name.clone()) == DAYLIGHT { return true }
+            }
+            false
+        }
+        .Some(.Str { value }) => {
+            if !value.starts_with("#") { return pack.full_id(value.clone()) == DAYLIGHT }
+            let names = packs.list(TIMELINES)
+            let numbers: Map<str, u32> = Map.new()
+            for i in 0..names.len() { numbers.insert(names[i].clone(), i.to_u32()) }
+            let day = numbers.get_cloned_str(DAYLIGHT) ?? { return false }
+            let tags = packs.tags(TIMELINES, numbers, .Drop, mut [])?
+            std.slice.any(tags.get(pack.full_id(value[1..].clone())) ?? [], { number => number == day })
+        }
+        _ => false,
+    }
+}

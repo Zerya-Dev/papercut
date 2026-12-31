@@ -22,8 +22,9 @@ pub struct Point { pub x: f32, pub y: f32, pub z: f32 }
 @derive(Eq, Show, bind.Pack)
 pub enum Input {
     /// `level` says which commands the player may use, see `docs/commands.md`.
+    /// `is_listed` is whether he is an operator by name: only those hear what others do with commands.
     /// `saved` is empty for a new player and otherwise has one item. Every input would be as large as that without a list.
-    Join { player: PlayerId, uuid_high: u64, uuid_low: u64, name: str, level: u8, saved: Vec<Belongings> = [] }
+    Join { player: PlayerId, uuid_high: u64, uuid_low: u64, name: str, level: u8, saved: Vec<Belongings> = [], is_listed: bool = false }
     Leave { player: PlayerId }
     Move { player: PlayerId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool, flying: bool }
     /// `point` is where the clicked block was hit.
@@ -37,7 +38,8 @@ pub enum Input {
     HoldBlock { player: PlayerId, state: BlockState }
     /// What mobs see in the hands, as places in `entity.Rules.items`.
     HoldItems { player: PlayerId, main: u16, off: u16 }
-    Stand { player: PlayerId, sneaking: bool, sprinting: bool }
+    /// How he stands, and where his keys lead: 1 ahead and to the left, -1 back and to the right.
+    Stand { player: PlayerId, sneaking: bool, sprinting: bool, ahead: i8 = 0, aside: i8 = 0 }
     Attack { player: PlayerId, entity: i32 }
     /// The item in this hand is used on an entity.
     Interact { player: PlayerId, entity: i32, is_off_hand: bool }
@@ -81,8 +83,18 @@ pub enum Input {
     PressInWindow { player: PlayerId, window: u8, button: i32 }
     /// The client of a player on a vehicle says where that is.
     Drive { player: PlayerId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, on_ground: bool }
+    /// Which paddles of his boat he moves.
+    Row { player: PlayerId, left: bool, right: bool }
     /// He begins or stops to fly. A client that stands still says nothing else for a while.
     Fly { player: PlayerId, on: bool }
+    /// He looks at a tab of the advancements.
+    OpenTab { player: PlayerId, name: str }
+    /// Chosen from the menu of his client.
+    SwitchMode { player: PlayerId, mode: Mode }
+    /// The same two as in `Join`, for somebody who plays already.
+    SetRights { player: PlayerId, level: u8, is_listed: bool }
+    /// How many chunks around him his client asks for.
+    SeeFar { player: PlayerId, view: i32 }
 }
 
 /// Who did it, or nobody if a tool did.
@@ -94,7 +106,7 @@ pub fn Input.player(input: Input) -> Option<PlayerId> {
             | .ClickBag { player, .. } | .CloseBag { player } | .ThrowHeld { player, .. } | .SwapHands { player }
             | .PickBlock { player, .. } | .Respawn { player } | .UseItem { player, .. } | .LetGo { player } | .StandStill { player } | .Loaded { player }
             | .LayRecipe { player, .. } | .SeeRecipe { player, .. } | .ArrangeBook { player, .. }
-            | .Chat { player, .. } | .Command { player, .. } | .Complete { player, .. } | .WriteSign { player, .. } | .PressInWindow { player, .. } | .Drive { player, .. } | .Fly { player, .. } => .Some(player),
+            | .Chat { player, .. } | .Command { player, .. } | .Complete { player, .. } | .WriteSign { player, .. } | .PressInWindow { player, .. } | .Drive { player, .. } | .Row { player, .. } | .Fly { player, .. } | .OpenTab { player, .. } | .SwitchMode { player, .. } | .SetRights { player, .. } | .SeeFar { player, .. } => .Some(player),
         .ToolSetBlock { .. } => .None,
     }
 }
@@ -136,6 +148,10 @@ pub struct Spawn {
     pub points: i32 = 0,
     pub count: i32 = 1,
     pub has_gravity: bool = true,
+    /// Names for selectors.
+    pub tags: Vec<str> = [],
+    /// On the locator bar.
+    pub icon: Icon = Icon {},
     /// Only for falling blocks: what falls.
     pub state: BlockState = BlockState { id: 0 },
     pub leaves_item: bool = true,
@@ -143,6 +159,7 @@ pub struct Spawn {
     pub harm: Option<entity.Blow> = .None,
     /// Only for what flies, and all that it is but its place and `seed`.
     pub projectile: Option<entity.KeptProjectile> = .None,
+    pub vehicle: Option<entity.KeptVehicle> = .None,
     /// Only for TNT.
     pub charge: entity.Charge = entity.Charge {},
     /// Starts its random numbers anew after it was made, to compare it with vanilla.
@@ -176,10 +193,10 @@ pub enum MealSound { Own { sound: item.Heard }, Burp }
 @derive(Copy, Eq, Show)
 pub enum Sound { On, Off, Note { note: u8 } }
 
-/// A part of a message: text as it is, a number, a key of the client's language file, a list of names, an item in
-/// brackets and with its color, or data.
+/// A part of a message: text as it is, a number, a key of the client's language file, a list of names, words
+/// with a color each, an item in brackets and with its color, or data.
 @derive(Eq, Show)
-pub enum Word { Text { text: str }, Number { number: i64 }, Float { number: f32 }, Double { number: f64 }, Key { key: str }, FallingBlock { key: str }, Names { names: Vec<str> }, Item { name: item.Called, color: str }, Called { name: item.Called }, Enchantment { name: item.Called, color: str, level: Option<i32> }, Data { text: str } }
+pub enum Word { Text { text: str }, Number { number: i64 }, Float { number: f32 }, Double { number: f64 }, Key { key: str }, FallingBlock { key: str }, Names { names: Vec<str> }, Tinted { names: Vec<(str, Word)> }, Item { name: item.Called, color: str }, Called { name: item.Called }, Enchantment { name: item.Called, color: str, level: Option<i32> }, Data { text: str }, Advancement { title: nbt.Value, description: nbt.Value, is_challenge: bool } }
 
 /// What observers learn after a tick, in sending order. Block changes hold only the final state, as in vanilla.
 @derive(Eq, Show)
@@ -197,6 +214,8 @@ pub enum Output {
     PlayerMoved { player: PlayerId }
     /// The server moved the player, so the player must be told too.
     PlayerTeleported { player: PlayerId }
+    /// The same when he got on or off something, where he goes on to look his own way. The vehicle may have gone on since, but as in vanilla he is told where he sat down.
+    PlayerSeated { player: PlayerId, at: Spot }
     /// Who sits on this vehicle by now. He got on or off, so he learns it in order with where he is.
     RidersTold { player: PlayerId, vehicle: i32, riders: Vec<i32> }
     /// The same when the vehicle is gone, together with where he is now. It stands between the last events of the vehicle.
@@ -220,6 +239,12 @@ pub enum Output {
     RecipesLearned { player: PlayerId, recipes: Vec<u32> }
     /// All that he knows, to begin with or because the numbers changed.
     BookOpened { player: PlayerId }
+    /// By their places in `item.Advancements.list`.
+    ProgressTold { player: PlayerId, tidings: item.Tidings }
+    /// Everybody hears of it.
+    AdvancementEarned { key: str, words: Vec<Word> }
+    /// The tab that his screen shows from now on, or none.
+    TabChosen { player: PlayerId, name: Option<str> }
     /// There is too little to lay this one out.
     RecipeMissing { player: PlayerId, window: u8 = 0, recipe: u32 }
     RecipesForgotten { player: PlayerId, recipes: Vec<u32> }
@@ -259,6 +284,7 @@ pub enum Output {
     /// For everybody else.
     MealHeard { player: PlayerId, sound: MealSound, volume: f32, pitch: f32 }
     DifficultyChanged
+    SpawnMoved
     /// The rule `limited_crafting` changed.
     CraftingLimited
     /// The rule `immediate_respawn` changed.
@@ -271,8 +297,23 @@ pub enum Output {
     PlayerDied { player: PlayerId, key: str, words: Vec<Word> }
     /// He stands somewhere else now, with an empty bag.
     PlayerRespawned { player: PlayerId }
+    /// He went to the dimension of the last `Within`, and his client knows nothing of it yet. By the end of the tick he may be
+    /// somewhere else.
+    PlayerCrossed { player: PlayerId, at: Spot, yaw: f32, pitch: f32, by_portal: bool }
+    /// What comes after this happened in the dimension with this place in `Blocks.dimensions`, before it in the overworld.
+    Within { place: u8 }
+    /// Here players of this dimension hear what is new in their bags: after what they did, before what mobs do.
+    BagsTold
+    /// A blow ended his sprint before his client says so.
+    SprintEnded { player: PlayerId }
+    /// What is new on his locator bar.
+    Guided { player: PlayerId, news: Vec<Guide> }
+    /// The same for somebody who comes from another dimension, before his client knows where he is.
+    Greeted { player: PlayerId, news: Vec<Guide> }
     /// The body of somebody who died is gone, and he sees nothing any more.
     PlayerVanished { player: PlayerId }
+    /// He left the End for the first time, and is nowhere until he asks to come back.
+    CreditsRolled { player: PlayerId }
     /// Somebody fell on this block, so hard that it hurt.
     PlayerLanded { player: PlayerId, state: BlockState, damage: f32 }
     /// A tool hits the block for another tick.
@@ -291,7 +332,7 @@ pub enum Output {
     /// A falling block becomes this one, before the changes of the tick are told.
     BlockLanded { pos: BlockPos, state: BlockState }
     /// One of the client's sounds and effects, by its number.
-    Happened { pos: BlockPos, event: i32, detail: i32 }
+    Happened { pos: BlockPos, event: i32, detail: i32, is_global: bool = false }
     /// Everybody near hears this sound of the client from the middle of the block, or from its edge `toward` another one.
     BlockHeard { pos: BlockPos, sound: str, volume: f32, pitch: f32, toward: Option<Face> = .None }
     /// The world closed a window. What a player has open is in `Player.window`.
@@ -299,15 +340,20 @@ pub enum Output {
     SignOpened { player: PlayerId, pos: BlockPos, is_front: bool }
     /// Stands above the hotbar for a moment, in red or in white, in the words of the client's language file.
     Refused { player: PlayerId, key: str, words: Vec<Word>, is_red: bool = true }
-    ModeChanged { player: PlayerId, mode: Mode }
+    ModeChanged { player: PlayerId, mode: Mode, flying: bool }
+    /// He may use other commands now, or somebody has said again which.
+    RightsChanged { player: PlayerId, level: u8 }
     /// One of the sounds that clients have, with this number, at a block.
     Rang { except: Option<PlayerId>, pos: BlockPos, sound: u32, pitch: f32, from: entity.SoundCategory }
-    TimeChanged
+    /// Without a clock it is about all of them.
+    TimeChanged { clock: Option<str> }
     Entity { event: entity.Event }
     /// The texts that may stand from `at` on instead of the `length` characters there, counted as in Java.
     Completed { player: PlayerId, question: i32, at: u64, length: u64, texts: Vec<str> }
     /// The answer to a command, in the words of the client's language file.
     Reply { player: PlayerId, key: str, words: Vec<Word>, failed: bool }
+    /// An operator learns what somebody else did with a command.
+    Overheard { player: PlayerId, by: Word, key: str, words: Vec<Word> }
     /// A command that makes no sense from `at` on.
     Mistake { player: PlayerId, key: str, words: Vec<Word>, command: str, at: u64 }
 }

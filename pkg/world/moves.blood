@@ -42,6 +42,7 @@ fn World.begin_moves(mut w: World) {
     for i in 0..w.players.len() {
         let root = w.herd.rides.root_of(w.players[i].id.number())
         if w.herd.find(root) is .Some(v) { w.players[i].ride_start = .Some((root, w.herd.bodies[v].at)) }
+        if w.herd.vehicles.find(root) is .Some(v) { w.players[i].ride_start = .Some((root, w.herd.vehicles.list[v].body.at)) }
     }
 }
 
@@ -77,6 +78,7 @@ fn World.accepts_move(mut w: World, blocks: Blocks, i: u64, to: Arrival) -> bool
         w.players[i].walked += length
         if w.players[i].walked > LONGEST_WALK { return false }
     }
+    if !w.herd.vehicles.is_empty() && w.runs_into_vehicle(i, to.spot) { return false }
     !w.runs_into_block(blocks, i, to.spot, to.flying) && (!mode.is_mortal() || w.is_open_way(blocks, i, to))
 }
 
@@ -85,7 +87,7 @@ fn World.accepts_move(mut w: World, blocks: Blocks, i: u64, to: Arrival) -> bool
 fn World.is_open_way(w: World, blocks: Blocks, i: u64, to: Arrival) -> bool {
     let p = w.players[i]
     let scene: entity.Scene<Chunks> = entity.Scene {
-        terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.tick.to_i64(), version: w.shapes_version, moving: [],
+        terrain: w.chunks, rules: blocks.entities, people: w.people, tick: w.game.tick.to_i64(), version: w.shapes_version, moving: w.hulls(),
     }
     let low = std.num.max(p.height, w.fitting_height(blocks, to.spot) ?? 2)
     let start = entity.Box.around(entity.Spot { x: p.x, y: p.y, z: p.z }, PLAYER_HALF_WIDTH, BODY_HEIGHTS[low.to_u64()])
@@ -126,13 +128,13 @@ fn World.move_player(mut w: World, blocks: Blocks, i: u64, to: Arrival) {
         landing = w.players[i].arrive(to)
     } else {
         w.players[i].teleported = true
-        w.outputs.push(.PlayerTeleported { player: w.players[i].id })
+        w.game.outputs.push(.PlayerTeleported { player: w.players[i].id })
     }
     w.look_around(i, to)
     if w.players[i].mode.is_mortal() {
         if w.is_caught(blocks, i) { w.players[i].fall = 0.0 } else { w.land_player(blocks, i, landing) }
     }
-    w.learn_from_place(blocks, i)
+    w.heed_block(blocks, i)
 }
 
 /// Somebody who rides is where his vehicle is, whatever his client says.
@@ -147,17 +149,13 @@ fn World.look_around(mut w: World, i: u64, to: Arrival) {
 const CORRECTION_PAUSE: u64 = 20
 const VEHICLE_STEP: f64 = 1.0
 
-/// Whether the vehicle that he steers may be there. The same limits as for his own way, but from the place at the beginning of the tick.
-fn World.accepts_drive(mut w: World, blocks: Blocks, i: u64, v: u64, to: entity.Claim) -> bool {
-    let .Some((_, start)) = w.players[i].ride_start else { return false }
-    if to.at.minus(start).square() > LONGEST_MOVE * LONGEST_MOVE { return false }
+/// Whether the way to there is open for the vehicle that he steers.
+fn World.accepts_drive(mut w: World, blocks: Blocks, i: u64, body: entity.Body, step: f64, solids: [entity.Box], to: entity.Claim) -> bool {
     if w.leads_into_closed(i, Spot { x: to.at.x, y: to.at.y, z: to.at.z }) { return false }
-    let body = w.herd.bodies[v]
     let (from, goal) = (body.box(), entity.Box.around(to.at, body.half, body.height))
     if w.has_new_obstacle(blocks, slim(goal), .Some(slim(from))) { return false }
     let now = w.moment()
-    let step = std.num.max(w.herd.lives[v].value(.StepHeight), VEHICLE_STEP)
-    blocks.scene(w.chunks, w.people, [], now).is_open_way(from, to.at.minus(body.at), step)
+    blocks.scene(w.chunks, w.people, solids, now).is_open_way(from, to.at.minus(body.at), step)
 }
 
 /// What a body fills for `World.has_new_obstacle`.
@@ -172,28 +170,45 @@ fn slim(b: entity.Box) -> Box {
 fn World.drive(mut w: World, blocks: Blocks, i: u64, to: entity.Claim) {
     if w.players[i].teleported || w.players[i].leap == .Ordered || !w.is_riding(i) { return }
     let person = w.person(i)
-    let .Some(v) = w.herd.find(person.root) else { return }
-    if !w.herd.is_steered_by(blocks.entities, v, person) {
-        if to.at.minus(w.herd.bodies[v].at).square() <= 1.0 {
-            if w.tick - w.players[i].corrected <= CORRECTION_PAUSE && w.players[i].corrected != 0 { return }
-            w.players[i].corrected = w.tick
+    let boat = w.herd.vehicles.find(person.root)
+    let mob = w.herd.find(person.root)
+    if boat.is_none() && mob.is_none() { return }
+    let body = if boat is .Some(v) { w.herd.vehicles.list[v].body.clone() } else { w.herd.bodies[mob ?? 0].clone() }
+    let is_steering = if mob is .Some(v) { w.herd.is_steered_by(blocks.entities, v, person) } else { w.herd.rides.first_on(person.root) == .Some(person.id) }
+    if !is_steering {
+        if to.at.minus(body.at).square() <= 1.0 {
+            if w.game.tick - w.players[i].corrected <= CORRECTION_PAUSE && w.players[i].corrected != 0 { return }
+            w.players[i].corrected = w.game.tick
             w.players[i].changed = true
         }
-        w.put_vehicle_back(i, v)
+        w.put_vehicle_back(i, body)
         return
     }
-    let was_there = w.players[i].ride_start is .Some((root, _)) && root == person.root
-    if !was_there { return }
-    if !w.accepts_drive(blocks, i, v, to) { return w.put_vehicle_back(i, v) }
+    let .Some((root, start)) = w.players[i].ride_start else { return }
+    if root != person.root { return }
+    // The same limit as for his own way, but from the place at the beginning of the tick.
+    if to.at.minus(start).square() > LONGEST_MOVE * LONGEST_MOVE { return w.put_vehicle_back(i, body) }
+    let step = if mob is .Some(v) { std.num.max(w.herd.lives[v].value(.StepHeight), VEHICLE_STEP) } else { 0.0 }
+    let solids: Vec<entity.Box> = if boat is .Some(v) { w.solids_for(v) } else { [] }
+    if !w.accepts_drive(blocks, i, body, step, solids, to) {
+        body.yaw = to.yaw
+        body.pitch = to.pitch
+        if mob is .Some(v) { w.herd.bodies[v] = body.clone() }
+        if boat is .Some(v) { w.herd.vehicles.list[v].body = body.clone() }
+        return w.put_vehicle_back(i, body)
+    }
     let now = w.moment()
-    let scene = entity.Scene<Chunks> { shelf: .Some(blocks.shelf(w.variants)), ..blocks.scene(w.chunks, w.people, w.pistons.solids, now) }
-    w.herd.drive(scene, v, to)
+    let scene = entity.Scene<Chunks> { shelf: .Some(blocks.shelf(w.game.variants)), ..blocks.scene(w.chunks, w.people, w.pistons.solids, now) }
+    if mob is .Some(v) { w.herd.drive(scene, v, to) }
+    if boat is .Some(v) {
+        w.herd.drive_vehicle(scene, v, to)
+        w.renew_hull(v)
+    }
     w.take_seat(blocks, i)
     w.settle_rides(blocks)
     w.collect_events()
 }
 
-fn World.put_vehicle_back(mut w: World, i: u64, v: u64) {
-    let body = w.herd.bodies[v]
-    w.outputs.push(.VehiclePutBack { player: w.players[i].id, at: body.at, yaw: body.yaw, pitch: body.pitch })
+fn World.put_vehicle_back(mut w: World, i: u64, body: entity.Body) {
+    w.game.outputs.push(.VehiclePutBack { player: w.players[i].id, at: body.at, yaw: body.yaw, pitch: body.pitch })
 }

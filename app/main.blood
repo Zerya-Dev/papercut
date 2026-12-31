@@ -9,10 +9,9 @@ const VERSION: str = "0.1.0"
 /// Which players may use which commands, as in vanilla.
 const OPS: str = "ops.json"
 
-/// Instead of a dimension: one layer of stone, for whoever wants to build.
+/// Instead of a dimension: the overworld as one layer of stone, for whoever wants to build.
 const FLAT: str = "flat"
-const OVERWORLD: str = "overworld"
-const OTHER_DIMENSIONS: [str; 2] = ["the_nether", "the_end"]
+const OVERWORLD: str = "minecraft:overworld"
 const FLOOR: str = "minecraft:stone"
 const FLOOR_Y: i32 = 65
 /// Threads that make chunks leave some of the others to the tick and the network.
@@ -21,7 +20,7 @@ const OTHER_THREADS: u64 = 4
 const HEAPS: i32 = 4
 const FARTHEST_VIEW: i32 = 32
 
-const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--world FOLDER] [--dimension overworld|the_nether|the_end|flat] [--seed NUMBER] [--view CHUNKS] [--simulation CHUNKS] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
+const SERVER_USAGE: str = "usage: papercut [--port NUMBER] [--world FOLDER] [--dimension NAME|flat] [--seed NUMBER] [--view CHUNKS] [--simulation CHUNKS] [--control [FILE]] [--compression NUMBER], or papercut help for the commands"
 /// Turns compression off.
 const UNCOMPRESSED: i64 = -1
 
@@ -64,7 +63,8 @@ struct Settings {
     control: Option<str>,
     /// Packets of at least this many bytes are compressed.
     compression: Option<u64>,
-    dimension: str = OVERWORLD,
+    /// Where players begin, or `FLAT`. Without it they begin where the world says.
+    dimension: Option<str> = .None,
     /// Chosen by chance when there is none.
     seed: Option<i64> = .None,
     distances: world.Distances = world.Distances { view: 10, simulation: 10 },
@@ -81,10 +81,7 @@ fn settings_from(args: [str]) -> Settings fails { Refused } {
             "--world" => settings.world = if has_value { value } else { fail Refused { message: SERVER_USAGE } },
             "--control" => settings.control = .Some(if has_value { value } else { driver.CONTROL_FILE }),
             "--compression" => settings.compression = compression_from(value) ?? { fail Refused { message: SERVER_USAGE } },
-            "--dimension" => {
-                if value != FLAT && value != OVERWORLD && !std.slice.any(OTHER_DIMENSIONS, { d => d == value }) { fail Refused { message: SERVER_USAGE } }
-                settings.dimension = value
-            }
+            "--dimension" => settings.dimension = .Some(if has_value { value } else { fail Refused { message: SERVER_USAGE } }),
             "--seed" => settings.seed = .Some(std.num.parse_i64(value) ?? { fail Refused { message: "a seed is a whole number" } }),
             "--view" => settings.distances.view = distance_from(value)?,
             "--simulation" => settings.distances.simulation = distance_from(value)?,
@@ -149,24 +146,26 @@ fn drive(ready: str)
     let found: Option<save.Folder> = if kept.is_some() { save.open_folder(folder, std.sys.Clock.wall())? } else { .None }
     let lacks_ground = false
     if found is .Some(world) {
-        lacks_ground = world.level.ground(dimension_id(OVERWORLD), normal_dimensions(packs)?)? is .Normal
+        lacks_ground = world.level.ground(OVERWORLD, normal_dimensions(packs)?)? is .Normal
         for note in world.notes { notes.push(note.clone()) }
     }
     let level = if found is .Some(world) { world.level.clone() } else { test_level(0, world.GameState {}) }
+    level.settle(folder, ids_of(blocks))?
     // In tests players join at the same place in every world. The one of the file stays as it is.
-    let state = world.GameState { spawn: world.SPAWN, ..level.state() }
+    let state = world.GameState { spawn: world.SpawnPoint {}, ..level.state() }
     if kept.is_some() && found.is_none() { save.begin_folder(folder, mut level)? }
     for note in notes { std.sys.Stdio.eprintln(note) }
     // Nothing here may depend on real time, so nobody is kicked for silence and all chunks come at once.
     let options = net.Options { kick_silent: false, follow_pace: false }
     let network = net.Network.open(std.sys.SocketAddr.localhost(0), options)?
     defer net.Network.close(move network)
+    network.be_in(net.Dimension.all(blocks, true))
     let recording = std.sys.Fs.open("$ready.rec", .Truncate)?
     let last_marks = Mutex.new(marks)
     defer { let _ = Mutex.into_inner(move last_marks) }
     let entries = Mutex.new(data.entries)
     defer { let _ = Mutex.into_inner(move entries) }
-    let store = std.sync.Shared.new(save.Store.new(folder, dimension_id(OVERWORLD), world.OVERWORLD, world.Climate {}, names_of(blocks, biomes), state.spawn))
+    let store = std.sync.Shared.new(save.Store.new(folder, save.Room.all(blocks), names_of(blocks, biomes), state.spawn))
     defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
     let keeping = Mutex.new(Keeping { store: std.sync.Shared.share(store), cutter: save.Cutter.new(state.clone()), biomes })
     defer Keeping.release(Mutex.into_inner(move keeping))
@@ -178,7 +177,10 @@ fn drive(ready: str)
         if found.is_some() {
             let seed = level.seed()
             let chunks: Vec<world.Delivery> = []
-            for chunk in move read_all(store)? { chunks.push(world.Delivery.new(seed, move chunk)) }
+            for i in 0..engine.blocks.dimensions.len() {
+                let place = i.to_u8()
+                for chunk in move read_all(store, place)? { chunks.push(world.Delivery.new(seed, move chunk, place)) }
+            }
             engine.bring(chunks)?
         }
         let d = driver.Driver { engine, engine_version: VERSION, minecraft: MINECRAFT, saves: kept.is_some(), lacks_ground }
@@ -195,7 +197,7 @@ fn drive(ready: str)
                 code = 0
                 return
             }
-            let writer = fork { save.write_moments(store, level) }
+            let writer = fork { save.write_moments(store, level, state) }
             defer std.tasks.Task.join_ok(move writer)
             defer store.with { s => s.finish() }
             provide { driver.Keeper.Disk(keeping) } { d.serve(ready, datapacks)? }
@@ -204,8 +206,8 @@ fn drive(ready: str)
     }
 }
 
-fn read_all(store: std.sync.Shared<save.Store>) -> Vec<world.Chunk> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    match store.with({ s => s.try_all_chunks() }) {
+fn read_all(store: std.sync.Shared<save.Store>, place: u8) -> Vec<world.Chunk> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match store.with({ s => s.try_all_chunks(place) }) {
         .Ok(chunks) => chunks,
         .Err(e) => fail e,
     }
@@ -240,42 +242,51 @@ fn play(settings: Settings) -> u8
     let network = net.Network.open(std.sys.SocketAddr.localhost(settings.port), options)?
     defer net.Network.close(move network)
     let found = save.open_folder(settings.world, std.sys.Clock.wall())?
-    let dimension = dimension_id(settings.dimension)
-    let normal = normal_dimensions(packs)?
-    let ground: save.Ground = if found is .Some(world) { world.level.ground(dimension, normal)? } else if settings.dimension == FLAT { one_layer() } else { .Normal }
+    let wants_flat = settings.dimension == .Some(FLAT)
+    // Whoever names no dimension plays where the world begins.
+    let first: Option<u8> = .None
+    if settings.dimension is .Some(name) && !wants_flat {
+        first = .Some(blocks.find_dimension(name) ?? { fail Refused { message: "there is no dimension $name, only ${std.text.join(ids_of(blocks), ", ")}" } })
+    }
     if found is .Some(world) { for note in world.notes { notes.push(note.clone()) } }
-    let is_flat = ground is .Flat { .. }
-    if settings.dimension == FLAT && !is_flat { fail Refused { message: "the world in ${settings.world} is not flat" } }
     let seed = if found is .Some(world) { world.level.seed() } else { settings.seed ?? world.mix2(std.sys.Clock.wall().ns.to_u64(), 0).to_i64() }
     if settings.seed is .Some(wanted) && wanted != seed { notes.push("The world has the seed $seed, so --seed $wanted counts for nothing") }
-    let kind: world.SourceKind = match ground {
-        .Flat { layers, biome } => .Flat { heights: world.OVERWORLD, layers: states_of(layers, blocks)?, biome: biome_of(biome, biomes)? },
-        .Normal => terrain.kind_of(packs, dimension)?,
-    }
-    let source = open_terrain(kind, seed, blocks, packs, mut notes)?
-    defer terrain.release(move source)
-    for note in notes { std.sys.Stdio.eprintln(note) }
+    let normal = normal_dimensions(packs)?
     let level = if found is .Some(world) { world.level.clone() } else {
-        let spawn = if is_flat { world.SPAWN } else { find_dry_spawn(source, blocks, seed)? }
-        let dimensions = if ground is .Flat { layers, biome } { save.flat_overworld(layers, biome) } else { normal }
-        let new = save.Level.new(std.path.file_name(std.sys.Fs.resolve(settings.world)?) ?? "world", seed, dimension, dimensions, true, [], world.GameState { spawn })
-        save.begin_folder(settings.world, mut new)?
-        new
+        let wanted = normal.clone()
+        if wants_flat { lay_floor(mut wanted) }
+        save.Level.new(std.path.file_name(std.sys.Fs.resolve(settings.world)?) ?? "world", seed, blocks.dimension(first ?? world.OVERWORLD_PLACE).id, move wanted, true, [], world.GameState {})
     }
+    level.settle(settings.world, ids_of(blocks))?
+    let grounds = grounds_of(blocks, packs, level, normal, mut notes)?
+    let is_flat = grounds[0] is .Some(.Flat { .. })
+    if wants_flat && !is_flat { fail Refused { message: "the world in ${settings.world} is not flat" } }
+    let kinds = kinds_of(grounds, blocks, packs, biomes)?
+    let sources = open_terrain(seed, blocks, packs, settings.world, move kinds, mut notes)?
+    defer release_sources(move sources)
     let state = level.state()
-    // Whoever plays in another dimension than the one with the spawn begins there as in a new world.
-    let spawn = if level.spawn_dimension() == dimension { state.spawn } else { find_dry_spawn(source, blocks, seed)? }
-    state.spawn = spawn
-    let store = std.sync.Shared.new(save.Store.new(settings.world, dimension, source.with { s => s.heights }, source.with { s => s.climate.clone() }, names_of(blocks, biomes), spawn))
+    let is_elsewhere = first is .Some(place) && place != state.spawn.place
+    if found.is_none() || is_elsewhere {
+        let place = first ?? world.OVERWORLD_PLACE
+        state.spawn = world.SpawnPoint { place }
+        if place != world.OVERWORLD_PLACE || !is_flat { state.spawn.pos = find_dry_spawn(sources, blocks, packs, seed, place, mut notes)? }
+    }
+    if found.is_none() {
+        level.follow(level.state(), state, 0)
+        save.begin_folder(settings.world, mut level)?
+    }
+    for note in notes { std.sys.Stdio.eprintln(note) }
+    let store = std.sync.Shared.new(save.Store.new(settings.world, save.Room.all(blocks), names_of(blocks, biomes), state.spawn))
     defer std.sync.Shared.release_with(move store, { move s => save.Store.release(move s) })
-    let keeping = Keeping { store: std.sync.Shared.share(store), cutter: save.Cutter.new(level.state()), biomes }
+    let keeping = Keeping { store: std.sync.Shared.share(store), cutter: save.Cutter.new(state.clone()), biomes }
     defer Keeping.release(move keeping)
-    let origin = Origin { source: source.with { s => s.kind.clone() }, biomes: data.biomes.clone() }
+    let origin = Origin { source: provide { world.ChunkSource.OfAll(sources) } { world.ChunkSource.kind() }, biomes: data.biomes.clone() }
     let exchange = Exchange.new()
     defer Exchange.release(move exchange)
     let reloads = Reloads {}
     let live = driver.Live.new()?
-    network.be_in(net.Dimension { name: if is_flat { OVERWORLD } else { settings.dimension.clone() }, sea_level: source.with { s => s.sea_level }, is_flat, spawn })
+    network.be_in(net.Dimension.all(blocks, is_flat))
+    let start = blocks.dimension(state.spawn.place).id.clone()
     std.sys.Fs.make_dir_all(".papercut")?
     let recording_path = ".papercut/${std.sys.Clock.wall().ns / 1000000}.rec"
     let recording = std.sys.Fs.open(recording_path, .Truncate)?
@@ -285,7 +296,7 @@ fn play(settings: Settings) -> u8
     let loader = world.Loader.new()
     defer world.Loader.release(move loader)
     let code: u8 = 1
-    provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.Opened(source) } {
+    provide { world.Journal.Behind(recorder), driver.Players.Online(network), world.ChunkSource.OfAll(sources) } {
         provide { world.ChunkSource.Kept(store) } { scope {
             // Opened before other threads start, so that they inherit it and leave the signals to this one.
             let interrupts = std.sys.Signals.open([.Int, .Term])?
@@ -301,10 +312,10 @@ fn play(settings: Settings) -> u8
             defer std.sys.SignalWatcher.close(move interrupts) ?? ()
             if std.sys.Signals.poll_fd(interrupts) is .Some(signal) { live.stop_on(signal)? }
             defer live.close()
-            let engine = world.Engine.streamed(move blocks, seed, settings.distances, spawn)?
+            let engine = world.Engine.streamed(move blocks, seed, settings.distances, state.spawn.pos)?
             engine.be_saved()
             engine.go_on(state, true, new_identity()?)?
-            let keeper = fork { save.write_moments(store, level) }
+            let keeper = fork { save.write_moments(store, level, state) }
             defer std.tasks.Task.join_ok(move keeper)
             defer store.with { s => s.finish() }
             let makers = fork { make_chunks(loader) }
@@ -320,7 +331,7 @@ fn play(settings: Settings) -> u8
                 })?
                 std.sys.Stdio.eprintln("Every program on this machine can control this server, see papercut help")
             }
-            std.sys.Stdio.eprintln("Dimension: ${settings.dimension}, seed $seed")
+            std.sys.Stdio.eprintln("Players begin in $start, seed $seed")
             std.sys.Stdio.eprintln("Papercut for Minecraft $MINECRAFT is on 127.0.0.1:${network.port}, recording to $recording_path")
             network.load(data, false)
             defer say_goodbye(network)
@@ -334,7 +345,7 @@ fn play(settings: Settings) -> u8
                 engine.bring(loader.take())?
                 engine.tick(inputs)?
                 keeping.after_tick(mut engine)?
-                loader.order(engine.take_orders())
+                for place in engine.places() { loader.order(engine.take_orders(place)) }
                 if !live.deliver(mut engine) { break }
             }
             std.sys.Stdio.eprintln("Saving the world")
@@ -358,25 +369,50 @@ fn read_ops() -> Option<Vec<net.Op>> needs { std.sys.Fs, std.sys.Stdio } fails {
 }
 
 /// Starts the threads that all others use later. They have to leave the signals to the one that opens them in `play`.
-fn open_terrain(kind: world.SourceKind, seed: i64, blocks: world.Blocks, packs: pack.Packs, mut notes: Vec<str>) -> std.sync.Shared<terrain.Source>
+fn open_terrain(seed: i64, blocks: world.Blocks, packs: pack.Packs, folder: str, move kinds: Vec<Option<world.SourceKind>>, mut notes: Vec<str>) -> std.sync.Shared<terrain.Sources>
     needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, pack.BadPack }
 {
     let interrupts = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move interrupts) ?? ()
-    std.sync.Shared.new(terrain.Source.open(kind, seed, blocks, packs, mut notes)?)
+    let shelf = pack.Shelf { home: ".", folder: folder.clone(), ids: packs.ids() }
+    let sources = std.sync.Shared.new(terrain.Sources.new(seed, shelf, blocks, move kinds))
+    errdefer release_sources(move sources)
+    if sources.with({ s => s.try_open(world.OVERWORLD_PLACE, blocks, packs, mut notes) }) is .Err(bad) { fail bad }
+    sources
 }
 
 /// With its threads, as in `open_terrain`.
-fn find_dry_spawn(source: std.sync.Shared<terrain.Source>, blocks: world.Blocks, seed: i64) -> world.BlockPos
-    needs { std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError }
+fn find_dry_spawn(sources: std.sync.Shared<terrain.Sources>, blocks: world.Blocks, packs: pack.Packs, seed: i64, place: u8, mut notes: Vec<str>) -> world.BlockPos
+    needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, pack.BadPack }
 {
     let interrupts = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.SignalWatcher.close(move interrupts) ?? ()
-    provide { world.ChunkSource.Opened(source) } { world.find_spawn(blocks, seed) }
+    if sources.with({ s => s.try_open(place, blocks, packs, mut notes) }) is .Err(bad) { fail bad }
+    provide { world.ChunkSource.OfAll(sources) } { world.find_spawn(blocks, seed, place) }
 }
 
-fn one_layer() -> save.Ground {
-    .Flat { layers: [("minecraft:air", (FLOOR_Y - world.OVERWORLD.min_y()).to_u64()), (FLOOR, 1)], biome: "minecraft:plains" }
+fn release_sources(move sources: std.sync.Shared<terrain.Sources>) {
+    std.sync.Shared.release_with(move sources, { move s => terrain.Sources.release(move s) })
+}
+
+fn lay_floor(mut dimensions: nbt.Compound) {
+    let layers: [(str, u64); 2] = [("minecraft:air", (FLOOR_Y - world.OVERWORLD.min_y()).to_u64()), (FLOOR, 1)]
+    if save.flat_overworld(layers, "minecraft:plains").get(OVERWORLD) is .Some(flat) { dimensions.set(OVERWORLD, flat.to_owned()) }
+}
+
+/// What makes the chunks of each dimension.
+fn kinds_of(grounds: [Option<save.Ground>], blocks: world.Blocks, packs: pack.Packs, biomes: [str]) -> Vec<Option<world.SourceKind>> needs { std.sys.Fs } fails { pack.BadPack } {
+    let normal = terrain.kind_of(packs, OVERWORLD)?
+    let kinds: Vec<Option<world.SourceKind>> = []
+    for i in 0..grounds.len() {
+        let dimension = blocks.dimension(i.to_u8())
+        kinds.push(match grounds[i] {
+            .Some(.Flat { layers, biome }) => .Some(.Flat { heights: dimension.heights, layers: states_of(layers, blocks)?, biome: biome_of(biome, biomes)? }),
+            .Some(.Normal) => if normal is .Generated { version, .. } { .Some(.Generated { dimension: dimension.id.clone(), version }) } else { .None },
+            .None => .None,
+        })
+    }
+    kinds
 }
 
 fn states_of(layers: [(str, u64)], blocks: world.Blocks) -> Vec<u16> fails { pack.BadPack } {

@@ -1,0 +1,134 @@
+namespace world
+
+/// The one door for all triggers: something happened to a player of which he may have waited.
+fn World.heed(mut w: World, blocks: Blocks, i: u64, cause: item.Cause) {
+    let p = w.players[i]
+    let met = blocks.advancements.met_by(cause, p.progress, blocks.shelf(w.game.variants), p.bag)
+    for criterion in met {
+        // One of the others may have brought it already.
+        if !w.players[i].progress.has_done(blocks.advancements.criteria[criterion.to_u64()].of) { w.earn(blocks, i, criterion) }
+    }
+}
+
+/// What came into the slots since the last time.
+fn World.heed_bag(mut w: World, blocks: Blocks, i: u64) {
+    let new = w.players[i].progress.look_into(w.players[i].bag) ?? { return }
+    if new.is_empty() { w.heed(blocks, i, item.Cause { trigger: .BagChanged }) }
+    for stack in new { w.heed(blocks, i, item.Cause { trigger: .BagChanged, subject: stack.item.to_u32(), stack }) }
+}
+
+/// He came into this dimension from another one.
+fn World.heed_crossing(mut w: World, blocks: Blocks, i: u64, from: u8) {
+    if from == w.place { return }
+    let (here, there) = (item.name_code(blocks.dimensions[w.place.to_u64()].id), item.name_code(blocks.dimensions[from.to_u64()].id))
+    w.heed(blocks, i, item.Cause { trigger: .DimensionChanged, subject: here, from: there })
+}
+
+/// Once a second of his own time.
+fn World.heed_place(mut w: World, blocks: Blocks, i: u64) {
+    let p = w.players[i]
+    if (w.game.tick - p.born) % PLACE_CHECK_TICKS != 0 { return }
+    let pos = BlockPos.under(entity.Spot { x: p.x, y: p.y, z: p.z })
+    if !w.chunks.is_loaded(ChunkPos.of(pos)) { return }
+    w.heed(blocks, i, item.Cause { trigger: .Place, subject: w.chunks.biome_at(blocks.bare_biome(w.place), pos).to_u32() })
+}
+
+const PLACE_CHECK_TICKS: u64 = 20
+
+/// He meets a criterion, whatever the reason. Returns whether he had not met it before.
+fn World.earn(mut w: World, blocks: Blocks, i: u64, criterion: u32) -> bool {
+    if w.players[i].progress.has_met(criterion) { return false }
+    let is_done = w.players[i].progress.meet(blocks.advancements, criterion)
+    w.progress_changed(i)
+    if is_done { w.reward(blocks, i, blocks.advancements.criteria[criterion.to_u64()].of) }
+    true
+}
+
+fn World.progress_changed(mut w: World, i: u64) {
+    w.players[i].progress_sum = w.players[i].progress.code(mix2)
+    w.players[i].changed = true
+}
+
+fn World.reward(mut w: World, blocks: Blocks, i: u64, number: u32) {
+    let one = blocks.advancements.list[number.to_u64()]
+    w.give_points(i, one.rewards.experience)
+    for name in one.rewards.loot { w.reward_loot(blocks, i, name) }
+    let recipes = w.teach(blocks, i, one.rewards.recipes)
+    if !recipes.is_empty() { w.game.outputs.push(.RecipesLearned { player: w.players[i].id, recipes }) }
+    if one.rewards.function is .Some(name) && blocks.functions.numbers.get_cloned_str(name) is .Some(function) {
+        w.call(blocks, function, Source { level: FUNCTION_LEVEL, ..w.source_of(blocks, i) })
+    }
+    if one.display is .Some(display) && display.is_announced && w.game.shows_advancements {
+        let kind = match display.frame { .Task => "task", .Challenge => "challenge", .Goal => "goal" }
+        let words: Vec<Word> = [w.name_of(blocks, .Player { id: w.players[i].id }), advancement_word(blocks, number)]
+        w.game.outputs.push(.AdvancementEarned { key: "chat.type.advancement.$kind", words })
+    }
+}
+
+fn World.reward_loot(mut w: World, blocks: Blocks, i: u64, name: str) {
+    let table = blocks.loot.tables.get(blocks.loot.tables.find(name) ?? { return })
+    let r = table.source(0, w.game.seed, w.game.loot)
+    let p = w.players[i]
+    let about = About { kind: blocks.number_of_kind("player"), is_burning: p.plight.fire > 0, weapon: .None }
+    let stacks = w.rolled(blocks, table, entity.Spot { x: p.x, y: p.y, z: p.z }, item.Stack {}, true, .Some(about), mut r)
+    table.give_back(0, r, mut w.game.loot)
+    for stack in stacks { w.hand_over(blocks, i, stack) }
+}
+
+fn advancement_word(blocks: Blocks, number: u32) -> Word {
+    let one = blocks.advancements.list[number.to_u64()]
+    let .Some(display) = one.display else { return text_word(one.id) }
+    .Advancement { title: display.title.clone(), description: display.description.clone(), is_challenge: display.frame == .Challenge }
+}
+
+/// Before anything else in the player's own tick: what he earns in it, his client hears in the next one.
+fn World.run_progress(mut w: World, blocks: Blocks, i: u64) {
+    if w.players[i].is_deaf {
+        w.players[i].is_deaf = false
+        w.players[i].changed = true
+        return
+    }
+    w.heed(blocks, i, item.Cause { trigger: .Tick })
+    w.tell_progress(blocks, i, true)
+}
+
+fn World.tell_progress(mut w: World, blocks: Blocks, i: u64, has_toasts: bool) {
+    if !w.players[i].progress.has_news() { return }
+    let tidings = w.players[i].progress.take_tidings(blocks.advancements, has_toasts)
+    w.progress_changed(i)
+    if tidings is .Some(tidings) { w.game.outputs.push(.ProgressTold { player: w.players[i].id, tidings }) }
+}
+
+/// He opened a tab of the screen. Only a root with a display has one.
+fn World.open_tab(mut w: World, blocks: Blocks, i: u64, name: str) {
+    let number = blocks.advancements.find_id(name) ?? { return }
+    let one = blocks.advancements.list[number.to_u64()]
+    let tab: Option<u32> = if one.parent.is_none() && one.display.is_some() { .Some(number) } else { .None }
+    if tab == w.players[i].progress.tab { return }
+    w.players[i].progress.tab = tab
+    w.progress_changed(i)
+    w.game.outputs.push(.TabChosen { player: w.players[i].id, name: if tab.is_some() { .Some(one.id.clone()) } else { .None } })
+}
+
+/// After other packs came: progress goes by names, and every client gets all of it again.
+fn World.renumber_progress(mut w: World, before: Blocks, blocks: Blocks) {
+    for i in 0..w.players.len() {
+        w.players[i].progress.renumber(before.advancements, blocks.advancements)
+        w.tell_progress(blocks, i, true)
+        w.progress_changed(i)
+    }
+}
+
+/// Functions that advancements gave as a reward outside of a command.
+fn World.finish_rewards(mut w: World, blocks: Blocks, functions: Functions) {
+    if w.game.calls.is_empty() { return }
+    w.game.commands_left = MOST_COMMANDS
+    w.finish_calls(blocks, functions)
+}
+
+/// The block that he moved into, like water, which teaches boats.
+fn World.heed_block(mut w: World, blocks: Blocks, i: u64) {
+    let p = w.players[i]
+    let state = w.chunks.get(BlockPos { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() })
+    if state != BlockState.AIR { w.heed(blocks, i, item.Cause { trigger: .BlockEntered, subject: blocks.block_of(state).to_u32() }) }
+}

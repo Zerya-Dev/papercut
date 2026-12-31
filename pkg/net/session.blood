@@ -60,8 +60,6 @@ priv struct Session {
     dead: bool,
     deadline: u64,
     profile: Profile,
-    /// Which commands the player may use.
-    level: u8 = 0,
     settings: Settings,
     chunks: Set<world.ChunkPos>,
     awaits_keep_alive: bool,
@@ -85,7 +83,7 @@ struct Io {
     sessions: Map<u32, Session>,
     next_id: u32,
     /// From the first chunk that a player sees, until blocks mean something else.
-    lights: Option<light.Lights> = .None,
+    lights: Map<u8, light.Lights> = Map.new(),
     /// Everyone in the player list of the clients.
     listed: Map<u32, Listed>,
     /// Lent to one session after the other, and empty in between.
@@ -205,7 +203,7 @@ priv fn Network.serve_all(n: Network) needs { std.sys.Net, std.sys.Poll, std.sys
                     if copies.held > 0 { n.inbox.with { mut inbox => inbox.ahead.sub(copies) } }
                 }
                 .Data { data: next, looks_anew } => {
-                    if looks_anew { io.lights = .None }
+                    if looks_anew { io.lights.clear() }
                     io.renew(data, next, now)
                     data = next
                     data_room = data.room()
@@ -519,12 +517,12 @@ priv fn Session.finish_configuration(mut s: Session, data: GameData, now: u64) {
 priv fn Session.enter_world(mut s: Session, n: Network, id: u32, now: u64) {
     s.phase = .Entering
     s.deadline = now + KEEP_ALIVE_EVERY
-    s.level = n.options.rights.level_of(s.profile.uuid)
+    let rights = n.options.rights
     n.inbox.with { mut inbox =>
         // If the first left a tick after the second came, the others would lose the name of both.
         for m in mut inbox.mailboxes { if m.profile.uuid == s.profile.uuid { m.gone = true } }
         inbox.mailboxes.push(Mailbox {
-            player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: s.level, settings: s.settings,
+            player: world.PlayerId { raw: id }, profile: s.profile.clone(), level: rights.level_of(s.profile.uuid), is_listed: rights.lists(s.profile.uuid), settings: s.settings,
             received: 0, letters: [], bytes: 0, saved: std.mem.take(mut s.saved), announced: false, gone: false,
         })
     }
@@ -534,10 +532,16 @@ priv fn Session.enter_world(mut s: Session, n: Network, id: u32, now: u64) {
 priv struct News {
     player: Option<world.PlayerId>,
     not: Option<world.PlayerId> = .None,
+    /// The dimension of `chunk` and `near`.
+    within: u8 = world.OVERWORLD_PLACE,
     chunk: Option<world.ChunkPos>,
     near: Option<Near> = .None,
     /// One of `HerdNews.audiences`.
     audience: Option<u32> = .None,
+    /// One of `Frame.crossed`, which stands here for the packets of the player.
+    crossing: Option<u64> = .None,
+    /// Stands here for what is new in bags.
+    is_bag: bool = false,
     from: u64,
     to: u64,
 }
@@ -561,8 +565,6 @@ priv const BIG_FALL: f32 = 4.0
 priv const BLOCK_CHIPPED: i32 = 2019
 priv const BLOCK_HIT: i32 = 2020
 
-priv const SPARK_RANGE: f64 = 32.0
-
 /// How far cracks are seen.
 priv const CRACK_RANGE: f64 = 32.0
 
@@ -579,10 +581,10 @@ priv fn Near.covers(n: Near, place: Place) -> bool {
     x * x + y * y + z * z < n.range * n.range
 }
 
-priv fn reborn_as(frame: Frame, player: world.PlayerId) -> Option<(world.Mode, world.Experience)> {
-    for r in frame.reborn { if r.player == player { return .Some((r.mode, r.experience)) } }
-    .None
-}
+priv fn reborn_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.reborn.find_index({ r => r.returned.player == player }) }
+
+/// `is_told` is about the others.
+priv struct Thrown { player: world.PlayerId, velocity: entity.Spot, is_told: bool = false }
 
 priv fn watchers(f: Frame, player: world.PlayerId) -> Option<u32> {
     for w in f.watched { if w.0 == player { return .Some(w.1) } }
@@ -590,14 +592,25 @@ priv fn watchers(f: Frame, player: world.PlayerId) -> Option<u32> {
 }
 
 priv fn place_of(frame: Frame, player: world.PlayerId) -> Place {
-    for p in frame.places { if p.0 == player { return p.1 } }
+    for p in frame.places { if p.player == player { return p.place } }
     JOINING_PLACE
+}
+
+priv fn within_of(frame: Frame, player: world.PlayerId) -> u8 {
+    for p in frame.places { if p.player == player { return p.within } }
+    world.OVERWORLD_PLACE
 }
 
 /// How somebody plays who joins in this frame.
 priv fn mode_in(frame: Frame, player: world.PlayerId) -> world.Mode { if return_in(frame, player) is .Some(at) { frame.returned[at].mode } else { .Creative } }
 
 priv fn return_in(frame: Frame, player: world.PlayerId) -> Option<u64> { frame.returned.find_index({ r => r.player == player }) }
+
+/// Who joined after this player in the same tick.
+priv fn later_than(joined: [u32], id: u32) -> Vec<u32> {
+    let .Some(at) = joined.find_index({ other => other == id }) else { return [] }
+    joined[at + 1..].to_vec()
+}
 
 /// Sends one finished tick to every player.
 fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u64) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
@@ -609,15 +622,30 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
     // Any number will do: the client picks one of a sound's variants with it.
     let seed = frame.tick
     let mob_events: u64 = 0
+    let next_arm = 0u64
     let takings: u64 = 0
     let sights: u64 = 0
-    // As in vanilla, everybody hears of their velocity after what else changed about them.
-    let thrown: Vec<(world.PlayerId, entity.Spot)> = []
+    // As in vanilla, others hear of somebody's velocity before what else changed about him, and he himself after.
+    let thrown: Vec<Thrown> = []
     // Somebody hears of his own health after everything that he sees.
     let healths: Vec<News> = []
-    for output in frame.outputs {
+    let experiences: Vec<News> = []
+    let within = world.OVERWORLD_PLACE
+    let placed = 0u64
+    for at in 0..frame.outputs.len() {
+        while next_arm < frame.arms.len() && frame.arms[next_arm].output == at {
+            let from = news.len()
+            packets.put(mut news, swing_of(frame.arms[next_arm].player, frame.arms[next_arm].hand))
+            pieces.push(News { player: .None, chunk: .None, audience: .Some(frame.arms[next_arm].who), from, to: news.len() })
+            next_arm += 1
+        }
         let from = news.len()
-        match output {
+        while placed < pieces.len() {
+            pieces[placed].within = within
+            placed += 1
+        }
+        match frame.outputs[at] {
+            .Within { place } => { within = place },
             .BlockChanged { pos, state } => {
                 packets.put(mut news, PlayOut.block_update(data.blocks, pos, state))
                 pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
@@ -682,7 +710,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     packets.put(mut news, .HurtAnimation { entity: entity(player), tilt: angle })
                     pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
                 }
-                thrown.push((player, velocity))
+                thrown.push(Thrown { player, velocity })
             },
             .PlayerBlown { player, push } => {
                 packets.put(mut news, .AddEntityMotion { entity: entity(player), motion: motion_of(push) })
@@ -704,6 +732,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .EntityEvent { entity: player.raw.to_i32(), event: POOF })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
             },
+            .CreditsRolled { player } => {
+                packets.put(mut news, .GameEvent { event: CREDITS, value: 1.0 })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
             .BlockStruck { pos, face, is_loud } => {
                 packets.put(mut news, .LevelEvent { event: if is_loud { BLOCK_HIT } else { BLOCK_CHIPPED }, pos, detail: face.index().to_i32(), is_global: false })
                 pieces.push(News { player: .None, chunk: .None, near: .Some(Near.event(pos)), from, to: news.len() })
@@ -714,7 +746,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .ExperienceChanged { player, bar, level, total } => {
                 packets.put(mut news, PlayOut.experience(world.Experience { level, bar, total }))
-                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+                experiences.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .LevelReached { player, level } => {
                 let volume = LEVEL_VOLUME * std.num.min(level, LOUDEST_LEVEL).to_f32() / LOUDEST_LEVEL.to_f32()
@@ -759,6 +791,8 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .AuraChanged { player, aura } => {
+                // It goes along with his first sight.
+                if reborn_in(frame, player).is_some() && aura.is_seen() { continue }
                 packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields: aura_fields(data, aura) } })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
             },
@@ -768,7 +802,16 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .PlightSeen { player, .. } => {
                 if sights == frame.sights.len() { continue }
-                packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields: frame.sights[sights].clone() } })
+                for t in mut thrown {
+                    if t.player != player || t.is_told { continue }
+                    packets.put(mut news, .SetEntityMotion { entity: entity(t.player), motion: motion_of(t.velocity) })
+                    pieces.push(News { player: .None, not: .Some(player), chunk: .None, audience: watchers(frame, player), from, to: news.len() })
+                    from = news.len()
+                    t.is_told = true
+                }
+                let fields = frame.sights[sights].clone()
+                if reborn_in(frame, player) is .Some(k) && frame.reborn[k].returned.aura.is_seen() { fields.append_move(aura_fields(data, frame.reborn[k].returned.aura)) }
+                packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields } })
                 pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
                 sights += 1
             },
@@ -789,6 +832,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .DifficultyChanged => {
                 packets.put(mut news, PlayOut.difficulty(frame.difficulty))
+                pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
+            },
+            .SpawnMoved => {
+                packets.put(mut news, PlayOut.spawn_point(options, frame.spawn))
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
             .PlayerDied { player, key, words } => {
@@ -862,14 +909,9 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, PlayOut.sound(PlaceSound { event: sound.to_i32(), pitch, category: category_number(source) }, pos, seed))
                 pieces.push(News { player: .None, not: except, chunk: .None, near: .Some(Near.sound(pos, 1.0)), from, to: news.len() })
             },
-            .Happened { pos, event, detail } => {
-                packets.put(mut news, .LevelEvent { event, pos, detail, is_global: false })
-                pieces.push(News { player: .None, chunk: .None, near: .Some(Near.event(pos)), from, to: news.len() })
-            },
-            .ArmMoved { player, .. } => {
-                let .Some(at) = frame.arms.find_index({ arm => arm.0 == player }) else { continue }
-                packets.put(mut news, swing_of(player, frame.arms[at].1))
-                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            .Happened { pos, event, detail, is_global } => {
+                packets.put(mut news, .LevelEvent { event, pos, detail, is_global })
+                pieces.push(News { player: .None, chunk: .None, near: if is_global { .None } else { .Some(Near.event(pos)) }, from, to: news.len() })
             },
             .Entity { event } => {
                 if event is .Sound { .. } || event is .HardLanding { .. } || event is .Step { .. } || event is .PutOn { .. } {
@@ -877,11 +919,8 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     packets.put(mut news, call.packet(seed))
                     let except: Option<world.PlayerId> = if event is .Sound { except: .Some(id), .. } { .Some(world.PlayerId { raw: id.to_u32() }) } else { .None }
                     pieces.push(News { player: .None, not: except, chunk: .None, near: .Some(call.near()), from, to: news.len() })
-                } else if event is .Spark { at } {
-                    packets.put(mut news, .LevelParticles {
-                        particle: VarInt(data.spark), is_urgent: false, is_always_shown: false, x: at.x, y: at.y, z: at.z, spread_x: 0.0, spread_y: 0.0, spread_z: 0.0,
-                        speed_x: 0.0, speed_y: 0.0, speed_z: 0.0, count: VarInt(1), randomness: VarInt(0),
-                    })
+                } else if data.sparks_of(event) is .Some((sparks, at)) {
+                    packets.put(mut news, sparks)
                     pieces.push(News { player: .None, chunk: .None, near: .Some(Near { place: place_at(at), range: SPARK_RANGE }), from, to: news.len() })
                 } else {
                     let notice = frame.herd.events[mob_events]
@@ -890,12 +929,23 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     pieces.push(News { player: .None, chunk: .None, audience: .Some(notice.who), from, to: news.len() })
                 }
             },
-            .TimeChanged => {
-                packets.put(mut news, PlayOut.time(data, frame.age, frame.day_time))
+            .TimeChanged { clock } => {
+                packets.put(mut news, match clock {
+                    .Some(one) => PlayOut.time(data, frame.age, frame.dials.filter({ d => d.id == one })),
+                    .None => PlayOut.time(data, frame.age, frame.dials),
+                })
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
             .Reply { player, key, words, failed } => {
                 packets.put(mut news, PlayOut.reply(key, words, failed))
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .Overheard { player, by, key, words } => {
+                packets.put(mut news, PlayOut.overheard(by, key, words))
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .RightsChanged { player, level } => {
+                put_rights(mut news, data, player, level)
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .Mistake { player, key, words, command, at } => {
@@ -920,6 +970,18 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .RecipeBookRemove { recipes: [VarInt(recipe.to_i32()) for recipe in recipes] })
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
+            .ProgressTold { player, tidings } => {
+                packets.put(mut news, .UpdateAdvancements { news: Rest { bytes: data.advancements.told(tidings) } })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .TabChosen { player, name } => {
+                packets.put(mut news, .SelectAdvancementsTab { tab: name.clone() })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .AdvancementEarned { key, words } => {
+                packets.put(mut news, PlayOut.reply(key, words, false))
+                pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
+            },
             .RecipeMissing { player, window, recipe } => {
                 packets.put(mut news, .PlaceGhostRecipe { window: VarInt(window.to_i32()), look: Rest { bytes: data.recipes.look(recipe).to_vec() } })
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
@@ -936,8 +998,8 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .GameEvent { event: RESPAWN_EASED, value: if frame.respawns_at_once { 1.0 } else { 0.0 } })
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
             },
-            .ModeChanged { player, mode } => {
-                put_mode(mut news, data, mode)
+            .ModeChanged { player, mode, flying } => {
+                packets.put(mut news, PlayOut.abilities(mode, flying))
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
                 if io.listed.remove(player.raw) is .Some(listed) {
                     let start = news.len()
@@ -945,22 +1007,49 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     pieces.push(News { player: .None, chunk: .None, from: start, to: news.len() })
                     io.listed.insert(player.raw, Listed { profile: listed.profile.clone(), skin: listed.skin, mode })
                 }
+                let start = news.len()
+                put_mode(mut news, data, mode, flying)
+                pieces.push(News { player: .Some(player), chunk: .None, from: start, to: news.len() })
             },
-            .BagChanged { .. } | .WindowClosed { .. } | .ItemThrown { .. } | .PlayerRespawned { .. } => (),
-            .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } | .RidersTold { .. } => (),
+            .BagsTold => pieces.push(News { player: .None, chunk: .None, is_bag: true, from, to: from }),
+            .Greeted { player, news: guides } => {
+                // Without a crossing to go with, as when he died and came back at once.
+                if frame.crossed.any({ c => c.greetings.contains(at) }) { continue }
+                put_guides(packets, mut news, guides)
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .Guided { player, news: guides } => {
+                put_guides(packets, mut news, guides)
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .BagChanged { .. } | .SprintEnded { .. } | .WindowClosed { .. } | .ArmMoved { .. } | .ItemThrown { .. } | .PlayerRespawned { .. } => (),
+            .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } | .PlayerSeated { .. } | .RidersTold { .. } => (),
+            .PlayerCrossed { player, .. } => {
+                let crossing = frame.crossed.find_index({ c => c.output == at })
+                if crossing.is_some() { pieces.push(News { player: .Some(player), chunk: .None, crossing, from, to: from }) }
+            },
         }
     }
-    for (player, velocity) in thrown {
+    for (player, flags) in frame.flags {
         let from = news.len()
-        packets.put(mut news, .SetEntityMotion { entity: entity(player), motion: motion_of(velocity) })
-        pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
+        packets.put(mut news, .SetEntityData { entity: entity(player), data: EntityData { fields: [flags_field(flags)] } })
+        pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
     }
-    let lights = move io.lights.take() ?? light.Lights.new(data.blocks.light.clone(), frame.light.has_sky)
-    let relit = frame.light.apply(data.blocks.light, frame.chunks, mut lights)
-    let updates: Vec<Option<std.bytes.Bytes>> = [.None for _ in relit]
-    let chunks = encode_chunks(data, frame.chunks, lights)
-    let sights = io.encode_people(data, frame.looks, frame.people, mut news)
+    for t in thrown {
+        let from = news.len()
+        packets.put(mut news, .SetEntityMotion { entity: entity(t.player), motion: motion_of(t.velocity) })
+        pieces.push(News { player: if t.is_told { .Some(t.player) } else { .None }, chunk: .None, audience: watchers(frame, t.player), from, to: news.len() })
+    }
+    for i in placed..pieces.len() { pieces[i].within = within }
+    let shown = io.light_up(data, frame.grounds)
+    let sights = io.encode_people(data, frame.looks, frame, mut news)
     put_herd(mut news, data, frame.looks, frame.herd, mut sights)
+    for person in frame.people.present {
+        if person.seen_by.is_empty() || person.old.outfit == person.now.outfit { continue }
+        let from = news.len()
+        put_outfit(mut news, data, frame.looks, person.player.raw.to_i32(), person.old.outfit, person.now.outfit)
+        for viewer in person.seen_by { note(mut sights, viewer, from, news.len()) }
+    }
     let marker = std.bytes.Bytes.new()
     packets.put(mut marker, PlayOut.tick_marker(frame.tick))
 
@@ -969,11 +1058,14 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
         let player = world.PlayerId { raw: id }
         let returned = return_in(frame, player)
         let entering = s.phase == .Entering && (if s.returns { returned.is_some() } else { joined.contains(id) })
+        let later = if entering { later_than(joined, id) } else { joined.clone() }
         if entering {
             s.phase = .Play
             let own: Returned = if returned is .Some(at) { frame.returned[at].clone() } else { Returned { player } }
-            put_enter(mut s.outbox, data, own, s.level, frame.age, frame.day_time, frame.difficulty, frame.limits_crafting, frame.respawns_at_once, options)
-            for who in io.listed.values_view() { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
+            put_enter(mut s.outbox, data, own, frame.age, frame.dials, frame.difficulty, frame.limits_crafting, frame.respawns_at_once, options, frame.spawn, within_of(frame, player))
+            for (other, who) in io.listed.entries() {
+                if !later.contains(other) { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
+            }
             put_condition(mut s.outbox, data, own)
             if returned.is_some() { put_book(mut s.outbox, data, own.book) }
             s.returns = false
@@ -982,57 +1074,144 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
         if s.phase == .Play {
             // Removals come first: somebody who logged in twice leaves and joins with the same id.
             if !entering {
-                for profile in left { packets.put(mut s.outbox, .PlayerInfoRemove { players: [profile.uuid] }) }
-                for other in joined {
-                    if io.listed.get_view(other) is .Some(who) { packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin)) }
+                for profile in left {
+                    packets.put(mut s.outbox, PlayOut.presence("multiplayer.player.left", profile.name))
+                    packets.put(mut s.outbox, .PlayerInfoRemove { players: [profile.uuid] })
                 }
             }
-            let reborn = reborn_as(frame, player)
-            if reborn is .Some((mode, _)) {
+            for other in later {
+                if io.listed.get_view(other) is .Some(who) {
+                    packets.put(mut s.outbox, PlayOut.presence("multiplayer.player.joined", who.profile.name))
+                    packets.put(mut s.outbox, PlayOut.listed(who.profile, who.mode, who.skin))
+                }
+            }
+            let here = within_of(frame, player)
+            let ground = ground_at(shown, here)
+            let crossing: Option<u64> = if entering { .None } else { frame.crossing_of(player) }
+            let reborn = reborn_in(frame, player)
+            if reborn is .Some(at) {
                 // As in vanilla the client never has to forget entities by itself.
                 for r in frame.reborn {
-                    if r.player == player { for id in r.seen { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) } }
+                    if r.returned.player == player { for id in r.seen { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) } }
                 }
-                put_respawn(mut s.outbox, data, mode, options.dimension)
+                put_respawn(mut s.outbox, data, frame.reborn[at].returned, options.dimensions[here.to_u64()])
                 s.chunks = Set.new()
             }
-            for t in frame.teleports {
-                if t.0 == player { packets.put(mut s.outbox, match t.1 { .To { teleport } => PlayOut.position(teleport), .Riders { ride } => ride.packet() }) }
-            }
-            if reborn is .Some((_, experience)) {
-                put_return(mut s.outbox, data, player, s.level, experience, frame.age, frame.day_time, frame.difficulty, options.dimension)
-            }
-            for bag in frame.bags { if bag.0 == player { put_bag(mut s.outbox, data, frame.looks, bag.1) } }
+            let jumped = 0u64
+            put_jumps(mut s.outbox, data, frame, player, mut jumped)
+            if reborn is .Some(at) { put_return(mut s.outbox, data, options, frame, frame.reborn[at].returned) }
+            if reborn.is_some() && crossing.is_none() { put_bags(mut s.outbox, data, frame, player) }
             // Otherwise it would not hear of the blocks that a reset takes away.
-            if reborn.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
-            let lacking = [s.lacks_beside(r.pos) for r in relit]
+            let is_new = reborn.is_some()
+            if is_new { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, false) } } }
+            let lacking = [s.lacks_beside(r.pos) for r in shown[ground].relit]
             let place = place_of(frame, player)
+            let ahead = frame.next_crossing(player, 0)
+            let has_bag = reborn.is_some() && crossing.is_none()
             for piece in pieces {
+                if piece.is_bag {
+                    if has_bag || crossing.is_some() || piece.within != here { continue }
+                    put_bags(mut s.outbox, data, frame, player)
+                    has_bag = true
+                    continue
+                }
+                if piece.crossing is .Some(at) {
+                    if crossing.is_none() || piece.player != .Some(player) { continue }
+                    for id in frame.crossed[at].went_before { packets.put(mut s.outbox, .RemoveEntities { entities: [VarInt(id)] }) }
+                    for person in frame.crossed[at].glimpsed {
+                        if io.listed.get_view(person.player.raw) is .Some(who) { put_appears(mut s.outbox, data, frame.looks, who.profile, person) }
+                    }
+                    put_crossing(mut s.outbox, data, options, frame, frame.crossed[at])
+                    if frame.crossed[at].by_portal { packets.put(mut s.outbox, PlayOut.portal_travel()) }
+                    put_jumps(mut s.outbox, data, frame, player, mut jumped)
+                    s.chunks = Set.new()
+                    ahead = frame.next_crossing(player, at + 1)
+                    continue
+                }
+                let (here, place) = if ahead is .Some(at) { (frame.crossed[at].from.within, frame.crossed[at].from.place) } else { (here, place) }
                 let is_mine = piece.player == .None || piece.player == .Some(player)
-                let is_near = if piece.chunk is .Some(chunk) { s.chunks.contains(chunk) }
+                // The blocks of a tick are told at its end, when he is gone.
+                let is_near = if piece.within != here && (piece.chunk.is_some() || piece.near.is_some()) || ahead.is_some() && piece.chunk.is_some() { false }
+                    else if piece.chunk is .Some(chunk) { s.chunks.contains(chunk) }
                     else if piece.near is .Some(near) { near.covers(place) }
                     else if piece.audience is .Some(who) { frame.herd.audiences[who.to_u64()].contains(id) } else { true }
                 if is_mine && is_near && piece.not != .Some(player) { s.outbox.push_bytes(news.view_range(piece.from, piece.to)) }
             }
-            if reborn.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, chunks) } } }
+            if !has_bag { put_bags(mut s.outbox, data, frame, player) }
+            if !is_new && crossing.is_none() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, true) } } }
             let added: Vec<world.ChunkPos> = []
             for v in frame.views { if v.0 == player { added = v.1.add.clone() } }
-            for i in 0..relit.len() {
-                if !s.chunks.contains(relit[i].pos) || !lacking[i] && !s.lacks_beside(relit[i].pos) || added.contains(relit[i].pos) { continue }
-                if updates[i].is_none() { updates[i] = .Some(encode_update(data, relit[i], lights)) }
-                if updates[i] is .Some(update) { s.outbox.push_bytes(update) }
+            for i in 0..shown[ground].relit.len() {
+                let pos = shown[ground].relit[i].pos
+                if !s.chunks.contains(pos) || !lacking[i] && !s.lacks_beside(pos) || added.contains(pos) { continue }
+                if shown[ground].updates[i].is_none() {
+                    if io.lights.get_view(here) is .Some(lights) { shown[ground].updates[i] = .Some(encode_update(data, shown[ground].relit[i], lights)) }
+                }
+                if shown[ground].updates[i] is .Some(update) { s.outbox.push_bytes(update) }
             }
             if sights.get_view(id) is .Some(ranges) {
                 for i in 0..ranges.len() { s.outbox.push_bytes(news.view_range(ranges[i].0, ranges[i].1)) }
             }
             for own in healths { if own.player == .Some(player) { s.outbox.push_bytes(news.view_range(own.from, own.to)) } }
+            if crossing is .Some(at) {
+                let own = frame.crossed[at].returned
+                if !tells(healths, player) {
+                    packets.put(mut s.outbox, .SetHealth { health: own.health, food: VarInt(own.food.level.to_i32()), saturation: own.food.saturation })
+                }
+                if !tells(experiences, player) { packets.put(mut s.outbox, PlayOut.experience(own.experience)) }
+            }
+            for own in experiences { if own.player == .Some(player) { s.outbox.push_bytes(news.view_range(own.from, own.to)) } }
+            if crossing.is_some() { for v in frame.views { if v.0 == player { s.change_view(data, v.1, shown[ground].chunks, false) } } }
             for ack in frame.acks { if ack.0 == player { packets.put(mut s.outbox, .BlockChangedAck { sequence: VarInt(ack.1) }) } }
-            s.outbox.push_bytes(marker)
+            if frame.ends_tick { s.outbox.push_bytes(marker) }
         }
         s.flush(mut io.poll, id)
     }
-    io.lights = .Some(move lights)
     io.sessions = sessions
+}
+
+priv fn put_bags(mut out: std.bytes.Bytes, data: GameData, frame: Frame, player: world.PlayerId) {
+    for (whose, news) in frame.bags { if whose == player { put_bag(mut out, data, frame.looks, news) } }
+}
+
+/// Where he is sent in his dimension, up to the next time that he crosses. `at` is a place in `Frame.teleports`.
+priv fn put_jumps(mut out: std.bytes.Bytes, data: GameData, frame: Frame, player: world.PlayerId, mut at: u64) {
+    while at < frame.teleports.len() {
+        let next = at
+        at += 1
+        if frame.teleports[next].0 != player { continue }
+        match frame.teleports[next].1 {
+            .To { teleport } => data.packets.play_out.put(mut out, PlayOut.position(teleport)),
+            .Riders { ride } => data.packets.play_out.put(mut out, ride.packet()),
+            .Across => return,
+        }
+    }
+}
+
+priv fn Frame.next_crossing(f: Frame, player: world.PlayerId, from: u64) -> Option<u64> {
+    for i in from..f.crossed.len() { if f.crossed[i].returned.player == player { return .Some(i) } }
+    .None
+}
+
+priv fn tells(pieces: Vec<News>, player: world.PlayerId) -> bool { pieces.any({ p => p.player == .Some(player) }) }
+
+/// The overworld if nobody has opened the dimension.
+priv fn ground_at(shown: Vec<Shown>, place: u8) -> u64 { shown.find_index({ g => g.place == place }) ?? 0 }
+
+/// What is new to see in one dimension, encoded once for everybody.
+priv struct Shown { place: u8, relit: Vec<Relit>, updates: Vec<Option<std.bytes.Bytes>>, chunks: Map<world.ChunkPos, std.bytes.Bytes> }
+
+priv fn Io.light_up(mut io: Io, data: GameData, grounds: Vec<GroundNews>) -> Vec<Shown> needs { std.tasks.Tasks } {
+    let all = std.mem.replace(mut io.lights, Map.new())
+    let shown: Vec<Shown> = []
+    for ground in grounds {
+        let lights = move all.remove(ground.place) ?? light.Lights.new(data.blocks.light.clone(), ground.light.has_sky)
+        let relit = ground.light.apply(data.blocks.light, ground.chunks, mut lights)
+        let updates: Vec<Option<std.bytes.Bytes>> = [.None for _ in relit]
+        shown.push(Shown { place: ground.place, relit, updates, chunks: encode_chunks(data, ground.chunks, lights) })
+        io.lights.insert(ground.place, move lights)
+    }
+    shown
 }
 
 /// Brings everybody from the old data to the new. Tags can change while a client plays, but for other registries it
@@ -1065,23 +1244,24 @@ priv fn Io.renew(mut io: Io, old: GameData, new: GameData, now: u64) needs { std
 }
 
 /// Encodes each player once for everyone who sees them. The result says which parts of `news` go to whom.
-priv fn Io.encode_people(io: Io, data: GameData, looks: ItemLooks, people: People, mut news: std.bytes.Bytes) -> Map<u32, Vec<(u64, u64)>> {
+priv fn Io.encode_people(io: Io, data: GameData, looks: ItemLooks, frame: Frame, mut news: std.bytes.Bytes) -> Map<u32, Vec<(u64, u64)>> {
     let sights: Map<u32, Vec<(u64, u64)>> = Map.new()
-    for (viewer, player) in people.gone {
+    for (viewer, player) in frame.people.gone {
         let from = news.len()
         data.packets.play_out.put(mut news, .RemoveEntities { entities: [entity(player)] })
         note(mut sights, viewer, from, news.len())
     }
-    for person in people.present {
+    for person in frame.people.present {
         if !person.appears_to.is_empty() {
             let .Some(who) = io.listed.get_view(person.player.raw) else { continue }
             let from = news.len()
             put_appears(mut news, data, looks, who.profile, person)
+            if frame.crossing_of(person.player).is_some() { put_arrival(mut news, data, person) }
             for viewer in person.appears_to { note(mut sights, viewer, from, news.len()) }
         }
         if !person.seen_by.is_empty() {
             let from = news.len()
-            put_changes(mut news, data, looks, person)
+            put_changes(mut news, data, person)
             for viewer in person.seen_by { note(mut sights, viewer, from, news.len()) }
         }
     }
@@ -1121,9 +1301,9 @@ fn Session.lacks_beside(s: Session, chunk: world.ChunkPos) -> bool {
     false
 }
 
-priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, encoded: Map<world.ChunkPos, std.bytes.Bytes>) {
+priv fn Session.change_view(mut s: Session, data: GameData, change: ViewChange, encoded: Map<world.ChunkPos, std.bytes.Bytes>, tells_center: bool) {
     let packets = data.packets.play_out
-    if change.center is .Some(center) { packets.put(mut s.outbox, .SetChunkCacheCenter { x: VarInt(center.x), z: VarInt(center.z) }) }
+    if tells_center && change.center is .Some(center) { packets.put(mut s.outbox, .SetChunkCacheCenter { x: VarInt(center.x), z: VarInt(center.z) }) }
     for chunk in change.forget {
         s.chunks.remove(chunk)
         packets.put(mut s.outbox, .ForgetLevelChunk { z: chunk.z, x: chunk.x })

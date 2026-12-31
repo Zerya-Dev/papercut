@@ -1,0 +1,151 @@
+namespace item
+
+/// What a player has achieved. The numbers are places in `Advancements`.
+@derive(Eq, Show)
+pub struct Progress {
+    /// Criteria.
+    priv met: Numbers = Numbers {},
+    priv done: Numbers = Numbers {},
+    /// Advancements that his client has.
+    priv shown: Numbers = Numbers {},
+    /// Those whose criteria changed since he was told the last time.
+    priv changed: Numbers = Numbers {},
+    /// His client has to forget what it knew.
+    priv starts_over: bool = true,
+    pub tab: Option<u32> = .None,
+    /// His slots when they were looked at the last time.
+    priv seen: Vec<Stack> = [],
+}
+
+/// An advancement of which somebody met at least one criterion, by names, so that it outlives other packs.
+@derive(Eq, Show, bind.Pack)
+pub struct Achieved { pub id: str, pub criteria: Vec<str>, pub is_done: bool = false }
+
+/// What a client has to hear. For `added` and `changed` every criterion counts, met or not.
+@derive(Eq, Show)
+pub struct Tidings {
+    pub starts_over: bool,
+    pub has_toasts: bool,
+    pub added: Vec<u32>,
+    pub removed: Vec<u32>,
+    pub changed: Vec<u32>,
+    pub met: Numbers,
+}
+
+pub fn Progress.new() -> Progress { Progress {} }
+
+pub fn Progress.has_met(p: Progress, criterion: u32) -> bool { p.met.has(criterion) }
+
+pub fn Progress.has_done(p: Progress, advancement: u32) -> bool { p.done.has(advancement) }
+
+pub fn Progress.code(p: Progress, mix: (u64, u64) -> u64) -> u64 {
+    let sum = mix(mix(p.met.code(mix), p.shown.code(mix)), p.changed.code(mix))
+    mix(sum, (if p.starts_over { 1 } else { 0 }) | (if p.tab is .Some(tab) { tab.to_u64() + 1 << 1 } else { 0 }))
+}
+
+/// Whether that completed the advancement.
+pub fn Progress.meet(mut p: Progress, a: Advancements, criterion: u32) -> bool {
+    if !p.met.put(criterion, true) { return false }
+    let of = a.criteria[criterion.to_u64()].of
+    let _ = p.changed.put(of, true)
+    a.is_fulfilled(of, p.met) && p.done.put(of, true)
+}
+
+/// False if he had not met it.
+pub fn Progress.take_back(mut p: Progress, a: Advancements, criterion: u32) -> bool {
+    if !p.met.put(criterion, false) { return false }
+    let of = a.criteria[criterion.to_u64()].of
+    let _ = p.changed.put(of, true)
+    if !a.is_fulfilled(of, p.met) { let _ = p.done.put(of, false) }
+    true
+}
+
+/// The stacks that are in other slots than before, or new.
+pub fn Progress.look_into(mut p: Progress, bag: Bag) -> Option<Vec<Stack>> {
+    let own = bag.slots[..CRAFTING.to_u64()]
+    let other: Vec<Stack> = []
+    let is_same = p.seen.len() == own.len()
+    for i in 0..own.len() {
+        let before = if i < p.seen.len() { p.seen[i] } else { Stack {} }
+        if before == own[i] { continue }
+        is_same = false
+        if !own[i].is_empty() { other.push(own[i]) }
+    }
+    if is_same { return .None }
+    p.seen = own.to_vec()
+    .Some(other)
+}
+
+/// Whether his client may have something to hear.
+pub fn Progress.has_news(p: Progress) -> bool { p.starts_over || !p.changed.is_empty() }
+
+/// What his client has to hear since the last time.
+pub fn Progress.take_tidings(mut p: Progress, a: Advancements, has_toasts: bool) -> Option<Tidings> {
+    if !p.has_news() { return .None }
+    let visible = a.visible_with(p.done)
+    let added = [i for i in visible.list() if !p.shown.has(i)]
+    let removed = [i for i in p.shown.list() if !visible.has(i)]
+    let changed = [i for i in p.changed.list() if visible.has(i) && p.shown.has(i)]
+    p.changed = Numbers {}
+    if added.is_empty() && removed.is_empty() && changed.is_empty() { return .None }
+    p.shown = visible
+    let starts_over = std.mem.replace(mut p.starts_over, false)
+    .Some(Tidings { starts_over, has_toasts, added, removed, changed, met: p.met.clone() })
+}
+
+/// One that is done shows itself and the way to its root, and two generations below it.
+fn Advancements.visible_with(a: Advancements, done: Numbers) -> Numbers {
+    let visible = Numbers {}
+    let i = a.list.len()
+    while i > 0 {
+        i -= 1
+        let number = i.to_u32()
+        if done.has(number) { let _ = visible.put(number, true) }
+        if visible.has(number) && a.list[i].parent is .Some(parent) { let _ = visible.put(parent, true) }
+    }
+    for i in 0..a.list.len() { if a.is_within_reach(i.to_u32(), done) { let _ = visible.put(i.to_u32(), true) } }
+    visible
+}
+
+fn Advancements.is_within_reach(a: Advancements, number: u32, done: Numbers) -> bool {
+    let at = number
+    for _ in 0..3u8 {
+        let one = a.list[at.to_u64()]
+        let .Some(display) = one.display else { return false }
+        if done.has(at) { return true }
+        if display.is_hidden { return false }
+        at = one.parent ?? { return false }
+    }
+    false
+}
+
+pub fn Progress.achieved(p: Progress, a: Advancements) -> Vec<Achieved> {
+    let all: Vec<Achieved> = []
+    let last: Option<u32> = .None
+    for number in p.met.list() {
+        let c = a.criteria[number.to_u64()]
+        if last != .Some(c.of) { all.push(Achieved { id: a.list[c.of.to_u64()].id.clone(), criteria: [], is_done: p.done.has(c.of) }) }
+        last = .Some(c.of)
+        let at = all.len() - 1
+        all[at].criteria.push(c.name.clone())
+    }
+    all
+}
+
+/// Names that the packs do not know are left out.
+pub fn Progress.of(achieved: [Achieved], a: Advancements) -> Progress {
+    let p = Progress {}
+    for one in achieved {
+        let number = a.find_id(one.id) ?? continue
+        for name in one.criteria { if a.find_criterion(number, name) is .Some(c) { let _ = p.met.put(c, true) } }
+        if a.is_fulfilled(number, p.met) { let _ = p.done.put(number, true) }
+    }
+    p
+}
+
+/// After other packs were loaded, or the same ones again.
+pub fn Progress.renumber(mut p: Progress, before: Advancements, a: Advancements) {
+    let seen = std.mem.take(mut p.seen)
+    p = Progress.of(p.achieved(before), a)
+    p.seen = seen
+}

@@ -10,6 +10,7 @@ import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.socket.DuplexChannel;
+import java.util.stream.Collectors;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Instant;
@@ -86,6 +87,7 @@ import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundChangeGameModePacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket;
@@ -96,6 +98,7 @@ import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPickItemFromBlockPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerAbilitiesPacket;
+import net.minecraft.network.protocol.game.ServerboundPaddleBoatPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerInputPacket;
@@ -126,6 +129,7 @@ import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
@@ -190,10 +194,17 @@ final class TestPlayer {
     private Chunks chunks;
     private Probes probes;
     private boolean sneaking;
+    private Set<String> keys = Set.of();
     private boolean sprinting;
     private int entityId;
     private int serverView;
     private PositionMoveRotation position;
+    /** Where the player looked and how they moved before a respawn that keeps it: a relative teleport builds on it. */
+    private PositionMoveRotation carried;
+    private String dimension;
+    private String changedDimension;
+    private boolean beenElsewhere;
+    private final PacketLog packets = new PacketLog();
     private boolean loaded;
     private boolean insideBatch;
     private Watch watch;
@@ -261,7 +272,15 @@ final class TestPlayer {
     }
 
     CompletableFuture<Observations.Observed> observe(long tick) {
-        return onNetworkThread(answer -> observations.observe(tick, answer));
+        return onNetworkThread(answer -> {
+            // A new scene, but not every server lets the player join again for it.
+            if (tick == 0) {
+                sneaking = false;
+                sprinting = false;
+                keys = Set.of();
+            }
+            observations.observe(tick, answer);
+        });
     }
 
     /** From now on nothing is kept for `observe`. Without positions that ends. */
@@ -347,6 +366,11 @@ final class TestPlayer {
         switch (kind) {
             case "move" -> move(action);
             case "drive" -> drive(action);
+            case "paddle" -> play(new ServerboundPaddleBoatPacket(action.get("left").getAsBoolean(), action.get("right").getAsBoolean()));
+            case "keys" -> {
+                keys = action.getAsJsonArray("held").asList().stream().map(JsonElement::getAsString).collect(Collectors.toSet());
+                sendInput();
+            }
             case "use" -> use(blockPos(action), face(action.get("face").getAsString()), action.getAsJsonArray("at"));
             case "attack" -> {
                 play(new ServerboundAttackPacket(entity(action)));
@@ -375,6 +399,8 @@ final class TestPlayer {
                 abilities.flying = action.get("on").getAsBoolean();
                 play(new ServerboundPlayerAbilitiesPacket(abilities));
             }
+            case "switch-mode" -> play(new ServerboundChangeGameModePacket(GameType.byName(action.get("mode").getAsString())));
+            case "advancement-tab" -> play(probes.advancementTab(action.get("tab").getAsString()));
             case "sprint" -> sprint(action.get("on").getAsBoolean());
             case "break" -> destroy(blockPos(action), phase(action));
             case "say" -> say(action.get("text").getAsString());
@@ -499,7 +525,8 @@ final class TestPlayer {
     }
 
     private void sendInput() {
-        play(new ServerboundPlayerInputPacket(new Input(false, false, false, false, false, sneaking, sprinting)));
+        play(new ServerboundPlayerInputPacket(new Input(keys.contains("forward"), keys.contains("backward"), keys.contains("left"), keys.contains("right"),
+            keys.contains("jump"), sneaking, sprinting)));
     }
 
     private void sprint(boolean on) {
@@ -639,6 +666,7 @@ final class TestPlayer {
     }
 
     private void handlePlay(Packet<?> packet) {
+        packets.add(packet);
         if (chunks == null && needsWorld(packet)) {
             disconnect("the server sent " + packet.type().id() + " before the login packet");
             return;
@@ -647,6 +675,16 @@ final class TestPlayer {
             case ClientboundBundlePacket bundle -> bundle.subPackets().forEach(this::handlePlay);
             case ClientboundCustomPayloadPacket p -> {
                 if (p.payload() instanceof Tick tick) {
+                    if (changedDimension != null) {
+                        // How many chunks one tick holds depends on how fast the machine loads them.
+                    probes.changedDimension(changedDimension,
+                        packets.describe().stream().filter(name -> !name.contains("chunk_batch") && !name.startsWith("level_chunk")).toList());
+                        changedDimension = null;
+                    }
+                    packets.clear();
+                    if (tick.number() == 0) {
+                        beenElsewhere = false;
+                    }
                     probes.tickEnded(tick.number());
                     observations.tickEnded(tick.number());
                     if (tick.number() == 0) {
@@ -666,21 +704,39 @@ final class TestPlayer {
                 probes.entities.self(entityId, name);
                 probes.gameMode(p.commonPlayerSpawnInfo().gameType());
                 welcome.dimension = p.commonPlayerSpawnInfo().dimension().identifier().toShortString();
+                dimension = welcome.dimension;
+                if (!dimension.equals("overworld")) {
+                    probes.changedDimension(dimension, List.of());
+                }
                 welcome.gameMode = p.commonPlayerSpawnInfo().gameType().getName();
                 enterWorld(p.commonPlayerSpawnInfo().dimensionType().value());
             }
             case ClientboundRespawnPacket p -> {
+                String entered = p.commonPlayerSpawnInfo().dimension().identifier().toShortString();
+                PositionMoveRotation before = p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA) ? position : null;
+                if (!entered.equals(dimension)) {
+                    leaveWorld();
+                    probes.entities.forgetOthers();
+                    changedDimension = entered;
+                }
+                dimension = entered;
                 sneaking = false;
                 sprinting = false;
+                keys = Set.of();
                 if (!p.shouldKeep(ClientboundRespawnPacket.KEEP_ENTITY_DATA)) {
                     probes.entities.selfAgain(entityId);
                 }
                 probes.gameMode(p.commonPlayerSpawnInfo().gameType());
                 enterWorld(p.commonPlayerSpawnInfo().dimensionType().value());
+                if (before != null) {
+                    carried = new PositionMoveRotation(Vec3.ZERO, before.deltaMovement(), before.yRot(), before.xRot());
+                }
             }
             case ClientboundPlayerPositionPacket p -> {
                 position = PositionMoveRotation.calculateAbsolute(
-                    position != null ? position : new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0), p.change(), p.relatives());
+                    position != null ? position : carried != null ? carried : new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0),
+                    p.change(), p.relatives());
+                carried = null;
                 probes.moved(name, position);
                 Vec3 at = position.position();
                 if (welcome.pos == null) {
@@ -694,6 +750,10 @@ final class TestPlayer {
             case ClientboundChunkBatchStartPacket p -> insideBatch = true;
             case ClientboundLevelChunkWithLightPacket p -> {
                 chunks.load(p);
+                // What the player finds in a dimension that they have gone to is news to them, unlike the scene at a join.
+                if (beenElsewhere && keepsBlocks()) {
+                    chunks.solid(p.x(), p.z(), this::seen);
+                }
                 // Paper sends chunks one by one, without batches.
                 if (!insideBatch) {
                     checkLoaded();
@@ -726,6 +786,27 @@ final class TestPlayer {
                 probes.handle(packet);
             }
         }
+    }
+
+    private void leaveWorld() {
+        if (keepsBlocks()) {
+            chunks.solid((pos, state) -> seen(pos, "minecraft:air"));
+        }
+        beenElsewhere = true;
+    }
+
+    private boolean keepsBlocks() {
+        return watch == null && !observations.isFull();
+    }
+
+    private void seen(BlockPos pos, String state) {
+        var event = new JsonObject();
+        event.addProperty("kind", "block");
+        var at = new JsonArray();
+        List.of(pos.getX(), pos.getY(), pos.getZ()).forEach(at::add);
+        event.add("pos", at);
+        event.addProperty("state", state);
+        observations.add(event);
     }
 
     private void enterWorld(DimensionType dimension) {

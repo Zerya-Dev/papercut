@@ -15,7 +15,7 @@ enum Step {
     @Syntax(usage: "facing <pos> ...") Facing { pos: Position }
     @Syntax(usage: "facing entity <targets> <anchor> ...") FacingEntity { targets: Entities, anchor: Anchor }
     @Syntax(usage: "if <condition>") If { condition: Condition }
-    @Syntax(usage: "in <dimension> ...") In { dimension: Dimension }
+    @Syntax(usage: "in <dimension> ...") In { dimension: DimensionPlace }
     @Syntax(usage: "on controller ...") OnController {}
     @Syntax(usage: "on passengers ...") OnPassengers {}
     @Syntax(usage: "on vehicle ...") OnVehicle {}
@@ -28,10 +28,11 @@ enum Step {
 }
 
 @derive(Eq, Show, Syntax)
-@Syntax(lacks: "biome, blocks, dimension, function, items, loaded, predicate, score, slots, stopwatch")
+@Syntax(lacks: "biome, blocks, function, items, loaded, predicate, score, slots, stopwatch")
 enum Condition {
     @Syntax(usage: "block <pos> <block>") Block { pos: BlockPlace, block: BlockFilter }
     @Syntax(usage: "data <source> <path>") Data { source: DataPlace, path: DataPath }
+    @Syntax(usage: "dimension <dimension>") Dimension { dimension: DimensionPlace }
     @Syntax(usage: "entity <entities>") Entity { entities: Entities }
 }
 
@@ -39,9 +40,9 @@ enum Condition {
 @derive(Copy, Eq, Show)
 struct Axes { x: bool = false, y: bool = false, z: bool = false }
 
-/// Papercut has one, and says so of the others of Minecraft.
+/// Where the dimension stands in the list of the server.
 @derive(Copy, Eq, Show)
-struct Dimension {}
+struct DimensionPlace { place: u8 }
 
 impl Syntax for Anchor {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .EntityAnchor, mut ends) }
@@ -72,13 +73,14 @@ impl Syntax for Axes {
     }
 }
 
-impl Syntax for Dimension {
+impl Syntax for DimensionPlace {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Dimension, mut ends) }
 
-    fn read(mut line: Line, _blocks: Blocks) -> Dimension fails { Confusion, Missing } {
+    fn read(mut line: Line, blocks: Blocks) -> DimensionPlace fails { Confusion, Missing } {
+        let at = line.at
         let id = line.id()?
-        if id != "minecraft:overworld" { fail Missing { what: "dimension $id" } }
-        Dimension {}
+        let place = blocks.find_dimension(id) ?? fail Confusion { key: "argument.dimension.invalid", words: [text_word(id)], at }
+        DimensionPlace { place }
     }
 }
 
@@ -129,6 +131,7 @@ fn World.run_steps(
 fn World.run_step(
     mut w: World, blocks: Blocks, step: Step, s: Source, is_last: bool, mut next: Few<Source>,
 ) -> i64 fails { Failure, Missing } {
+    w.go_to(s.place)
     match step {
         .Align { axes } => next.add(Source {
             x: if axes.x { s.x.floor() } else { s.x }, y: if axes.y { s.y.floor() } else { s.y }, z: if axes.z { s.z.floor() } else { s.z }, ..s
@@ -140,7 +143,7 @@ fn World.run_step(
         },
         .At { targets } => {
             let found = w.select(targets.who, s)
-            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(Source { yaw: e.yaw, pitch: e.pitch, ..s.standing_at(e.feet()) }) } }
+            for k in 0..found.len() { if found.at(k) is .Some(e) { next.add(Source { yaw: e.yaw, pitch: e.pitch, place: e.place, ..s.standing_at(e.feet()) }) } }
         },
         .Facing { pos } => next.add(s.facing(pos.seen_from(s))),
         .FacingEntity { targets, anchor } => {
@@ -150,10 +153,17 @@ fn World.run_step(
                 next.add(s.facing(Source { anchor, ..w.source_as(blocks, s.standing_at(e.feet()), e.entity) }.anchored()))
             }
         },
-        .In { .. } => next.add(s),
-        .OnController {} => if s.entity is .Some(own) { if w.steerer_of(blocks, own.number()) is .Some(id) { next.add(w.source_as(blocks, s, w.living(id))) } },
-        .OnPassengers {} => if s.entity is .Some(own) { for id in w.herd.rides.riders_of(own.number()) { next.add(w.source_as(blocks, s, w.living(id))) } },
-        .OnVehicle {} => if s.entity is .Some(own) { if w.herd.rides.vehicle_of(own.number()) is .Some(id) { next.add(w.source_as(blocks, s, w.living(id))) } },
+        .In { dimension } => {
+            w.open(blocks, dimension.place)
+            let ratio = blocks.dimension(s.place).scale / blocks.dimension(dimension.place).scale
+            next.add(Source { place: dimension.place, x: s.x * ratio, z: s.z * ratio, ..s })
+        },
+        .OnController {} => if s.entity is .Some(own) {
+            w.go_after(own)
+            if w.steerer_of(blocks, own.number()) is .Some(id) { next.add(w.source_as(blocks, s, w.living(id))) }
+        },
+        .OnPassengers {} => if s.entity is .Some(own) { for id in w.holder(own).herd.rides.riders_of(own.number()) { next.add(w.source_as(blocks, s, w.holder(own).living(id))) } },
+        .OnVehicle {} => if s.entity is .Some(own) { if w.holder(own).herd.rides.vehicle_of(own.number()) is .Some(id) { next.add(w.source_as(blocks, s, w.holder(own).living(id))) } },
         .Positioned { pos } => next.add(Source { anchor: .Feet, ..s.standing_at(pos.seen_from(s)) }),
         .PositionedAs { targets } => {
             let found = w.select(targets.who, s)
@@ -179,6 +189,7 @@ priv fn World.decide(
 ) -> i64 fails { Failure, Missing } {
     let count: Option<u64> = .None
     let holds = match condition {
+        .Dimension { dimension } => s.place == dimension.place,
         .Block { pos, block } => w.has_wanted(blocks, pos.seen_from(w, s)?, block),
         .Data { source, path } => {
             let held = source.found(mut w, s)?
@@ -199,7 +210,7 @@ priv fn World.decide(
     let key = "commands.execute.conditional.${if holds == wanted { "pass" } else { "fail" }}${if count.is_some() { "_count" } else { "" }}"
     let words: Vec<Word> = if count is .Some(n) { [number_word(n.to_i64())] } else { [] }
     if holds != wanted { fail Failure { key, words } }
-    w.answer(s, key, words)
+    w.inform(s, key, words)
     (count ?? 1).to_i64()
 }
 

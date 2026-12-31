@@ -28,7 +28,7 @@ fn run_server(commands: [str], places: [(i32, i32, i32)]) -> Seen
         start_some_world()?
     }
     level.changed.clear()
-    let store = std.sync.Shared.new(Store.new("w", OVERWORLD, world.OVERWORLD, world.Climate {}, Names.new(blocks, ["plains"]), world.SPAWN))
+    let store = std.sync.Shared.new(Store.new("w", [Room.new(OVERWORLD, world.OVERWORLD, world.Climate {})], Names.new(blocks, ["plains"]), world.SpawnPoint {}))
     defer std.sync.Shared.release_with(move store, { move s => Store.release(move s) })
     let cutter = Cutter.new(level.state())
     provide { world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, 1u16), 0) } {
@@ -37,14 +37,14 @@ fn run_server(commands: [str], places: [(i32, i32, i32)]) -> Seen
                 let engine = world.Engine.streamed(blocks, level.seed(), world.Distances { view: 2, simulation: 2 })?
                 engine.be_saved()
                 engine.go_on(level.state(), true, entity.Identity { high: 1, low: level.state().age.to_u64() })?
-                let writer = fork { write_moments(store, level) }
+                let writer = fork { write_moments(store, level, level.state()) }
                 defer std.tasks.Task.join_ok(move writer)
                 defer store.with { s => s.finish() }
                 let saved: Vec<world.Belongings> = if store.with({ s => s.player((0, 1)) }) is .Known(b) { [b] } else { [] }
                 engine.tick([.Join { player: PLAYER, uuid_high: 0, uuid_low: 1, name: "Alice", level: 4, saved }])?
                 for text in commands {
                     let orders = engine.take_orders()
-                    engine.bring([world.Delivery.new(orders.seed, world.ChunkSource.chunk(orders.seed, pos)) for pos in orders.wanted])?
+                    engine.bring([world.Delivery.new(orders.seed, world.ChunkSource.chunk(orders.seed, pos, world.OVERWORLD_PLACE)) for pos in orders.wanted])?
                     let inputs: Vec<world.Input> = if text.is_empty() { [] } else { [.Command { player: PLAYER, text: text.clone() }] }
                     engine.tick(inputs)?
                     if store.with({ s => cutter.try_after_tick(mut engine, s, 5000) }) is .Err(e) { fail e }
@@ -53,7 +53,7 @@ fn run_server(commands: [str], places: [(i32, i32, i32)]) -> Seen
                 seen = Seen {
                     blocks: [engine.blocks.format(engine.block(world.BlockPos { x, y, z })) for (x, y, z) in places],
                     data: [nbt.Value.Compound(fields.clone()).compact() for (_, fields) in engine.world.data_of(engine.blocks, world.ChunkPos { x: 0, z: 0 })], mobs: engine.world.herd.len(),
-                    resting: engine.world.resting_chunks().len(), at: (p.x, p.z), mode: p.mode, state: engine.world.game_state(), rules: engine.world.rules(), saves_itself: engine.world.saves_itself,
+                    resting: engine.world.resting_chunks().len(), at: (p.x, p.z), mode: p.mode, state: engine.world.game_state(), rules: engine.world.rules(), saves_itself: engine.world.game.saves_itself,
                     has_saved: store.with({ s => s.saved_count() }) > 0,
                 }
                 if store.with({ s => cutter.try_save_now(mut engine, s, 6000) }) != .Ok(true) { fail Refused { why: "the end was not saved" } }
@@ -65,10 +65,18 @@ fn run_server(commands: [str], places: [(i32, i32, i32)]) -> Seen
 
 test "a server goes on where the last one ended" {
     provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
-        let _ = run_server(["", "tp @s 8 100 8", "setblock 3 110 3 glass", "summon cow 5 100 5", "gamemode survival", "time set 6000", "difficulty peaceful", "gamerule block_drops true"], [])?
+        let _ = run_server(["", "tp @s 8 100 8", "setblock 3 110 3 glass", "summon cow 5 100 5", "gamemode survival", "gamerule advance_time false", "time set 6000", "difficulty peaceful", "gamerule block_drops true"], [])?
         let seen = run_server(["", "", ""], [(3, 110, 3)])?
         assert seen.blocks == ["glass"] && seen.mobs == 1 && seen.at == (8.5, 8.5) && seen.mode == .Survival
         assert seen.state.day_time == 6000 && seen.state.difficulty == .Peaceful && seen.state.drops_items
+    } }
+}
+
+test "the day goes on after a restart" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let _ = run_server(["gamerule advance_time false", "time set 100", "gamerule advance_time true", ""], [])?
+        let seen = run_server(["", ""], [])?.state
+        assert seen.time_passes && seen.day_time == 105
     } }
 }
 
@@ -131,7 +139,7 @@ test "what is built where a chunk cannot be read does not replace it" {
     provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off } {
         let blocks = sample_blocks()?
         let level = start_some_world()?
-        let store = std.sync.Shared.new(Store.new("w", OVERWORLD, world.OVERWORLD, world.Climate {}, Names.new(blocks, ["plains"]), world.SPAWN))
+        let store = std.sync.Shared.new(Store.new("w", [Room.new(OVERWORLD, world.OVERWORLD, world.Climate {})], Names.new(blocks, ["plains"]), world.SpawnPoint {}))
         defer std.sync.Shared.release_with(move store, { move s => Store.release(move s) })
         let folder = store.with { s => s.region_folder() }
         put_record(folder, [1, 2, 3])?
@@ -143,7 +151,7 @@ test "what is built where a chunk cannot be read does not replace it" {
         let glass = engine.blocks.parse("glass")?
         engine.place([(inside, glass), (beside, glass)])?
         scope {
-            let writer = fork { write_moments(store, level) }
+            let writer = fork { write_moments(store, level, level.state()) }
             defer std.tasks.Task.join_ok(move writer)
             defer store.with { s => s.finish() }
             assert store.with({ s => cutter.try_save_now(mut engine, s, 6000) }) == .Ok(true)

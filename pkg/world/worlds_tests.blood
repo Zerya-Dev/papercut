@@ -1,0 +1,194 @@
+namespace world
+
+const LOW_TYPE: str = r#"{"min_y":-32,"height":64,"monster_spawn_block_light_limit":0,"monster_spawn_light_level":7}"#
+const PRESET: str = r#"{"dimensions":{"the_end":{"type":"low"},"mine":{"type":"low"},"overworld":{"type":"low"},"the_nether":{"type":"low"}}}"#
+
+fn refusal_of(type: str) -> str {
+    let changes = [("dimension_type/low.json", type.clone()), ("dimension/mine.json", r#"{"type":"low"}"#)]
+    try {
+        let _ = Blocks.sample_with(changes)?
+        ""
+    } catch { pack.BadPack { why, .. } => why }
+}
+
+test "a data pack adds dimensions, and its files win over the preset" {
+    let own = r#"{"type":"low","generator":{"type":"minecraft:flat"}}"#
+    let blocks = Blocks.sample_with([("dimension_type/low.json", LOW_TYPE), ("worldgen/world_preset/normal.json", PRESET), ("dimension/attic.json", own.clone()), ("dimension/mine.json", own)])?
+    std.test.assert_eq("the order of the turns", [d.id.clone() for d in blocks.dimensions], ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end", "minecraft:attic", "minecraft:mine"])
+    assert blocks.dimensions.all({ d => d.heights == Heights { lowest: -2, count: 4 } })
+    assert [d.is_flat for d in blocks.dimensions] == [false, false, false, true, true]
+}
+
+test "a dimension that we could not show to clients is refused at once" {
+    assert refusal_of(LOW_TYPE) == ""
+    assert refusal_of(LOW_TYPE.replace(":64", ":992")) == ""
+    assert refusal_of(LOW_TYPE.replace(":64", ":1008")).contains("992")
+    assert refusal_of(LOW_TYPE.replace(":64", ":72")).contains("multiples of 16")
+    assert refusal_of("{}") != ""
+}
+
+fn with_cellar() -> Engine needs { Journal } fails { pack.BadPack, std.sys.IoError } {
+    let e = Engine.new(Blocks.sample_with(WITH_CELLAR)?, 7)?
+    e.tick([.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }])?
+    e
+}
+
+fn command(text: str) -> Input { .Command { player: CLICKER, text: text.clone() } }
+
+test "each tick goes through the open dimensions one after the other, and says where things happen" {
+    provide { Journal.Off } {
+        let e = with_cellar()?
+        assert e.places() == [0]
+        // Both lamps go out in the same tick, that of the cellar as the first of the two to be placed.
+        for place in [1u8, 0] { e.place([(at(1, 64, 0), e.blocks.parse("redstone_lamp[lit=true]")?), (at(1, 65, 0), e.blocks.parse("redstone_block")?)], place)? }
+        assert e.places() == [0, 1]
+        e.tick([command("execute in cellar run setblock 1 65 0 stone"), command("setblock 1 65 0 stone")])?
+        let _ = e.take_outputs()
+        let ticks: Vec<Vec<u8>> = []
+        for _ in 0..6u8 {
+            e.tick([])?
+            let (places, now): (Vec<u8>, u8) = ([], 0)
+            for output in e.take_outputs() {
+                if output is .Within { place } { now = place }
+                if output is .BlockChanged { .. } { places.push(now) }
+            }
+            if !places.is_empty() { ticks.push(places) }
+        }
+        std.test.assert_eq("where a lamp went out, tick after tick", ticks, [[0u8, 1]])
+        e.tick([command("execute in cellar run setblock 3 64 0 glass")])?
+        assert e.block(at(3, 64, 0)) == BlockState.AIR && e.block(at(3, 64, 0), 1) == e.blocks.parse("glass")?
+    }
+}
+
+test "a player goes there and back in one tick, and whoever is saved in a dimension that is gone begins in the overworld" {
+    provide { Journal.Off } {
+        let e = with_cellar()?
+        e.tick([command("execute in cellar run tp @s 5 70 5"), command("execute in overworld run tp @s 6 80 6")])?
+        assert e.place_of(CLICKER) == .Some(0) && e.world.players[0].x == 6.5
+        e.tick([command("execute in cellar run tp @s 5 70 5")])?
+        assert e.place_of(CLICKER) == .Some(1) && e.count_players() == 1
+        // Relative goals and `@s` are those of the dimension in which he is now.
+        e.tick([command("tp @s ~1 ~ ~"), command("setblock ~ ~ ~ glass")])?
+        assert e.place_of(CLICKER) == .Some(1) && e.block(at(6, 70, 5), 1) == e.blocks.parse("glass")?
+        let kept = Belongings { place: 9, x: 1.5, y: 70.0, z: 1.5 }
+        let other = PlayerId { raw: 77 }
+        e.tick([.Join { player: other, uuid_high: 3, uuid_low: 4, name: "Bob", level: 4, saved: [kept] }])?
+        assert e.place_of(other) == .Some(0)
+        e.reset(3)?
+        assert e.places() == [0] && e.count_players() == 2
+    }
+}
+
+/// A cow that another one rides goes to the cellar, together with whoever sends them. The hashes of each tick and the recording.
+fn record_crossing() -> (Vec<Hashes>, Vec<u8>) needs { std.sys.Fs, std.test.Asserts } fails { pack.BadPack, BadState, std.sys.IoError } {
+    provide { Journal.Memory } {
+        let e = meadow()?
+        let texts = [
+            (2u64, "summon cow 2.5 64 0.5 {Passengers:[{id:cow}]}"), (4, "execute in the_nether run forceload add 0 0"), (4, "execute in the_nether run setblock 2 63 2 stone"),
+            (5, "execute in the_nether run tp @e[type=cow] 2 64 2"), (5, "execute in the_nether run tp @s 4 64 4"), (9, "kill @e[type=cow,limit=1]"), (12, "execute in overworld run tp @e[type=cow] 0 64 0"),
+        ]
+        let hashes: Vec<Hashes> = []
+        for tick in 0..40u64 {
+            e.tick([command(text) for (when, text) in texts if when == tick])?
+            hashes.push(e.hashes())
+        }
+        let away = if e.world_at(1) is .Some(nether) { nether.herd.len() } else { 99 }
+        std.test.assert_eq("where everybody is", (e.place_of(CLICKER), e.world.herd.len(), away), (.Some(1), 1, 0))
+        e.flush()?
+        (hashes, JournalMemory.recorded())
+    }
+}
+
+@tag("minecraft")
+test "a replay crosses as the players and mobs did" {
+    provide { std.sys.Host } {
+        let session = record_crossing()?
+        let result = Replay.new(load_builtin()?, session.1)?
+        assert result.finish_empty(session.1)? is .None
+        assert result.engine.hashes() == session.0[39]
+    }
+}
+
+test "setworldspawn names a dimension, where whoever comes for the first time begins" {
+    provide { Journal.Off } {
+        let e = with_cellar()?
+        e.tick([command("execute in cellar run setworldspawn 3 70 4 90 10")])?
+        let spawn = e.world.game.spawn
+        assert (spawn.place, spawn.pos, spawn.yaw, spawn.pitch) == (1, at(3, 70, 4), 90.0, 10.0)
+        let other = PlayerId { raw: 78 }
+        e.tick([.Join { player: other, uuid_high: 5, uuid_low: 6, name: "Eve", level: 4 }])?
+        assert e.place_of(other) == .Some(1)
+    }
+}
+
+@tag("minecraft")
+test "whoever crosses is hurt by a pearl alone until the client has answered" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = floor_scene([])?
+        e.tick([command("gamemode survival"), command("execute in the_nether run forceload add 0 0"), command("execute in the_nether run tp @s 3 64 3")])?
+        e.tick([command("damage @s 3 cactus")])?
+        assert e.world_at(1) is .Some(nether) && nether.players[0].health == 20.0
+        e.tick([command("damage @s 3 ender_pearl")])?
+        assert e.world_at(1) is .Some(after) && after.players[0].health == 17.0
+        assert after(mut e, "data get entity @s Dimension")?.contains("minecraft:the_nether")
+    }
+}
+
+/// The clicker is in the Nether, and his pearl falls in the overworld.
+fn with_far_pearl() -> Engine needs { Journal, std.sys.Fs } fails { pack.BadPack, BadState, std.sys.IoError, std.NotFound } {
+    let e = floor_scene([])?
+    e.tick([command("gamemode survival"), command("execute in the_nether run forceload add 0 0"), command("execute in the_nether run tp @s 3 64 3")])?
+    let spawn = thrown(e, "ender_pearl", entity.Spot { x: 0.5, y: 66.0, z: 0.5 }, DOWN).get()?
+    let kept = spawn.projectile.get()?
+    if e.world_at(1) is .Some(nether) { kept.shot.owner = nether.players[0].uuid() }
+    spawn.projectile = .Some(kept)
+    let _ = e.spawn(spawn)?
+    e
+}
+
+@tag("minecraft")
+test "a pearl brings its owner back from another dimension" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_far_pearl()?
+        for _ in 0..5 { e.tick([])? }
+        assert e.world.projectiles.is_empty()
+        assert e.place_of(CLICKER) == .Some(0)
+        assert e.world.players[0].health == 15.0
+    }
+}
+
+@tag("minecraft")
+test "a pearl goes when its owner dies in another dimension" {
+    provide { std.sys.Host, Journal.Off } {
+        let e = with_far_pearl()?
+        e.tick([.Move { player: CLICKER, x: 3.0, y: 64.0, z: 3.0, yaw: 0.0, pitch: 0.0, on_ground: true, flying: false }])?
+        e.tick([command("kill @s")])?
+        e.tick([])?
+        assert e.world_at(1) is .Some(nether) && nether.players[0].health == 0.0
+        assert e.world.projectiles.is_empty()
+        assert e.place_of(CLICKER) == .Some(1)
+    }
+}
+
+test "a world goes on with the forced chunks of every dimension before anybody comes" {
+    provide { Journal.Off } {
+        let e = with_cellar()?
+        e.tick([command("execute in cellar run forceload add 0 0 16 0")])?
+        e.tick([command("forceload add 100 100")])?
+        let state = e.world.game_state()
+        assert [f.place for f in state.forced] == [0, 1]
+        let later = Engine.new(Blocks.sample_with(WITH_CELLAR)?, 7)?
+        later.go_on(state, true, entity.Identity { high: 1 })?
+        assert later.places() == [0, 1] && later.world.game_state().forced == state.forced
+        assert later.world_at(1) is .Some(cellar) && cellar.forced.len() == 2
+    }
+}
+
+test "a forced chunk outside of the world, or in a dimension that is gone, is left out" {
+    provide { Journal.Off } {
+        let e = Engine.new(Blocks.sample()?, 7)?
+        let far = ChunkPos { x: std.i32.MAX, z: 0 }
+        e.go_on(GameState { forced: [ForcedChunks { place: 0, chunks: [far, ChunkPos { x: 1, z: 2 }] }, ForcedChunks { place: 200, chunks: [far] }] }, true, entity.Identity { high: 1 })?
+        assert e.world.game_state().forced == [ForcedChunks { place: 0, chunks: [ChunkPos { x: 1, z: 2 }] }]
+    }
+}

@@ -26,6 +26,18 @@ test("player: two see each other hold, sneak, swing, leave, rejoin", { players }
   check("Bob is back", Alice.entities().map(({ name, pos }) => [name, pos]))
 })
 
+test("player: who takes the first step is seen where they stood, and then the step", { players }, async ({ scene, players: { Alice, Bob }, step, check }) => {
+  await scene.floor("stone", { size: 11 })
+  await step(3)
+  check("nobody has moved", [Alice.entities(), Bob.entities()])
+  await Bob.moveTo("3.5 1 0.5")
+  await step(5)
+  const places = (player: typeof Alice) =>
+    player.saw("entity").flatMap((news) => (news.change === "appear" || news.change === "move") && news.pos ? [[news.entity, news.change, news.pos.join(" ")]] : [])
+  check("Alice sees", places(Alice))
+  check("Bob sees", places(Bob))
+})
+
 test("lever: click sound, higher pitch when turned on", async ({ scene, player, step, check }) => {
   await scene.place({ "0 0 0": "stone", "0 1 0": "lever[face=floor]" })
   await player.use("0 1 0")

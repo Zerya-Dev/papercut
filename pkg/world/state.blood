@@ -6,7 +6,10 @@ pub struct GameState {
     /// Ticks that the world has lived. `World.tick` begins with 0 at every start.
     pub age: i64 = 0,
     pub day_time: i64 = NOON,
-    pub spawn: BlockPos = SPAWN,
+    pub day_pace: Pace = Pace {},
+    pub clocks: Vec<ClockState> = [],
+    pub time_passes: bool = true,
+    pub spawn: SpawnPoint = SpawnPoint {},
     pub difficulty: Difficulty = .Easy,
     /// How new players begin.
     pub mode: Mode = .Creative,
@@ -18,7 +21,10 @@ pub struct GameState {
     pub heals: bool = true,
     pub keeps_inventory: bool = false,
     pub limits_crafting: bool = false,
+    pub shows_advancements: bool = true,
     pub respawns_at_once: bool = false,
+    pub tells_commands: bool = true,
+    pub has_locator_bar: bool = true,
     pub respawn_radius: i32 = 10,
     pub drops_entities: bool = true,
     pub water_springs: bool = true,
@@ -29,10 +35,18 @@ pub struct GameState {
     pub mobs_grief: bool = true,
     pub blasts: BlastRules = BlastRules {},
     pub shots: ShotRules = ShotRules {},
+    pub portals: PortalRules = PortalRules {},
     pub fire_radius: i32 = 128,
     pub random_ticks: u32 = RANDOM_TICKS,
     pub loot: Vec<item.SequenceState> = [],
+    /// Only dimensions that have some, in the order of their places.
+    pub forced: Vec<ForcedChunks> = [],
+    /// Where somebody came out of a portal a short time ago.
+    pub tickets: Vec<KeptTicket> = [],
 }
+
+@derive(Eq, Show, bind.Pack)
+pub struct ForcedChunks { pub place: u8, pub chunks: Vec<ChunkPos> }
 
 /// The rules for explosions. Where something decays, drops get fewer.
 @derive(Copy, Eq, Show, bind.Pack)
@@ -42,15 +56,39 @@ pub struct BlastRules { pub tnt_explodes: bool = true, pub tnt_decays: bool = fa
 @derive(Copy, Eq, Show, bind.Pack)
 pub struct ShotRules { pub break_blocks: bool = true, pub pearls_vanish: bool = true }
 
-pub fn World.age(w: World) -> i64 { w.age_before + w.tick.to_i64() }
+/// The rules for portals, with the ticks that players stand in one of the Nether.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct PortalRules { pub delay: i32 = 80, pub creative_delay: i32 = 0, pub opens_nether: bool = true }
+
+pub fn World.age(w: World) -> i64 { w.game.age_before + w.game.tick.to_i64() }
 
 pub fn World.game_state(w: World) -> GameState {
     GameState {
-        age: w.age(), day_time: w.day_time, spawn: w.spawn, difficulty: w.difficulty, mode: w.first_mode, drops_items: w.drops_items, drops_loot: w.herd.has_loot, brings_mobs: w.brings_mobs, brings_monsters: w.brings_monsters, runs_spawners: w.runs_spawners,
-        heals: w.heals, keeps_inventory: w.keeps_inventory, limits_crafting: w.limits_crafting, respawns_at_once: w.respawns_at_once, respawn_radius: w.respawn_radius, drops_entities: w.drops_entities, water_springs: w.water_springs, lava_springs: w.lava_springs,
-        fire_hurts: w.fire_hurts, drowning_hurts: w.drowning_hurts, freezing_hurts: w.freezing_hurts, mobs_grief: w.mobs_grief, blasts: w.blasts, shots: w.shots, fire_radius: w.fire_radius, random_ticks: w.random_ticks,
-        loot: w.loot.states(),
+        age: w.age(), day_time: w.game.day_time, day_pace: w.game.day_pace, clocks: w.game.clocks.clone(), time_passes: w.game.time_passes, spawn: w.game.spawn, difficulty: w.game.difficulty, mode: w.game.first_mode, drops_items: w.game.drops_items, drops_loot: w.herd.has_loot, brings_mobs: w.game.brings_mobs, brings_monsters: w.game.brings_monsters, runs_spawners: w.game.runs_spawners,
+        heals: w.game.heals, keeps_inventory: w.game.keeps_inventory, limits_crafting: w.game.limits_crafting, shows_advancements: w.game.shows_advancements, respawns_at_once: w.game.respawns_at_once, tells_commands: w.game.tells_commands, has_locator_bar: w.game.has_locator_bar, respawn_radius: w.game.respawn_radius, drops_entities: w.game.drops_entities, water_springs: w.game.water_springs, lava_springs: w.game.lava_springs,
+        fire_hurts: w.game.fire_hurts, drowning_hurts: w.game.drowning_hurts, freezing_hurts: w.game.freezing_hurts, mobs_grief: w.game.mobs_grief, blasts: w.game.blasts, shots: w.game.shots, portals: w.game.portals, fire_radius: w.game.fire_radius, random_ticks: w.game.random_ticks,
+        loot: w.game.loot.states(), forced: w.all_forced(), tickets: w.kept_tickets(),
     }
+}
+
+fn World.all_forced(w: World) -> Vec<ForcedChunks> {
+    let found: Vec<ForcedChunks> = []
+    for place in w.open_places() {
+        if w.at(place) is .Some(here) && !here.forced.is_empty() { found.push(ForcedChunks { place, chunks: here.forced.clone() }) }
+    }
+    found
+}
+
+/// Opens the dimensions that have forced chunks, so that these are there before anybody comes.
+fn World.force_again(mut w: World, blocks: Blocks, all: [ForcedChunks]) {
+    let before = w.place
+    for forced in all {
+        if forced.place.to_u64() >= blocks.dimensions.len() { continue }
+        w.visit(blocks, forced.place)
+        w.forced.clear()
+        w.force([pos for pos in forced.chunks if pos.is_reachable()])
+    }
+    w.go_to(before)
 }
 
 /// The world goes on as it was saved. For one that has just begun and that nobody has joined. `/save-on` lets the clock
@@ -58,39 +96,50 @@ pub fn World.game_state(w: World) -> GameState {
 pub fn Engine.go_on(mut e: Engine, state: GameState, saves_itself: bool, identity: entity.Identity) needs { Journal } fails { std.sys.IoError } {
     e.record(.WentOn { state: state.clone(), saves_itself, identity })
     e.write_log()?
-    e.world.go_on(state, saves_itself, identity)
+    e.world.go_on(e.blocks, state, saves_itself, identity)
 }
 
-fn World.go_on(mut w: World, state: GameState, saves_itself: bool, identity: entity.Identity) {
-    w.saves_itself = saves_itself
+fn World.go_on(mut w: World, blocks: Blocks, state: GameState, saves_itself: bool, identity: entity.Identity) {
+    w.game.saves_itself = saves_itself
     w.herd.identity = identity
-    w.age_before = state.age - w.tick.to_i64()
-    w.spawn = state.spawn
-    if w.day_time != state.day_time { w.set_time(state.day_time) }
-    if w.difficulty != state.difficulty { w.outputs.push(.DifficultyChanged) }
-    w.difficulty = state.difficulty
-    w.first_mode = state.mode
-    w.drops_items = state.drops_items
+    w.game.age_before = state.age - w.game.tick.to_i64()
+    if w.game.spawn != state.spawn { w.game.outputs.push(.SpawnMoved) }
+    w.game.spawn = state.spawn
+    w.game.clocks = state.clocks.clone()
+    if w.game.day_time != state.day_time { w.set_time(state.day_time) }
+    w.game.day_pace = state.day_pace
+    if w.game.time_passes != state.time_passes { w.game.outputs.push(.TimeChanged { clock: .None }) }
+    w.game.time_passes = state.time_passes
+    if w.game.difficulty != state.difficulty { w.game.outputs.push(.DifficultyChanged) }
+    w.game.difficulty = state.difficulty
+    w.game.first_mode = state.mode
+    w.game.drops_items = state.drops_items
     w.herd.has_loot = state.drops_loot
-    w.brings_mobs = state.brings_mobs
-    w.brings_monsters = state.brings_monsters
-    w.runs_spawners = state.runs_spawners
+    w.game.brings_mobs = state.brings_mobs
+    w.game.brings_monsters = state.brings_monsters
+    w.game.runs_spawners = state.runs_spawners
     w.allow_monsters()
-    w.heals = state.heals
-    w.keeps_inventory = state.keeps_inventory
-    w.limits_crafting = state.limits_crafting
-    w.respawns_at_once = state.respawns_at_once
-    w.respawn_radius = state.respawn_radius
-    w.drops_entities = state.drops_entities
-    w.water_springs = state.water_springs
-    w.lava_springs = state.lava_springs
-    w.fire_hurts = state.fire_hurts
-    w.drowning_hurts = state.drowning_hurts
-    w.freezing_hurts = state.freezing_hurts
-    w.mobs_grief = state.mobs_grief
-    w.blasts = state.blasts
-    w.shots = state.shots
-    w.fire_radius = state.fire_radius
-    w.random_ticks = state.random_ticks
-    w.loot.go_on(state.loot)
+    w.game.heals = state.heals
+    w.game.keeps_inventory = state.keeps_inventory
+    w.game.limits_crafting = state.limits_crafting
+    w.game.shows_advancements = state.shows_advancements
+    w.game.respawns_at_once = state.respawns_at_once
+    w.game.tells_commands = state.tells_commands
+    w.game.has_locator_bar = state.has_locator_bar
+    w.game.respawn_radius = state.respawn_radius
+    w.game.drops_entities = state.drops_entities
+    w.game.water_springs = state.water_springs
+    w.game.lava_springs = state.lava_springs
+    w.game.fire_hurts = state.fire_hurts
+    w.game.drowning_hurts = state.drowning_hurts
+    w.game.freezing_hurts = state.freezing_hurts
+    w.game.mobs_grief = state.mobs_grief
+    w.game.blasts = state.blasts
+    w.game.shots = state.shots
+    w.game.portals = state.portals
+    w.game.fire_radius = state.fire_radius
+    w.game.random_ticks = state.random_ticks
+    w.game.loot.go_on(state.loot)
+    w.force_again(blocks, state.forced)
+    w.hold_again(blocks, state.tickets)
 }

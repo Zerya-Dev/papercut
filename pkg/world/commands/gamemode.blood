@@ -4,6 +4,12 @@ namespace world
 @Syntax(usage: "gamemode <gamemode> [<target>]", level: 2)
 struct Gamemode { gamemode: Mode, target: Option<Players> }
 
+const SWITCHED_OWN: str = "commands.gamemode.success.self"
+/// Below this level the menu of a client changes nothing, even if the client sends it.
+const MENU_LEVEL: u8 = 2
+/// Who flies lower than this over a floor lands when he comes into creative.
+const LANDING_HEIGHT: f64 = 1.0
+
 impl Syntax for Mode {
     fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .Gamemode, mut ends) }
 
@@ -21,30 +27,54 @@ impl Syntax for Mode {
 
 fn Mode.name(mode: Mode) -> str { match mode { .Creative => "creative", .Spectator => "spectator", .Survival => "survival", .Adventure => "adventure" } }
 
+fn Mode.title(mode: Mode) -> Word { .Key { key: "gameMode.${mode.name()}" } }
+
+/// Also for the dead, who come back in this mode. False if the player has it already.
+fn World.switch_mode(mut w: World, blocks: Blocks, i: u64, mode: Mode) -> bool {
+    if w.players[i].mode == mode { return false }
+    if mode == .Spectator { w.get_off(blocks, i) }
+    w.players[i].mode = mode
+    w.players[i].fall = 0.0
+    w.players[i].tuning.lengthen_arm(mode == .Creative)
+    if mode == .Spectator { w.stop_meal(i) }
+    let flying = match mode { .Spectator => true, .Creative => w.players[i].flying && !w.lands(blocks, i), .Survival | .Adventure => false }
+    w.players[i].flying = flying
+    w.players[i].changed = true
+    w.game.outputs.push(.ModeChanged { player: w.players[i].id, mode, flying })
+    true
+}
+
+/// Whether a floor is close below him. In a block he keeps flying.
+fn World.lands(w: World, blocks: Blocks, i: u64) -> bool {
+    let at = w.players[i].spot()
+    let below = body_box(Spot { y: at.y - LANDING_HEIGHT, ..at }, LANDING_HEIGHT)
+    w.has_new_obstacle(blocks, below, .None) && !w.has_new_obstacle(blocks, body_box(at, BODY_HEIGHTS[w.players[i].height.to_u64()]), .None)
+}
+
+/// What a client asks for from its menu.
+fn World.switch_from_menu(mut w: World, blocks: Blocks, i: u64, mode: Mode) {
+    if w.players[i].level < MENU_LEVEL || !w.switch_mode(blocks, i, mode) { return }
+    let source = w.source_of(blocks, i)
+    w.answer(blocks, source, SWITCHED_OWN, [mode.title()])
+}
+
 impl Command for Gamemode {
     fn run(c: Gamemode, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
         let who: Few<Found> = if c.target is .Some(target) { target.found(mut w, source)? } else {
-            Few { first: .Some(w.found_player(w.own_player(source)?)) }
+            Few { first: .Some(w.own_player(source)?) }
         }
-        let title: Word = .Key { key: "gameMode.${c.gamemode.name()}" }
+        let title = c.gamemode.title()
         let changed: i64 = 0
         for k in 0..who.len() {
             let .Some(one) = who.at(k) else { continue }
-            let .Some(i) = w.player_of(one.entity) else { continue }
-            if w.players[i].mode == c.gamemode { continue }
+            let .Some(i) = w.reach_player(one.entity) else { continue }
+            if !w.switch_mode(blocks, i, c.gamemode) { continue }
             let player = w.players[i].id
-            if c.gamemode == .Spectator { w.get_off(blocks, i) }
-            w.players[i].mode = c.gamemode
-            w.players[i].fall = 0.0
-            w.players[i].tuning.lengthen_arm(c.gamemode == .Creative)
-            if c.gamemode == .Spectator { w.stop_meal(i) }
-            w.players[i].changed = true
-            w.outputs.push(.ModeChanged { player, mode: c.gamemode })
             if source.entity == .Some(one.entity) {
-                w.answer(source, "commands.gamemode.success.self", [title.clone()])
+                w.answer(blocks, source, SWITCHED_OWN, [title.clone()])
             } else {
-                w.outputs.push(.Reply { player, key: "gameMode.changed", words: [title.clone()], failed: false })
-                w.answer(source, "commands.gamemode.success.other", [text_word(w.players[i].name), title.clone()])
+                if w.game.tells_commands { w.reply(.Player { id: player }, "gameMode.changed", [title.clone()], false) }
+                w.answer(blocks, source, "commands.gamemode.success.other", [text_word(w.players[i].name), title.clone()])
             }
             changed += 1
         }

@@ -1,0 +1,201 @@
+/// Boats in the world: how they begin, their turns, and how they break.
+namespace world
+
+/// Pushes and currents of its turn can add so much to the way of a vehicle.
+const HULL_MARGIN: f64 = 1.0
+
+fn World.spawn_vehicle(mut w: World, blocks: Blocks, spawn: Spawn, kind: u16) -> i32 {
+    let kept = if spawn.vehicle is .Some(kept) { kept } else {
+        entity.KeptVehicle { kind, uuid: (0, 0), velocity: entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }, yaw: spawn.yaw, pitch: spawn.pitch, has_gravity: spawn.has_gravity }
+    }
+    kept.at = entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }
+    kept.uuid = spawn.uuid ?? w.herd.uuid_of(w.herd.next_id)
+    let id = w.bring_vehicle(blocks, kept)
+    if spawn.seed is .Some(seed) && w.herd.vehicles.find(id) is .Some(i) { w.herd.vehicles.list[i].random = entity.Random.new(seed) }
+    for rider in spawn.riders {
+        let .Some(own) = blocks.entities.find_kind(rider.kind) else { continue }
+        if w.herd.add_tower(blocks.entities, blocks.birth_of(own, rider)) is .Some(above) { w.herd.rides.join(above, id, std.u64.MAX) }
+    }
+    w.clothe(blocks)
+    w.collect_events()
+    w.renew_hulls()
+    id
+}
+
+fn World.bring_vehicle(mut w: World, blocks: Blocks, one: entity.KeptVehicle, is_across: bool = false) -> i32 {
+    let things = [w.game.variants.take(blocks.items, stack) for stack in one.things]
+    let sum = if things.is_empty() { 0 } else { w.game.variants.code_of_all(things) }
+    let early = if is_across { [w.bring_vehicle(blocks, above, true) for above in one.carried] } else { [] }
+    let id = w.herd.bring_vehicle(blocks.entities, one, things, is_across)
+    if w.herd.vehicles.find(id) is .Some(k) { w.herd.vehicles.list[k].things_sum = sum }
+    let carried = if is_across { early } else { [w.bring_vehicle(blocks, above) for above in one.carried] }
+    for rider in carried { w.herd.rides.join(rider, id, std.u64.MAX) }
+    id
+}
+
+/// Makes of a vehicle what the data say.
+fn World.read_vehicle_data(mut w: World, blocks: Blocks, id: i32, move data: nbt.Compound) {
+    let (.Some(i), .Some(before)) = (w.herd.vehicles.find(id), w.entity_data(blocks, .Vehicle { id })) else { return }
+    data.set("id", .of(blocks.vehicle_forms[w.herd.vehicles.list[i].kind.to_u64()].name))
+    data.set("UUID", uuid_value(w.herd.vehicles.list[i].uuid))
+    // As in vanilla, nobody can change who sits on it.
+    data.remove(PASSENGERS)
+    let .Some(kept) = read_saved_vehicle(blocks, data) else { return }
+    kept.extra = []
+    let understood = vehicle_fields(blocks, kept)
+    data.fields.retain { field =>
+        let name = field.name.to_str()
+        std.slice.any(ONLY_KEPT, { only => only == name }) || name == "Silent" || before.has(name) && !understood.has(name) && name != "NoGravity" && !std.slice.any(HOLD_FIELDS, { one => one == name })
+    }
+    kept.extra = nbt.write_file(nbt.Root { fields: data })
+    let things = [w.game.variants.take(blocks.items, stack) for stack in kept.things]
+    w.herd.recast_vehicle(i, kept, things)
+    w.herd.vehicles.list[i].things_sum = if things.is_empty() { 0 } else { w.game.variants.code_of_all(things) }
+    w.renew_hulls()
+}
+
+fn World.knows_vehicle(w: World, one: entity.KeptVehicle) -> bool {
+    w.has_uuid(one.uuid) || std.slice.any(one.riders, { rider => w.knows_somebody_of(rider) }) || std.slice.any(one.carried, { above => w.knows_vehicle(above) })
+}
+
+/// One that rides another has its turn after that one, in `carry_vehicle`.
+fn World.ride_on(mut w: World, blocks: Blocks, i: u64) {
+    if !w.herd.vehicles.list[i].is_out && w.herd.rides.vehicle_of(w.herd.vehicles.list[i].id).is_none() { w.turn_vehicle(blocks, i) }
+}
+
+fn World.carry_vehicle(mut w: World, blocks: Blocks, i: u64) {
+    w.herd.vehicles.list[i].body.velocity = entity.Spot {}
+    w.turn_vehicle(blocks, i)
+}
+
+fn World.turn_vehicle(mut w: World, blocks: Blocks, i: u64) {
+    let from = w.herd.vehicles.list[i].body.at
+    if !w.chunks.runs_entities(chunk_at(from)) {
+        if !w.chunks.exists(chunk_at(from)) { w.lose_vehicle_out(blocks, i) }
+        return
+    }
+    let now = w.moment()
+    let events = std.mem.take(mut w.herd.events)
+    if w.is_slowed_by_things(blocks, i) { w.herd.vehicles.list[i].reading = fullness(blocks.shelf(w.game.variants), w.herd.vehicles.list[i].things).to_u8() }
+    let solids = w.solids_for(i)
+    let hits = w.herd.advance_vehicle(blocks.scene(w.chunks, w.people, solids, now), i, mut events)
+    w.herd.events = events
+    w.herd.seat_vehicle(blocks.entities, i)
+    w.renew_hull(i)
+    w.settle_rides(blocks)
+    w.collect_events()
+    if !w.herd.vehicles.list[i].is_hull { w.light_on_way(blocks, i) }
+    for c in w.herd.pads_in_hull(blocks.scene(w.chunks, w.people, [], now), i) { w.fall_off(blocks, BlockPos { x: c.x, y: c.y, z: c.z }) }
+    for (harm, amount) in hits { let _ = w.hurt(blocks, .Vehicle { i }, harm, amount, Culprit {}) }
+    if w.herd.vehicles.list[i].body.at != from || w.herd.vehicles.list[i].ticks <= 1 { w.wake_hoppers_near(i) }
+    if !w.herd.vehicles.list[i].is_hull && !w.herd.vehicles.list[i].is_out { w.act_with_cart(blocks, i) }
+    w.let_act_before(blocks, w.herd.vehicles.list[i].id)
+    if w.loses(from, w.herd.vehicles.list[i].body.at) { w.lose_vehicle_out(blocks, i) }
+}
+
+fn World.is_slowed_by_things(w: World, blocks: Blocks, i: u64) -> bool { blocks.entities.vehicles[w.herd.vehicles.list[i].kind.to_u64()].cart.slows_when_full }
+
+/// It left the chunks that are there, and waits with its riders until they come back. A player on it holds it.
+@cold
+fn World.lose_vehicle_out(mut w: World, blocks: Blocks, i: u64) {
+    w.herd.stray_vehicle(blocks.entities, blocks.shelf(w.game.variants), i)
+    w.collect_events()
+}
+
+/// What stops this vehicle, besides blocks at rest: blocks on their way, and whoever can be pushed.
+fn World.solids_for(mut w: World, i: u64) -> Vec<entity.Box> {
+    let body = w.herd.vehicles.list[i].body
+    let area = body.box().stretched(body.velocity).grown(HULL_MARGIN)
+    let own = w.herd.rides.root_of(w.herd.vehicles.list[i].id)
+    let found: Vec<entity.Box> = []
+    for k in 0..w.pistons.solid_blocks { if w.pistons.solids[k].touches(area) { found.push(w.pistons.solids[k]) } }
+    w.add_neighbours(i, area, own, mut found)
+    found
+}
+
+/// Others at this vehicle, who are in its way.
+fn World.add_neighbours(mut w: World, i: u64, area: entity.Box, own: i32, mut found: Vec<entity.Box>) {
+    for k in 0..w.herd.vehicles.list.len() {
+        let one = w.herd.vehicles.list[k]
+        if k != i && !one.is_out && one.body.box().touches(area) && w.herd.rides.root_of(one.id) != own { found.push(one.body.box()) }
+    }
+    w.herd.add_solids(area, own, mut found)
+    for p in w.people { if p.is_pushed_in(area, own) { found.push(p.box()) } }
+}
+
+/// The next half step of `solid`, a part of the block `m`, takes along the vehicles in front of it and those that stick to it.
+fn World.push_vehicles(mut w: World, blocks: Blocks, m: Moving, solid: entity.Box, push: entity.Push, is_honey: bool) {
+    let area = solid.grown(HULL_MARGIN)
+    let now = w.moment()
+    for i in 0..w.herd.vehicles.list.len() {
+        if w.herd.vehicles.list[i].is_out || !w.herd.vehicles.list[i].body.box().touches(area) { continue }
+        let solids: Vec<entity.Box> = []
+        w.add_neighbours(i, w.herd.vehicles.list[i].body.box().grown(HULL_MARGIN), w.herd.rides.root_of(w.herd.vehicles.list[i].id), mut solids)
+        let honey: Option<entity.Mover> = if is_honey { .Some(entity.Mover { cell: m.cell(), solid }) } else { .None }
+        w.herd.push_vehicle_along(blocks.scene(w.chunks, w.people, solids, now), i, solid, push, honey, w.other_movers(blocks, m.pos))
+        w.renew_hull(i)
+        w.wake_hoppers_near(i)
+    }
+}
+
+/// Whoever moves runs into a vehicle, as into a block.
+fn World.add_hulls(mut w: World) { for one in w.herd.vehicles.list { w.pistons.solids.push(hull_of(one)) } }
+
+fn World.hulls(w: World) -> [entity.Box] { w.pistons.solids[w.pistons.solid_blocks..] }
+
+/// Whether a player's body gets into a vehicle there in which it was not before.
+fn World.runs_into_vehicle(w: World, i: u64, to: Spot) -> bool {
+    let tall = BODY_HEIGHTS[w.players[i].height.to_u64()]
+    let (before, after) = (slim_box(w.players[i].spot(), tall), slim_box(to, tall))
+    std.slice.any(w.hulls(), { hull => hull.touches(after) && !hull.touches(before) })
+}
+
+fn slim_box(feet: Spot, height: f64) -> entity.Box {
+    entity.Box.around(entity.Spot { x: feet.x, y: feet.y + BODY_SLACK, z: feet.z }, PLAYER_HALF_WIDTH - BODY_SLACK, height - BODY_SLACK * 2.0)
+}
+
+fn World.renew_hulls(mut w: World) {
+    w.pistons.solids.truncate(w.pistons.solid_blocks)
+    w.add_hulls()
+    w.shapes_version += 1
+}
+
+/// After it moved or left.
+fn World.renew_hull(mut w: World, i: u64) {
+    let place = w.pistons.solid_blocks + i
+    let box = hull_of(w.herd.vehicles.list[i])
+    if place >= w.pistons.solids.len() {
+        w.renew_hulls()
+        return
+    }
+    if w.pistons.solids[place] == box { return }
+    w.pistons.solids[place] = box
+    w.shapes_version += 1
+}
+
+/// One that left, or that is no hull, is a box without any room.
+fn hull_of(one: entity.Vehicle) -> entity.Box { if one.is_out || !one.is_hull { entity.Box { low: one.body.at, high: one.body.at } } else { one.body.box() } }
+
+fn World.sweep_vehicles(mut w: World) {
+    let count = w.herd.vehicles.len()
+    w.herd.vehicles.sweep()
+    if w.herd.vehicles.len() != count { w.renew_hulls() }
+}
+
+/// It leaves the world at once, and those on it get off.
+fn World.lose_vehicle(mut w: World, blocks: Blocks, id: i32) {
+    let .Some(i) = w.herd.vehicles.find(id) else { return }
+    // Its riders stay where they sat, because they get off what is no longer there.
+    w.herd.vehicles.end(i)
+    w.renew_hull(i)
+    if w.herd.rides.carries_somebody(id) {
+        w.see_people()
+        let now = w.moment()
+        let events = std.mem.take(mut w.herd.events)
+        w.herd.leave_tower(blocks.scene(w.chunks, w.people, w.pistons.solids, now), id, mut events)
+        w.herd.events = events
+        w.settle_rides(blocks)
+    }
+    w.tell_gone(id)
+    w.collect_events()
+}

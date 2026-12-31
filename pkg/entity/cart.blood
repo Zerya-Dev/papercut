@@ -1,0 +1,483 @@
+/// How a cart rolls on rails and falls beside them.
+namespace entity
+
+/// The two ends of a rail by its shape, from the middle of its cell, first the one from which places on it count. `y` is 1
+/// where the rail is a block higher.
+const TRACK_ENDS: [(Cell, Cell); 10] = [
+    (Cell { x: 0, y: 0, z: -1 }, Cell { x: 0, y: 0, z: 1 }), (Cell { x: -1, y: 0, z: 0 }, Cell { x: 1, y: 0, z: 0 }),
+    (Cell { x: -1, y: 0, z: 0 }, Cell { x: 1, y: 1, z: 0 }), (Cell { x: -1, y: 1, z: 0 }, Cell { x: 1, y: 0, z: 0 }),
+    (Cell { x: 0, y: 1, z: -1 }, Cell { x: 0, y: 0, z: 1 }), (Cell { x: 0, y: 0, z: -1 }, Cell { x: 0, y: 1, z: 1 }),
+    (Cell { x: 0, y: 0, z: 1 }, Cell { x: 1, y: 0, z: 0 }), (Cell { x: 0, y: 0, z: 1 }, Cell { x: -1, y: 0, z: 0 }),
+    (Cell { x: 0, y: 0, z: -1 }, Cell { x: -1, y: 0, z: 0 }), (Cell { x: 0, y: 0, z: -1 }, Cell { x: 1, y: 0, z: 0 }),
+]
+/// How far above its rail a cart is.
+pub const RAIL_HEIGHT: f64 = 0.0625
+const CART_GRAVITY: f64 = 0.04
+const CART_GRAVITY_IN_WATER: f64 = 0.005
+/// So far a cart comes in a tick on each axis.
+const MOST_WAY: f64 = 0.4
+const MOST_WAY_IN_WATER: f64 = 0.2
+/// The part of it that a cart with a furnace gets.
+const FURNACE_WAY: f64 = 0.5
+const FURNACE_WAY_IN_WATER: f64 = 0.75
+const MOST_SPEED: f64 = 2.0
+const SLOPE_PULL: f64 = 0.0078125
+/// What a block of height gives or takes.
+const HEIGHT_SPEED: f64 = 0.05
+/// A rail without power stops what is slower, and halves the rest.
+const BRAKES_UNDER: f64 = 0.03
+const DRIVE: f64 = 0.06
+const DRIVEN_FROM: f64 = 0.01
+const START: f64 = 0.02
+const KEY_PUSH: f64 = 0.001
+const WAY_WITH_RIDER: f64 = 0.75
+const ROLLS_WITH_RIDER: f64 = 0.997
+const ROLLS_EMPTY: f64 = 0.96
+const ROLLS_FULL: f32 = 0.98
+const ROLLS_PER_READING: f32 = 0.001
+const FULL_READING: u8 = 15
+const DRAG_BY_WATER: f32 = 0.95
+const DRAG_BY_AIR: f32 = 0.95
+const SLIDES: f64 = 0.5
+/// From this square of its way on a cart turns.
+const TURNING_WAY: f64 = 0.001
+const TURNS_ROUND: f32 = 170.0
+/// From this square of its speed on it takes others in.
+const TAKING_SPEED: f64 = 0.01
+const SHAKING_DAMAGE: f32 = 50.0
+/// Two carts push each other if the cosine between their line and the way between them is as high.
+const IN_LINE: f64 = 0.800000011920929
+const CART_PUSH_LEFT: f64 = 0.2
+const FURNACE_PUSH_LEFT: f64 = 0.95
+const SHARE_OF_OTHERS: f64 = 4.0
+/// The square of the distance from which on carts push.
+const NO_PUSH_WITHIN: f64 = 0.0001
+/// A furnace aims only while both its push and the cart are faster than this square.
+const NO_LENGTH: f64 = 0.00001
+const AIMS_FROM: f64 = 0.0001
+const AIMED_FROM: f64 = 0.001
+const ROLLS_PUSHED: f64 = 0.8
+const ROLLS_UNPUSHED: f64 = 0.98
+const PUSHED_IN_WATER: f64 = 0.1
+
+/// What a file keeps of a cart.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Cart {
+    /// It goes against the way that its yaw says.
+    pub is_turned: bool = false,
+    /// An activator rail told it to collect nothing.
+    pub is_shut: bool = false,
+    /// Where the furnace pushes, and for how many ticks it still burns.
+    pub push_x: f64 = 0.0, pub push_z: f64 = 0.0, pub fuel: i32 = 0,
+    /// The push turns with the way, down too. Files do not keep that part.
+    pub push_y: f64 = 0.0,
+    /// Ticks until it blows up, or -1.
+    pub fuse: i32 = -1,
+    /// If they differ from what its kind has.
+    pub power: Option<f32> = .None, pub speed_power: f32 = 1.0,
+    pub shown: Option<u16> = .None, pub display_offset: Option<i32> = .None,
+}
+
+/// What the last tick of a cart left for the world to act on.
+@derive(Copy)
+pub struct Ride {
+    /// The rail that it was on, at the beginning.
+    pub track: Option<Track> = .None,
+    /// How far it had fallen before the turn in which it landed.
+    pub landed_from: f64 = 0.0,
+}
+
+fn Cart.digest(c: Cart, mut sum: Digest) {
+    if c == (Cart {}) { return }
+    sum.add_spot(Spot { x: c.push_x, y: c.push_y, z: c.push_z })
+    sum.add_two(c.fuel, c.fuse)
+    sum.add_floats(c.power ?? -1.0, c.speed_power)
+    sum.add(flag(c.is_turned, 0) | flag(c.is_shut, 1))
+}
+
+/// The turn of a cart, up to its riders. Returns what hurt it on the way.
+fn Entities.advance_cart<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) -> Vec<(Harm, f32)> {
+    let hits: Vec<(Harm, f32)> = []
+    let id = e.vehicles.list[i].id
+    let has_rider = e.rides.carries_somebody(id)
+    let from = e.vehicles.list[i].body.at
+    e.vehicles.list[i].ticks += 1
+    e.vehicles.list[i].body.is_marked = false
+    e.vehicles.list[i].wear.fade()
+    e.vehicles.list[i].roll(s, has_rider, s.pusher_of(e.rides.first_on(id) ?? 0), mut e.solids)
+    if e.vehicles.list[i].ride.track is .Some(track) && track.deed == .Commands { e.command_cart(s, i, track.is_powered) }
+    e.vehicles.list[i].scorch(mut hits, mut events)
+    e.vehicles.list[i].turn_along(s.rules, from)
+    e.meet_on_way(s, i)
+    e.vehicles.list[i].wade(s, mut events)
+    if s.rules.vehicles[e.vehicles.list[i].kind.to_u64()].cart.furnace.is_some() { e.vehicles.list[i].burn_fuel() }
+    let riders = e.rides.riders_of(id)
+    while riders.try_pop() is .Some(rider) { e.waiting.push(rider) }
+    hits
+}
+
+/// Clients make the smoke, but vanilla draws for it here.
+const SMOKES_ONCE_IN: i32 = 4
+
+fn Vehicle.burn_fuel(mut v: Vehicle) {
+    if v.cart.fuel > 0 {
+        v.cart.fuel -= 1
+        let _ = v.random.below(SMOKES_ONCE_IN)
+    }
+    if v.cart.fuel <= 0 {
+        v.cart.push_x = 0.0
+        v.cart.push_y = 0.0
+        v.cart.push_z = 0.0
+    }
+}
+
+/// An activator rail with power throws the rider off or shakes an empty cart, and stops one that collects.
+fn Entities.command_cart<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, is_powered: bool) {
+    e.vehicles.list[i].cart.is_shut = is_powered && s.rules.vehicles[e.vehicles.list[i].kind.to_u64()].cart.collects
+    if !is_powered { return }
+    let id = e.vehicles.list[i].id
+    if e.rides.carries_somebody(id) { e.throw_off(s, id) }
+    if e.vehicles.list[i].wear.ticks != 0 { return }
+    e.vehicles.list[i].wear = Wear { ticks: WEAR_TICKS, leans_back: !e.vehicles.list[i].wear.leans_back, damage: SHAKING_DAMAGE }
+    e.vehicles.list[i].body.is_marked = true
+}
+
+/// The rail on which something at this place is, in its cell or the one below.
+fn Scene.track_at<T: Terrain>(s: Scene<T>, at: Spot) -> Option<(Cell, Track)> {
+    let c = at.cell()
+    let below = c.plus(0, -1, 0)
+    if s.rules.ground.perch(s.state(below.x, below.y, below.z)).track is .Some(track) { return .Some((below, track)) }
+    .Some((c, s.rules.ground.perch(s.state(c.x, c.y, c.z)).track?))
+}
+
+/// The place on the line of the rail that is nearest to `at`.
+fn Track.nearest(t: Track, c: Cell, at: Spot) -> Spot {
+    let (first, second) = TRACK_ENDS[t.shape.to_u64()]
+    let start = Spot { x: c.x.to_f64() + 0.5 + first.x.to_f64() * 0.5, y: c.y.to_f64() + RAIL_HEIGHT + first.y.to_f64(), z: c.z.to_f64() + 0.5 + first.z.to_f64() * 0.5 }
+    let way = Spot { x: (second.x - first.x).to_f64() * 0.5, y: (second.y - first.y).to_f64(), z: (second.z - first.z).to_f64() * 0.5 }
+    let part = if way.x == 0.0 { at.z - c.z.to_f64() } else if way.z == 0.0 { at.x - c.x.to_f64() } else { ((at.x - start.x) * way.x + (at.z - start.z) * way.z) * 2.0 }
+    Spot { x: start.x + way.x * part, y: start.y + way.y * part, z: start.z + way.z * part }
+}
+
+fn Scene.height_on_track<T: Terrain>(s: Scene<T>, at: Spot) -> Option<f64> {
+    let (c, track) = s.track_at(at)?
+    .Some(track.nearest(c, at).y)
+}
+
+fn Vehicle.roll<T: Terrain>(mut v: Vehicle, s: Scene<T>, has_rider: bool, pusher: Option<Person>, mut solids: Vec<Box>) {
+    let is_wet = v.hull.was_wet
+    if v.has_gravity { v.body.velocity.y -= if is_wet { CART_GRAVITY_IN_WATER } else { CART_GRAVITY } }
+    let most = if is_wet { MOST_WAY_IN_WATER } else { MOST_WAY }
+    if s.rules.vehicles[v.kind.to_u64()].cart.furnace.is_some() { most *= if is_wet { FURNACE_WAY_IN_WATER } else { FURNACE_WAY } }
+    v.ride = Ride {}
+    if s.track_at(v.body.at) is .Some((c, track)) {
+        v.ride.track = .Some(track)
+        v.roll_on(s, c, track, has_rider, pusher, most, mut solids)
+    } else {
+        v.roll_beside(s, most, mut solids)
+    }
+}
+
+/// Without a rail it falls or slides.
+fn Vehicle.roll_beside<T: Terrain>(mut v: Vehicle, s: Scene<T>, most: f64, mut solids: Vec<Box>) {
+    let speed = v.body.velocity
+    v.body.velocity = Spot { x: std.num.clamp(speed.x, -most, most), y: speed.y, z: std.num.clamp(speed.z, -most, most) }
+    if v.body.on_ground { v.body.velocity = v.body.velocity.times(SLIDES) }
+    let factor = v.go(s, mut solids)
+    v.body.velocity.x *= factor
+    v.body.velocity.z *= factor
+    if !v.body.on_ground { v.body.velocity = v.body.velocity.times(DRAG_BY_AIR.to_f64()) }
+}
+
+/// Returns what the block below leaves of its speed. Rails keep it off that block.
+fn Vehicle.go<T: Terrain>(mut v: Vehicle, s: Scene<T>, mut solids: Vec<Box>) -> f64 {
+    let fall = v.body.fall
+    let landing = s.move_body(mut v.body, if v.has_gravity { CART_GRAVITY } else { 0.0 }, mut solids, true, false)
+    v.ride.landed_from = if landing.landed_from.is_some() { fall } else { 0.0 }
+    if s.track_at(v.body.at).is_some() { 1.0 } else { s.speed_factor(v.body).to_f64() }
+}
+
+/// Which way a rail leads: a step from its first end towards the second one, and on a slope the step to its low end.
+@derive(Copy)
+struct Route { step: Cell, low: Option<Cell> }
+
+/// What a rail does to the speed of a cart besides leading it.
+@derive(Copy, Eq)
+enum Grip { Leads, Brakes, Drives }
+
+fn Track.route(t: Track) -> Route {
+    let (first, second) = TRACK_ENDS[t.shape.to_u64()]
+    Route {
+        step: Cell { x: std.num.clamp(second.x - first.x, -1, 1), y: 0, z: std.num.clamp(second.z - first.z, -1, 1) },
+        low: if first.y == second.y { .None } else { .Some(if first.y < second.y { first } else { second }) },
+    }
+}
+
+fn Track.grip(t: Track) -> Grip { if t.deed != .Drives { .Leads } else if t.is_powered { .Drives } else { .Brakes } }
+
+/// All of this speed along the rail, to the side to which it points already. A slope pulls it down before.
+fn Route.along(r: Route, speed: Spot, pull: f64) -> Spot {
+    let low = r.low ?? Cell { x: 0, y: 0, z: 0 }
+    let pulled = Spot { x: speed.x + low.x.to_f64() * pull, z: speed.z + low.z.to_f64() * pull }
+    let step = r.step
+    if pulled.x * step.x.to_f64() + pulled.z * step.z.to_f64() < 0.0 { step = Cell { x: -step.x, y: 0, z: -step.z } }
+    let (pace, length) = (std.num.min(MOST_SPEED, pulled.flat_square().sqrt()), (step.x * step.x + step.z * step.z).to_f64().sqrt())
+    Spot { x: pace * step.x.to_f64() / length, z: pace * step.z.to_f64() / length }
+}
+
+fn Vehicle.roll_on<T: Terrain>(mut v: Vehicle, s: Scene<T>, c: Cell, track: Track, has_rider: bool, pusher: Option<Person>, most: f64, mut solids: Vec<Box>) {
+    let (route, grip, start) = (track.route(), track.grip(), track.nearest(c, v.body.at))
+    let (is_wet, sinking) = (v.hull.was_wet, v.body.velocity.y)
+    let speed = route.along(v.body.velocity, if is_wet { SLOPE_PULL * 0.2 } else { SLOPE_PULL })
+    // Whoever pushes a slow cart keeps the brake off.
+    if pusher is .Some(person) && speed.flat_square() < TAKING_SPEED {
+        speed = speed.plus(s.rules.pushed_by(person))
+    } else if grip == .Brakes {
+        speed = if speed.flat_square().sqrt() < BRAKES_UNDER { Spot {} } else { speed.times(SLIDES) }
+        sinking = 0.0
+    }
+    let left = v.run_along(s, c, route, start, speed, if has_rider { WAY_WITH_RIDER } else { 1.0 }, most, mut solids)
+    speed = v.slowed(s.rules, left, sinking, has_rider)
+    if is_wet { speed = speed.times(DRAG_BY_WATER.to_f64()) }
+    speed = v.led_over(c, v.sit_on_track(s, speed, start.y))
+    v.body.velocity = if grip == .Drives { s.driven(c, track, speed) } else { speed }
+}
+
+/// Moves it by this share of its speed and returns what is left of that. On a slope it goes a block higher, so that it
+/// does not run into the ground.
+fn Vehicle.run_along<T: Terrain>(mut v: Vehicle, s: Scene<T>, c: Cell, route: Route, start: Spot, speed: Spot, share: f64, most: f64, mut solids: Vec<Box>) -> Spot {
+    let way = Spot { x: std.num.clamp(speed.x * share, -most, most), z: std.num.clamp(speed.z * share, -most, most) }
+    v.body.fall = 0.0
+    v.body.at = Spot { y: (if route.low.is_some() { c.y + 1 } else { c.y }).to_f64(), ..start }
+    v.body.velocity = way
+    let factor = v.go(s, mut solids)
+    if route.low is .Some(low) {
+        let there = v.body.at.cell()
+        if there.x == c.x + low.x && there.z == c.z + low.z { v.body.at.y -= 1.0 }
+    }
+    let goes_on = Axes { x: way.x == 0.0 || v.body.velocity.x != 0.0, z: way.z == 0.0 || v.body.velocity.z != 0.0 }
+    speed.only(goes_on).times(factor)
+}
+
+/// Puts it on the rail that is there now, if any. Every block of height since `height` counts as speed.
+fn Vehicle.sit_on_track<T: Terrain>(mut v: Vehicle, s: Scene<T>, speed: Spot, height: f64) -> Spot {
+    let .Some(now) = s.height_on_track(v.body.at) else { return speed }
+    v.body.at.y = now
+    let pace = speed.flat_square().sqrt()
+    if pace > 0.0 { speed.times((pace + (height - now) * HEIGHT_SPEED) / pace) } else { speed }
+}
+
+/// Whatever leaves the cell `c` goes on straight into the next one.
+fn Vehicle.led_over(v: Vehicle, c: Cell, speed: Spot) -> Spot {
+    let there = v.body.at.cell()
+    if there.x == c.x && there.z == c.z { return speed }
+    let pace = speed.flat_square().sqrt()
+    Spot { x: pace * (there.x - c.x).to_f64(), z: pace * (there.z - c.z).to_f64() }
+}
+
+/// The player with this number, if his keys lead somewhere.
+fn Scene.pusher_of<T>(s: Scene<T>, id: i32) -> Option<Person> {
+    for person in s.everybody() { if person.id == id && person.keys != (Keys {}) { return .Some(person) } }
+    .None
+}
+
+/// Where the keys of a player on it push it.
+fn Rules.pushed_by(r: Rules, person: Person) -> Spot {
+    let (ahead, left) = (person.keys.ahead.to_f64(), person.keys.aside.to_f64())
+    let length = (ahead * ahead + left * left).sqrt()
+    ahead /= length
+    left /= length
+    let sine = r.circle.sin(person.yaw * RADIANS).to_f64()
+    let cosine = r.circle.cos(person.yaw * RADIANS).to_f64()
+    Spot { x: left * cosine - ahead * sine, z: ahead * cosine + left * sine }.times(KEY_PUSH)
+}
+
+/// A rail with power makes it faster, or starts it away from a full block.
+fn Scene.driven<T: Terrain>(s: Scene<T>, c: Cell, track: Track, speed: Spot) -> Spot {
+    let now = speed.flat_square().sqrt()
+    if now > DRIVEN_FROM { return Spot { x: speed.x + speed.x / now * DRIVE, z: speed.z + speed.z / now * DRIVE } }
+    let (first, second) = TRACK_ENDS[track.shape.to_u64()]
+    for (stop, away) in [(first, second), (second, first)] {
+        if s.rules.ground.perch(s.state(c.x + stop.x, c.y, c.z + stop.z)).is_solid { return Spot { x: if away.x == 0 { speed.x } else { away.x.to_f64() * START }, z: if away.z == 0 { speed.z } else { away.z.to_f64() * START } } }
+    }
+    speed
+}
+
+/// What is left of the speed after a tick on a rail.
+fn Vehicle.slowed(mut v: Vehicle, rules: Rules, speed: Spot, sinking: f64, has_rider: bool) -> Spot {
+    let kind = v.kind.to_u64()
+    if has_rider { return speed.times(ROLLS_WITH_RIDER) }
+    if rules.vehicles[kind].cart.slows_when_full {
+        let rolls = ROLLS_FULL + (FULL_READING - v.reading).to_f32() * ROLLS_PER_READING
+        return speed.times(rolls.to_f64())
+    }
+    if rules.vehicles[kind].cart.furnace.is_none() { return speed.times(ROLLS_EMPTY) }
+    let push = Spot { x: v.cart.push_x, z: v.cart.push_z }
+    if push.flat_square() == 0.0 { return speed.times(ROLLS_UNPUSHED).times(ROLLS_EMPTY) }
+    if speed.flat_square() > AIMED_FROM && push.flat_square() > AIMS_FROM {
+        let way = Spot { x: speed.x, y: sinking, z: speed.z }
+        push = Spot { x: push.x, y: v.cart.push_y, z: push.z }.aimed_along(way)
+        v.cart.push_y = push.y
+        push.y = 0.0
+        v.cart.push_x = push.x
+        v.cart.push_z = push.z
+    }
+    let sum = speed.times(ROLLS_PUSHED).plus(push)
+    if v.hull.was_wet { sum = sum.times(PUSHED_IN_WATER) }
+    sum.times(ROLLS_EMPTY)
+}
+
+/// As strong as before, but on the line of the way. The order of the steps decides the last digit.
+fn Spot.aimed_along(push: Spot, way: Spot) -> Spot {
+    let shadow = way.times(push.x * way.x + push.y * way.y + push.z * way.z).times(1.0 / way.square())
+    let length = shadow.square().sqrt()
+    if length < NO_LENGTH { return Spot {} }
+    // Against the way 0 becomes -0, which vanilla never keeps.
+    Spot { x: shadow.x / length, y: shadow.y / length, z: shadow.z / length }.times(push.square().sqrt()).plus(Spot {})
+}
+
+/// It looks along its way, but never turns round.
+fn Vehicle.turn_along(mut v: Vehicle, rules: Rules, from: Spot) {
+    v.body.pitch = 0.0
+    let way = from.minus(v.body.at)
+    if way.flat_square() <= TURNING_WAY { return }
+    let before = v.body.yaw
+    v.body.yaw = (rules.circle.angle(way.z, way.x) * 180.0 / PI).to_f32()
+    if v.cart.is_turned { v.body.yaw += 180.0 }
+    let turned = wrap(v.body.yaw - before)
+    if turned < -TURNS_ROUND || turned >= TURNS_ROUND {
+        v.body.yaw += 180.0
+        v.cart.is_turned = !v.cart.is_turned
+    }
+    v.body.yaw = v.body.yaw % 360.0
+}
+
+/// Whether it is in water it finds out only after its move.
+fn Vehicle.wade<T: Terrain>(mut v: Vehicle, s: Scene<T>, mut events: Vec<Event>) {
+    let is_wet = s.touches(v.body.box(), .Water)
+    if is_wet && !v.hull.was_wet { v.random.splash(v.body, mut events) }
+    if is_wet { v.body.fall = 0.0 }
+    v.hull.was_wet = is_wet
+}
+
+/// A fast empty cart takes in the first whom it meets and pushes the others, a slow one only pushes carts.
+fn Entities.meet_on_way<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64) {
+    let id = e.vehicles.list[i].id
+    let body = e.vehicles.list[i].body
+    let reach = Spot { x: TAKES_WITHIN, z: TAKES_WITHIN }
+    let area = Box { low: body.box().low.minus(reach), high: body.box().high.plus(reach) }
+    let takes = s.rules.vehicles[e.vehicles.list[i].kind.to_u64()].cart.takes_in && body.velocity.flat_square() >= TAKING_SPEED
+    let own = e.rides.root_of(id)
+    if takes {
+        e.near.clear()
+        e.sections.gather(area, mut e.near)
+        for other in e.near.clone() {
+            let k = other.to_u64()
+            if !e.lives[k].is_alive() || !e.bodies[k].box().touches(area) || e.rides.root_of(e.lives[k].id) == own { continue }
+            if e.is_taken_in(s.rules, e.lives[k].id, id, !s.rules.kinds[e.lives[k].kind.to_u64()].riding.boards_no_carts) { continue }
+            e.push_apart(k, i)
+        }
+    }
+    for k in 0..e.vehicles.list.len() {
+        let there = e.vehicles.list[k].body
+        if k == i || e.vehicles.list[k].is_out || !there.box().touches(area) || e.rides.root_of(e.vehicles.list[k].id) == own { continue }
+        if !e.vehicles.list[k].is_hull { e.push_carts(s.rules, k, i) } else if takes && !e.is_taken_in(s.rules, e.vehicles.list[k].id, id, true) { e.push_vehicles_apart(i, k) }
+    }
+    if !takes { return }
+    let people = s.everybody()
+    for k in 0..people.len() {
+        if !people[k].is_pushed_in(area, own) { continue }
+        let .Some(push) = push_between(e.vehicles.list[i].body.at, people[k].at) else { continue }
+        if !e.rides.carries_somebody(id) { e.vehicles.list[i].body.shove(push.times(-1.0), true) }
+        e.shoves[k] = e.shoves[k].plus(push)
+    }
+}
+
+fn Entities.is_taken_in(mut e: Entities, rules: Rules, other: i32, cart: i32, wants: bool) -> bool {
+    wants && !e.rides.carries_somebody(cart) && e.rides.vehicle_of(other).is_none() && e.gets_on(rules, other, cart)
+}
+
+/// The mob `k` pushes the cart, and it the mob.
+fn Entities.push_apart(mut e: Entities, k: u64, v: u64) {
+    let .Some(push) = push_between(e.vehicles.list[v].body.at, e.bodies[k].at) else { return }
+    if !e.rides.carries_somebody(e.vehicles.list[v].id) { e.vehicles.list[v].body.shove(push.times(-1.0), true) }
+    if !e.stands_firm(k) { e.bodies[k].shove(push, true) }
+}
+
+fn Entities.push_vehicles_apart(mut e: Entities, i: u64, k: u64) {
+    let .Some(push) = push_between(e.vehicles.list[i].body.at, e.vehicles.list[k].body.at) else { return }
+    if !e.rides.carries_somebody(e.vehicles.list[k].id) { e.vehicles.list[k].body.shove(push, true) }
+    if !e.rides.carries_somebody(e.vehicles.list[i].id) { e.vehicles.list[i].body.shove(push.times(-1.0), true) }
+}
+
+/// What a cart takes of the speed of one that it meets.
+@derive(Copy)
+enum Taken { Nothing, All, Mean }
+
+/// Which part of its own speed a cart keeps when it meets another one, and what it takes, by whether it and the other have
+/// a furnace. Only what takes something is pushed.
+fn bump(has_furnace: bool, meets_furnace: bool) -> (f64, Taken) {
+    match (has_furnace, meets_furnace) {
+        (true, false) => (FURNACE_PUSH_LEFT, .Nothing),
+        (false, true) => (CART_PUSH_LEFT, .All),
+        _ => (CART_PUSH_LEFT, .Mean),
+    }
+}
+
+/// The cart `i` meets the cart `k`, which shares its speed with it.
+fn Entities.push_carts(mut e: Entities, rules: Rules, k: u64, i: u64) {
+    let from = e.vehicles.list[k].body.at
+    let to = e.vehicles.list[i].body.at
+    let .Some(push) = push_of_cart(from, to) else { return }
+    if !rules.circle.is_in_line(e.vehicles.list[k].body.yaw, to.minus(from)) { return }
+    let speeds = [e.vehicles.list[at].body.velocity for at in [k, i]]
+    let furnaces = [rules.vehicles[e.vehicles.list[at].kind.to_u64()].cart.furnace.is_some() for at in [k, i]]
+    for (own, other, at, away) in [(0u64, 1u64, k, push.times(-1.0)), (1u64, 0u64, i, push)] {
+        let (kept, taken) = bump(furnaces[own], furnaces[other])
+        let more = match taken {
+            .Nothing => Spot {},
+            .All => speeds[other].plus(away),
+            .Mean => speeds[own].plus(speeds[other]).times(0.5).plus(away),
+        }
+        e.vehicles.list[at].body.meet(kept, more)
+    }
+}
+
+/// Whether a way leads ahead or back for a cart with this yaw, more or less.
+fn Circle.is_in_line(circle: Circle, yaw: f32, way: Spot) -> bool {
+    let turn = yaw * RADIANS
+    let line = Spot { x: circle.cos(turn).to_f64(), z: circle.sin(turn).to_f64() }
+    let cosine = (way.x * line.x + way.z * line.z) / (way.flat_square().sqrt() * line.flat_square().sqrt())
+    !(cosine.abs() < IN_LINE)
+}
+
+/// Only `left` stays of its speed, and `more` comes to it.
+fn Body.meet(mut b: Body, left: f64, more: Spot) {
+    b.velocity = Spot { x: b.velocity.x * left, y: b.velocity.y, z: b.velocity.z * left }
+    b.shove(more, true)
+}
+
+/// How a cart pushes what is there, on the ground: weaker beyond a block, and not at all what stands in its middle.
+fn push_of_cart(from: Spot, to: Spot) -> Option<Spot> {
+    let way = to.minus(from)
+    let square = way.flat_square()
+    if square < NO_PUSH_WITHIN { return .None }
+    let length = square.sqrt()
+    let strength = if length > 1.0 { 1.0 / length * PUSH } else { PUSH }
+    .Some(Spot { x: way.x / length * strength, z: way.z / length * strength })
+}
+
+/// Somebody who touches a cart on his own turn gets only a share of what it gets.
+fn Entities.push_cart(mut e: Entities, v: u64, at: Spot) -> Option<Spot> {
+    let push = push_of_cart(e.vehicles.list[v].body.at, at)?
+    e.vehicles.list[v].body.shove(push.times(-1.0), true)
+    .Some(push.times(1.0 / SHARE_OF_OTHERS))
+}
+
+fn Entities.push_cart_by(mut e: Entities, v: u64, i: u64) {
+    let .Some(push) = e.push_cart(v, e.bodies[i].at) else { return }
+    if e.lives[i].is_alive() && !e.stands_firm(i) { e.bodies[i].shove(push, true) }
+}
+
+
+pub fn Vehicle.is_cart_in(v: Vehicle, area: Box) -> bool { !v.is_out && !v.is_hull && v.body.box().touches(area) }

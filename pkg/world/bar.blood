@@ -1,0 +1,477 @@
+/// The locator bar: which players hear where whom is. It follows from the players and mobs, so it is neither saved nor hashed.
+namespace world
+
+/// From here on a client only hears the direction.
+const FAR: f64 = 332.0
+/// A smaller turn is no news.
+const LEAST_TURN: f32 = 0.008726646
+/// What `Settings` of the network say too as long as a client says nothing.
+const USUAL_VIEW: i32 = 2
+const ICON: str = "locator_bar_icon"
+const USUAL_STYLE: str = "minecraft:default"
+/// Nobody sees a chunk with it.
+const BLIND: i32 = -1
+
+/// What a client knows of the place of somebody.
+@derive(Copy, Eq, Show)
+pub enum Mark { None, Block { x: i32, y: i32, z: i32 }, Chunk { x: i32, z: i32 }, Angle { yaw: f32 } }
+
+/// How somebody looks on the bar. Without a style it is the usual one, and without a color the client chooses it.
+@derive(Eq, Show, bind.Pack)
+pub struct Icon { pub style: str = "", pub color: Option<i32> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum GuideChange { Add, Remove, Move }
+
+/// One change on the bar of a player.
+@derive(Eq, Show)
+pub struct Guide { pub uuid: (u64, u64), pub change: GuideChange, pub icon: Icon = Icon {}, pub mark: Mark = .None }
+
+/// Somebody who can be on the bar, or who sees one.
+struct Blip {
+    id: i32,
+    uuid: (u64, u64),
+    is_player: bool,
+    born: u64 = 0,
+    /// Its place in the list of players or mobs when somebody last looked.
+    place: u64,
+    at: entity.Spot,
+    transmit: f64 = 0.0,
+    /// 0 for mobs.
+    receive: f64 = 0.0,
+    /// `Tuning.changes` when the two ranges were read.
+    known: u64,
+    icon: Icon,
+    is_shown: bool = false,
+    ducks: bool = false,
+    /// Whether he crouched when the last tick ended. That hides him one tick later.
+    ducking: bool = false,
+    spectates: bool = false,
+    /// He was a spectator, so whoever is close hears of him, though he hears of nobody yet.
+    has_returned: bool = false,
+    has_moved: bool = false,
+    /// His client said where he is, which counts for his own bar even without a new place.
+    has_reported: bool = false,
+    /// Everybody has to hear of him anew.
+    is_anew: bool = true,
+    /// He has to hear of everybody anew.
+    hears_anew: bool = true,
+}
+
+/// A player with a bar.
+struct Seer {
+    /// His own place in `Bar.blips`.
+    blip: u64,
+    /// By the places in `Bar.blips`.
+    marks: Vec<Mark>,
+    news: Vec<Guide> = [],
+}
+
+struct Bar {
+    blips: Vec<Blip> = [],
+    seers: Vec<Seer> = [],
+    /// Somebody has to look through all mobs once.
+    looks_anew: bool = false,
+    /// Players who came from another dimension in this tick.
+    arrivals: Vec<PlayerId> = [],
+    /// Only for its memory.
+    stirred: Vec<u64> = [],
+}
+
+fn Guide.gone(uuid: (u64, u64)) -> Guide { Guide { uuid, change: .Remove } }
+
+fn Seer.flush(mut s: Seer, player: PlayerId, mut outputs: Vec<Output>) {
+    if !s.news.is_empty() { outputs.push(.Guided { player, news: std.mem.take(mut s.news) }) }
+}
+
+fn Blip.player(b: Blip) -> PlayerId { PlayerId { raw: b.id.to_u32() } }
+
+fn Bar.add(mut b: Bar, move blip: Blip) {
+    for s in mut b.seers { s.marks.push(.None) }
+    let is_player = blip.is_player
+    b.blips.push(move blip)
+    if is_player { b.seers.push(Seer { blip: b.blips.len() - 1, marks: Vec.filled(b.blips.len(), Mark.None) }) }
+}
+
+/// Takes somebody off all bars. Returns what goes from his own.
+fn Bar.drop(mut b: Bar, k: u64, mut outputs: Vec<Output>) -> Vec<Guide> {
+    let .Some(gone) = b.blips.try_remove(k) else { return [] }
+    let own: Option<Seer> = if b.seers.find_index({ s => s.blip == k }) is .Some(at) { b.seers.try_remove(at) } else { .None }
+    for s in mut b.seers {
+        let mark = s.marks.try_remove(k) ?? .None
+        if s.blip > k { s.blip -= 1 }
+        if mark == .None { continue }
+        s.news.push(Guide.gone(gone.uuid))
+        s.flush(b.blips[s.blip].player(), mut outputs)
+    }
+    let .Some(seer) = own else { return [] }
+    let _ = seer.marks.try_remove(k)
+    for i in 0..seer.marks.len() { if seer.marks[i] != .None { seer.news.push(Guide.gone(b.blips[i].uuid)) } }
+    seer.news
+}
+
+/// Empties all bars.
+fn Bar.hush(mut b: Bar, mut outputs: Vec<Output>) {
+    for s in mut b.seers {
+        for i in 0..s.marks.len() {
+            if std.mem.replace(mut s.marks[i], .None) != .None { s.news.push(Guide.gone(b.blips[i].uuid)) }
+        }
+        s.flush(b.blips[s.blip].player(), mut outputs)
+    }
+}
+
+/// For the rule `locator_bar`.
+fn Bar.turn(mut b: Bar, on: bool, mut outputs: Vec<Output>) {
+    b.looks_anew = true
+    if !on {
+        b.hush(mut outputs)
+        return
+    }
+    for blip in mut b.blips {
+        blip.is_anew = true
+        blip.hears_anew = true
+    }
+}
+
+/// Any other range to hear of others is as if he came anew.
+fn Blip.heed(mut b: Blip, receive: f64, transmit: f64) {
+    if receive != b.receive {
+        b.receive = receive
+        b.transmit = transmit
+        b.is_shown = receive > 0.0 && transmit > 0.0 && !b.ducks
+        b.is_anew = true
+        b.hears_anew = true
+    } else if transmit != b.transmit {
+        b.transmit = transmit
+        if b.ducks { return }
+        b.is_shown = transmit > 0.0
+        b.is_anew = true
+    }
+}
+
+fn Blip.duck(mut b: Blip, ducking: bool) {
+    let ducks = std.mem.replace(mut b.ducking, ducking)
+    if ducks == b.ducks { return }
+    b.ducks = ducks
+    if b.transmit <= 0.0 { return }
+    b.is_shown = !ducks
+    b.is_anew = true
+}
+
+fn Blip.move_to(mut b: Blip, at: entity.Spot) {
+    if at == b.at { return }
+    b.at = at
+    b.has_moved = true
+}
+
+fn Blip.cell(b: Blip) -> BlockPos { BlockPos { x: b.at.x.floor().to_i32(), y: b.at.y.floor().to_i32(), z: b.at.z.floor().to_i32() } }
+
+/// Whether this one is out of reach for the bar of `me`.
+fn Blip.is_hidden_from(b: Blip, me: Blip) -> bool {
+    if !b.is_shown || me.receive <= 0.0 { return true }
+    if me.spectates { return false }
+    let reach = std.num.min(me.receive, b.transmit)
+    b.spectates || b.at.minus(me.at).square() >= reach * reach
+}
+
+/// Around what a client has there is one more chunk for this.
+fn is_in_sight(me: BlockPos, x: i32, z: i32, view: i32) -> bool {
+    let across = std.num.max(((me.x >> 4) - x).abs() - 1, 0)
+    let along = std.num.max(((me.z >> 4) - z).abs() - 1, 0)
+    across < view && along < view && across * across + along * along < view * view
+}
+
+fn yaw_to(way: entity.Spot, circle: entity.Circle) -> f32 { circle.angle(-way.x, way.z).to_f32() }
+
+fn Blip.mark_for(b: Blip, me: Blip, view: i32, circle: entity.Circle) -> Mark {
+    let way = b.at.minus(me.at)
+    if way.square() > FAR * FAR { return .Angle { yaw: yaw_to(way, circle) } }
+    let cell = b.cell()
+    if is_in_sight(me.cell(), cell.x >> 4, cell.z >> 4, view) { .Block { x: cell.x, y: cell.y, z: cell.z } } else { .Chunk { x: cell.x >> 4, z: cell.z >> 4 } }
+}
+
+/// What follows on `old`, and whether the client can go on from there. Nothing if it knows enough.
+fn Blip.mark_after(b: Blip, old: Mark, me: Blip, view: i32, circle: entity.Circle) -> Option<(Mark, GuideChange)> {
+    let cell = b.cell()
+    let way = b.at.minus(me.at)
+    let (mark, goes_on): (Mark, bool) = match old {
+        .None => (.None, false),
+        .Block { x, y, z } => {
+            let steps = (cell.x - x).abs() + (cell.y - y).abs() + (cell.z - z).abs()
+            if steps == 0 { return .None }
+            (.Block { x: cell.x, y: cell.y, z: cell.z }, steps == 1)
+        },
+        .Chunk { x, z } => {
+            let (across, along) = (((cell.x >> 4) - x).abs(), ((cell.z >> 4) - z).abs())
+            let is_seen = is_in_sight(me.cell(), x, z, view)
+            if !is_seen && across + along == 0 { return .None }
+            (.Chunk { x: cell.x >> 4, z: cell.z >> 4 }, !is_seen && across <= 1 && along <= 1)
+        },
+        .Angle { yaw } => {
+            let is_near = way.square() <= FAR * FAR || is_in_sight(me.cell(), cell.x >> 4, cell.z >> 4, view)
+            let now = yaw_to(way, circle)
+            if !is_near && (now - yaw).abs() <= LEAST_TURN { return .None }
+            (.Angle { yaw: now }, !is_near)
+        },
+    }
+    .Some(if goes_on { (mark, .Move) } else { (b.mark_for(me, view, circle), .Add) })
+}
+
+/// What `me` hears of the one at this place.
+fn Seer.look(mut s: Seer, k: u64, me: Blip, blip: Blip, is_carried: bool, view: i32, circle: entity.Circle) {
+    let old = s.marks[k]
+    if is_carried || blip.is_hidden_from(me) {
+        if old != .None { s.news.push(Guide.gone(blip.uuid)) }
+        s.marks[k] = .None
+        return
+    }
+    let (mark, change): (Mark, GuideChange) = if old == .None || blip.is_anew || me.hears_anew { (blip.mark_for(me, view, circle), .Add) } else {
+        blip.mark_after(old, me, view, circle) ?? { return }
+    }
+    s.marks[k] = mark
+    s.news.push(Guide { uuid: blip.uuid, change, icon: blip.icon.clone(), mark })
+}
+
+fn Player.is_present(p: Player) -> bool { p.dead_for < DEAD_TICKS }
+
+fn World.carries(w: World, below: i32, above: i32) -> bool { w.herd.rides.vehicle_of(above).is_some() && w.herd.rides.is_above(above, below) }
+
+/// Learns who is there now, where, and with which ranges.
+fn World.look_out(mut w: World, blocks: Blocks) {
+    let bar = std.mem.replace(mut w.bar, Bar {})
+    let known: u64 = 0
+    let k: u64 = 0
+    while k < bar.blips.len() {
+        let is_here = if bar.blips[k].is_player { w.survey_player(mut bar.blips[k]) } else { w.survey_mob(blocks, mut bar.blips[k]) }
+        if !is_here {
+            let (player, news) = (bar.blips[k].player(), bar.drop(k, mut w.game.outputs))
+            if !news.is_empty() { w.game.outputs.push(.Guided { player, news }) }
+            continue
+        }
+        if bar.blips[k].is_player { known += 1 }
+        k += 1
+    }
+    let present: u64 = 0
+    for p in w.players { if p.is_present() { present += 1 } }
+    if present != known {
+        for i in 0..w.players.len() {
+            let p = w.players[i]
+            let id = p.id.number()
+            if !p.is_present() || bar.blips.any({ b => b.is_player && b.id == id }) { continue }
+            let blip = Blip { id, uuid: p.uuid(), is_player: true, born: p.born, place: i, at: entity.Spot { x: p.x, y: p.y, z: p.z }, known: p.tuning.changes + 1, icon: p.icon.clone() }
+            let _ = w.survey_player(mut blip)
+            blip.is_shown = blip.receive > 0.0 && blip.transmit > 0.0
+            bar.add(move blip)
+        }
+    }
+    w.survey_beacons(blocks, mut bar)
+    w.bar = bar
+}
+
+fn World.survey_player(w: World, mut b: Blip) -> bool {
+    if b.place >= w.players.len() || w.players[b.place].id.number() != b.id { b.place = w.find_player(b.player()) ?? { return false } }
+    let p = w.players[b.place]
+    if !p.is_present() || p.born != b.born { return false }
+    let spectates = p.mode == .Spectator
+    if b.spectates && !spectates { b.has_returned = true }
+    b.spectates = spectates
+    b.has_reported = p.moves > 0
+    b.move_to(entity.Spot { x: p.x, y: p.y, z: p.z })
+    if p.tuning.changes != b.known {
+        b.known = p.tuning.changes
+        b.heed(p.tuning.value_at(entity.WAYPOINT_RECEIVE, entity.usual_of_player(entity.WAYPOINT_RECEIVE)), p.tuning.value_at(entity.WAYPOINT_TRANSMIT, entity.usual_of_player(entity.WAYPOINT_TRANSMIT)))
+    }
+    true
+}
+
+fn World.survey_mob(w: World, blocks: Blocks, mut b: Blip) -> bool {
+    b.place = w.herd.find(b.id) ?? { return false }
+    b.move_to(w.herd.bodies[b.place].at)
+    let changes = w.herd.lives[b.place].tuning.changes
+    if changes != b.known {
+        b.known = changes
+        b.heed(0.0, w.herd.transmit_range(blocks.entities, b.place))
+    }
+    true
+}
+
+fn World.survey_beacons(mut w: World, blocks: Blocks, mut bar: Bar) {
+    if bar.looks_anew {
+        for i in 0..w.herd.lives.len() { if w.herd.transmit_range(blocks.entities, i) > 0.0 { w.herd.beacons.push((w.herd.lives[i].id, false)) } }
+        bar.looks_anew = false
+    }
+    if w.herd.beacons.is_empty() { return }
+    for (id, is_recast) in std.mem.take(mut w.herd.beacons) {
+        let .Some(k) = bar.blips.find_index({ b => !b.is_player && b.id == id }) else {
+            if w.herd.find(id) is .Some(i) { bar.add(w.mob_blip(blocks, i)) }
+            continue
+        }
+        if !is_recast { continue }
+        bar.blips[k].icon = w.mob_icon(id)
+        bar.blips[k].is_anew = true
+    }
+}
+
+fn World.mob_blip(w: World, blocks: Blocks, i: u64) -> Blip {
+    let l = w.herd.lives[i]
+    let transmit = w.herd.transmit_range(blocks.entities, i)
+    Blip { id: l.id, uuid: l.uuid, is_player: false, place: i, at: w.herd.bodies[i].at, transmit, known: l.tuning.changes, icon: w.mob_icon(l.id), is_shown: transmit > 0.0 }
+}
+
+/// When he goes somewhere else. Returns what goes from his own bar.
+fn World.leave_bar(mut w: World, player: PlayerId) -> Vec<Guide> {
+    if w.bar.blips.find_index({ b => b.is_player && b.player() == player }) is .Some(k) { w.bar.drop(k, mut w.game.outputs) } else { [] }
+}
+
+fn World.turn_bars(mut w: World, on: bool) {
+    w.game.has_locator_bar = on
+    w.bar.turn(on, mut w.game.outputs)
+    let elsewhere: Vec<(u8, Vec<Output>)> = []
+    for other in mut w.game.away {
+        let told: Vec<Output> = []
+        other.bar.turn(on, mut told)
+        elsewhere.push((other.place, told))
+    }
+    for (place, told) in move elsewhere {
+        w.game.tell_within(place)
+        w.game.outputs.append_move(move told)
+    }
+    w.game.tell_within(w.place)
+}
+
+/// Tells everybody what is new on his bar, when all have moved. Without news it takes no memory.
+fn World.guide(mut w: World, blocks: Blocks) {
+    if !w.game.has_locator_bar {
+        w.bar.looks_anew = true
+        w.herd.beacons.clear()
+        w.bar.arrivals.clear()
+        return
+    }
+    if w.players.is_empty() && w.bar.blips.is_empty() && w.herd.beacons.is_empty() {
+        w.bar.arrivals.clear()
+        return
+    }
+    w.look_out(blocks)
+    let bar = std.mem.replace(mut w.bar, Bar {})
+    bar.stirred.clear()
+    for k in 0..bar.blips.len() {
+        if bar.blips[k].is_player {
+            let p = w.players[bar.blips[k].place]
+            bar.blips[k].duck(p.sneaking && !p.flying)
+        }
+        if bar.blips[k].has_moved || bar.blips[k].is_anew || bar.blips[k].has_returned { bar.stirred.push(k) }
+    }
+    let circle = blocks.entities.circle
+    for s in 0..bar.seers.len() {
+        let own = bar.seers[s].blip
+        let me = bar.blips[own]
+        let looks_at_all = me.has_moved || me.has_reported || me.hears_anew
+        if !looks_at_all && bar.stirred.is_empty() { continue }
+        let view = w.sight_of(me)
+        if bar.arrivals.contains(me.player()) { w.greet(bar.seers[s], bar.blips, circle) }
+        for n in 0..(if looks_at_all { bar.blips.len() } else { bar.stirred.len() }) {
+            let k = if looks_at_all { n } else { bar.stirred[n] }
+            if k == own { continue }
+            let is_carried = w.carries(bar.blips[k].id, me.id)
+            bar.seers[s].look(k, me, bar.blips[k], is_carried, view, circle)
+            // Those who were here hear of him two times more, as from vanilla.
+            if !bar.arrivals.is_empty() && bar.seers[s].marks[k] != .None && bar.arrivals.contains(bar.blips[k].player()) {
+                for _ in 0..2 { bar.seers[s].news.push(Guide { uuid: bar.blips[k].uuid, change: .Add, icon: bar.blips[k].icon.clone(), mark: bar.seers[s].marks[k] }) }
+            }
+        }
+        bar.seers[s].flush(me.player(), mut w.game.outputs)
+    }
+    for blip in mut bar.blips {
+        blip.has_moved = false
+        blip.is_anew = false
+        blip.has_returned = false
+        blip.hears_anew = false
+    }
+    bar.arrivals.clear()
+    w.bar = bar
+}
+
+/// Who comes from another dimension hears of the others already before he knows where he is, so he sees no chunk yet.
+fn World.greet(mut w: World, s: Seer, blips: [Blip], circle: entity.Circle) {
+    let me = blips[s.blip]
+    let news: Vec<Guide> = []
+    for k in 0..blips.len() {
+        if k == s.blip || blips[k].is_hidden_from(me) { continue }
+        news.push(Guide { uuid: blips[k].uuid, change: .Add, icon: blips[k].icon.clone(), mark: blips[k].mark_for(me, BLIND, circle) })
+    }
+    if !news.is_empty() { w.game.outputs.push(.Greeted { player: me.player(), news }) }
+}
+
+fn World.sight_of(w: World, b: Blip) -> i32 {
+    let wanted = w.players[b.place].view
+    if w.loading.distances.view > 0 { std.num.min(wanted, w.loading.distances.view) } else { wanted }
+}
+
+/// What the fields of an entity say about its icon.
+fn read_icon(c: nbt.Compound) -> Icon {
+    let .Some(fields) = c.compound(ICON) else { return Icon {} }
+    let style = fields.text("style") ?? ""
+    Icon {
+        style: if style.is_empty() || pack.full_id(style) == USUAL_STYLE { "" } else { pack.full_id(style) },
+        color: fields.whole("color").map({ move color => (color & 0xffffff).to_i32() }),
+    }
+}
+
+fn write_icon(mut c: nbt.Compound, icon: Icon) {
+    if icon == (Icon {}) {
+        c.remove(ICON)
+        return
+    }
+    let fields = nbt.Compound.new()
+    if icon.color is .Some(color) { fields.set("color", .Int(color)) }
+    fields.set("style", .of(if icon.style.is_empty() { USUAL_STYLE } else { icon.style.clone() }))
+    c.set(ICON, .Compound(fields))
+}
+
+fn World.icon_of(w: World, who: Entity) -> Icon {
+    match who {
+        .Player { id } => if w.find_player(id) is .Some(i) { w.players[i].icon.clone() } else { Icon {} },
+        .Mob { id } => w.mob_icon(id),
+        _ => Icon {},
+    }
+}
+
+fn World.mob_icon(w: World, id: i32) -> Icon {
+    let .Some(extra) = w.herd.extras.lookup(id) else { return Icon {} }
+    read_icon(fields_before(extra))
+}
+
+/// Another icon for a player or mob, also with the same look as before. From now on he is on the bar, even if nobody can see him.
+fn World.put_icon(mut w: World, blocks: Blocks, who: Entity, icon: Icon) {
+    w.look_out(blocks)
+    if who is .Player { id } {
+        let i = w.find_player(id) ?? { return }
+        w.players[i].icon = icon.clone()
+        w.players[i].changed = true
+    } else if w.herd.find(who.number()) is .Some(i) {
+        let fields = fields_before(w.herd.extras.get_cloned(who.number()) ?? [])
+        write_icon(mut fields, icon)
+        if fields.fields.is_empty() { let _ = w.herd.extras.remove(who.number()) } else { w.herd.extras.insert(who.number(), nbt.write_file(nbt.Root { fields })) }
+        if !w.bar.blips.any({ b => b.id == who.number() }) { w.bar.add(w.mob_blip(blocks, i)) }
+    }
+    let k = w.bar.blips.find_index({ b => b.id == who.number() }) ?? { return }
+    w.bar.blips[k].icon = icon.clone()
+    w.bar.blips[k].is_shown = true
+    if w.game.has_locator_bar { w.show_anew(blocks, k) }
+}
+
+/// Takes somebody off the bars and puts him on again at once.
+fn World.show_anew(mut w: World, blocks: Blocks, k: u64) {
+    let bar = std.mem.replace(mut w.bar, Bar {})
+    bar.blips[k].is_anew = true
+    for s in mut bar.seers {
+        if s.blip == k { continue }
+        let me = bar.blips[s.blip]
+        if s.marks[k] != .None { s.news.push(Guide.gone(bar.blips[k].uuid)) }
+        s.marks[k] = .None
+        s.look(k, me, bar.blips[k], w.carries(bar.blips[k].id, me.id), w.sight_of(me), blocks.entities.circle)
+        s.flush(me.player(), mut w.game.outputs)
+    }
+    bar.blips[k].is_anew = false
+    w.bar = bar
+}

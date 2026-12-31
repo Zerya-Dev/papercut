@@ -1,16 +1,14 @@
 // What the suite cannot ask, because its driver stops the clock: Papercut as people start it, until Ctrl-C.
 import { deepStrictEqual, rejects, strictEqual } from "node:assert"
-import { spawn } from "node:child_process"
-import { once } from "node:events"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
 import { findEngine, prepare } from "../src/engines.ts"
 import type { Action, Place, Pos, Received, Status, Welcome } from "../src/protocol.ts"
 import { TestPlayers } from "../src/session.ts"
 import { newsBefore, respawnInstead, withFirstPacket } from "./first-packet.ts"
+import { Server, until } from "./server.ts"
 
 const PLAYERS = ["Alice", "Bob", "Carol", "Dave"]
 const VIEW = 8
@@ -18,7 +16,6 @@ const VIEW = 8
 const CHUNKS_IN_VIEW = 329
 const FLOOR_Y = 65
 const ABOVE = FLOOR_Y + 1
-const PATIENCE = 20_000
 
 interface Block {
   pos: Pos
@@ -29,10 +26,7 @@ const engine = findEngine("papercut")
 await prepare(engine)
 // Its own one, because a saved world remembers where the players of the last run stood.
 const folder = mkdtempSync(join(tmpdir(), "mpt-net-"))
-const server = spawn(resolve(engine.cwd, engine.server[0]!), ["--port", "0", "--dimension", "flat", "--world", join(folder, "world")], { cwd: engine.cwd, stdio: ["ignore", "ignore", "pipe"] })
-const exited = once(server, "exit") as Promise<[number | null, string | null]>
-process.on("exit", () => server.kill("SIGKILL"))
-const log: string[] = []
+const server = await Server.start(resolve(engine.cwd, engine.server[0]!), ["--port", "0", "--dimension", "flat", "--world", join(folder, "world")], engine.cwd)
 const players = new TestPlayers(engine)
 
 const ask = <T>(method: string, params: object) => players.rpc.request<T>(method, params)
@@ -41,7 +35,7 @@ const received = (player: string) => ask<Received>("player:received", { player }
 const blocksOf = async (player: string) => (await ask<{ blocks: Block[] }>("debug:blocks", { player })).blocks
 
 try {
-  const port = await portOf()
+  const { port } = server
   strictEqual((await ask<Status>("status", { port })).pong, true)
   await Promise.all(PLAYERS.map((player) => ask("join", { player, port, view: VIEW })))
   for (const player of PLAYERS) {
@@ -57,37 +51,15 @@ try {
   await rejects(ask("join", { player: "Frank", port: await withFirstPacket(port, respawnInstead) }),
     /the server sent minecraft:respawn before the login packet/)
 
-  server.kill("SIGINT")
-  const [code, signal] = await Promise.race([exited, sleep(PATIENCE, [null, "it still runs"] as const, { ref: false })])
-  strictEqual(code, 0, `Ctrl-C ended the server with ${code ?? signal}`)
+  await server.interrupt()
   console.log(`papercut: ${PLAYERS.length} players with ${CHUNKS_IN_VIEW} chunks each, a walk, odd first packets and a clean end`)
 } catch (error) {
-  console.error(log.join("\n"))
+  console.error(server.log.join("\n"))
   throw error
 } finally {
-  server.kill("SIGKILL")
   await players.process.stop()
-  const recording = / recording to (.+)$/m.exec(log.join("\n"))?.[1]
-  if (recording) rmSync(resolve(engine.cwd, recording))
+  server.discard()
   rmSync(folder, { recursive: true, force: true })
-}
-
-async function portOf(): Promise<number> {
-  const lines = createInterface({ input: server.stderr })
-  return new Promise((found, failed) => {
-    lines.on("line", (line) => {
-      log.push(line)
-      const port = / 127\.0\.0\.1:(\d+)/.exec(line)?.[1]
-      if (port) found(Number(port))
-    })
-    void exited.then(([code]) => failed(new Error(`the server ended with ${code} before it was ready`)))
-  })
-}
-
-async function until(what: string, isDone: () => Promise<boolean>): Promise<void> {
-  for (const deadline = Date.now() + PATIENCE; !(await isDone()); await sleep(20)) {
-    if (Date.now() > deadline) throw new Error(`${what} did not happen in ${PATIENCE / 1000} s`)
-  }
 }
 
 async function sees(player: string, center: [number, number]): Promise<void> {

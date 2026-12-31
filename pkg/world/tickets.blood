@@ -1,0 +1,92 @@
+/// What keeps chunks loaded for a while with nobody there, see "Crossing" in docs/dimensions.md.
+namespace world
+
+@derive(Copy, Eq, Show)
+enum TicketKind { Portal, Pearl, Search }
+
+@derive(Copy, Eq, Show)
+struct Ticket {
+    kind: TicketKind,
+    hold: Hold,
+    /// The age of the world in which it ends.
+    until: i64,
+    /// It counts in `Column.loaders` already.
+    is_held: bool = false,
+}
+
+/// A ticket of a portal, as a saved world has it. `until` is an age of the world.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct KeptTicket { pub place: u8, pub chunk: ChunkPos, pub until: i64 }
+
+const PORTAL_REACH: Distances = Distances { view: 1, simulation: 1 }
+const PORTAL_TIME: i64 = 300
+const PEARL_TIME: i64 = 40
+const SEARCH_TIME: i64 = 20
+/// Nothing runs where only somebody searches.
+const NEVER: i32 = -2
+
+/// What a portal finds on its other side.
+@derive(Copy, Eq, Show)
+enum Ground { Ready, Loads, Closed }
+
+fn World.keep_open(mut w: World, kind: TicketKind, hold: Hold, until: i64) {
+    for i in 0..w.tickets.len() {
+        let one = w.tickets[i]
+        if one.kind == kind && one.hold == hold {
+            w.tickets[i].until = std.num.max(one.until, until)
+            return
+        }
+    }
+    w.tickets.push(Ticket { kind, hold, until })
+    w.renew_horizon()
+}
+
+/// For who came out of a portal here.
+fn World.keep_portal_open(mut w: World, chunk: ChunkPos) { w.keep_open(.Portal, Hold { chunk, reach: PORTAL_REACH }, w.age() + PORTAL_TIME) }
+
+/// In all dimensions.
+fn World.kept_tickets(w: World) -> Vec<KeptTicket> {
+    let found: Vec<KeptTicket> = []
+    for place in w.open_places() {
+        let .Some(here) = w.at(place) else { continue }
+        for one in here.tickets { if one.kind == .Portal { found.push(KeptTicket { place, chunk: one.hold.chunk, until: one.until }) } }
+    }
+    found
+}
+
+fn World.hold_again(mut w: World, blocks: Blocks, kept: [KeptTicket]) {
+    let before = w.place
+    for one in kept {
+        if one.place.to_u64() >= blocks.dimensions.len() || one.until <= w.age() || !one.chunk.is_reachable() { continue }
+        w.visit(blocks, one.place)
+        w.keep_open(.Portal, Hold { chunk: one.chunk, reach: PORTAL_REACH }, one.until)
+    }
+    w.go_to(before)
+}
+
+/// Whether everything up to `radius` chunks from there can be searched and built on. If not, it begins to load. A chunk
+/// that cannot be read holds nobody up, unless it is where he wants to go.
+fn World.prepare(mut w: World, chunk: ChunkPos, radius: i32) -> Ground {
+    if w.chunks.is_endless { return .Ready }
+    if w.chunks.is_beside_closed(chunk) { return .Closed }
+    if square(chunk, radius, .None).all({ pos => w.chunks.is_ready(pos) || w.chunks.is_beside_closed(pos) }) { return .Ready }
+    w.keep_open(.Search, Hold { chunk, reach: Distances { view: radius - 1, simulation: NEVER } }, w.age() + SEARCH_TIME)
+    .Loads
+}
+
+/// Lets new tickets load and those go whose time is over.
+fn World.follow_tickets(mut w: World, mut left: Vec<ChunkPos>) {
+    if w.tickets.is_empty() { return }
+    let now = w.age()
+    if !w.chunks.is_endless {
+        for i in 0..w.tickets.len() {
+            let one = w.tickets[i]
+            if !one.is_held {
+                w.tickets[i].is_held = true
+                w.move_anchor(one.hold.reach, .None, .Some(one.hold.chunk), mut left)
+            }
+            if one.until <= now { w.move_anchor(one.hold.reach, .Some(one.hold.chunk), .None, mut left) }
+        }
+    }
+    w.tickets.retain { one => one.until > now }
+}

@@ -161,6 +161,16 @@ test("chest: keeps its items across a server restart", async ({ scene, player, s
   recorded ones by distribution. A server with the right behaviour fails such a check once in a million, and a small
   difference can stay hidden. [`protocol.md`](protocol.md) has the statistics.
 
+## The Nether and the End
+
+A test that leaves the overworld is `test(name, { dimensions: true }, body)`. `scene.place(blocks, { in: "the_nether" })`,
+`scene.spawn(type, pos, data, { in })`, `server.block(pos, { in })` and `server.entities(type, { in })` work there, and
+`player.dimension()` and `player.saw("dimension")` tell where the player is. An entity can only be spawned where chunks
+are loaded, so without a player there it takes `execute in the_nether run forceload add 0 0`.
+
+A player's answer to a crossing reaches the server with what they do next, and until then nothing hurts them. Give them
+one harmless command and a step before a scene does.
+
 ## Natural spawning
 
 Mobs do not spawn by themselves until `player.command("gamerule spawn_mobs true")`, and what comes then is chance.

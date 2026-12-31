@@ -14,14 +14,16 @@ export type Face = "down" | "up" | "north" | "south" | "west" | "east"
 
 export type DriverRequest =
   | { id: number; method: "hello"; params: { protocol: number } }
-  | { id: number; method: "reset"; params: { seed: string } }
-  | { id: number; method: "scene"; params: { blocks: { pos: Pos; state: string }[] } }
+  | { id: number; method: "reset"; params: { seed: string; dimensions?: true } }
+  | { id: number; method: "scene"; params: { blocks: { pos: Pos; state: string }[]; dimension?: string } }
   | { id: number; method: "step"; params: { ticks: number; received: Record<string, number> } }
   // A driver may answer `unsupported` to the ones below.
-  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string } }
-  | { id: number; method: "entities"; params: Record<string, never> }
+  | { id: number; method: "spawn"; params: { type: string; pos: [number, number, number]; data?: string; seed?: string; dimension?: string } }
+  | { id: number; method: "entities"; params: { dimension?: string } }
+  | { id: number; method: "block"; params: { pos: Pos; dimension?: string } }
   | { id: number; method: "spawn_in_chunk"; params: SpawnInChunk }
   | { id: number; method: "world_random"; params: { seed?: string } }
+  | { id: number; method: "set_rights"; params: { player: string; level: number } }
   | { id: number; method: "give"; params: { player: string; slot: string; item: string; count: number } }
   | { id: number; method: "connect"; params: Record<string, never> }
   | { id: number; method: "stop"; params: Record<string, never> }
@@ -39,7 +41,7 @@ export interface Hello {
   minecraft: string
   /**
    * Known values: `exact-step`, `command-step`, `run`, `seeded-mobs`, `entities`, `spawn-in-chunk`, `world-random`,
-   * `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
+   * `rights`, `dimensions`, `no-probe:sound` or another kind that this server never sends, and `no-item:water_bucket` or another item that it
    * does not know.
    */
   capabilities: string[]
@@ -88,6 +90,8 @@ export type PlayerRequest =
 
 export type PlayerResponse = DriverResponse
 
+export type Key = "forward" | "backward" | "left" | "right" | "jump"
+
 export type Action =
   /** `mayBeRefused` is for the runner: the test goes on when the server puts the player back. */
   | { kind: "move"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean; mayBeRefused?: true }
@@ -115,10 +119,18 @@ export type Action =
   | { kind: "drop"; all: boolean }
   | { kind: "swing" }
   | { kind: "sneak" | "sprint"; on: boolean }
+  /** Asks for a game mode, as the switcher that F3+F4 opens does. */
+  | { kind: "switch-mode"; mode: GameMode }
+  /** Opens a tab of the advancements screen, named by its root advancement. */
+  | { kind: "advancement-tab"; tab: string }
   /** Starts or ends the flight of a player who may fly. */
   | { kind: "fly"; on: boolean }
   /** Where the client has brought the vehicle that the player steers. */
   | { kind: "drive"; to: [number, number, number]; yaw?: number; pitch?: number; ground?: boolean }
+  /** Whether the client rows with the left and the right paddle of the boat that it steers. */
+  | { kind: "paddle"; left: boolean; right: boolean }
+  /** The movement keys that are held from now on. Sneaking and sprinting have their own actions. */
+  | { kind: "keys"; held: Key[] }
   /** Types a line into the chat. */
   | { kind: "say"; text: string }
   /** Asks for the item of a block, as a click with the middle button does. */
@@ -135,6 +147,8 @@ export type Action =
   | { kind: "use-offhand" }
   /** Lets go of the item in use, such as a drawn bow. */
   | { kind: "release" }
+
+export type GameMode = "survival" | "creative" | "adventure" | "spectator"
 
 export type BreakPhase = "start" | "stop" | "give-up"
 
@@ -217,6 +231,15 @@ export type Event =
   | { tick: number; kind: "message"; text: string; keys?: string }
   | { tick: number; kind: "disconnect"; reason: string }
 
+/** `title` and `description` are translation keys. `flags` are those of `background`, `toast` and `hidden` that are set. */
+export type Advancement = {
+  id: string
+  parent?: string
+  display?: { title: string; description: string; icon: string; frame: "task" | "challenge" | "goal"; flags: string[]; background?: string; x: number }
+  requirements: string[][]
+  telemetry: boolean
+}
+
 /** Entities and windows have names such as `zombie`, `zombie#2`, `Tester` and `window`, never the server's numbers. */
 export type Probe =
   | ({ tick: number; kind: "entity"; entity: string } & EntityChange)
@@ -236,6 +259,25 @@ export type Probe =
   /** How full the bar is, from 0 to 1, the level beside it, and the points of the player's whole life. */
   | { tick: number; kind: "experience"; bar: number; level: number; points: number }
   | { tick: number; kind: "gamemode"; mode: string }
+  /** What the player was told they can do, each time they are told. */
+  | { tick: number; kind: "abilities"; invulnerable: boolean; flying: boolean; mayfly: boolean; instabuild: boolean }
+  /**
+   * The server has sent advancements: `reset` when the client is to forget what it had, `toast` when it may show one for
+   * what is now done. `added` are those that the client now knows, `progress` what it is told about their criteria. All
+   * lists are sorted by id or name.
+   */
+  | { tick: number; kind: "advancements"; reset: boolean; toast: boolean; added: Advancement[]; removed: string[]; progress: Record<string, { done: string[]; left: string[] }> }
+  /** The server chose the tab of the advancements screen, or none. */
+  | { tick: number; kind: "advancement-tab"; tab: string | null }
+  /**
+   * The locator bar. `entity` is who it shows. `add` and `update` say where: the block `pos`, a `chunk` in world
+   * coordinates, or only the `angle` towards it: a yaw in radians, 0 to the south and a quarter turn to the west. `remove` says nothing more.
+   */
+  | { tick: number; kind: "waypoint"; change: "add" | "remove" | "update"; entity: string; style?: string; color?: string; pos?: Pos; chunk?: [number, number]; angle?: number }
+  /** The player was sent to the credits, and is nowhere until they respawn. */
+  | { tick: number; kind: "credits" }
+  /** The player has gone to another dimension. `packets` are the names of all that came in that tick, in their order. */
+  | { tick: number; kind: "dimension"; dimension: string; packets: string[] }
   | { tick: number; kind: "window"; window: string; change: "open"; type: string; title: string }
   | { tick: number; kind: "window"; window: string; change: "slot"; slot: number; item?: string; count?: number }
   /** A number that the window shows, such as the page of a lectern or how far a furnace is. */
@@ -303,6 +345,9 @@ export interface EntityState {
   frost?: number
   /** Of a ridden pig: how many ticks the boost takes that the carrot on a stick has given it. */
   boost?: number
+  /** Of a boat: whether this paddle is rowing. */
+  left_paddle?: boolean
+  right_paddle?: boolean
   /** What an experience orb is worth. */
   points?: number
   /** The ticks until primed TNT explodes. */
@@ -460,10 +505,11 @@ export type Operation = { source?: Source } & (
   /** With `until`, the runner stepped one tick at a time until the player saw these blocks, `ticks` times in total. */
   | { tick: number; kind: "step"; ticks: number; until?: { player: string; blocks: { pos: Pos; state: string }[] } }
   | { tick: number; kind: "join" | "leave"; player: string }
-  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string }
+  | { tick: number; kind: "spawn"; type: string; pos: Place; data?: string; seed?: string; dimension?: string }
   | { tick: number; kind: "give"; player: string; slot: string; item: string; count: number }
   | ({ tick: number; kind: "spawn-in-chunk" } & SpawnInChunk)
   | { tick: number; kind: "world-random"; seed?: string }
+  | { tick: number; kind: "rights"; player: string; level: number }
   /** The server was stopped and started again with the same world. Everyone has left. */
   | { tick: number; kind: "restart" }
   /** The same in two parts, so that the test could look into the world in between. A killed server could not save. */

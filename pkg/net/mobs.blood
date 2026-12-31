@@ -177,6 +177,8 @@ struct Tracked {
     variant: VariantPlace,
     /// The next thing to tell about its way is the whole place, because it just got off.
     is_off: bool = false,
+    /// Vanilla has its first tick before anybody who joins can see it.
+    is_loaded: bool = false,
 }
 
 /// Who sees which mob, item, falling block and orb, and what they know about it. Only the thread of the world uses it.
@@ -187,8 +189,7 @@ struct Tracker {
     orbs: Vec<TrackedThing> = [],
     tnt: Vec<TrackedThing> = [],
     projectiles: Vec<TrackedThing> = [],
-    /// Of the frames before, because a large item takes long to write.
-    looks: ItemLooks = ItemLooks {},
+    vehicles: Vec<TrackedThing> = [],
     /// The fields of the parts of one mob at a time, here so that a tick needs no new memory for them.
     parts: Vec<DataField> = [],
     /// Somebody rode when the last tick ended.
@@ -199,7 +200,7 @@ struct Tracker {
 fn Tracker.lose_viewer(mut t: Tracker, player: world.PlayerId) -> Vec<i32> {
     let seen: Vec<i32> = []
     for m in mut t.mobs {
-        if m.viewers.contains(player.raw) { seen.push(m.id) }
+        if m.viewers.contains(player.raw) && !m.is_gone { seen.push(m.id) }
         m.viewers.retain { v => v != player.raw }
     }
     forget_viewer(mut t.drops, player, mut seen)
@@ -207,6 +208,7 @@ fn Tracker.lose_viewer(mut t: Tracker, player: world.PlayerId) -> Vec<i32> {
     forget_viewer(mut t.orbs, player, mut seen)
     forget_viewer(mut t.tnt, player, mut seen)
     forget_viewer(mut t.projectiles, player, mut seen)
+    forget_viewer(mut t.vehicles, player, mut seen)
     seen
 }
 
@@ -235,11 +237,11 @@ fn section_at(s: entity.Spot) -> (i32, i32, i32) {
 }
 
 /// A mob that nobody was told about yet, as it is now.
-priv fn Tracked.of(engine: world.Engine, i: u64) -> Tracked {
-    let herd = engine.world.herd
+priv fn Tracked.of(w: world.World, blocks: world.Blocks, i: u64) -> Tracked {
+    let herd = w.herd
     let body = herd.bodies[i]
     let life = herd.lives[i]
-    let kind = engine.blocks.entities.kinds[life.kind.to_u64()]
+    let kind = blocks.entities.kinds[life.kind.to_u64()]
     let head = angle(herd.minds[i].head)
     let parts = part_fields(life.parts, life.has_ai, herd.minds[i].is_aggressive, kind)
     Tracked {
@@ -260,30 +262,42 @@ fn worn_of(outfit: [item.Stack; 8]) -> Vec<(u8, item.Stack)> { [(i.to_u8(), outf
 
 priv fn looks_of(life: entity.Life) -> Looks { Looks { health: life.health, air: life.plight.air, frost: life.plight.frost, is_alight: life.plight.is_alight, is_dying: life.health <= 0.0, floats: !life.has_gravity } }
 
-fn Seat.sees_mob(s: Seat, at: entity.Spot, range: f64) -> bool {
-    if s.is_blind() { return false }
+fn Seat.sees_mob(s: Seat, within: u8, at: entity.Spot, range: f64) -> bool {
+    if s.within != within || s.vanished { return false }
     let (x, z) = (at.x - s.place.x, at.z - s.place.z)
     let limit = std.num.min(s.radius.to_f64() * 16.0, range)
     x * x + z * z <= limit * limit && s.has_chunk(chunk_around(place_at(at)))
 }
 
-fn Tracker.hear_all(mut t: Tracker, engine: world.Engine, outputs: [world.Output], seats: Vec<Seat>, mut news: HerdNews) {
-    let has_lost = false
-    for output in outputs {
-        if output is .Entity { event } {
-            t.hear(engine, event, seats, mut news)
-            if event is .Gone { .. } { has_lost = true }
-        }
+/// Asks everybody about something new or in another section, and otherwise only those who are `asking`. Returns who
+/// sees it from now on, and with false who does no longer.
+fn look_anew(mut viewers: Vec<u32>, within: u8, at: entity.Spot, range: f64, is_new: bool, seats: Vec<Seat>, asking: [u64]) -> Vec<(u32, bool)> {
+    let changes: Vec<(u32, bool)> = []
+    for n in 0..(if is_new { seats.len() } else { asking.len() }) {
+        let i = if is_new { n } else { asking[n] }
+        if !seats[i].in_world { continue }
+        let player = seats[i].player.raw
+        let sees = seats[i].sees_mob(within, at, range)
+        if sees == viewers.contains(player) { continue }
+        if sees {
+            // In order, so that neighbours have the same audience.
+            let place = viewers.find_index({ v => v > player }) ?? viewers.len()
+            let _ = viewers.insert(place, player) ?? ()
+        } else { viewers.retain { v => v != player } }
+        changes.push((player, sees))
     }
-    if has_lost { t.mobs.retain { m => !m.is_gone } }
+    changes
 }
 
+/// The places of the players for whom the server looks at everything in this tick.
+fn asking(seats: Vec<Seat>) -> Vec<u64> { [i for i in 0..seats.len() if seats[i].asks] }
+
 /// An event of the world, before the end of its tick.
-priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, seats: Vec<Seat>, mut news: HerdNews) {
+fn Tracker.hear(mut t: Tracker, w: world.World, blocks: world.Blocks, event: entity.Event, seats: Vec<Seat>, mut news: HerdNews) {
     let (id, told): (i32, MobNews) = match event {
-        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Step { .. } | .Spark { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } => { return },
+        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Step { .. } | .Spark { .. } | .Swept { .. } | .Wounded { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } | .AtPortal { .. } => { return },
         .Appeared { birth } => {
-            let kind = engine.blocks.entities.kinds[birth.kind.to_u64()]
+            let kind = blocks.entities.kinds[birth.kind.to_u64()]
             let parts = part_fields(birth.parts, birth.has_ai, false, kind)
             let mob = Tracked {
                 id: birth.id,
@@ -297,8 +311,9 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
                 variant: VariantPlace.of(kind),
                 told_tuning: birth.tuning.changes,
                 velocity: birth.velocity, section: section_at(birth.at), pause: kind.update_interval,
+                on_ground: birth.from_disk ?? false, is_loaded: birth.from_disk.is_some(),
             }
-            for s in seats { if s.in_world && s.sees_mob(birth.at, kind.tracking_range) { mob.viewers.push(s.player.raw) } }
+            for s in seats { if s.in_world && s.sees_mob(w.place, birth.at, kind.tracking_range) { mob.viewers.push(s.player.raw) } }
             mob.portrait.riders = birth.riders.clone()
             if birth.vehicle is .Some((vehicle, riders)) { mob.portrait.ride = .Some(Ride { vehicle, riders: riders.clone() }) }
             let portrait = mob.portrait.clone()
@@ -308,11 +323,15 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
         },
         .Gone { id } => (id, .Disappears { id }),
         .Dropped { id } => {
-            t.hear_drop(engine, id, seats, mut news)
+            t.hear_drop(w, id, seats, mut news)
+            return
+        },
+        .Launched { id } => {
+            t.hear_launch(w, id, seats, mut news)
             return
         },
         .Flashed { id, uuid, born, charge } => {
-            t.flash(entity.PrimedTnt.new(id, uuid, charge, born.0, born.1), seats, mut news)
+            t.flash(entity.PrimedTnt.new(id, uuid, charge, born.0, born.1), w.place, seats, mut news)
             return
         },
         .Hurt { id, harm, origin } => (id, .Hurt { id, harm: harm.place(), origin }),
@@ -339,21 +358,26 @@ priv fn Portrait.dress(mut p: Portrait, news: [(u8, item.Stack)]) {
 }
 
 /// Looks at all mobs once after each tick. Clients draw the way between two places themselves, so most ticks send nothing.
-fn Tracker.tick(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, mut news: HerdNews) {
-    let herd = engine.world.herd
-    if herd.is_empty() && t.mobs.is_empty() { return }
-    let looks_anew = seats.any({ s => s.looks_anew })
-    let has_rides = t.knows_riders || engine.world.has_rides()
-    t.knows_riders = engine.world.has_rides()
+fn Tracker.tick(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec<Seat>, mut news: HerdNews) {
+    let herd = w.herd
+    let has_vehicles = !herd.vehicles.is_empty() || !t.vehicles.is_empty()
+    if herd.is_empty() && t.mobs.is_empty() && !has_vehicles { return }
+    let asking = asking(seats)
+    let has_rides = t.knows_riders || w.has_rides()
+    t.knows_riders = w.has_rides()
+    let next = 0u64
     for i in 0..herd.len() {
-        if i == t.mobs.len() || t.mobs[i].id != herd.lives[i].id { let _ = t.mobs.insert(i, Tracked.of(engine, i)) ?? () }
+        // Players hear of mobs and vehicles in the order of their numbers.
+        if has_vehicles { t.tell_vehicles(w, blocks, seats, asking, herd.lives[i].id, has_rides, mut next, mut news) }
+        if i == t.mobs.len() || t.mobs[i].id != herd.lives[i].id { let _ = t.mobs.insert(i, Tracked.of(w, blocks, i)) ?? () }
         let section = section_at(herd.bodies[i].at)
-        let kind = engine.blocks.entities.kinds[herd.lives[i].kind.to_u64()]
+        let kind = blocks.entities.kinds[herd.lives[i].kind.to_u64()]
         let range = kind.tracking_range
-        let has_others = has_rides && t.mobs[i].notice_riders(engine, mut range)
-        if looks_anew || section != t.mobs[i].section || t.mobs[i].counter == 0 || has_others {
+        let has_others = has_rides && t.mobs[i].notice_riders(w, blocks, mut range)
+        let is_new = section != t.mobs[i].section || t.mobs[i].counter == 0
+        if is_new || !asking.is_empty() {
             t.mobs[i].section = section
-            t.mobs[i].choose_viewers(herd.bodies[i].at, range, seats, mut news)
+            t.mobs[i].choose_viewers(w.place, herd.bodies[i].at, range, is_new, seats, asking, mut news)
         }
         if has_others { t.mobs[i].tell(.Riders { ride: Ride { vehicle: herd.lives[i].id, riders: t.mobs[i].portrait.riders.clone() } }, mut news) }
         t.parts.clear()
@@ -361,6 +385,10 @@ fn Tracker.tick(mut t: Tracker, engine: world.Engine, seats: Vec<Seat>, mut news
         t.mobs[i].send(herd.bodies[i], herd.lives[i], herd.minds[i], kind, t.parts, mut news)
     }
     t.mobs.truncate(herd.len())
+    if has_vehicles {
+        t.tell_vehicles(w, blocks, seats, asking, i32.MAX, has_rides, mut next, mut news)
+        t.drop_vehicles(next, i32.MAX, mut news)
+    }
 }
 
 /// Everybody of a tower is where this one is, as far as clients are concerned.
@@ -370,34 +398,31 @@ fn Portrait.sit(mut p: Portrait, w: world.World) {
 }
 
 /// Whether others sit on it than before. `range` grows to the one of whoever above it is seen from farthest away.
-priv fn Tracked.notice_riders(mut m: Tracked, engine: world.Engine, mut range: f64) -> bool {
-    let herd = engine.world.herd
+priv fn Tracked.notice_riders(mut m: Tracked, w: world.World, blocks: world.Blocks, mut range: f64) -> bool {
     let (had, was_riding) = (std.mem.take(mut m.portrait.riders), m.portrait.ride.is_some())
-    m.portrait.sit(engine.world)
+    m.portrait.sit(w)
     if was_riding && m.portrait.ride.is_none() { m.is_off = true }
     if m.portrait.riders.is_empty() { return !had.is_empty() }
-    for id in herd.rides.above(m.id) {
-        range = std.num.max(range, if herd.find(id) is .Some(i) { engine.blocks.entities.kinds[herd.lives[i].kind.to_u64()].tracking_range } else { FARTHEST })
-    }
+    range = std.num.max(range, seen_above(w, blocks, m.id))
     had != m.portrait.riders
 }
 
-priv fn Tracked.choose_viewers(mut m: Tracked, at: entity.Spot, range: f64, seats: Vec<Seat>, mut news: HerdNews) {
-    let viewers: Vec<u32> = []
-    for s in seats {
-        let was_seen = m.viewers.contains(s.player.raw)
-        if s.in_world && s.sees_mob(at, range) {
-            viewers.push(s.player.raw)
-            if !was_seen {
-                let who = news.audience([s.player.raw])
-                news.notices.push(Notice { who, news: .Appears { portrait: m.portrait.clone() } })
-            }
-        } else if was_seen && s.in_world {
-            let who = news.audience([s.player.raw])
-            news.notices.push(Notice { who, news: .Disappears { id: m.id } })
-        }
+/// From how far away somebody above this one is seen.
+fn seen_above(w: world.World, blocks: world.Blocks, id: i32) -> f64 {
+    let herd = w.herd
+    let farthest = 0.0f64
+    for above in herd.rides.above(id) {
+        farthest = std.num.max(farthest, if herd.find(above) is .Some(i) { blocks.entities.kinds[herd.lives[i].kind.to_u64()].tracking_range }
+            else if herd.vehicles.find(above) is .Some(v) { herd.vehicles.list[v].sight.range } else { FARTHEST })
     }
-    m.viewers = viewers
+    farthest
+}
+
+priv fn Tracked.choose_viewers(mut m: Tracked, within: u8, at: entity.Spot, range: f64, is_new: bool, seats: Vec<Seat>, asking: [u64], mut news: HerdNews) {
+    for (player, sees) in look_anew(mut m.viewers, within, at, range, is_new, seats, asking) {
+        let who = news.audience([player])
+        news.notices.push(Notice { who, news: if sees { .Appears { portrait: m.portrait.clone() } } else { .Disappears { id: m.id } } })
+    }
 }
 
 priv fn Tracked.send(mut m: Tracked, body: entity.Body, life: entity.Life, mind: entity.Mind, kind: entity.Kind, parts: [DataField], mut news: HerdNews) {
@@ -437,12 +462,11 @@ priv fn Tracked.send_changes(
         let before = m.portrait.looks
         // Vanilla repeats in the first tick what is not as usual.
         let told = if is_first { unusual(parts, kind) } else { [] }
-        for field in changed_fields(parts, m.parts) { if !told.contains(field) { told.push(field.clone()) } }
-        if has_wavered {
-            m.told_swelling = life.parts.creeper.changes
-            let swelling = swelling_field(life.parts)
-            if !told.contains(swelling) { told.push(swelling) }
+        for i in 0..parts.len() {
+            let is_news = i >= m.parts.len() || parts[i] != m.parts[i] || has_wavered && parts[i].number == FIELD_SWELLING
+            if is_news && !told.contains(parts[i]) { told.push(parts[i].clone()) }
         }
+        m.told_swelling = life.parts.creeper.changes
         m.portrait.looks = looks
         m.parts = parts.to_vec()
         m.portrait.parts = unusual(parts, kind)
@@ -495,7 +519,8 @@ priv fn Tracked.send_way(mut m: Tracked, body: entity.Body, mind: entity.Mind, m
     let to = place_at(body.at)
     let from = m.portrait.place
     let (x, y, z) = (to.x - from.x, to.y - from.y, to.z - from.z)
-    let has_moved = x * x + y * y + z * z >= SMALL_WAY || m.counter % SIGN_OF_LIFE == 0
+    let is_sign_due = m.counter % SIGN_OF_LIFE == 0 && !(m.is_loaded && m.counter == 0)
+    let has_moved = x * x + y * y + z * z >= SMALL_WAY || is_sign_due
     m.differences += 1
     let step = Move {
         id, corners: m.corners.clone(), from, to, ticks: (m.counter - m.way_since).to_i32(), starts_now: body.is_marked, on_ground: body.on_ground, has_turned,

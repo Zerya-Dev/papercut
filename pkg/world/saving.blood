@@ -2,39 +2,41 @@
 namespace world
 
 /// From now on changed chunks that nobody is near keep everything that a file needs, until `Engine.release`.
-pub fn Engine.be_saved(mut e: Engine) { e.world.chunks.is_saved = true }
+pub fn Engine.be_saved(mut e: Engine) {
+    for place in e.places() { e.in_world(place, { mut w, _ => w.chunks.is_saved = true }) }
+}
 
 /// What somebody has asked for since the last call.
-pub fn Engine.take_save_wish(mut e: Engine) -> SaveWish { std.mem.replace(mut e.world.save_wish, .None) }
+pub fn Engine.take_save_wish(mut e: Engine) -> SaveWish { std.mem.replace(mut e.world.game.save_wish, .None) }
 
 /// Who left since the last call, by UUID, with what he had.
-pub fn Engine.take_departed(mut e: Engine) -> Vec<((u64, u64), Belongings)> { std.mem.take(mut e.world.departed) }
+pub fn Engine.take_departed(mut e: Engine) -> Vec<((u64, u64), Belongings)> { std.mem.take(mut e.world.game.departed) }
 
 /// Somebody who did not come out of a file, because somebody with the same UUID was here already.
 @derive(Copy, Eq, Show)
 pub struct Double { pub uuid: (u64, u64), pub at: entity.Spot }
 
 /// Since the last call, by the chunks that they were in. The files of these chunks still have them.
-pub fn Engine.take_doubles(mut e: Engine) -> Vec<(ChunkPos, Vec<Double>)> { std.mem.take(mut e.world.doubles) }
+pub fn Engine.take_doubles(mut e: Engine, place: u8 = OVERWORLD_PLACE) -> Vec<(ChunkPos, Vec<Double>)> { e.in_world(place, { mut w, _ => std.mem.take(mut w.doubles) }) }
 
 /// These chunks are on the disk as they are now. Those that rest in memory leave it, and the source has to give them as
 /// they were.
-pub fn Engine.release(mut e: Engine, chunks: [ChunkPos]) needs { Journal } fails { std.sys.IoError } {
-    let resting = [pos for pos in chunks if e.world.is_resting(pos)]
+pub fn Engine.release(mut e: Engine, chunks: [ChunkPos], place: u8 = OVERWORLD_PLACE) needs { Journal } fails { std.sys.IoError } {
+    let resting = e.in_world(place, { mut w, _ => [pos for pos in chunks if w.is_resting(pos)] })
     if resting.is_empty() { return }
-    e.record(.Released { chunks: resting.clone() })
+    e.record(.Released { place, chunks: resting.clone() })
     e.write_log()?
-    e.world.release(resting)
+    e.in_world(place, { mut w, _ => w.release(resting) })
 }
 
 /// The disk gets something else for these chunks than the source gave, although their blocks may be the same. So they have
 /// to rest in memory like changed ones when nobody is near.
-pub fn Engine.hold_chunks(mut e: Engine, chunks: [ChunkPos]) needs { Journal } fails { std.sys.IoError } {
-    let held = [pos for pos in chunks if e.world.chunks.column(pos) is .Some(c) && c.is_loaded && !c.is_changed]
+pub fn Engine.hold_chunks(mut e: Engine, chunks: [ChunkPos], place: u8 = OVERWORLD_PLACE) needs { Journal } fails { std.sys.IoError } {
+    let held = e.in_world(place, { mut w, _ => [pos for pos in chunks if w.chunks.column(pos) is .Some(c) && c.is_loaded && !c.is_changed] })
     if held.is_empty() { return }
-    e.record(.Held { chunks: held.clone() })
+    e.record(.Held { place, chunks: held.clone() })
     e.write_log()?
-    e.world.hold(held)
+    e.in_world(place, { mut w, _ => w.hold(held) })
 }
 
 fn World.hold(mut w: World, chunks: [ChunkPos]) { for pos in chunks { let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = true }) } }
@@ -73,15 +75,16 @@ pub fn World.business(w: World, blocks: Blocks) -> Map<ChunkPos, Business> {
     for tick in w.flows.list() { ticks.push((tick, true)) }
     ticks.sort_by { a, b => a.0.order.cmp(b.0.order) }
     for (t, is_flow) in ticks {
-        let resting = RestingTick { pos: t.pos, block: t.block, rest: t.tick.to_i64() - w.tick.to_i64(), priority: t.priority, is_flow }
+        let resting = RestingTick { pos: t.pos, block: t.block, rest: t.tick.to_i64() - w.game.tick.to_i64(), priority: t.priority, is_flow }
         change_business(mut found, t.pos, { mut b => b.resting.push(resting) })
     }
     for m in w.pistons.moving { change_business(mut found, m.pos, { mut b => b.moving.push(m) }) }
     for (key, strength) in w.chunks.outputs.entries() { change_business(mut found, BlockPos.unpack(key), { mut b => b.outputs.push((key, strength)) }) }
-    for mob in w.herd.keep(blocks.entities, blocks.shelf(w.variants)) { change_business(mut found, spot_block(mob.at), { mut b => b.mobs.push(mob.clone()) }) }
-    for drop in w.drops.keep(blocks.shelf(w.variants)) { change_business(mut found, spot_block(drop.at), { mut b => b.drops.push(drop.clone()) }) }
+    for mob in w.herd.keep(blocks.entities, blocks.shelf(w.game.variants)) { change_business(mut found, spot_block(mob.at), { mut b => b.mobs.push(mob.clone()) }) }
+    for one in w.herd.keep_vehicles(blocks.entities, blocks.shelf(w.game.variants)) { change_business(mut found, spot_block(one.at), { mut b => b.vehicles.push(one.clone()) }) }
+    for drop in w.drops.keep(blocks.shelf(w.game.variants)) { change_business(mut found, spot_block(drop.at), { mut b => b.drops.push(drop.clone()) }) }
     for orb in w.orbs.keep() { change_business(mut found, spot_block(orb.at), { mut b => b.orbs.push(orb.clone()) }) }
-    for one in w.projectiles.keep(blocks.shelf(w.variants)) { change_business(mut found, spot_block(one.at), { mut b => b.projectiles.push(one.clone()) }) }
+    for one in w.projectiles.keep(blocks.shelf(w.game.variants)) { if !w.is_held_by_owner(blocks, one.shot) { change_business(mut found, spot_block(one.at), { mut b => b.projectiles.push(one.clone()) }) } }
     for one in w.tnt.keep() { change_business(mut found, spot_block(one.at), { mut b => b.tnt.push(one.clone()) }) }
     for one in w.falling.keep() { change_business(mut found, spot_block(one.at), { mut b => b.falling.push(one.clone()) }) }
     found

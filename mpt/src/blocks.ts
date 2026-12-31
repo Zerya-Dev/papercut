@@ -56,3 +56,6 @@ export function matches(wanted: string, actual: BlockState): boolean {
   const have = parseState(actual)
   return want.name === have.name && [...want.properties].every(([key, value]) => have.properties.get(key) === value)
 }
+
+/** The format of data packs of the version that MPT runs. */
+export const PACK_FORMAT = 129

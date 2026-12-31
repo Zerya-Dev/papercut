@@ -12,16 +12,9 @@ const TELL_TICKS: u64 = 6000
 const SAVE_LEVEL: u8 = 4
 
 pub struct Cutter {
-    dirty: Map<world.ChunkPos, Changes> = Map.new(),
-    /// The hashes of what went on in each chunk at the last moment, if anything did. It changes without any block.
-    business: Map<world.ChunkPos, (u64, u64)> = Map.new(),
-    /// The same for what blocks keep, see `World.data_marks`.
-    data: Map<world.ChunkPos, u64> = Map.new(),
-    /// See `World.aged_chunks`.
-    lived: Map<world.ChunkPos, i64> = Map.new(),
+    /// One for each dimension that has been open, see `Store.rooms`.
+    traces: Vec<Traces> = [],
     running: Option<Running> = .None,
-    /// Chunks of the moment that is on its way to the disk.
-    flying: Set<world.ChunkPos> = Set.new(),
     /// Moments that the writer has got, and what the last one said about the game.
     sent: u64 = 0,
     state: world.GameState,
@@ -34,6 +27,18 @@ pub struct Cutter {
     notes: Vec<str> = [],
     /// When to talk again about what is wrong with the disk.
     next_told: u64 = 0,
+}
+
+/// What happened in a dimension since the last moment.
+@derive(std.Default)
+struct Traces {
+    dirty: Map<world.ChunkPos, Changes> = Map.new(),
+    /// The hashes of what went on in each chunk at the last moment, if anything did. It changes without any block.
+    business: Map<world.ChunkPos, (u64, u64)> = Map.new(),
+    /// The same for what blocks keep, see `World.data_marks`.
+    data: Map<world.ChunkPos, u64> = Map.new(),
+    /// See `World.aged_chunks`.
+    lived: Map<world.ChunkPos, i64> = Map.new(),
 }
 
 /// Somebody who left. `moment` is the one that has him on the disk, or 0 while there is none.
@@ -53,10 +58,10 @@ struct Changes {
 struct Running {
     left: Vec<Waiting>,
     /// Where each chunk is in `left`, also of those that are copied already.
-    places: Map<world.ChunkPos, u64>,
+    places: Map<(u8, world.ChunkPos), u64>,
 }
 
-struct Waiting { pos: world.ChunkPos, changes: Changes, undone: Map<u32, u16> = Map.new(), marks: world.Marks, business: world.Business, strays: world.Business }
+struct Waiting { place: u8, pos: world.ChunkPos, changes: Changes, undone: Map<u32, u16> = Map.new(), marks: world.Marks, business: world.Business, strays: world.Business }
 
 /// `state` is what the disk says about the game.
 pub fn Cutter.new(move state: world.GameState) -> Cutter { Cutter { state } }
@@ -76,12 +81,12 @@ pub fn Cutter.try_save_now(mut c: Cutter, mut engine: world.Engine, store: Store
 
 fn Cutter.after_tick(mut c: Cutter, mut engine: world.Engine, store: Store, clock_ms: i64) needs { world.Journal } fails { std.sys.IoError } {
     c.follow_departed(mut engine)
-    c.follow_reads(store, engine.world.tick)
-    c.follow(engine.world, engine.blocks, store.heights)
+    c.follow_reads(store, engine.world.game.tick)
+    for place in engine.places() { engine.in_world(place, { mut w, blocks => c.follow(w, blocks, store.room(place).heights) }) }
     c.follow_doubles(mut engine)
     c.look_at_disk(mut engine, store)?
     c.tell_trouble(mut engine, store)
-    store.hold(!engine.world.saves_itself)
+    store.hold(!engine.world.game.saves_itself)
     match engine.take_save_wish() {
         .None => (),
         .Soon => c.is_asked = true,
@@ -91,15 +96,15 @@ fn Cutter.after_tick(mut c: Cutter, mut engine: world.Engine, store: Store, cloc
         if !store.is_behind() { c.take_copies(mut engine, store) }
         return
     }
-    let is_due = c.is_asked || engine.world.saves_itself && engine.world.tick >= c.next
+    let is_due = c.is_asked || engine.world.game.saves_itself && engine.world.game.tick >= c.next
     if !is_due || store.saved_count() < c.sent { return }
-    c.next = engine.world.tick + TICKS_BETWEEN
+    c.next = engine.world.game.tick + TICKS_BETWEEN
     c.begin(mut engine, store, clock_ms)?
 }
 
 /// Whoever may save hears it in the game, too, and again after five minutes.
 fn Cutter.tell_trouble(mut c: Cutter, mut engine: world.Engine, store: Store) {
-    let tick = engine.world.tick
+    let tick = engine.world.game.tick
     if tick % TICKS_BETWEEN != 0 { return }
     let .Some(what) = store.trouble() else {
         c.next_told = 0
@@ -107,26 +112,33 @@ fn Cutter.tell_trouble(mut c: Cutter, mut engine: world.Engine, store: Store) {
     }
     if tick < c.next_told { return }
     c.next_told = tick + TELL_TICKS
-    for id in [p.id for p in engine.world.players if p.level >= SAVE_LEVEL] { engine.say(.Player { id }, what) }
+    for id in savers(engine) { engine.say(.Player { id }, what) }
+}
+
+/// Whoever may save, in every dimension.
+fn savers(engine: world.Engine) -> Vec<world.PlayerId> {
+    let found: Vec<world.PlayerId> = []
+    for place in engine.places() { if engine.world_at(place) is .Some(w) { for p in w.players { if p.level >= SAVE_LEVEL { found.push(p.id) } } } }
+    found
 }
 
 fn tell_failure(mut engine: world.Engine) {
-    for id in [p.id for p in engine.world.players if p.level >= SAVE_LEVEL] { engine.answer(.Player { id }, "commands.save.failed", true) }
+    for id in savers(engine) { engine.answer(.Player { id }, "commands.save.failed") }
 }
 
 /// Gives a player who comes back what he had when he left. His file may be older than that.
 pub fn Cutter.recall(mut c: Cutter, mut engine: world.Engine, mut inputs: Vec<world.Input>) {
     c.follow_departed(mut engine)
     for i in 0..inputs.len() {
-        let .Join { player, uuid_high, uuid_low, name, level, .. } = inputs[i] else { continue }
+        let .Join { player, uuid_high, uuid_low, name, level, is_listed, .. } = inputs[i] else { continue }
         if c.gone.remove((uuid_high, uuid_low)) is .Some(gone) {
-            inputs[i] = .Join { player, uuid_high, uuid_low, name: name.clone(), level, saved: [gone.belongings] }
+            inputs[i] = .Join { player, uuid_high, uuid_low, name: name.clone(), level, saved: [gone.belongings], is_listed }
         }
     }
 }
 
 fn Cutter.follow_departed(mut c: Cutter, mut engine: world.Engine) {
-    let tick = engine.world.tick
+    let tick = engine.world.game.tick
     for (uuid, belongings) in move engine.take_departed() { c.gone.insert(uuid, Gone { belongings, tick }) }
 }
 
@@ -140,27 +152,38 @@ fn Cutter.follow_reads(mut c: Cutter, store: Store, tick: u64) {
 pub fn Cutter.take_notes(mut c: Cutter) -> Vec<str> { std.mem.take(mut c.notes) }
 
 fn Cutter.follow_doubles(mut c: Cutter, mut engine: world.Engine) {
-    for (pos, doubles) in move engine.take_doubles() {
-        c.change(pos, { mut changes => changes.parts.entities = true })
+    for place in engine.places() { c.follow_doubles_in(mut engine, place) }
+}
+
+fn Cutter.follow_doubles_in(mut c: Cutter, mut engine: world.Engine, place: u8) {
+    for (pos, doubles) in move engine.take_doubles(place) {
+        c.traces[c.room_for(place)].change(pos, { mut changes => changes.parts.entities = true })
         let (one, at) = (uuid_text(doubles[0].uuid), doubles[0].at)
         let more = if doubles.len() > 1 { ", and ${doubles.len() - 1} more in the chunk ${pos.x} ${pos.z}" } else { "" }
         c.notes.push("The entity $one at ${at.x.floor().to_i32()} ${at.y.floor().to_i32()} ${at.z.floor().to_i32()} is somewhere else already and was left out$more")
     }
 }
 
+/// Where the traces of a dimension are in `traces`.
+fn Cutter.room_for(mut c: Cutter, place: u8) -> u64 {
+    while c.traces.len() <= place.to_u64() { c.traces.push(Traces.default()) }
+    place.to_u64()
+}
+
 /// Remembers what the tick changed.
 fn Cutter.follow(mut c: Cutter, w: world.World, blocks: world.Blocks, heights: world.Heights) {
     c.follow_changes(w, blocks, heights, w.last_changes())
-    for pos in w.last_stray_news() { c.change(pos, { mut changes => changes.parts.entities = true }) }
+    for pos in w.last_stray_news() { c.traces[c.room_for(w.place)].change(pos, { mut changes => changes.parts.entities = true }) }
+    let room = c.room_for(w.place)
     for passage in w.last_passages() {
         if passage.came {
-            if passage.business != world.NO_BUSINESS { c.business.insert(passage.pos, passage.business) }
-            if passage.data != 0 { c.data.insert(passage.pos, passage.data) }
+            if passage.business != world.NO_BUSINESS { c.traces[room].business.insert(passage.pos, passage.business) }
+            if passage.data != 0 { c.traces[room].data.insert(passage.pos, passage.data) }
         } else if w.is_resting(passage.pos) {
-            let _ = c.business.remove(passage.pos)
-            let _ = c.data.remove(passage.pos)
-            let _ = c.lived.remove(passage.pos)
-            c.change(passage.pos, { mut changes => changes.parts = Parts { blocks: true, entities: true } })
+            let _ = c.traces[room].business.remove(passage.pos)
+            let _ = c.traces[room].data.remove(passage.pos)
+            let _ = c.traces[room].lived.remove(passage.pos)
+            c.traces[room].change(passage.pos, { mut changes => changes.parts = Parts { blocks: true, entities: true } })
         }
     }
 }
@@ -170,24 +193,24 @@ fn Cutter.follow_changes(mut c: Cutter, w: world.World, blocks: world.Blocks, he
         let pos = world.ChunkPos.of(change.pos)
         let cell = cell_number(change.pos, heights)
         let is_other = blocks.block_of(change.before) != blocks.block_of(w.chunks.get(change.pos))
-        c.change(pos, { mut changes =>
+        c.traces[c.room_for(w.place)].change(pos, { mut changes =>
             changes.has_same_blocks = false
             changes.parts.blocks = true
             if is_other { let _ = changes.replaced.insert(cell) }
         })
-        if c.running is .Some(_) { c.undo(pos, cell, change.before.id) }
+        if c.running is .Some(_) { c.undo((w.place, pos), cell, change.before.id) }
     }
 }
 
-fn Cutter.change(mut c: Cutter, pos: world.ChunkPos, with: (mut Changes) -> ()) {
-    if c.dirty.modify(pos, with) { return }
+fn Traces.change(mut t: Traces, pos: world.ChunkPos, with: (mut Changes) -> ()) {
+    if t.dirty.modify(pos, with) { return }
     let changes = Changes {}
     with(mut changes)
-    c.dirty.insert(pos, changes)
+    t.dirty.insert(pos, changes)
 }
 
 /// Only the first change since the moment counts.
-fn Cutter.undo(mut c: Cutter, pos: world.ChunkPos, cell: u32, before: u16) {
+fn Cutter.undo(mut c: Cutter, pos: (u8, world.ChunkPos), cell: u32, before: u16) {
     let .Some(running) = std.mem.take(mut c.running) else { return }
     if running.places.lookup(pos) is .Some(i) && i < running.left.len() && !running.left[i].undone.contains(cell) { running.left[i].undone.insert(cell, before) }
     c.running = .Some(running)
@@ -196,74 +219,104 @@ fn Cutter.undo(mut c: Cutter, pos: world.ChunkPos, cell: u32, before: u16) {
 /// Lets go of chunks that rested in memory only until the disk has them.
 fn Cutter.look_at_disk(mut c: Cutter, mut engine: world.Engine, store: Store) needs { world.Journal } fails { std.sys.IoError } {
     if c.running.is_some() || store.saved_count() < c.sent { return }
-    c.flying.clear()
     if c.level.is_none() { store.is_outdated.store(false, .Release) }
     // The file of somebody who is just logging in was read a while ago, see `follow_reads`.
-    let now = engine.world.tick
+    let now = engine.world.game.tick
     c.gone.retain { uuid, gone => gone.moment == 0 || gone.moment > store.saved_count() || gone.tick + LOGIN_TICKS > now || store.is_player_waiting(uuid) }
-    let saved = [pos for pos in engine.world.resting_chunks() if !c.dirty.contains(pos) && !store.is_waiting(pos)]
-    if !saved.is_empty() { engine.release(saved)? }
+    for place in engine.places() {
+        let resting = engine.in_world(place, { mut w, _ => w.resting_chunks() })
+        let room = c.room_for(place)
+        let saved = [pos for pos in resting if !c.traces[room].dirty.contains(pos) && !store.is_waiting(pos, place)]
+        if !saved.is_empty() { engine.release(saved, place)? }
+    }
+}
+
+/// Finds what changed without any block since the last moment, and returns what goes on in the chunks.
+fn Traces.survey(mut t: Traces, w: world.World, blocks: world.Blocks) -> Map<world.ChunkPos, world.Business> {
+    let business = w.business(blocks)
+    let hashes: Map<world.ChunkPos, (u64, u64)> = Map.new()
+    business.for_each { pos, now => hashes.insert(pos, now.hashes()) }
+    let before = std.mem.take(mut t.business)
+    for (pos, now) in hashes.entries() { t.compare(pos, before.remove(pos) ?? world.NO_BUSINESS, now) }
+    for (pos, old) in before.entries() { t.compare(pos, old, world.NO_BUSINESS) }
+    t.business = hashes
+    let marks = w.data_marks()
+    let kept = std.mem.take(mut t.data)
+    for (pos, mark) in marks.entries() { if kept.remove(pos) != .Some(mark) { t.change(pos, { mut changes => changes.parts.blocks = true }) } }
+    for pos in kept.keys_view() { t.change(pos, { mut changes => changes.parts.blocks = true }) }
+    t.data = marks
+    for pos in w.aged_chunks(mut t.lived) { t.change(pos, { mut changes => changes.parts.blocks = true }) }
+    business
 }
 
 /// Everything but the chunks is copied at once.
 fn Cutter.begin(mut c: Cutter, mut engine: world.Engine, store: Store, clock_ms: i64) needs { world.Journal } fails { std.sys.IoError } {
-    let business = engine.world.business(engine.blocks)
-    let hashes: Map<world.ChunkPos, (u64, u64)> = Map.new()
-    business.for_each { pos, now => hashes.insert(pos, now.hashes()) }
-    let before = std.mem.take(mut c.business)
-    for (pos, now) in hashes.entries() { c.compare(pos, before.remove(pos) ?? world.NO_BUSINESS, now) }
-    for (pos, old) in before.entries() { c.compare(pos, old, world.NO_BUSINESS) }
-    c.business = hashes
-    let marks = engine.world.data_marks()
-    let kept = std.mem.take(mut c.data)
-    for (pos, mark) in marks.entries() { if kept.remove(pos) != .Some(mark) { c.change(pos, { mut changes => changes.parts.blocks = true }) } }
-    for pos in kept.keys_view() { c.change(pos, { mut changes => changes.parts.blocks = true }) }
-    c.data = marks
-    for pos in engine.world.aged_chunks(mut c.lived) { c.change(pos, { mut changes => changes.parts.blocks = true }) }
-    engine.hold_chunks(c.dirty.keys_view())?
-    let players = c.changed_players(engine)
+    let places = engine.places()
+    let going_on: Vec<Map<world.ChunkPos, world.Business>> = []
+    for place in places {
+        let room = c.room_for(place)
+        going_on.push(engine.in_world(place, { mut w, blocks => c.traces[room].survey(w, blocks) }))
+        engine.hold_chunks(c.traces[room].dirty.keys_view(), place)?
+    }
+    let players = c.changed_players(mut engine)
     let state = engine.world.game_state()
     let level = std.mem.take(mut c.level)
-    let is_quiet = c.dirty.is_empty() && players.is_empty() && level.is_none() && world.GameState { age: c.state.age, ..state.clone() } == c.state
-    // The age alone is only worth a moment that somebody asks for. What is held or waits gets its next chance with every one.
+    let is_quiet = std.slice.all(c.traces, { t => t.dirty.is_empty() }) && players.is_empty() && level.is_none() && state == c.state.at_age(state.age)
+    // The age and the clocks alone are only worth a moment that somebody asks for. What is held or waits gets its next chance with every one.
     let is_asked = std.mem.replace(mut c.is_asked, false)
     if is_quiet && !is_asked && store.trouble().is_none() { return }
     let left: Vec<Waiting> = []
-    let places: Map<world.ChunkPos, u64> = Map.new()
-    for (pos, changes) in move std.mem.take(mut c.dirty).into_entries() {
-        let (marks, rests) = engine.world.at_rest(pos)
-        if business.remove(pos) is .Some(now) {
-            now.resting.append_move(std.mem.take(mut rests.resting))
-            now.lived = rests.lived
-            now.lairs = std.mem.take(mut rests.lairs)
-            rests = now
-        }
-        places.insert(pos, left.len())
-        left.push(Waiting { pos, changes, marks, business: rests, strays: engine.world.strays_of(pos) })
+    let where: Map<(u8, world.ChunkPos), u64> = Map.new()
+    let i: u64 = 0
+    for business in move going_on {
+        let place = places[i]
+        i += 1
+        let dirty = std.mem.take(mut c.traces[c.room_for(place)].dirty)
+        engine.in_world(place, { mut w, _ =>
+            for (pos, changes) in move std.mem.take(mut dirty).into_entries() {
+                let (marks, rests) = w.at_rest(pos)
+                if business.remove(pos) is .Some(now) {
+                    now.resting.append_move(std.mem.take(mut rests.resting))
+                    now.lived = rests.lived
+                    now.lairs = std.mem.take(mut rests.lairs)
+                    rests = now
+                }
+                where.insert((place, pos), left.len())
+                left.push(Waiting { place, pos, changes, marks, business: rests, strays: w.strays_of(pos) })
+            }
+        })
     }
     c.state = state.clone()
     store.begin_moment(Cut { state, clock_ms, is_endless: engine.world.is_endless(), players, level })
-    engine.world.await_data([waiting.pos for waiting in left])
-    c.running = .Some(Running { left, places })
+    for place in places { engine.in_world(place, { mut w, _ => w.await_data([waiting.pos for waiting in left if waiting.place == place]) }) }
+    c.running = .Some(Running { left, places: where })
 }
 
-fn Cutter.compare(mut c: Cutter, pos: world.ChunkPos, before: (u64, u64), now: (u64, u64)) {
+fn Traces.compare(mut t: Traces, pos: world.ChunkPos, before: (u64, u64), now: (u64, u64)) {
     if before == now { return }
-    c.change(pos, { mut changes =>
+    t.change(pos, { mut changes =>
         if before.0 != now.0 { changes.parts.blocks = true }
         if before.1 != now.1 { changes.parts.entities = true }
     })
 }
 
 /// Everybody who is or has something else than at the last moment.
-fn Cutter.changed_players(mut c: Cutter, engine: world.Engine) -> Vec<((u64, u64), world.Belongings)> {
+fn Cutter.changed_players(mut c: Cutter, mut engine: world.Engine) -> Vec<((u64, u64), world.Belongings)> {
     let changed: Vec<((u64, u64), world.Belongings)> = []
     let present: Map<(u64, u64), world.Belongings> = Map.new()
-    for i in 0..engine.world.players.len() {
-        let p = engine.world.players[i]
-        let now = engine.world.belongings_of(engine.blocks, i)
-        if c.players.lookup(p.uuid()) != .Some(now.clone()) { changed.push((p.uuid(), now.clone())) }
-        present.insert(p.uuid(), now)
+    for place in engine.places() {
+        engine.in_world(place, { mut w, blocks =>
+            for i in 0..w.players.len() {
+                let uuid = w.players[i].uuid()
+                let now = w.belongings_of(blocks, i)
+                if c.players.lookup(uuid) != .Some(now.clone()) { changed.push((uuid, now.clone())) }
+                present.insert(uuid, now)
+            }
+        })
+    }
+    for (uuid, now) in move engine.absent() {
+        if c.players.lookup(uuid) != .Some(now.clone()) { changed.push((uuid, now.clone())) }
+        present.insert(uuid, now)
     }
     c.players = present
     let moment = c.sent + 1
@@ -281,22 +334,20 @@ fn Cutter.take_copies(mut c: Cutter, mut engine: world.Engine, store: Store) {
     let copies: Vec<Sketch> = []
     for _ in 0..std.num.min(COPIES_IN_TICK, running.left.len()) {
         let .Some(waiting) = move running.left.try_pop() else { break }
-        let Waiting { pos, changes, undone, marks, business, strays } = move waiting
+        let Waiting { place, pos, changes, undone, marks, business, strays } = move waiting
         business.add_guests(move strays)
-        let data = engine.world.awaited_data(engine.blocks, pos)
-        let found = engine.world.copy_to_save(pos)
+        let (data, found) = engine.in_world(place, { mut w, blocks => (w.awaited_data(blocks, pos), w.copy_to_save(pos)) })
         let is_away = found.is_none()
         // It has gone, and nobody has changed it since it came.
         if is_away && !business.has_guests() { continue }
         if is_away { changes.parts = Parts { entities: true } }
         let copy = move found ?? world.ChunkCopy { pos, sections: [] }
         // Nobody can read the chunk, so its files stay as they are.
-        if store.is_shut(pos) { continue }
+        if store.is_shut(pos, place) { continue }
         // Without borders only chunks with a file of blocks are found again.
         if engine.world.is_endless() { changes.parts.blocks = true }
-        let _ = c.flying.insert(pos)
         let replaced = [cell for cell in changes.replaced.items_view()]
-        copies.push(Sketch { copy, undone: undone.entries(), marks, business, data, replaced, has_same_blocks: changes.has_same_blocks, parts: changes.parts, is_away })
+        copies.push(Sketch { place, copy, undone: undone.entries(), marks, business, data, replaced, has_same_blocks: changes.has_same_blocks, parts: changes.parts, is_away })
     }
     let is_last = running.left.is_empty()
     if is_last { c.sent += 1 } else { c.running = .Some(running) }
@@ -315,7 +366,7 @@ fn Cutter.save_now(mut c: Cutter, mut engine: world.Engine, store: Store, clock_
     c.take_all_copies(mut engine, store)
     if !store.wait_for(c.sent) { return false }
     c.follow_departed(mut engine)
-    c.follow_changes(engine.world, engine.blocks, store.heights, engine.world.new_changes())
+    for place in engine.places() { engine.in_world(place, { mut w, blocks => c.follow_changes(w, blocks, store.room(place).heights, w.new_changes()) }) }
     c.follow_doubles(mut engine)
     c.is_asked = true
     c.begin(mut engine, store, clock_ms)?

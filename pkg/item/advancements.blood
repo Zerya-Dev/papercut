@@ -1,0 +1,364 @@
+namespace item
+
+const ADVANCEMENTS: str = "advancement"
+
+/// All advancements of the packs. They are known by their places in `list`, where parents come before their children.
+pub struct Advancements {
+    pub list: Vec<Advancement> = [],
+    priv by_id: Map<str, u32> = Map.new(),
+    /// Of all of them, one after the other.
+    pub criteria: Vec<Criterion> = [],
+    /// By the trigger and what it is about. See `key_of`.
+    priv waiting: Map<u64, Vec<Wait>> = Map.new(),
+    priv demands: Vec<Demand> = [],
+    pub fingerprint: u64 = 0,
+}
+
+pub struct Advancement {
+    pub id: str,
+    pub parent: Option<u32> = .None,
+    pub display: Option<Display> = .None,
+    /// Where it stands in the picture of its tree.
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    /// Where its criteria begin in `Advancements.criteria`, and how many there are.
+    pub first: u32 = 0,
+    pub count: u32 = 0,
+    /// One criterion of each group has to be met.
+    pub needs: Vec<Vec<u32>> = [],
+    pub rewards: Rewards = Rewards {},
+    pub is_measured: bool = false,
+}
+
+pub struct Criterion { pub name: str, pub of: u32 }
+
+pub struct Rewards { pub experience: i32 = 0, pub recipes: Vec<u32> = [], pub loot: Vec<str> = [], pub function: Option<str> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum Frame { Task, Challenge, Goal }
+
+pub struct Display {
+    pub title: nbt.Value,
+    pub description: nbt.Value,
+    pub icon: Product,
+    pub frame: Frame = .Task,
+    pub background: Option<str> = .None,
+    pub has_toast: bool = true,
+    pub is_announced: bool = true,
+    pub is_hidden: bool = false,
+}
+
+/// What can meet a criterion. A new one takes its name in `TRIGGERS`, its conditions in `AdvancementReader.waits`, and a
+/// call of `World.heed` where it happens.
+@derive(Copy, Eq, Show)
+pub enum Trigger { Tick, BagChanged, RecipeUnlocked, DimensionChanged, Place, BlockEntered, Consumed }
+
+const TRIGGERS: [(str, Trigger); 7] = [
+    ("tick", .Tick), ("inventory_changed", .BagChanged), ("recipe_unlocked", .RecipeUnlocked), ("changed_dimension", .DimensionChanged),
+    ("location", .Place), ("enter_block", .BlockEntered), ("consume_item", .Consumed),
+]
+
+/// Stands for every subject.
+const ANYTHING: u32 = 4294967295
+
+@derive(Copy)
+struct Wait {
+    criterion: u32,
+    /// What else has to be so, as a place in `Advancements.demands`. 0 is nothing.
+    demand: u32,
+}
+
+/// What a criterion asks beyond its subject.
+struct Demand {
+    /// Tests like `{items, count, components, predicates}`. One is for the stack that it is about, several are for the whole bag.
+    things: Vec<nbt.Compound> = [],
+    /// How many slots are `occupied`, `full` and `empty`.
+    slots: Option<nbt.Compound> = .None,
+    /// The dimension that the player left.
+    from: Option<u32> = .None,
+}
+
+fn Trigger.index(t: Trigger) -> u64 {
+    match t { .Tick => 0, .BagChanged => 1, .RecipeUnlocked => 2, .DimensionChanged => 3, .Place => 4, .BlockEntered => 5, .Consumed => 6 }
+}
+
+/// Stands for a dimension, whose number is not the same for every set of packs.
+pub fn name_code(name: str) -> u32 { (std.hash.xxh64(pack.full_id(name), 0) & 4294967295).to_u32() }
+
+fn key_of(trigger: Trigger, subject: u32) -> u64 { trigger.index() << 32 | subject.to_u64() }
+
+pub fn Advancements.new() -> Advancements { Advancements {} }
+
+pub fn Advancements.find_id(a: Advancements, id: str) -> Option<u32> { a.by_id.get_cloned_str(id) }
+
+pub fn Advancements.criteria_of(a: Advancements, number: u32) -> Vec<u32> {
+    let one = a.list[number.to_u64()]
+    [i for i in one.first..one.first + one.count]
+}
+
+pub fn Advancements.find_criterion(a: Advancements, number: u32, name: str) -> Option<u32> {
+    for c in a.criteria_of(number) { if a.criteria[c.to_u64()].name == name { return .Some(c) } }
+    .None
+}
+
+/// Whether each group of its needs has one that is met.
+fn Advancements.is_fulfilled(a: Advancements, number: u32, met: Numbers) -> bool {
+    a.list[number.to_u64()].needs.all({ group => group.any({ c => met.has(c) }) })
+}
+
+/// An advancement before the others are known.
+struct Draft { advancement: Advancement, parent: Option<str>, criteria: Vec<str>, waits: Vec<(u64, Wait)> }
+
+/// One whose parents lead to no root is left out.
+pub fn Advancements.load(packs: pack.Packs, items: Items, recipes: Recipes) -> Advancements needs { std.sys.Fs } fails { pack.BadPack } {
+    let a = Advancements { demands: [Demand {}] }
+    let drafts: Vec<Draft> = []
+    for id in packs.list(ADVANCEMENTS) {
+        let file = packs.read(ADVANCEMENTS, id)?
+        a.fingerprint = nbt.mix_codes(a.fingerprint, std.hash.xxh64(file.text, 0))
+        let reader = AdvancementReader { reader: RecipeReader { items, file }, recipes }
+        let doc = file.json()?
+        drafts.push(reader.draft(id, doc.root(), mut a.demands)?)
+    }
+    let children: Map<str, Vec<u64>> = Map.new()
+    let order: Vec<u64> = []
+    for i in 0..drafts.len() {
+        let .Some(parent) = drafts[i].parent.clone() else {
+            order.push(i)
+            continue
+        }
+        if !children.modify(parent, { mut list => list.push(i) }) { children.insert(parent, [i]) }
+    }
+    let next: u64 = 0
+    while next < order.len() {
+        if children.get_view_str(drafts[order[next]].advancement.id) is .Some(own) { for child in own.view_of() { order.push(child) } }
+        a.add(mut drafts[order[next]])
+        next += 1
+    }
+    a.lay_out()
+    a
+}
+
+fn Advancements.add(mut a: Advancements, mut draft: Draft) {
+    let (number, first) = (a.list.len().to_u32(), a.criteria.len().to_u32())
+    let one = std.mem.replace(mut draft.advancement, Advancement { id: "" })
+    one.first = first
+    one.count = draft.criteria.len().to_u32()
+    one.parent = if draft.parent is .Some(parent) { a.find_id(parent) } else { .None }
+    for g in 0..one.needs.len() { for c in 0..one.needs[g].len() { one.needs[g][c] += first } }
+    for name in draft.criteria { a.criteria.push(Criterion { name: name.clone(), of: number }) }
+    for (key, wait) in draft.waits {
+        let own = Wait { criterion: wait.criterion + first, demand: wait.demand }
+        if !a.waiting.modify(key, { mut list => list.push(own) }) { a.waiting.insert(key, [own]) }
+    }
+    a.by_id.insert(one.id.clone(), number)
+    a.list.push(one)
+}
+
+struct AdvancementReader { reader: RecipeReader, recipes: view Recipes }
+
+fn AdvancementReader.draft(r: AdvancementReader, id: str, root: std.json.DocNode, mut demands: Vec<Demand>) -> Draft fails { pack.BadPack } {
+    let file = r.reader.file
+    let advancement = Advancement { id: id.clone(), is_measured: r.reader.yes_or_no(root, "sends_telemetry_event", false)? }
+    let draft = Draft { advancement, parent: .None, criteria: [], waits: [] }
+    if root.get("parent") is .Some(parent) { draft.parent = .Some(pack.full_id(parent.as_str() ?? fail file.bad("parent: it is no text"))) }
+    if root.get("display") is .Some(display) { draft.advancement.display = .Some(r.display(display)?) }
+    if root.get("rewards") is .Some(rewards) { draft.advancement.rewards = r.rewards(rewards)? }
+    let criteria = root.get("criteria") ?? fail file.bad("criteria: it is missing")
+    let fields = criteria.fields()
+    while fields.next(criteria) is .Some(field) {
+        let trigger = field.value.get("trigger") ?? fail file.bad("criteria, ${field.key_str()}: its trigger is missing")
+        let name = pack.short_id(trigger.as_str() ?? "")
+        let criterion = draft.criteria.len().to_u32()
+        draft.criteria.push(field.key_str())
+        for (known, own) in TRIGGERS { if known == name { r.waits(own, field.value.get("conditions"), criterion, mut draft.waits, mut demands) } }
+    }
+    if draft.criteria.is_empty() { fail file.bad("criteria: there is none") }
+    draft.advancement.needs = r.needs(root.get("requirements"), draft.criteria)?
+    draft
+}
+
+/// Without requirements every criterion has to be met.
+fn AdvancementReader.needs(r: AdvancementReader, asked: Option<std.json.DocNode>, criteria: [str]) -> Vec<Vec<u32>> fails { pack.BadPack } {
+    let .Some(asked) = asked else { return [[i.to_u32()] for i in 0..criteria.len()] }
+    let needs: Vec<Vec<u32>> = []
+    let groups = asked.elems()
+    while groups.next(asked) is .Some(group) {
+        let own: Vec<u32> = []
+        let names = group.elems()
+        while names.next(group) is .Some(name) {
+            let text = name.as_str() ?? ""
+            own.push((std.slice.find_index(criteria, { one => one == text }) ?? fail r.reader.bad("requirements", "there is no criterion '$text'")).to_u32())
+        }
+        needs.push(own)
+    }
+    needs
+}
+
+fn AdvancementReader.display(r: AdvancementReader, node: std.json.DocNode) -> Display fails { pack.BadPack } {
+    let own = r.reader
+    let words: Vec<nbt.Value> = []
+    for field in ["title", "description"] {
+        let written = node.get(field) ?? fail own.bad("display", "its $field is missing")
+        words.push(value_of(written.to_value()) ?? fail own.bad("display", "its $field is no text"))
+    }
+    let icon = node.get("icon") ?? fail own.bad("display", "its icon is missing")
+    let kind = own.text_or(node, "frame", "task")?
+    Display {
+        description: words.pop() ?? nbt.Value.of(""), title: words.pop() ?? nbt.Value.of(""), icon: own.product_in("icon", icon)?,
+        frame: match kind[..] { "task" => .Task, "challenge" => .Challenge, "goal" => .Goal, _ => fail own.bad("frame", "there is no frame '$kind'") },
+        background: if node.get("background") is .Some(picture) { .Some(pack.full_id(picture.as_str() ?? "")) } else { .None },
+        has_toast: own.yes_or_no(node, "show_toast", true)?, is_announced: own.yes_or_no(node, "announce_to_chat", true)?,
+        is_hidden: own.yes_or_no(node, "hidden", false)?,
+    }
+}
+
+fn AdvancementReader.rewards(r: AdvancementReader, node: std.json.DocNode) -> Rewards fails { pack.BadPack } {
+    let rewards = Rewards {}
+    if node.get("experience") is .Some(points) { rewards.experience = r.reader.file.whole("rewards", points, -2147483648, 2147483647)?.to_i32() }
+    if node.get("recipes") is .Some(recipes) { rewards.recipes = r.recipes_in(recipes) }
+    if node.get("loot") is .Some(tables) { rewards.loot = names_in(tables) }
+    if node.get("function") is .Some(function) { rewards.function = .Some(pack.full_id(function.as_str() ?? "")) }
+    rewards
+}
+
+/// Those that the packs do not have are left out.
+fn AdvancementReader.recipes_in(r: AdvancementReader, node: std.json.DocNode) -> Vec<u32> {
+    let recipes: Vec<u32> = []
+    for name in names_in(node) { if r.recipes.find_id(name) is .Some(recipe) { recipes.push(recipe) } }
+    recipes
+}
+
+/// Full names of one thing or of a list.
+fn names_in(node: std.json.DocNode) -> Vec<str> {
+    if node.as_str() is .Some(one) { return [pack.full_id(one)] }
+    let names: Vec<str> = []
+    if node.is_array() {
+        let elements = node.elems()
+        while elements.next(node) is .Some(element) { if element.as_str() is .Some(name) { names.push(pack.full_id(name)) } }
+    }
+    names
+}
+
+/// Under which subjects a criterion waits, and with which demand. If it asks what Papercut cannot tell, it waits for nothing.
+fn AdvancementReader.waits(
+    r: AdvancementReader, trigger: Trigger, conditions: Option<std.json.DocNode>, criterion: u32, mut waits: Vec<(u64, Wait)>, mut demands: Vec<Demand>
+) {
+    let demand = Demand {}
+    let subjects: Vec<u32> = [ANYTHING]
+    if conditions is .Some(asked) {
+        let fields = asked.fields()
+        while fields.next(asked) is .Some(field) {
+            let node = field.value
+            match (trigger, field.key_str()[..]) {
+                (.BagChanged, "items") => subjects = r.things(node, mut demand),
+                (.BagChanged, "slots") => {
+                    let .Some(.Compound(slots)) = value_of(node.to_value()) else { return }
+                    demand.slots = .Some(slots)
+                },
+                (.Consumed, "item") => {
+                    let elements: Vec<u32> = []
+                    if !r.thing(node, mut elements, mut demand) { demand.things.clear() }
+                    subjects = elements
+                },
+                (.RecipeUnlocked, "recipes") => subjects = r.recipes_in(node),
+                (.DimensionChanged, "to") => subjects = [name_code(node.as_str() ?? { return })],
+                (.DimensionChanged, "from") => demand.from = .Some(name_code(node.as_str() ?? { return })),
+                (.BlockEntered, "blocks") => subjects = r.reader.members("block", node),
+                (.Place, "player") => subjects = r.biomes(node) ?? { return },
+                _ => return,
+            }
+        }
+    }
+    let asks_more = !demand.things.is_empty() || demand.slots.is_some() || demand.from.is_some()
+    let place = if asks_more { demands.len().to_u32() } else { 0 }
+    if asks_more { demands.push(demand) }
+    subjects.sort()
+    subjects.dedup()
+    for subject in subjects { waits.push((key_of(trigger, subject), Wait { criterion, demand: place })) }
+}
+
+/// The items that a list of tests is about. Each of them can be the last one that was missing.
+fn AdvancementReader.things(r: AdvancementReader, node: std.json.DocNode, mut demand: Demand) -> Vec<u32> {
+    let subjects: Vec<u32> = []
+    let asks_more = false
+    let tests = node.elems()
+    while tests.next(node) is .Some(asked) { asks_more = r.thing(asked, mut subjects, mut demand) || asks_more }
+    if demand.things.is_empty() { return [ANYTHING] }
+    if demand.things.len() == 1 && !asks_more { demand.things.clear() }
+    subjects
+}
+
+/// Whether the test asks for more than an item.
+fn AdvancementReader.thing(r: AdvancementReader, asked: std.json.DocNode, mut subjects: Vec<u32>, mut demand: Demand) -> bool {
+    let .Some(.Compound(fields)) = value_of(asked.to_value()) else { return false }
+    if asked.get("items") is .Some(items) { subjects.append_move(r.reader.members("item", items)) } else { subjects.push(ANYTHING) }
+    let asks_more = fields.fields.len() > (if asked.get("items").is_some() { 1 } else { 0 })
+    demand.things.push(fields)
+    asks_more
+}
+
+/// From `{type: entity_properties, entity: this, predicate: {location: {biomes}}}`, if it asks for nothing else.
+fn AdvancementReader.biomes(r: AdvancementReader, node: std.json.DocNode) -> Option<Vec<u32>> {
+    if pack.short_id(node.get("type")?.as_str()?) != "entity_properties" || node.get("entity")?.as_str()? != "this" { return .None }
+    let place = only_field(node.get("predicate")?, "location")?
+    .Some(r.reader.members(BIOMES, only_field(place, "biomes")?))
+}
+
+fn only_field(node: std.json.DocNode, name: str) -> Option<std.json.DocNode> {
+    let fields = node.fields()
+    let first = fields.next(node)?
+    if pack.short_id(first.key_str()) != name || fields.next(node).is_some() { return .None }
+    .Some(first.value)
+}
+
+/// Something of which a player met criteria, or could.
+pub struct Cause {
+    pub trigger: Trigger,
+    pub subject: u32 = ANYTHING,
+    /// The stack that it is about.
+    pub stack: Stack = Stack {},
+    /// The dimension that he left.
+    pub from: u32 = ANYTHING,
+}
+
+/// The criteria that this meets and that still count.
+pub fn Advancements.met_by(a: Advancements, cause: Cause, p: Progress, shelf: Shelf, bag: Bag) -> Vec<u32> {
+    let met: Vec<u32> = []
+    a.gather(cause.subject, cause, p, shelf, bag, mut met)
+    if cause.subject != ANYTHING { a.gather(ANYTHING, cause, p, shelf, bag, mut met) }
+    met
+}
+
+fn Advancements.gather(a: Advancements, subject: u32, cause: Cause, p: Progress, shelf: Shelf, bag: Bag, mut met: Vec<u32>) {
+    let waits = a.waiting.get_view(key_of(cause.trigger, subject)) ?? { return }
+    for wait in waits.view_of() {
+        if p.has_met(wait.criterion) || p.has_done(a.criteria[wait.criterion.to_u64()].of) { continue }
+        if wait.demand == 0 || a.demands[wait.demand.to_u64()].is_met(cause, shelf, bag) { met.push(wait.criterion) }
+    }
+}
+
+fn Demand.is_met(d: Demand, cause: Cause, shelf: Shelf, bag: Bag) -> bool {
+    if d.from is .Some(from) && from != cause.from { return false }
+    let own = bag.slots[..CRAFTING.to_u64()]
+    if d.slots is .Some(slots) {
+        let (used, full): (u64, u64) = (0, 0)
+        for stack in own { if !stack.is_empty() {
+            used += 1
+            if stack.count >= shelf.most(stack) { full += 1 }
+        } }
+        for (field, count) in [("occupied", used), ("full", full), ("empty", own.len() - used)] {
+            if !fits_range(slots.get(field), count.to_f64()) { return false }
+        }
+    }
+    if d.things.len() == 1 { return shelf.fits(cause.stack, d.things[0]) }
+    d.things.all({ thing => std.slice.any(own, { stack => shelf.fits(stack, thing) }) })
+}
+
+/// Whether a stack passes `{items, count, components, predicates}`.
+fn Shelf.fits(s: Shelf, stack: Stack, asked: nbt.Compound) -> bool {
+    if stack.is_empty() || !s.passes_lock(stack, asked) { return false }
+    let .Some(tests) = asked.compound("predicates") else { return true }
+    for trial in tests.fields { if !s.passes(stack, pack.full_id(trial.name.to_str()), trial.value) { return false } }
+    true
+}

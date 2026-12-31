@@ -1,0 +1,136 @@
+/// How vehicles get into the world: out of a hand, or out of a dispenser.
+namespace world
+
+/// Where the turn of a dispenser that faces up or down puts a boat.
+const UPRIGHT_TURN: f32 = 270.0
+/// How far from the middle of a dispenser a boat begins, and how much higher or lower it is if that faces up or down.
+const BEFORE_MOUTH: f64 = 0.5625
+const ABOVE_MOUTH: f64 = 1.125
+const ABOVE_RAIL: f64 = 0.0625
+/// How far from the middle of a dispenser a cart begins.
+const CART_BEFORE_MOUTH: f64 = 1.125
+
+/// A boat out of the hand, to the place that he looks at. False if the item is no boat.
+fn World.launch_boat(mut w: World, blocks: Blocks, i: u64, is_off_hand: bool, yaw: f32, pitch: f32) -> bool {
+    let stack = w.players[i].bag.slots[w.players[i].slot_of(is_off_hand)]
+    let .Some(kind) = blocks.boat_of(stack) else { return false }
+    if w.berth_ahead(blocks, i, kind, yaw, pitch) is .Some(at) {
+        w.put_down_vehicle(blocks, kind, stack, at, yaw)
+        w.use_up(blocks, i, is_off_hand)
+    }
+    true
+}
+
+/// Where he looks, if a boat has room there and nobody is right before his eyes.
+fn World.berth_ahead(mut w: World, blocks: Blocks, i: u64, kind: u16, yaw: f32, pitch: f32) -> Option<entity.Spot> {
+    if !yaw.is_finite() || !pitch.is_finite() { return .None }
+    let p = w.players[i]
+    let eye = Spot { x: p.x, y: p.y + p.eye_height(), z: p.z }
+    let reach = if p.mode == .Creative { REACH_CREATIVE } else { REACH_MORTAL }
+    let way = blocks.entities.circle.look(yaw, pitch)
+    // The whole way at once and not by its length, for the last bits of the place.
+    let whole = Spot { x: eye.x + way.x * reach - eye.x, y: eye.y + way.y * reach - eye.y, z: eye.z + way.z * reach - eye.z }
+    let hit = w.look_along(blocks, eye, whole, 1.0, .Fluids)?
+    let at = entity.Spot { x: hit.at.x, y: hit.at.y, z: hit.at.z }
+    let facts = blocks.entities.vehicles[kind.to_u64()]
+    if w.is_inside_somebody(i, eye) || !w.has_berth(blocks, entity.Box.around(at, facts.half, facts.height)) { .None } else { .Some(at) }
+}
+
+fn Blocks.boat_of(blocks: Blocks, stack: item.Stack) -> Option<u16> {
+    let kind = blocks.entities.vehicle_of(stack.item)?
+    if blocks.entities.vehicles[kind.to_u64()].is_hull { .Some(kind) } else { .None }
+}
+
+fn Blocks.cart_of(blocks: Blocks, stack: item.Stack) -> Option<u16> {
+    let kind = blocks.entities.vehicle_of(stack.item)?
+    if blocks.entities.vehicles[kind.to_u64()].is_hull { .None } else { .Some(kind) }
+}
+
+/// How high over the floor of a block a cart stands on its rail. Nothing if there is no rail.
+fn World.rail_height(w: World, blocks: Blocks, pos: BlockPos) -> Option<f64> {
+    let state = w.chunks.get(pos)
+    if !blocks.is_rail(state) { return .None }
+    let kind = blocks.kind(state)
+    .Some(if raised_side(kind.get(kind.form, state)).is_some() { ABOVE_RAIL + 0.5 } else { ABOVE_RAIL })
+}
+
+/// A cart out of the hand onto the rail that he clicks. False if the item is no cart or this is no rail.
+fn World.use_cart(mut w: World, blocks: Blocks, i: u64, pos: BlockPos) -> bool {
+    let stack = w.players[i].bag.held()
+    let .Some(kind) = blocks.cart_of(stack) else { return false }
+    let .Some(at) = w.middle_of_rail(blocks, pos) else { return false }
+    w.put_down_vehicle(blocks, kind, stack, at, 0.0)
+    w.game.outputs.push(.BlockUsed { player: w.players[i].id, pos })
+    w.use_up_held(blocks, i)
+    true
+}
+
+fn World.middle_of_rail(w: World, blocks: Blocks, pos: BlockPos) -> Option<entity.Spot> {
+    .Some(entity.Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + w.rail_height(blocks, pos)?, z: pos.z.to_f64() + 0.5 })
+}
+
+/// Whether his eyes are in the body of somebody else.
+fn World.is_inside_somebody(mut w: World, i: u64, eye: Spot) -> bool {
+    for k in 0..w.players.len() { if k != i && w.players[k].mode != .Spectator && w.players[k].standing_box().holds(eye) { return true } }
+    if w.herd.vehicles.list.any({ one => !one.is_out && space_of(one.body).holds(eye) }) { return true }
+    let at = entity.Spot { x: eye.x, y: eye.y, z: eye.z }
+    let bodies: Vec<entity.Box> = []
+    w.herd.add_solids(entity.Box { low: at, high: at }.grown(HULL_MARGIN), 0, mut bodies)
+    bodies.any({ b => Box { low: Spot { x: b.low.x, y: b.low.y, z: b.low.z }, high: Spot { x: b.high.x, y: b.high.y, z: b.high.z } }.holds(eye) })
+}
+
+/// Whether neither a block nor somebody is in the way of a new vehicle.
+fn World.has_berth(mut w: World, blocks: Blocks, box: entity.Box) -> bool {
+    let space = slim(box)
+    if w.has_new_obstacle(blocks, space, .None) { return false }
+    for p in w.players { if p.mode != .Spectator && p.standing_box().touches(space) { return false } }
+    if w.herd.vehicles.list.any({ one => !one.is_out && one.body.box().touches(box) }) { return false }
+    let others: Vec<entity.Box> = []
+    w.herd.add_solids(box, 0, mut others)
+    others.is_empty()
+}
+
+/// A new vehicle from an item, with the name and the data that the item has.
+fn World.put_down_vehicle(mut w: World, blocks: Blocks, kind: u16, stack: item.Stack, at: entity.Spot, yaw: f32) {
+    let shelf = blocks.shelf(w.game.variants)
+    let name = blocks.entities.vehicles[kind.to_u64()].name.clone()
+    let given = nbt.Compound.new()
+    if shelf.component(stack, ENTITY_DATA) is .Some(.Compound(written)) && written.text("id").map({ move id => short_name(pack.full_id(id)) }) == .Some(name.clone()) { given = written.clone() }
+    if given.get(NAME_FIELD).is_none() && shelf.component(stack, NAME_OF_ITEM) is .Some(said) { given.set(NAME_FIELD, said) }
+    let spawn = Spawn { kind: name.clone(), x: at.x, y: at.y, z: at.z }
+    try { blocks.read_vehicle(kind, mut spawn, given)? } catch { Missing { what } => w.lack(what) }
+    let one = spawn.vehicle ?? entity.KeptVehicle { kind, uuid: (0, 0) }
+    one.yaw = yaw
+    one.pitch = 0.0
+    spawn.vehicle = .Some(one)
+    let _ = w.spawn_vehicle(blocks, spawn, kind)
+}
+
+/// A boat out of a dispenser floats in front of it. False if there is no water.
+fn World.send_boat(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack) -> bool {
+    let .Some(kind) = blocks.boat_of(one) else { return false }
+    let front = pos.step(facing)
+    let there = w.chunks.get(front)
+    let is_afloat = blocks.facts(there).flow().liquid == .Water
+    if !is_afloat && (!blocks.facts(there).is_air() || blocks.facts(w.chunks.get(front.step(.Down))).flow().liquid != .Water) { return false }
+    let facts = blocks.entities.vehicles[kind.to_u64()]
+    let (x, y, z) = step_of(facing)
+    let at = entity.Spot {
+        x: pos.x.to_f64() + 0.5 + x * (BEFORE_MOUTH + facts.half), y: pos.y.to_f64() + 0.5 + y * ABOVE_MOUTH + (if is_afloat { 1.0 } else { 0.0 }), z: pos.z.to_f64() + 0.5 + z * (BEFORE_MOUTH + facts.half),
+    }
+    let turn: f32 = match facing { .South => 0.0, .West => 90.0, .North => 180.0, .East => 270.0, .Up | .Down => UPRIGHT_TURN }
+    w.put_down_vehicle(blocks, kind, one, at, turn)
+    true
+}
+
+/// A cart out of a dispenser goes onto the rail in front of it, or onto the one below that. False if there is none.
+fn World.send_cart(mut w: World, blocks: Blocks, pos: BlockPos, facing: Face, one: item.Stack) -> bool {
+    let .Some(kind) = blocks.cart_of(one) else { return false }
+    let place = pos.step(facing)
+    if blocks.facts(w.chunks.get(place)).is_air() { place = place.step(.Down) }
+    let .Some(height) = w.rail_height(blocks, place) else { return false }
+    let (x, _, z) = step_of(facing)
+    let at = entity.Spot { x: pos.x.to_f64() + 0.5 + x * CART_BEFORE_MOUTH, y: place.y.to_f64() + height, z: pos.z.to_f64() + 0.5 + z * CART_BEFORE_MOUTH }
+    w.put_down_vehicle(blocks, kind, one, at, 0.0)
+    true
+}

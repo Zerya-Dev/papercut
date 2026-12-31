@@ -45,6 +45,7 @@ export class View {
   health = 20
   food = 20
   gameMode = "creative"
+  dimension = "overworld"
 
   apply(probe: Probe): void {
     switch (probe.kind) {
@@ -55,6 +56,10 @@ export class View {
       case "health":
         this.health = probe.health
         this.food = probe.food
+        return
+      case "dimension":
+        this.dimension = probe.dimension
+        this.entities.clear()
         return
       case "gamemode":
         this.gameMode = probe.mode

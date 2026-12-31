@@ -4,8 +4,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.lang.reflect.Field;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 import net.minecraft.core.HolderLookup;
@@ -77,7 +79,10 @@ final class Entities {
     private final Faults faults;
     private final HolderLookup.Provider registries;
     private final Map<Integer, Known> known = new HashMap<>();
+    /** Vanilla takes these away only after the `Respawn` that already made the client drop them. */
+    private final Set<Integer> left = new HashSet<>();
     private final Map<UUID, String> players = new HashMap<>();
+    private final Map<UUID, String> named = new HashMap<>();
     private final Map<String, Integer> counts = new HashMap<>();
     private int selfId;
 
@@ -101,6 +106,16 @@ final class Entities {
     }
 
     /** After a reset only players are left, and counting starts again. */
+    /** A client drops the entities of the world that it leaves, and keeps itself. */
+    void forgetOthers() {
+        for (int id : known.keySet()) {
+            if (id != selfId) {
+                left.add(id);
+            }
+        }
+        known.keySet().removeIf(id -> id != selfId);
+    }
+
     void startCountingAgain() {
         counts.clear();
     }
@@ -111,6 +126,11 @@ final class Entities {
 
     Vec3 positionOf(int id) {
         return known.get(id).position.getBase();
+    }
+
+    /** A waypoint names an entity by its id that lasts, also one that this player was never shown. */
+    String nameOf(UUID id) {
+        return players.getOrDefault(id, named.getOrDefault(id, "unknown"));
     }
 
     String nameOf(int id) {
@@ -200,7 +220,7 @@ final class Entities {
                 if (known.containsKey(id)) {
                     change(id, "disappear");
                     known.remove(id);
-                } else {
+                } else if (!left.remove(id)) {
                     faults.add("entity " + id + " was taken away and never sent");
                 }
             });
@@ -247,6 +267,7 @@ final class Entities {
             int number = counts.merge(type, 1, Integer::sum);
             name = number == 1 ? type : type + "#" + number;
         }
+        named.put(p.getUUID(), name);
         var entity = new Known(name, p.getType());
         entity.position.setBase(new Vec3(p.getX(), p.getY(), p.getZ()));
         entity.yaw = p.getYRot();

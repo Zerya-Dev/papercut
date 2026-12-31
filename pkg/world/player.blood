@@ -3,6 +3,10 @@ namespace world
 /// Where players join a world without a source.
 pub const SPAWN: BlockPos = BlockPos { x: 0, y: 66, z: 0 }
 
+/// The dimension by its place in `Blocks.dimensions`.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct SpawnPoint { pub place: u8 = OVERWORLD_PLACE, pub pos: BlockPos = SPAWN, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0 }
+
 /// The fields below `held` only collect what to send after this tick.
 pub struct Player {
     pub id: PlayerId,
@@ -11,6 +15,12 @@ pub struct Player {
     pub name: str,
     /// Which commands the player may use, from 0 to 4.
     pub level: u8,
+    /// An operator by name, who hears what others do with commands.
+    /// In chunks, as his client asks for it.
+    priv view: i32 = USUAL_VIEW,
+    /// On the locator bar.
+    priv icon: Icon = Icon {},
+    pub is_listed: bool = false,
     pub x: f64,
     pub y: f64,
     pub z: f64,
@@ -23,6 +33,11 @@ pub struct Player {
     pub book: item.Book = item.Book.new(),
     /// The hash of the book.
     priv book_sum: u64 = 0,
+    pub progress: item.Progress = item.Progress.new(),
+    /// In this tick he went through a portal, so his client hears of it in the next one.
+    priv is_deaf: bool = false,
+    /// The hash of `progress`. A player who achieved nothing yet has none.
+    priv progress_sum: u64 = 0,
     /// Empty as long as there was nothing in it.
     pub ender_chest: Vec<item.Stack> = [],
     pub health: f32 = FULL_HEALTH,
@@ -74,6 +89,15 @@ pub struct Player {
     priv last_blow: f32 = 0.0,
     /// Ticks in which nothing can hurt somebody whose client may still load the world.
     priv loading: u8 = 0,
+    /// He came from another dimension, and his client has not said yet that it is there. Until then nothing hurts him.
+    priv is_crossing: bool = false,
+    /// The portal that he touched in the last tick.
+    priv at_portal: Option<entity.Cell> = .None,
+    /// How long he has stood in a portal.
+    priv waited: i32 = 0,
+    /// Ticks until a portal takes him again.
+    pub has_seen_credits: bool = false,
+    pub barred: i32 = 0,
     priv dig: Dig = Dig {},
     /// The sign that the player may write on.
     priv writes: Option<BlockPos> = .None,
@@ -89,6 +113,7 @@ pub struct Player {
     pub mode: Mode = .Creative,
     /// Then a click uses the held block and not the clicked one.
     pub sneaking: bool = false,
+    priv keys: entity.Keys = entity.Keys {},
     /// As of the last move.
     pub flying: bool = false,
     pub sprinting: bool = false,
@@ -159,6 +184,12 @@ fn Player.new(id: PlayerId, uuid_high: u64, uuid_low: u64, move name: str, level
     }
 }
 
+fn Player.take_rights(mut p: Player, level: u8, is_listed: bool) -> Output {
+    p.level = level
+    p.is_listed = is_listed
+    .RightsChanged { player: p.id, level }
+}
+
 /// Where somebody stands who comes to this block.
 fn BlockPos.standing(pos: BlockPos) -> Spot { Spot { x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5 } }
 
@@ -180,11 +211,13 @@ fn Player.entry(p: Player) -> u64 {
     hash = mix2(hash, p.head_yaw.to_bits().to_u64())
     let flags = (if p.on_ground { 1u64 } else { 0 }) | (if p.mode == .Spectator { 2 } else { 0 }) | p.leap.code() << 2 | p.height.to_u64() << 4
         | (if p.sneaking { 64 } else { 0 }) | (if p.sprinting { 128 } else { 0 }) | (if p.flying { 1u64 << 32 } else { 0 })
+        | (p.keys.ahead + 1).to_u64() << 33 | (p.keys.aside + 1).to_u64() << 35
     hash = mix2(hash, p.held.id.to_u64() << 8 | flags)
     if p.drift.square() != 0.0 { hash = mix2(mix2(hash, p.drift.x.to_bits() ^ p.drift.y.to_bits() >> 1), p.drift.z.to_bits()) }
     hash = mix2(hash, p.swung_at)
     if p.bag_sum != 0 { hash = mix2(hash, p.bag_sum) }
     if p.book_sum != 0 { hash = mix2(hash, p.book_sum) }
+    if p.progress_sum != 0 { hash = mix2(hash, p.progress_sum) }
     if p.chest_sum != 0 { hash = mix2(hash, p.chest_sum) }
     if p.writes is .Some(sign) { hash = mix2(hash, sign.pack()) }
     if p.windows != 0 { hash = mix2(hash, p.windows.to_u64()) }
@@ -202,7 +235,9 @@ fn Player.entry(p: Player) -> u64 {
     if p.mode.is_mortal() || p.food != FRESH_FOOD { hash = mix2(hash, p.food.code()) }
     if p.experience != (Experience {}) { hash = mix2(hash, p.experience.code()) }
     if p.next_orb != 0 { hash = mix2(hash, p.next_orb) }
+    if p.waited != 0 || p.barred != 0 { hash = mix2(hash, p.waited.to_u32().to_u64() << 32 | p.barred.to_u32().to_u64()) }
     if p.chimed != 0 { hash = mix2(hash, p.chimed) }
+    if p.icon != (Icon {}) { hash = mix2(mix2(hash, std.hash.xxh64(std.bytes.of_str(p.icon.style), 0)), (p.icon.color ?? -1).to_u32().to_u64()) }
     let tuning = p.tuning.digest({ place => entity.usual_of_player(place) })
     if tuning != 0 { hash = mix2(hash, tuning) }
     if !p.effects.is_empty() { hash = mix2(hash, p.effects_code()) }
@@ -216,14 +251,16 @@ fn World.find_player(w: World, id: PlayerId) -> Option<u64> { w.players.find_ind
 
 fn World.join(mut w: World, move player: Player) {
     if w.find_player(player.id) is .Some(_) { return }
-    w.outputs.push(.PlayerJoined { player: player.id })
+    w.game.outputs.push(.PlayerJoined { player: player.id })
     // One counter for all entities, so a player takes a number too, see docs/entities.md.
     w.herd.next_id += 1
-    player.swung_at = w.tick
-    player.born = w.tick
+    player.note_section(w.herd.next_id - 1)
+    player.swung_at = w.game.tick
+    player.born = w.game.tick
     player.hash = player.entry()
     w.players_hash = replaced(w.players_hash, 0, player.hash)
     w.players.push(move player)
+    w.renew_horizon()
 }
 
 /// Heads follow, and players who did several things in this tick are hashed once.
@@ -241,8 +278,9 @@ fn World.leave(mut w: World, blocks: Blocks, i: u64) {
     let carried = std.mem.replace(mut w.players[i].bag.carried, item.Stack {})
     w.throw(blocks, i, carried)
     let looked_into = w.lose_window(blocks, i)
-    if w.chunks.is_saved { w.departed.push((w.players[i].uuid(), w.belongings_of(blocks, i))) }
+    if w.chunks.is_saved { w.game.departed.push((w.players[i].uuid(), w.belongings_of(blocks, i))) }
     w.take_ridden(i)
+    w.take_pearls(blocks, w.players[i].uuid())
     let .Some(player) = w.players.try_remove(i) else { return }
     w.players_hash = replaced(w.players_hash, player.hash, 0)
     if player.anchor is .Some(anchor) {
@@ -250,7 +288,7 @@ fn World.leave(mut w: World, blocks: Blocks, i: u64) {
         w.loading.centers.push((player.id, .None))
     }
     for pos in looked_into { w.look_at_lid(blocks, pos, false) }
-    w.outputs.push(.PlayerLeft { player: player.id })
+    w.game.outputs.push(.PlayerLeft { player: player.id })
 }
 
 fn World.rehash_player(mut w: World, i: u64) {
@@ -270,6 +308,6 @@ fn World.use_block(mut w: World, blocks: Blocks, i: u64, pos: BlockPos, face: Fa
     if !w.players[i].teleported && !w.click_block(blocks, i, pos, face, point) { return }
     let player = w.players[i].id
     for shown in [pos, pos.step(face)] {
-        w.outputs.push(.BlockShown { player, pos: shown, state: w.chunks.get(shown) })
+        w.game.outputs.push(.BlockShown { player, pos: shown, state: w.chunks.get(shown) })
     }
 }

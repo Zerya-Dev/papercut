@@ -22,6 +22,8 @@ pub trait EntityNames {
     fn mob_form(names: Self, kind: u16) -> MobForm;
     /// In the order of `entity.Rules.projectiles`.
     fn projectile_forms(names: Self) -> view Vec<ProjectileForm> from { names };
+    /// In the order of `entity.Rules.vehicles`.
+    fn vehicle_forms(names: Self) -> view Vec<VehicleForm> from { names };
     /// The block state that a file means.
     fn state_in(names: Self, value: nbt.Value) -> Option<u16>;
     fn state_value(names: Self, state: u16) -> nbt.Value;
@@ -84,7 +86,7 @@ pub fn read_saved_mob<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.Ke
     let (values, modifiers) = read_attributes(c, { place => n.mob_form(kind).base[place.to_u64()] })
     .Some(entity.KeptMob {
         kind, uuid: uuid_of(c, "UUID")?, at: spot_of(at), velocity: motion_of(c), yaw: turn[0].to_f32(), pitch: turn[1].to_f32(),
-        on_ground: (c.whole("OnGround") ?? 0) != 0, fall: c.number("fall_distance") ?? 0.0,
+        on_ground: (c.whole("OnGround") ?? 0) != 0, fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c),
         health: (c.number("Health") ?? base[entity.Attribute.MaxHealth.index()]).to_f32(), hurt_time: whole_i32(c, "HurtTime", 0),
         death_time: whole_i32(c, "DeathTime", 0), fire: ticks_of(c, "Fire", 0), air: ticks_of(c, "Air", entity.FULL_AIR), frost: ticks_of(c, "TicksFrozen", 0), has_ai: (c.whole("NoAI") ?? 0) == 0, is_silent: (c.whole("Silent") ?? 0) != 0, has_gravity: has_gravity(c),
         parts: read_parts(c, n.mob_form(kind).parts, n.variant_names()[..]), values, modifiers, gear: read_gear(n.item_list(), c), extra: nbt.write_file(nbt.Root { fields: own }), riders: read_riders(n, c)?,
@@ -93,6 +95,8 @@ pub fn read_saved_mob<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.Ke
 
 fn has_gravity(c: nbt.Compound) -> bool { (c.whole("NoGravity") ?? 0) == 0 }
 
+fn read_cooldown(c: nbt.Compound) -> i32 { std.num.max(whole_i32(c, "PortalCooldown", 0), 0) }
+
 pub fn read_saved_drop<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.KeptDrop> {
     if pack.full_id(c.text("id")?) != ITEM_ID || carries_somebody(c) { return .None }
     let stack = read_stack(n.item_list(), c.compound("Item")?)
@@ -100,7 +104,7 @@ pub fn read_saved_drop<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.K
     let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
     .Some(entity.KeptDrop {
         uuid: uuid_of(c, "UUID")?, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), yaw: turn[0].to_f32(), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, stack, health: std.num.clamp(c.whole("Health") ?? 5, 0, 255).to_u8(), fire: ticks_of(c, "Fire", 0), age: whole_i32(c, "Age", 0), wait: whole_i32(c, "PickupDelay", 0),
+        fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c), stack, health: std.num.clamp(c.whole("Health") ?? 5, 0, 255).to_u8(), fire: ticks_of(c, "Fire", 0), age: whole_i32(c, "Age", 0), wait: whole_i32(c, "PickupDelay", 0),
         owner: uuid_of(c, "Owner") ?? entity.NO_OWNER, has_gravity: has_gravity(c), extra: nbt.write_file(nbt.Root { fields: c.clone() }),
     })
 }
@@ -118,7 +122,6 @@ fn change_body(mut c: nbt.Compound, uuid: (u64, u64), was: Option<Pose>, now: Po
         c.set("Fire", .Short(0))
         c.set("Air", .Short(300))
         if !c.has("Invulnerable") { c.set("Invulnerable", yes_or_no(false)) }
-        c.set("PortalCooldown", .Int(0))
     }
     let old = was ?? now
     let is_new = was.is_none()
@@ -126,17 +129,18 @@ fn change_body(mut c: nbt.Compound, uuid: (u64, u64), was: Option<Pose>, now: Po
     if is_new || old.velocity != now.velocity { c.set("Motion", three(now.velocity)) }
     if is_new || old.yaw != now.yaw || old.pitch != now.pitch { c.set("Rotation", .List(nbt.List.of([.Float(now.yaw), .Float(now.pitch)]))) }
     if is_new || old.fall != now.fall { c.set("fall_distance", .Double(now.fall)) }
+    if is_new || old.barred != now.barred { c.set("PortalCooldown", .Int(now.barred)) }
     if is_new || old.on_ground != now.on_ground { c.set("OnGround", yes_or_no(now.on_ground)) }
 }
 
 @derive(Copy)
-struct Pose { at: entity.Spot, velocity: entity.Spot, yaw: f32, pitch: f32, fall: f64, on_ground: bool }
+struct Pose { at: entity.Spot, velocity: entity.Spot, yaw: f32, pitch: f32, fall: f64, barred: i32, on_ground: bool }
 
 fn three(at: entity.Spot) -> nbt.Value { .List(nbt.List.of([.Double(at.x), .Double(at.y), .Double(at.z)])) }
 
-fn pose_of_mob(m: entity.KeptMob) -> Pose { Pose { at: m.at, velocity: m.velocity, yaw: m.yaw, pitch: m.pitch, fall: m.fall, on_ground: m.on_ground } }
+fn pose_of_mob(m: entity.KeptMob) -> Pose { Pose { at: m.at, velocity: m.velocity, yaw: m.yaw, pitch: m.pitch, fall: m.fall, barred: m.barred, on_ground: m.on_ground } }
 
-fn pose_of_drop(d: entity.KeptDrop) -> Pose { Pose { at: d.at, velocity: d.velocity, yaw: d.yaw, pitch: 0.0, fall: d.fall, on_ground: d.on_ground } }
+fn pose_of_drop(d: entity.KeptDrop) -> Pose { Pose { at: d.at, velocity: d.velocity, yaw: d.yaw, pitch: 0.0, fall: d.fall, barred: d.barred, on_ground: d.on_ground } }
 
 pub fn mob_fields<N: EntityNames>(n: N, m: entity.KeptMob) -> nbt.Compound {
     let kind = n.mob_form(m.kind)
@@ -203,13 +207,13 @@ pub fn read_saved_fall<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.K
     let harm = entity.Blow { amount: (c.number("FallHurtAmount") ?? 0.0).to_f32(), most: whole_i32(c, "FallHurtMax", 40) }
     .Some(entity.KeptFall {
         uuid: uuid_of(c, "UUID")?, state, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, age: whole_i32(c, "Time", 0), harm: if hurts { .Some(harm) } else { .None },
+        fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c), age: whole_i32(c, "Time", 0), harm: if hurts { .Some(harm) } else { .None },
         has_gravity: has_gravity(c), is_silent: (c.whole("Silent") ?? 0) != 0, leaves_item: (c.whole("DropItem") ?? 1) != 0,
         vanishes: (c.whole("CancelDrop") ?? 0) != 0, extra: nbt.write_file(nbt.Root { fields: c.clone() }),
     })
 }
 
-fn pose_of_fall(f: entity.KeptFall) -> Pose { Pose { at: f.at, velocity: f.velocity, yaw: 0.0, pitch: 0.0, fall: f.fall, on_ground: f.on_ground } }
+fn pose_of_fall(f: entity.KeptFall) -> Pose { Pose { at: f.at, velocity: f.velocity, yaw: 0.0, pitch: 0.0, fall: f.fall, barred: f.barred, on_ground: f.on_ground } }
 
 pub fn fall_fields<N: EntityNames>(n: N, f: entity.KeptFall) -> nbt.Compound {
     let c = fields_before(f.extra)
@@ -237,7 +241,7 @@ pub fn read_saved_tnt<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.Ke
     if pack.full_id(c.text("id")?) != TNT_ID || carries_somebody(c) { return .None }
     .Some(entity.KeptTnt {
         uuid: uuid_of(c, "UUID")?, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: motion_of(c), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, charge: read_charge(n, c)?, frost: ticks_of(c, "TicksFrozen", 0), extra: nbt.write_file(nbt.Root { fields: c.clone() }),
+        fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c), charge: read_charge(n, c)?, frost: ticks_of(c, "TicksFrozen", 0), extra: nbt.write_file(nbt.Root { fields: c.clone() }),
     })
 }
 
@@ -250,7 +254,7 @@ pub fn read_charge<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.Charg
     })
 }
 
-fn pose_of_tnt(t: entity.KeptTnt) -> Pose { Pose { at: t.at, velocity: t.velocity, yaw: 0.0, pitch: 0.0, fall: t.fall, on_ground: t.on_ground } }
+fn pose_of_tnt(t: entity.KeptTnt) -> Pose { Pose { at: t.at, velocity: t.velocity, yaw: 0.0, pitch: 0.0, fall: t.fall, barred: t.barred, on_ground: t.on_ground } }
 
 pub fn tnt_fields<N: EntityNames>(n: N, t: entity.KeptTnt) -> nbt.Compound {
     let c = fields_before(t.extra)
@@ -275,12 +279,12 @@ pub fn read_saved_orb(c: nbt.Compound) -> Option<entity.KeptOrb> {
     let lying = Lying.read(c)
     .Some(entity.KeptOrb {
         uuid: uuid_of(c, "UUID")?, at: spot_of(numbers_of(c, "Pos", 3)?), velocity: lying.velocity, yaw: turn[0].to_f32(), on_ground: (c.whole("OnGround") ?? 0) != 0,
-        fall: c.number("fall_distance") ?? 0.0, value: lying.points, count: lying.count, age: lying.age, health: lying.health, fire: lying.fire, has_gravity: has_gravity(c),
+        fall: c.number("fall_distance") ?? 0.0, barred: read_cooldown(c), value: lying.points, count: lying.count, age: lying.age, health: lying.health, fire: lying.fire, has_gravity: has_gravity(c),
         extra: nbt.write_file(nbt.Root { fields: c.clone() }),
     })
 }
 
-fn pose_of_orb(o: entity.KeptOrb) -> Pose { Pose { at: o.at, velocity: o.velocity, yaw: o.yaw, pitch: 0.0, fall: o.fall, on_ground: o.on_ground } }
+fn pose_of_orb(o: entity.KeptOrb) -> Pose { Pose { at: o.at, velocity: o.velocity, yaw: o.yaw, pitch: 0.0, fall: o.fall, barred: o.barred, on_ground: o.on_ground } }
 
 pub fn orb_fields(o: entity.KeptOrb) -> nbt.Compound {
     let c = fields_before(o.extra)
@@ -321,12 +325,13 @@ fn stack_fields(items: item.Items, stack: item.Kept, old: Option<nbt.Compound>) 
 /// The fields of an entity that exists, as `/data get entity` shows them.
 fn World.entity_data(w: World, blocks: Blocks, entity: Entity) -> Option<nbt.Compound> {
     let fields = match entity {
-        .Mob { id } => mob_fields(blocks, w.herd.keep_one(blocks.entities, blocks.shelf(w.variants), id)?),
-        .Item { id } => drop_fields(blocks, w.drops.keep_one(blocks.shelf(w.variants), id)?),
+        .Mob { id } => mob_fields(blocks, w.herd.keep_one(blocks.entities, blocks.shelf(w.game.variants), id)?),
+        .Item { id } => drop_fields(blocks, w.drops.keep_one(blocks.shelf(w.game.variants), id)?),
         .FallingBlock { id } => fall_fields(blocks, w.falling.keep_one(id)?),
         .Orb { id } => orb_fields(w.orbs.keep_one(id)?),
         .Tnt { id } => tnt_fields(blocks, w.tnt.keep_one(id)?),
-        .Projectile { id } => projectile_fields(blocks, w.projectiles.keep_one(blocks.shelf(w.variants), id)?),
+        .Projectile { id } => projectile_fields(blocks, w.projectiles.keep_one(blocks.shelf(w.game.variants), id)?),
+        .Vehicle { id } => vehicle_fields(blocks, w.herd.keep_vehicle(blocks.entities, blocks.shelf(w.game.variants), id)?),
         .Player { id } => w.player_data(blocks, w.find_player(id)?),
     }
     // Vanilla writes the kind only into files.
@@ -335,7 +340,7 @@ fn World.entity_data(w: World, blocks: Blocks, entity: Entity) -> Option<nbt.Com
 }
 
 /// Vanilla keeps these for every entity. Papercut only has them ready for the next file. Other fields that nobody knows are forgotten, as in vanilla.
-const ONLY_KEPT: [str; 6] = ["CustomName", "CustomNameVisible", "Glowing", "Invulnerable", "Tags", "data"]
+const ONLY_KEPT: [str; 7] = ["CustomName", "CustomNameVisible", "Glowing", "Invulnerable", "Tags", "data", ICON]
 /// These are written only if they are not as usual, so a mob without them says nothing about them.
 const RARE: [str; 7] = ["NoAI", "Silent", "NoGravity", "TicksFrozen", "attributes", "equipment", "drop_chances"]
 
@@ -355,7 +360,7 @@ fn World.read_entity_data(mut w: World, blocks: Blocks, id: i32, move data: nbt.
     }
     mob.extra = nbt.write_file(nbt.Root { fields: data })
     w.herd.recast(blocks.entities, i, mob)
-    let outfit = blocks.outfit(mut w.variants, mob.gear)
+    let outfit = blocks.outfit(mut w.game.variants, mob.gear)
     w.herd.lives[i].change_all(outfit, mob.gear.chances)
 }
 
@@ -364,6 +369,7 @@ impl EntityNames for Blocks {
     fn variant_names(names: Blocks) -> view Vec<str> { names.entities.names }
     fn mob_named(names: Blocks, name: str) -> Option<u16> { names.entities.kinds.find_index({ k => pack.full_id(k.name) == name }).map({ move at => at.to_u16() }) }
     fn projectile_forms(names: Blocks) -> view Vec<ProjectileForm> { names.projectile_forms }
+    fn vehicle_forms(names: Blocks) -> view Vec<VehicleForm> { names.vehicle_forms }
     fn mob_form(names: Blocks, kind: u16) -> MobForm {
         let own = names.entities.kinds[kind.to_u64()]
         MobForm { name: pack.full_id(own.name), base: own.base, parts: own.parts.clone() }

@@ -1,0 +1,181 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "advancement", level: 2)
+enum AdvancementCommand {
+    @Syntax(usage: "grant <targets> <which>") Grant { targets: Players, which: ChosenAdvancements }
+    @Syntax(usage: "revoke <targets> <which>") Revoke { targets: Players, which: ChosenAdvancements }
+}
+
+@derive(Eq, Show, Syntax)
+enum ChosenAdvancements {
+    @Syntax(usage: "everything") Everything
+    @Syntax(usage: "from <advancement>") From { advancement: GivenAdvancement }
+    @Syntax(usage: "only <advancement>") Only { advancement: OneOrItsPart }
+    @Syntax(usage: "through <advancement>") Through { advancement: GivenAdvancement }
+    @Syntax(usage: "until <advancement>") Until { advancement: GivenAdvancement }
+}
+
+@derive(Copy, Eq, Show)
+struct GivenAdvancement { number: u32 }
+
+/// An advancement, or only one of its criteria.
+@derive(Eq, Show)
+struct OneOrItsPart { number: u32, criterion: Option<str> }
+
+const ANY_ADVANCEMENT: str = "minecraft:advancement"
+
+impl Syntax for GivenAdvancement {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) {
+        tree.argument(from, name, .Resource { registry: ANY_ADVANCEMENT }, mut ends)
+    }
+
+    fn read(mut line: Line, blocks: Blocks) -> GivenAdvancement fails { Confusion, Missing } {
+        if line.asks { for one in blocks.advancements.list { line.offer(line.at, one.id) } }
+        let start = line.at
+        let id = line.id()?
+        let number = blocks.advancements.find_id(id) ?? fail Confusion {
+            key: "argument.resource.not_found", words: [text_word(id), text_word(ANY_ADVANCEMENT)], at: start,
+        }
+        GivenAdvancement { number }
+    }
+}
+
+impl Syntax for OneOrItsPart {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) {
+        let named: Vec<End> = []
+        GivenAdvancement.grow(mut tree, from, name, mut named)
+        tree.asking(named, "criterion", .Phrase, mut ends)
+        add_ends(mut ends, named, true)
+    }
+
+    fn read(mut line: Line, blocks: Blocks) -> OneOrItsPart fails { Confusion, Missing } {
+        let number = GivenAdvancement.read(mut line, blocks)?.number
+        if !line.goes_on()? { return OneOrItsPart { number, criterion: .None } }
+        if line.asks { for c in blocks.advancements.criteria_of(number) { line.offer(line.at, blocks.advancements.criteria[c.to_u64()].name) } }
+        let from = line.at
+        line.at = line.text.len()
+        OneOrItsPart { number, criterion: .Some(line.text[from..].clone()) }
+    }
+}
+
+impl Command for AdvancementCommand {
+    fn run(c: AdvancementCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .Grant { targets, which } => w.hand_out(blocks, source, targets, which, true)?,
+            .Revoke { targets, which } => w.hand_out(blocks, source, targets, which, false)?,
+        }
+    }
+}
+
+fn World.hand_out(mut w: World, blocks: Blocks, source: Source, targets: Players, which: ChosenAdvancements, gives: bool) -> i64 fails { Failure, Missing } {
+    let who = targets.found(mut w, source)?
+    let a = blocks.advancements
+    let way = if gives { "grant" } else { "revoke" }
+    if which is .Only { advancement } && advancement.criterion is .Some(criterion) {
+        let one = a.find_criterion(advancement.number, criterion) ?? fail Failure {
+            key: "commands.advancement.criterionNotFound", words: [advancement_word(blocks, advancement.number), text_word(criterion)],
+        }
+        let change = w.change_progress(who, { w, i => if w.set_criterion(blocks, i, one, gives) { 1 } else { 0 } })
+        let words: Vec<Word> = [text_word(criterion), advancement_word(blocks, advancement.number)]
+        return w.answer_progress(blocks, source, "commands.advancement.$way.criterion.to", move words, who, change)?
+    }
+    let chosen = which.chosen(a)
+    let is_all = which is .Everything
+    let change = w.change_progress(who, { w, i =>
+        if is_all { w.tell_progress(blocks, i, true) }
+        let changed: i64 = 0
+        for number in chosen { if w.set_advancement(blocks, i, number, gives) { changed += 1 } }
+        if is_all && gives { w.tell_progress(blocks, i, false) }
+        changed
+    })
+    let what = if chosen.len() == 1 { advancement_word(blocks, chosen[0]) } else { number_word(chosen.len().to_i64()) }
+    w.answer_progress(blocks, source, "commands.advancement.$way.${few_or_one(chosen.len())}.to", [what], who, change)?
+}
+
+fn few_or_one(count: u64) -> str { if count == 1 { "one" } else { "many" } }
+
+/// Names those for whom something changed, or everybody if nothing did.
+fn World.answer_progress(
+    mut w: World, blocks: Blocks, source: Source, key: str, move words: Vec<Word>, asked: Few<Found>, change: ProgressChange
+) -> i64 fails { Failure } {
+    if change.count == 0 {
+        words.push(w.words_for(blocks, asked))
+        fail Failure { key: "$key.${few_or_one(asked.len())}.failure", words }
+    }
+    words.push(w.words_for(blocks, change.who))
+    w.answer(blocks, source, "$key.${few_or_one(change.who.len())}.success", move words)
+    change.count
+}
+
+/// In the order in which they are handed out: the parents from the nearest to the root, then the one itself, then what is below it.
+fn ChosenAdvancements.chosen(c: ChosenAdvancements, a: item.Advancements) -> Vec<u32> {
+    match c {
+        .Everything => [i.to_u32() for i in 0..a.list.len()],
+        .Only { advancement } => [advancement.number],
+        .From { advancement } => and_below(a, advancement.number),
+        .Until { advancement } => {
+            let chosen = parents_of(a, advancement.number)
+            chosen.push(advancement.number)
+            chosen
+        },
+        .Through { advancement } => {
+            let chosen = parents_of(a, advancement.number)
+            for number in and_below(a, advancement.number) { chosen.push(number) }
+            chosen
+        },
+    }
+}
+
+fn parents_of(a: item.Advancements, number: u32) -> Vec<u32> {
+    let parents: Vec<u32> = []
+    let at = a.list[number.to_u64()].parent
+    while at is .Some(parent) {
+        parents.push(parent)
+        at = a.list[parent.to_u64()].parent
+    }
+    parents
+}
+
+/// Each child is followed by all of its own.
+fn and_below(a: item.Advancements, number: u32) -> Vec<u32> {
+    let below: Vec<u32> = []
+    let left: Vec<u32> = [number]
+    while !left.is_empty() {
+        let next = left.pop() ?? break
+        below.push(next)
+        let children: Vec<u32> = [i.to_u32() for i in 0..a.list.len() if a.list[i].parent == .Some(next)]
+        while !children.is_empty() { left.push(children.pop() ?? break) }
+    }
+    below
+}
+
+/// How much changed for all of them together, and for whom.
+struct ProgressChange { who: Few<Found>, count: i64 }
+
+fn World.change_progress(mut w: World, asked: Few<Found>, change: (mut World, u64) -> i64) -> ProgressChange {
+    let all = ProgressChange { who: Few {}, count: 0 }
+    for k in 0..asked.len() {
+        let one = asked.at(k) ?? continue
+        let i = w.reach_player(one.entity) ?? continue
+        let count = change(mut w, i)
+        if count > 0 { all.who.add(one) }
+        all.count += count
+    }
+    all
+}
+
+fn World.set_criterion(mut w: World, blocks: Blocks, i: u64, criterion: u32, gives: bool) -> bool {
+    if gives { return w.earn(blocks, i, criterion) }
+    if !w.players[i].progress.take_back(blocks.advancements, criterion) { return false }
+    w.progress_changed(i)
+    true
+}
+
+/// To have it done is enough, even if criteria are missing.
+fn World.set_advancement(mut w: World, blocks: Blocks, i: u64, number: u32, gives: bool) -> bool {
+    if gives && w.players[i].progress.has_done(number) { return false }
+    let changed = false
+    for criterion in blocks.advancements.criteria_of(number) { changed = w.set_criterion(blocks, i, criterion, gives) || changed }
+    changed
+}

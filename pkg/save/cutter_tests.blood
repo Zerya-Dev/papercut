@@ -10,7 +10,7 @@ fn Bench.of(move blocks: world.Blocks) -> Bench needs { std.sys.Fs, world.Journa
     level.changed.clear()
     let engine = world.Engine.streamed(blocks, level.seed(), world.Distances { view: 2, simulation: 2 })?
     engine.be_saved()
-    let state = world.GameState { spawn: world.SPAWN, ..level.state() }
+    let state = world.GameState { spawn: world.SpawnPoint {}, ..level.state() }
     engine.go_on(state, true, entity.Identity { high: 1 })?
     Bench { engine, cutter: Cutter.new(state.clone()), writer: Writer { state, level } }
 }
@@ -19,8 +19,10 @@ fn joins() -> world.Input { .Join { player: PLAYER, uuid_high: 0, uuid_low: 1, n
 
 /// One tick after everything that was wanted has come.
 fn Bench.tick(mut b: Bench, s: Store, inputs: [world.Input]) needs { world.Journal, world.ChunkSource, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let orders = b.engine.take_orders()
-    b.engine.bring([world.Delivery.new(orders.seed, s.chunk(pos, { => world.ChunkSource.chunk(orders.seed, pos) })) for pos in orders.wanted])?
+    for place in b.engine.places() {
+        let orders = b.engine.take_orders(place)
+        b.engine.bring([world.Delivery.new(orders.seed, s.chunk(pos, place, { => world.ChunkSource.chunk(orders.seed, pos, place) }), place) for pos in orders.wanted])?
+    }
     b.engine.tick(inputs)?
     if b.cutter.try_after_tick(mut b.engine, s, 5000) is .Err(e) { fail e }
 }
@@ -47,7 +49,7 @@ fn Bench.write(mut b: Bench, s: Store) needs { std.sys.Fs, std.sys.Stdio, std.sy
 
 fn block_on_disk(s: Store, at: world.BlockPos) -> str needs { std.sys.Fs, std.sys.Stdio } fails { pack.BadPack } {
     let there = world.ChunkPos.of(at)
-    let chunk = s.chunk(there, { => world.Chunk { pos: there, sections: [] } })
+    let chunk = s.chunk(there, world.OVERWORLD_PLACE, { => world.Chunk { pos: there, sections: [] } })
     if chunk.sections.is_empty() { return "nothing" }
     let cell = cell_number(at, world.OVERWORLD).to_u64()
     sample_blocks()?.format(world.BlockState { id: chunk.sections[cell >> 12].blocks.get(cell & 4095) })
@@ -165,12 +167,12 @@ test "whoever was in two chunks leaves the file of the second one, and the owner
         let orders = b.engine.take_orders()
         let there = orders.wanted[0]
         for pos in orders.wanted {
-            let chunk = world.ChunkSource.chunk(orders.seed, pos)
+            let chunk = world.ChunkSource.chunk(orders.seed, pos, world.OVERWORLD_PLACE)
             if pos == there { chunk.business.mobs = [cow.clone(), cow.clone(), known.clone()] }
             b.engine.bring([world.Delivery.new(orders.seed, chunk)])?
         }
         b.tick(s, [])?
-        assert b.engine.world.herd.len() == 2 && b.cutter.dirty.lookup(there).get()?.parts.entities
+        assert b.engine.world.herd.len() == 2 && b.cutter.traces[0].dirty.lookup(there).get()?.parts.entities
         let told = "The entity 01234567-89ab-cdef-0000-000000000002 at -4 100 5 is somewhere else already and was left out, and 1 more in the chunk ${there.x} ${there.z}"
         assert b.cutter.take_notes() == [told] && b.cutter.take_notes().is_empty()
     } }
@@ -190,7 +192,7 @@ test "ticks that wait in a chunk that nobody is near go to the disk" {
         b.run(s, [GO_FAR, "", ""])?
         b.cut(s)?
         b.write(s)
-        let chunk = s.chunk(HOME, { => world.Chunk { pos: HOME, sections: [] } })
+        let chunk = s.chunk(HOME, world.OVERWORLD_PLACE, { => world.Chunk { pos: HOME, sections: [] } })
         assert chunk.business.resting.len() == 1
     } }
 }
@@ -215,7 +217,7 @@ test "a flood goes on after a stop as if there had been none" {
     let blocks = provide { std.sys.Host } { world.Blocks.load(pack.Packs.open_builtin(".", mut notes)?, mut notes)? }
     let stone = blocks.parse("stone")?.id
     provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.MemFs, world.Journal.Off, world.ChunkSource.Flat(world.OVERWORLD, Vec.filled(100, stone), 0) } {
-        let s = Store.new("w", OVERWORLD, world.OVERWORLD, world.Climate {}, Names.new(blocks, ["plains"]), world.SPAWN)
+        let s = Store.new("w", [Room.new(OVERWORLD, world.OVERWORLD, world.Climate {})], Names.new(blocks, ["plains"]), world.SpawnPoint {})
         defer Store.release(move s)
         let b = Bench.of(blocks.clone())?
         b.tick(s, [joins()])?
@@ -224,7 +226,7 @@ test "a flood goes on after a stop as if there had been none" {
         for _ in 0..23u8 { b.run(s, [""])? }
         b.cutter.is_asked = true
         b.run(s, [""])?
-        let (moment, sent) = (waiting(b.engine), b.engine.world.tick)
+        let (moment, sent) = (waiting(b.engine), b.engine.world.game.tick)
         b.cut(s)?
         b.write(s)
         assert moment.len() == 4
@@ -235,7 +237,7 @@ test "a flood goes on after a stop as if there had been none" {
         // One tick has run there.
         for i in 0..moment.len() { for j in 0..moment[i].1.len() { moment[i].1[j].1 -= 1 } }
         assert waiting(again.engine) == moment
-        for _ in sent + 1..b.engine.world.tick { again.run(s, [""])? }
+        for _ in sent + 1..b.engine.world.game.tick { again.run(s, [""])? }
         for _ in 0..20u8 {
             assert flooded(again.engine) == flooded(b.engine)
             b.run(s, Vec.filled(20, ""))?
@@ -317,7 +319,7 @@ test "an item is saved in the bag or on the ground, whenever somebody takes it" 
             let in_bag: u64 = 0
             for slot in known.slots { in_bag += slot.count.to_u64() }
             let on_ground: u64 = 0
-            for drop in s.chunk(HOME, { => made() }).business.drops { on_ground += drop.stack.count.to_u64() }
+            for drop in s.chunk(HOME, world.OVERWORLD_PLACE, { => made() }).business.drops { on_ground += drop.stack.count.to_u64() }
             assert (in_bag, on_ground) == (10, 0) || (in_bag, on_ground) == (0, 10)
             lay_there.push(on_ground > 0)
             std.sys.Fs.remove_tree("w")?
@@ -444,7 +446,7 @@ test "a region that cannot be written is held for whoever reads it" {
         let b = Bench.new()?
         b.tick(s, [joins()])?
         b.run(s, ["", ""])?
-        let large = Batch { before: 0, after: 0, regions: [("${s.dimension}/region", [put_of(HOME, 7, 1100000), put_of(at_chunk(1, 0), 7, 10)]), ("${s.dimension}/entities", [put_of(HOME, 8, 10)])] }
+        let large = Batch { before: 0, after: 0, regions: [("${s.room(0).folder}/region", [put_of(HOME, 7, 1100000), put_of(at_chunk(1, 0), 7, 10)]), ("${s.room(0).folder}/entities", [put_of(HOME, 8, 10)])] }
         std.sys.Fs.make_dir_all("${s.region_folder()}/c.0.0.mcc.part/in the way")?
         write_batch("w", large)?
         let held = finish_batch("w", large)?
@@ -452,7 +454,7 @@ test "a region that cannot be written is held for whoever reads it" {
         assert read_record(s.entity_folder(), HOME)?.is_some() && read_record(s.region_folder(), at_chunk(1, 0))?.is_none()
         s.held.with { mut now => now = move held }
         assert s.has_record("region", at_chunk(1, 0))? && s.record("region", at_chunk(1, 0))? == .Some((.Bare, Vec.filled(10u64, 7u8)))
-        let next = Batch { before: 0, after: 0, regions: [("${s.dimension}/region", [put_of(HOME, 9, 10)])] }
+        let next = Batch { before: 0, after: 0, regions: [("${s.room(0).folder}/region", [put_of(HOME, 9, 10)])] }
         s.held.with { mut now => next.add_held(now) }
         assert next.regions.len() == 1 && next.regions[0].1 == [put_of(HOME, 9, 10), put_of(at_chunk(1, 0), 7, 10)]
     } }
@@ -518,7 +520,7 @@ test "what waits for a file that cannot be read goes along with newer changes an
         b.run(s, ["summon cow 5 100 5"])?
         b.cut(s)?
         b.write(s)
-        assert !s.is_waiting(HOME) && block_on_disk(s, here)? == "stone" && s.chunk(HOME, { => made() }).business.mobs.len() == 1
+        assert !s.is_waiting(HOME) && block_on_disk(s, here)? == "stone" && s.chunk(HOME, world.OVERWORLD_PLACE, { => made() }).business.mobs.len() == 1
 
         b.tick(s, [.Leave { player: PLAYER }])?
         for _ in 0..2u8 {
@@ -579,7 +581,7 @@ fn torches_on_disk(s: Store, places: [world.BlockPos], torch: u16) -> i64 needs 
     for at in places {
         let there = world.ChunkPos.of(at)
         if !seen.insert(there) { continue }
-        let chunk = s.chunk(there, { => world.Chunk { pos: there, sections: [] } })
+        let chunk = s.chunk(there, world.OVERWORLD_PLACE, { => world.Chunk { pos: there, sections: [] } })
         for (_, fields) in chunk.business.data {
             let .Some(list) = fields.list("Items") else { continue }
             for stack in list.items() { if stack is .Compound(own) { count += own.whole("count") ?? 1 } }
@@ -639,7 +641,7 @@ const OUTBACK: world.ChunkPos = world.ChunkPos { x: 9, z: 9 }
 
 /// A cow of its own stands in two chunks.
 layer world.ChunkSource.Pasture: world.ChunkSource {
-    fn chunk(_seed: i64, pos: world.ChunkPos) -> world.Chunk {
+    fn chunk(_seed: i64, pos: world.ChunkPos, _place: u8) -> world.Chunk {
         let chunk = world.flat_chunk(world.OVERWORLD, Vec.filled(100, 1), 0, pos)
         if pos == HOME || pos == OUTBACK {
             chunk.business.mobs = [entity.Birth { kind: 0, at: entity.Spot { x: pos.x.to_f64() * 16.0 + 8.0, y: 36.0, z: pos.z.to_f64() * 16.0 + 8.0 }, seed: 0 }.wait_alone()]
@@ -651,7 +653,7 @@ layer world.ChunkSource.Pasture: world.ChunkSource {
     fn climate() -> world.Climate { world.Climate {} }
     fn kind() -> world.SourceKind { .Generated { dimension: "grazed", version: 1 } }
     fn memory() -> Vec<world.Holder> { [] }
-    fn stay_near(_centers: Vec<world.ChunkPos>, _radius: i32) {}
+    fn stay_near(_centers: Vec<world.ChunkPos>, _radius: i32, _place: u8) {}
 }
 
 test "a mob of a new chunk is there once after the disk had it, and after a crash before" {
@@ -699,7 +701,7 @@ test "who leaves the loaded world is on the disk with its chunk, beside everybod
         b.cut(s)?
         b.write(s)
         for pos in [HOME, OUTBACK] {
-            let chunk = s.chunk(pos, { => world.ChunkSource.chunk(5, pos) })
+            let chunk = s.chunk(pos, world.OVERWORLD_PLACE, { => world.ChunkSource.chunk(5, pos, world.OVERWORLD_PLACE) })
             assert chunk.business.mobs.len() == 2
         }
         for _ in 0..2u8 {

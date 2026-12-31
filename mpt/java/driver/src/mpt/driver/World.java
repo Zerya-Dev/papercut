@@ -17,6 +17,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -38,12 +39,17 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkHolder;
 import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.clock.WorldClocks;
@@ -85,7 +91,7 @@ public final class World {
     private final Map<ServerPlayer, Views> settledViews = new IdentityHashMap<>();
 
     /** What the player sees, and what vanilla loads. A piston moves only the first one over a chunk border, until the player moves. */
-    private record Views(ChunkTrackingView seen, ChunkTrackingView loaded) {}
+    private record Views(ServerLevel level, ChunkTrackingView seen, ChunkTrackingView loaded) {}
 
     public static boolean isResetting() {
         return resetting;
@@ -99,23 +105,47 @@ public final class World {
             resetRules();
         }
         neverSave();
+        // The End would start its fight around every player who comes, with a dragon and a portal of its own.
+        server.getAllLevels().forEach(level -> level.setDragonFight(null));
+    }
+
+    private ServerLevel level(JsonObject params) throws RequestError {
+        if (!params.has("dimension")) {
+            return overworld;
+        }
+        Identifier name = Identifier.parse(params.get("dimension").getAsString());
+        ServerLevel level = server.getLevel(ResourceKey.create(Registries.DIMENSION, name));
+        if (level == null) {
+            throw RequestError.invalid("there is no dimension " + name);
+        }
+        return level;
+    }
+
+    /** Chunks that nobody is near unload, and without saving they come back as they were made. */
+    void keepUnloaded() {
+        server.getAllLevels().forEach(level -> level.noSave = false);
+    }
+
+    Object block(JsonObject params) throws RequestError {
+        return Map.of("state", describe(level(params).getBlockState(position(params.getAsJsonArray("pos")))));
     }
 
     // ---- scene
 
     void place(JsonObject params) throws RequestError {
+        ServerLevel level = level(params);
         Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
         for (JsonElement element : params.getAsJsonArray("blocks")) {
             JsonObject block = element.getAsJsonObject();
             BlockPos pos = position(block.getAsJsonArray("pos"));
-            if (!overworld.isInWorldBounds(pos)) {
+            if (!level.isInWorldBounds(pos)) {
                 throw RequestError.invalid(pos.toShortString() + " is outside the world");
             }
             blocks.put(pos, parseState(block.get("state").getAsString()));
         }
         blocks.forEach((pos, state) -> {
-            overworld.setBlock(pos, state, QUIETLY);
-            overworld.getChunkSource().blockChanged(pos);
+            level.setBlock(pos, state, QUIETLY);
+            level.getChunkSource().blockChanged(pos);
         });
         settle();
     }
@@ -143,10 +173,12 @@ public final class World {
     void spawn(JsonObject params) throws RequestError {
         JsonArray at = params.getAsJsonArray("pos");
         String data = params.has("data") ? params.get("data").getAsString() : "{}";
-        Set<Entity> before = Set.copyOf(Mobs.in(overworld));
-        run("summon %s %s %s %s %s".formatted(params.get("type").getAsString(), exact(at.get(0)), exact(at.get(1)), exact(at.get(2)), data));
+        ServerLevel level = level(params);
+        Set<Entity> before = Set.copyOf(Mobs.in(level));
+        String dimension = level.dimension().identifier().toString();
+        run("execute in %s run summon %s %s %s %s %s".formatted(dimension, params.get("type").getAsString(), exact(at.get(0)), exact(at.get(1)), exact(at.get(2)), data));
         if (params.has("seed")) {
-            Mobs.seed(overworld, before, Driver.parseSeed(params));
+            Mobs.seed(level, before, Driver.parseSeed(params));
         }
     }
 
@@ -155,8 +187,8 @@ public final class World {
         return BigDecimal.valueOf(number.getAsDouble()).toPlainString();
     }
 
-    Object entities() {
-        return Mobs.describe(overworld);
+    Object entities(JsonObject params) throws RequestError {
+        return Mobs.describe(level(params));
     }
 
     Object random(JsonObject params) throws RequestError {
@@ -164,6 +196,32 @@ public final class World {
             overworld.getRandom().setSeed(Driver.parseSeed(params));
         }
         return Map.of("random", Mobs.state(overworld.getRandom()));
+    }
+
+    /** As {@code /op} and {@code /deop} do it, with a level of the test's choice. */
+    void rights(JsonObject params) {
+        NameAndId player = NameAndId.createOffline(params.get("player").getAsString());
+        int level = params.get("level").getAsInt();
+        LevelBasedPermissionSet set = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level));
+        ((ServerInternals) server).mpt$rights().put(player.id(), set);
+        // Only those on the list of operators hear what other operators do.
+        ServerPlayer online = server.getPlayerList().getPlayer(player.id());
+        if (level > 0) {
+            server.getPlayerList().op(player, Optional.of(set), Optional.empty());
+        } else if (server.getPlayerList().isOp(player)) {
+            server.getPlayerList().deop(player);
+        } else if (online != null) {
+            // Taking someone off the list who is not on it says nothing.
+            server.getPlayerList().sendPlayerPermissionLevel(online);
+        }
+    }
+
+    private void resetRights() {
+        PlayerList list = server.getPlayerList();
+        for (String name : list.getOps().getUserList()) {
+            list.deop(NameAndId.createOffline(name));
+        }
+        ((ServerInternals) server).mpt$rights().clear();
     }
 
     Object spawnInChunk(JsonObject params) throws RequestError {
@@ -245,7 +303,7 @@ public final class World {
     void settle() {
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             var loaded = ChunkTrackingView.of(player.getLastSectionPos().chunk(), server.getPlayerList().getViewDistance());
-            var views = new Views(player.getChunkTrackingView(), loaded);
+            var views = new Views(player.level(), player.getChunkTrackingView(), loaded);
             if (!views.equals(settledViews.get(player))) {
                 loadChunks(player.level(), views);
                 settledViews.put(player, views);
@@ -316,6 +374,7 @@ public final class World {
         }
         Mobs.forgetBirths();
         server.getPlayerList().getPlayers().forEach(ServerPlayer::doCloseContainer);
+        resetRights();
         resetRules();
         // The dead are told nothing, so they would not learn that the blocks go away.
         if (server.getPlayerList().getPlayers().stream().anyMatch(Entity::isRemoved)) {

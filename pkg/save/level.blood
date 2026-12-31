@@ -12,6 +12,8 @@ const SETTINGS: str = "data/minecraft/world_gen_settings.dat"
 const RULES: str = "data/minecraft/game_rules.dat"
 const RANDOM_TICKS: str = "minecraft:random_tick_speed"
 const FIRE_RADIUS: str = "minecraft:fire_spread_radius_around_player"
+const PORTAL_DELAY: str = "minecraft:players_nether_portal_default_delay"
+const CREATIVE_PORTAL_DELAY: str = "minecraft:players_nether_portal_creative_delay"
 const CLOCKS: str = "data/minecraft/world_clocks.dat"
 const SEQUENCES: str = "data/minecraft/random_sequences.dat"
 
@@ -21,9 +23,10 @@ const OVERWORLD: str = "minecraft:overworld"
 pub struct Level {
     main: nbt.Compound,
     settings: nbt.Compound,
-    rules: nbt.Compound = nbt.Compound.new(),
-    clocks: nbt.Compound = nbt.Compound.new(),
-    sequences: nbt.Compound = nbt.Compound.new(),
+    /// Those under data/, of the world and of its dimensions, by their paths.
+    states: Map<str, nbt.Compound> = Map.new(),
+    /// By their place in `world.Blocks.dimensions`.
+    pub dimensions: Vec<str> = [OVERWORLD],
     /// The files that are other than on the disk.
     changed: Vec<str> = [],
 }
@@ -73,9 +76,9 @@ pub fn Level.new(name: str, seed: i64, dimension: str, move dimensions: nbt.Comp
     })
     data.change("spawn", { mut s =>
         s.set("dimension", .of(dimension))
-        s.set("pos", .Ints([state.spawn.x, state.spawn.y, state.spawn.z]))
-        s.set("yaw", .Float(0.0))
-        s.set("pitch", .Float(0.0))
+        s.set("pos", .Ints([state.spawn.pos.x, state.spawn.pos.y, state.spawn.pos.z]))
+        s.set("yaw", .Float(state.spawn.yaw))
+        s.set("pitch", .Float(state.spawn.pitch))
     })
     data.set("initialized", world.yes_or_no(true))
     data.set("allowCommands", world.yes_or_no(false))
@@ -104,29 +107,41 @@ pub fn Level.new(name: str, seed: i64, dimension: str, move dimensions: nbt.Comp
 
 /// Changes what a file under data/ says.
 fn Level.change_file(mut l: Level, path: str, with: (mut nbt.Compound) -> ()) {
-    let root = if path == RULES { l.rules.clone() } else if path == CLOCKS { l.clocks.clone() } else { l.sequences.clone() }
-    if root.fields.is_empty() { root = root_of(nbt.Compound.new()) }
+    let root = l.states.get_cloned(path) ?? root_of(nbt.Compound.new())
     root.change("data", with)
-    if path == RULES { l.rules = root } else if path == CLOCKS { l.clocks = root } else { l.sequences = root }
+    l.states.insert(path.clone(), root)
     if !l.changed.contains(path) { l.changed.push(path.clone()) }
 }
 
 /// What a file under data/ says, nothing if there is none.
+fn Level.state_of(l: Level, path: str) -> nbt.Compound { data_of(l.states.get_cloned(path) ?? nbt.Compound.new()) }
+
 fn data_of(root: nbt.Compound) -> nbt.Compound { root.copy_of("data") }
 
 /// `was` is what the files say about the game. Only what has changed since then is written, so a value that Papercut
 /// takes for another one stays.
 pub fn Level.follow(mut l: Level, was: world.GameState, now: world.GameState, clock_ms: i64) {
+    let place = now.spawn.place.to_u64()
+    let dimension = if place < l.dimensions.len() { l.dimensions[place].clone() } else { OVERWORLD.clone() }
     l.main.change("Data", { mut data =>
         data.set("Time", .Long(now.age))
         data.set("LastPlayed", .Long(clock_ms))
         if now.mode != was.mode { data.set("GameType", .Int(world.mode_number(now.mode))) }
+        if now.spawn != was.spawn {
+            data.change("spawn", { mut s =>
+                s.set("dimension", .of(dimension))
+                s.set("pos", .Ints([now.spawn.pos.x, now.spawn.pos.y, now.spawn.pos.z]))
+                s.set("yaw", .Float(now.spawn.yaw))
+                s.set("pitch", .Float(now.spawn.pitch))
+            })
+        }
         if now.difficulty != was.difficulty { data.change("difficulty_settings", { mut d => d.set("difficulty", .of(now.difficulty.name())) }) }
         add_to_list(mut data, "ServerBrands", .of(BRAND))
         add_to_list(mut data, "version_history", .Int(DATA_VERSION))
     })
     if !l.changed.contains(LEVEL) { l.changed.push(LEVEL.clone()) }
     l.follow_rules(was, now)
+    l.follow_tickets(was, now)
 }
 
 fn add_to_list(mut c: nbt.Compound, name: str, move item: nbt.Value) {
@@ -137,15 +152,32 @@ fn add_to_list(mut c: nbt.Compound, name: str, move item: nbt.Value) {
     c.set(name, .List(nbt.List.of(items)))
 }
 
+/// As in vanilla, only what is unusual about a clock stands beside its ticks.
+fn put_clock(mut clock: nbt.Compound, ticks: i64, pace: world.Pace) {
+    clock.set("total_ticks", .Long(ticks))
+    if pace.part == 0.0 { clock.remove("partial_tick") } else { clock.set("partial_tick", .Float(pace.part)) }
+    if pace.rate == 1.0 { clock.remove("rate") } else { clock.set("rate", .Float(pace.rate)) }
+    if pace.is_paused { clock.set("paused", .Byte(1)) } else { clock.remove("paused") }
+}
+
+fn pace_of(clock: nbt.Compound) -> world.Pace {
+    world.Pace { rate: (clock.number("rate") ?? 1.0).to_f32(), part: (clock.number("partial_tick") ?? 0.0).to_f32(), is_paused: (clock.whole("paused") ?? 0) != 0 }
+}
+
 fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) {
-    if now.day_time != was.day_time {
-        l.change_file(CLOCKS, { mut clocks => clocks.change(OVERWORLD, { mut clock => clock.set("total_ticks", .Long(now.day_time)) }) })
+    if now.day_time != was.day_time || now.day_pace != was.day_pace {
+        l.change_file(CLOCKS, { mut clocks => clocks.change(OVERWORLD, { mut c => put_clock(mut c, now.day_time, now.day_pace) }) })
+    }
+    for clock in now.clocks {
+        if was.clocks.contains(clock) { continue }
+        l.change_file(CLOCKS, { mut clocks => clocks.change(clock.id, { mut c => put_clock(mut c, clock.ticks, clock.pace) }) })
     }
     for (rule, before, after) in [
-        ("minecraft:block_drops", was.drops_items, now.drops_items), ("minecraft:mob_drops", was.drops_loot, now.drops_loot),
+        ("minecraft:advance_time", was.time_passes, now.time_passes), ("minecraft:block_drops", was.drops_items, now.drops_items), ("minecraft:mob_drops", was.drops_loot, now.drops_loot),
         ("minecraft:natural_health_regeneration", was.heals, now.heals), ("minecraft:keep_inventory", was.keeps_inventory, now.keeps_inventory),
         ("minecraft:entity_drops", was.drops_entities, now.drops_entities), ("minecraft:limited_crafting", was.limits_crafting, now.limits_crafting),
-        ("minecraft:immediate_respawn", was.respawns_at_once, now.respawns_at_once),
+        ("minecraft:immediate_respawn", was.respawns_at_once, now.respawns_at_once), ("minecraft:send_command_feedback", was.tells_commands, now.tells_commands),
+        ("minecraft:show_advancement_messages", was.shows_advancements, now.shows_advancements), ("minecraft:locator_bar", was.has_locator_bar, now.has_locator_bar),
         ("minecraft:water_source_conversion", was.water_springs, now.water_springs), ("minecraft:lava_source_conversion", was.lava_springs, now.lava_springs),
         ("minecraft:fire_damage", was.fire_hurts, now.fire_hurts), ("minecraft:drowning_damage", was.drowning_hurts, now.drowning_hurts),
         ("minecraft:freeze_damage", was.freezing_hurts, now.freezing_hurts), ("minecraft:mob_griefing", was.mobs_grief, now.mobs_grief), ("minecraft:tnt_explodes", was.blasts.tnt_explodes, now.blasts.tnt_explodes),
@@ -153,16 +185,17 @@ fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) 
         ("minecraft:block_explosion_drop_decay", was.blasts.block_decays, now.blasts.block_decays),
         ("minecraft:ender_pearls_vanish_on_death", was.shots.pearls_vanish, now.shots.pearls_vanish), ("minecraft:projectiles_can_break_blocks", was.shots.break_blocks, now.shots.break_blocks),
         ("minecraft:spawn_mobs", was.brings_mobs, now.brings_mobs), ("minecraft:spawn_monsters", was.brings_monsters, now.brings_monsters),
-        ("minecraft:spawner_blocks_work", was.runs_spawners, now.runs_spawners),
+        ("minecraft:spawner_blocks_work", was.runs_spawners, now.runs_spawners), ("minecraft:allow_entering_nether_using_portals", was.portals.opens_nether, now.portals.opens_nether),
     ] {
         if before != after { l.change_file(RULES, { mut rules => rules.set(rule, world.yes_or_no(after)) }) }
     }
-    for (rule, before, after) in [("minecraft:respawn_radius", was.respawn_radius, now.respawn_radius), (FIRE_RADIUS, was.fire_radius, now.fire_radius), (RANDOM_TICKS, was.random_ticks.to_i32(), now.random_ticks.to_i32())] {
+    for (rule, before, after) in [("minecraft:respawn_radius", was.respawn_radius, now.respawn_radius), (FIRE_RADIUS, was.fire_radius, now.fire_radius), (RANDOM_TICKS, was.random_ticks.to_i32(), now.random_ticks.to_i32()),
+        (PORTAL_DELAY, was.portals.delay, now.portals.delay), (CREATIVE_PORTAL_DELAY, was.portals.creative_delay, now.portals.creative_delay)] {
         if before != after { l.change_file(RULES, { mut rules => rules.set(rule, .Int(after)) }) }
     }
     let new = [s.clone() for s in now.loot if !was.loot.contains(s)]
     if new.is_empty() { return }
-    let is_new = l.sequences.fields.is_empty()
+    let is_new = !l.states.contains(SEQUENCES)
     l.change_file(SEQUENCES, { mut data =>
         if is_new {
             data.set("salt", .Int(0))
@@ -179,11 +212,19 @@ fn Level.follow_rules(mut l: Level, was: world.GameState, now: world.GameState) 
 pub fn Level.state(l: Level) -> world.GameState {
     let data = l.data()
     let state = world.GameState {
-        age: data.whole("Time") ?? 0, day_time: 0, spawn: l.spawn() ?? world.SPAWN, mode: world.mode_of(data.whole("GameType") ?? 0),
+        age: data.whole("Time") ?? 0, day_time: 0, spawn: l.spawn(), mode: world.mode_of(data.whole("GameType") ?? 0),
     }
     if data.compound("difficulty_settings") is .Some(d) { state.difficulty = difficulty_of(d.text("difficulty") ?? "") }
-    if data_of(l.clocks).compound(OVERWORLD) is .Some(clock) { state.day_time = clock.whole("total_ticks") ?? 0 }
-    let rules = data_of(l.rules)
+    for field in l.state_of(CLOCKS).fields {
+        let .Compound(clock) = field.value else { continue }
+        let (id, ticks) = (full_name(field.name.to_str()), clock.whole("total_ticks") ?? 0)
+        if id == OVERWORLD {
+            state.day_time = ticks
+            state.day_pace = pace_of(clock)
+        } else { state.clocks.push(world.ClockState { id, ticks, pace: pace_of(clock) }) }
+    }
+    let rules = l.state_of(RULES)
+    state.time_passes = (rules.whole("minecraft:advance_time") ?? 1) != 0
     state.drops_items = (rules.whole("minecraft:block_drops") ?? 1) != 0
     state.drops_loot = (rules.whole("minecraft:mob_drops") ?? 1) != 0
     state.drops_entities = (rules.whole("minecraft:entity_drops") ?? 1) != 0
@@ -203,13 +244,21 @@ pub fn Level.state(l: Level) -> world.GameState {
     state.brings_monsters = (rules.whole("minecraft:spawn_monsters") ?? 1) != 0
     state.runs_spawners = (rules.whole("minecraft:spawner_blocks_work") ?? 1) != 0
     state.fire_radius = std.num.clamp(rules.whole(FIRE_RADIUS) ?? 128, -1, std.i32.MAX.to_i64()).to_i32()
+    state.portals = world.PortalRules {
+        delay: std.num.clamp(rules.whole(PORTAL_DELAY) ?? 80, 0, std.i32.MAX.to_i64()).to_i32(),
+        creative_delay: std.num.clamp(rules.whole(CREATIVE_PORTAL_DELAY) ?? 0, 0, std.i32.MAX.to_i64()).to_i32(),
+        opens_nether: (rules.whole("minecraft:allow_entering_nether_using_portals") ?? 1) != 0,
+    }
     state.random_ticks = std.num.clamp(rules.whole(RANDOM_TICKS) ?? 3, 0, std.i32.MAX.to_i64()).to_u32()
     state.heals = (rules.whole("minecraft:natural_health_regeneration") ?? 1) != 0
     state.keeps_inventory = (rules.whole("minecraft:keep_inventory") ?? 0) != 0
     state.limits_crafting = (rules.whole("minecraft:limited_crafting") ?? 0) != 0
+    state.shows_advancements = (rules.whole("minecraft:show_advancement_messages") ?? 1) != 0
     state.respawns_at_once = (rules.whole("minecraft:immediate_respawn") ?? 0) != 0
+    state.tells_commands = (rules.whole("minecraft:send_command_feedback") ?? 1) != 0
+    state.has_locator_bar = (rules.whole("minecraft:locator_bar") ?? 1) != 0
     state.respawn_radius = std.num.clamp(rules.whole("minecraft:respawn_radius") ?? 10, 0, 1000000).to_i32()
-    if data_of(l.sequences).compound("sequences") is .Some(all) {
+    if l.state_of(SEQUENCES).compound("sequences") is .Some(all) {
         for field in all.fields {
             if field.value is .Compound(one) && one.get("source") is .Some(.Longs(numbers)) && numbers.len() == 2 {
                 state.loot.push(item.SequenceState { name: full_name(field.name.to_str()), low: numbers[0].to_u64(), high: numbers[1].to_u64() })
@@ -217,6 +266,8 @@ pub fn Level.state(l: Level) -> world.GameState {
         }
     }
     state.loot.sort_by { a, b => a.name.cmp(b.name) }
+    state.forced = l.forced()
+    state.tickets = l.portal_tickets(state.age)
     state
 }
 
@@ -230,12 +281,15 @@ pub fn Level.spawn_dimension(l: Level) -> str {
     if data.compound("spawn") is .Some(spawn) { full_name(spawn.text("dimension") ?? OVERWORLD) } else { OVERWORLD }
 }
 
-fn Level.spawn(l: Level) -> Option<world.BlockPos> {
+fn Level.spawn(l: Level) -> world.SpawnPoint {
+    let dimension = l.spawn_dimension()
+    let spawn = world.SpawnPoint { place: (l.dimensions.find_index({ id => id == dimension }) ?? 0).to_u8() }
     let data = l.data()
-    let spawn = data.compound("spawn")?
-    let .Ints(pos) = spawn.get("pos")? else { return .None }
-    if pos.len() != 3 { return .None }
-    .Some(world.BlockPos { x: pos[0], y: pos[1], z: pos[2] })
+    let .Some(found) = data.compound("spawn") else { return spawn }
+    if found.get("pos") is .Some(.Ints(pos)) && pos.len() == 3 { spawn.pos = world.BlockPos { x: pos[0], y: pos[1], z: pos[2] } }
+    spawn.yaw = (found.number("yaw") ?? 0.0).to_f32()
+    spawn.pitch = (found.number("pitch") ?? 0.0).to_f32()
+    spawn
 }
 
 /// Whether Papercut has written this world before.
@@ -246,6 +300,11 @@ pub fn Level.is_own(l: Level) -> bool {
     std.slice.any(brands.items(), { brand => brand == own })
 }
 
+/// Worlds from before a pack was added do not know its dimensions.
+pub fn Level.has_ground(l: Level, dimension: str) -> bool {
+    if data_of(l.settings).compound("dimensions") is .Some(all) { all.has(dimension) } else { false }
+}
+
 /// `normal` are the dimensions of a normal new world of vanilla.
 pub fn Level.ground(l: Level, dimension: str, normal: nbt.Compound) -> Ground fails { Refused } {
     let settings = data_of(l.settings)
@@ -254,12 +313,16 @@ pub fn Level.ground(l: Level, dimension: str, normal: nbt.Compound) -> Ground fa
     let .Some(one) = all.get(dimension) else { fail Refused { why: no_ground } }
     if normal.get(dimension) is .Some(usual) && usual == one { return .Normal }
     let .Compound(fields) = one else { fail Refused { why: no_ground } }
-    let .Some(generator) = fields.compound("generator") else { fail Refused { why: no_ground } }
-    let kind = full_name(generator.text("type") ?? "")
-    if kind != "minecraft:flat" || fields.text("type") != .Some(dimension.clone()) {
-        fail Refused { why: "the terrain of $dimension is not as in a normal world, and Papercut cannot make it: ${one.shorten()}" }
-    }
-    let .Some(flat) = generator.compound("settings") else { fail Refused { why: no_ground } }
+    let flat = flat_ground(fields) ?? { fail Refused { why: "the terrain of $dimension is not as in a normal world, and Papercut cannot make it: ${one.shorten()}" } }
+    if fields.text("type") != .Some(dimension.clone()) { fail Refused { why: "$dimension has not its own type, and Papercut cannot make it: ${one.shorten()}" } }
+    flat
+}
+
+/// Nothing if the fields of a dimension do not name the generator of flat worlds.
+pub fn flat_ground(fields: nbt.Compound) -> Option<Ground> {
+    let generator = fields.compound("generator")?
+    if full_name(generator.text("type") ?? "") != "minecraft:flat" { return .None }
+    let flat = generator.compound("settings")?
     let layers: Vec<(str, u64)> = []
     if flat.list("layers") is .Some(list) {
         for layer in list.items() {
@@ -267,7 +330,7 @@ pub fn Level.ground(l: Level, dimension: str, normal: nbt.Compound) -> Ground fa
             layers.push((full_name(each.text("block") ?? "air"), std.num.clamp(each.whole("height") ?? 0, 0, 4096).to_u64()))
         }
     }
-    .Flat { layers, biome: full_name(flat.text("biome") ?? "plains") }
+    .Some(.Flat { layers, biome: full_name(flat.text("biome") ?? "plains") })
 }
 
 /// What world_gen_settings.dat says about a flat overworld.
@@ -299,7 +362,7 @@ pub fn flat_overworld(layers: [(str, u64)], biome: str) -> nbt.Compound {
 fn Level.take_changes(mut l: Level) -> Vec<NewFile> {
     let files: Vec<NewFile> = []
     for path in std.mem.take(mut l.changed) {
-        let root = if path == LEVEL { l.main.clone() } else if path == SETTINGS { l.settings.clone() } else if path == RULES { l.rules.clone() } else if path == CLOCKS { l.clocks.clone() } else { l.sequences.clone() }
+        let root = if path == LEVEL { l.main.clone() } else if path == SETTINGS { l.settings.clone() } else { l.states.get_cloned(path) ?? nbt.Compound.new() }
         files.push(NewFile { path: path.clone(), bytes: pack_file(root) })
     }
     files

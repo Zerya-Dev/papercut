@@ -84,6 +84,7 @@ fn Blocks.ground(blocks: Blocks) -> entity.Ground {
             climb: if climbable[block] {
                 if name == "ladder" { .Ladder(blocks.facing_number(state)) } else { .Plant }
             } else if trapdoors[block] && is_open { .Trapdoor(blocks.facing_number(state)) } else { .None },
+            is_lily_pad: name == "lily_pad",
             opens_by_hand: doors[block] && !blocks.kind(state).needs_power,
             is_grass: name == "grass_block",
             post: if fences[block] { .Fence } else if walls[block] || gates[block] { .WallOrGate } else { .None },
@@ -99,7 +100,7 @@ fn Blocks.ground(blocks: Blocks) -> entity.Ground {
             },
         }, solid, matter.offset, entity.Perch {
             guests: facts.guests, lets_walk: facts.is_open_to(.Land), is_portal: portals[block],
-            is_shut: is_cube || facts.is(GIVES_SIGNAL) || facts.fluid != .None || refusing[block], is_solid: facts.is_conductor(),
+            is_shut: is_cube || facts.is(GIVES_SIGNAL) || facts.fluid != .None || refusing[block], is_solid: facts.is_conductor(), track: blocks.track_of(state, name),
             peril: match name {
                 "wither_rose" => .WitherRose, "sweet_berry_bush" => .BerryBush, "cactus" => .Cactus, "powder_snow" => .PowderSnow,
                 _ => if is_burning { .Heat } else { .None },
@@ -129,10 +130,11 @@ fn World.collect_events(mut w: World) {
         if has_rides { w.herd.seat_newborn(mut event) }
         match event {
             .Cooled { low, high, by_player } => w.used_coolants.push((low, high, by_player)),
-            .Cracked { id, at, stage } => w.outputs.push(.Cracked { by: id, pos: BlockPos { x: at.x, y: at.y, z: at.z }, stage }),
-            .Happened { at, event } => w.outputs.push(.Happened { pos: BlockPos { x: at.x, y: at.y, z: at.z }, event, detail: 0 }),
-            .Unseated { person, vehicle, riders } => w.outputs.push(.Unseated { player: PlayerId { raw: person.to_u32() }, vehicle, riders: riders.clone() }),
-            _ => w.outputs.push(.Entity { event }),
+            .Cracked { id, at, stage } => w.game.outputs.push(.Cracked { by: id, pos: BlockPos { x: at.x, y: at.y, z: at.z }, stage }),
+            .Happened { at, event } => w.game.outputs.push(.Happened { pos: BlockPos { x: at.x, y: at.y, z: at.z }, event, detail: 0 }),
+            .Unseated { person, vehicle, riders } => w.game.outputs.push(.Unseated { player: PlayerId { raw: person.to_u32() }, vehicle, riders: riders.clone() }),
+            .AtPortal { id, at } => w.knocks.push((id, at)),
+            _ => w.game.outputs.push(.Entity { event }),
         }
     }
 }
@@ -149,12 +151,13 @@ fn World.spawn(mut w: World, blocks: Blocks, spawn: Spawn, egg: Option<Egg> = .N
     if spawn.kind == "experience_orb" { return .Some(w.spawn_orb(spawn)) }
     if spawn.kind == "falling_block" { return w.spawn_falling_block(spawn) }
     if spawn.kind == "tnt" { return .Some(w.spawn_tnt(spawn)) }
+    if blocks.entities.find_vehicle(spawn.kind) is .Some(kind) { return .Some(w.spawn_vehicle(blocks, spawn, kind)) }
     if spawn.projectile is .Some(kept) { return .Some(w.spawn_projectile(blocks, spawn, kept)) }
     let .Some(kind) = blocks.entities.find_kind(spawn.kind) else { return .None }
     if spawn.uuid is .Some(uuid) && w.owner_of(uuid) is .Some(_) { return .None }
     let birth = blocks.birth_of(kind, spawn)
     if spawn.way is .Some(way) { blocks.entities.bear(mut birth, way, w.place_of(blocks, birth.at), mut entity.Group.new(), mut w.random.source) }
-    let laid = if egg is .Some(egg) { blocks.put_over(mut birth, blocks.shelf(w.variants), egg) } else { Laid {} }
+    let laid = if egg is .Some(egg) { blocks.put_over(mut birth, blocks.shelf(w.game.variants), egg) } else { Laid {} }
     let id = w.herd.add_tower(blocks.entities, birth)?
     w.clothe(blocks)
     w.keep_for_file(id, laid.kept.clone())
@@ -170,21 +173,22 @@ fn Blocks.birth_of(blocks: Blocks, kind: u16, spawn: Spawn) -> entity.Birth {
     entity.Birth {
         kind, uuid: spawn.uuid, at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, seed: 0,
         first_draw: spawn.seed, velocity: entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }, yaw: spawn.yaw, pitch: spawn.pitch, health: spawn.health,
-        has_ai: spawn.has_ai, is_silent: spawn.is_silent, has_gravity: spawn.has_gravity, parts: spawn.parts, plight: spawn.plight, values: spawn.values.clone(), modifiers: spawn.modifiers.clone(), gear: spawn.gear.clone(), riders,
+        has_ai: spawn.has_ai, is_silent: spawn.is_silent, has_gravity: spawn.has_gravity, parts: spawn.parts, plight: spawn.plight, extra: spawn.extra(), values: spawn.values.clone(), modifiers: spawn.modifiers.clone(), gear: spawn.gear.clone(), riders,
     }
 }
 
 fn World.spawn_item(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
-    let stack = w.variants.take(blocks.items, spawn.stack)
+    let stack = w.game.variants.take(blocks.items, spawn.stack)
     if stack.is_empty() || !blocks.items.has(stack.item) { return .None }
     let id = w.herd.next_id
     w.herd.next_id += 1
     w.drops.add(id, entity.Fall {
-        uuid: w.herd.uuid_of(id), at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack, most: blocks.shelf(w.variants).most(stack),
-        is_fireproof: blocks.shelf(w.variants).withstands(stack, "lava"), wait: spawn.wait, age: spawn.age, plight: spawn.plight, has_gravity: spawn.has_gravity,
+        uuid: w.herd.uuid_of(id), at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack, most: blocks.shelf(w.game.variants).most(stack),
+        is_fireproof: blocks.shelf(w.game.variants).withstands(stack, "lava"), wait: spawn.wait, age: spawn.age, plight: spawn.plight, has_gravity: spawn.has_gravity,
         velocity: .Some(entity.Spot { x: spawn.speed_x, y: spawn.speed_y, z: spawn.speed_z }),
-        yaw: .Some(spawn.yaw), seed: mix2(mix2(w.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64(), first_draw: spawn.seed,
+        yaw: .Some(spawn.yaw), seed: mix2(mix2(w.game.seed.to_u64(), DROP_SALT), id.to_u64()).to_i64(), first_draw: spawn.seed,
     })
+    if w.drops.find(id) is .Some(i) { w.drops.list[i].extra = spawn.extra() }
     .Some(id)
 }
 
@@ -193,7 +197,7 @@ fn World.spawn_item(mut w: World, blocks: Blocks, spawn: Spawn) -> Option<i32> {
 struct Moment { tick: i64, version: u64, has_loot: bool, difficulty: u8, mobs_grief: bool, fast_lava: bool, sky: entity.Sky }
 
 fn World.moment(w: World) -> Moment {
-    Moment { tick: w.age(), version: w.shapes_version, has_loot: w.herd.has_loot, difficulty: w.difficulty.step(), mobs_grief: w.mobs_grief, fast_lava: w.climate.fast_lava, sky: w.sky() }
+    Moment { tick: w.age(), version: w.shapes_version, has_loot: w.herd.has_loot, difficulty: w.game.difficulty.step(), mobs_grief: w.game.mobs_grief, fast_lava: w.climate.fast_lava, sky: w.sky() }
 }
 
 fn Blocks.scene(blocks: Blocks, chunks: Chunks, people: Vec<entity.Person>, moving: [entity.Box], now: Moment) -> entity.Scene<Chunks> {
@@ -207,7 +211,7 @@ fn Blocks.scene(blocks: Blocks, chunks: Chunks, people: Vec<entity.Person>, movi
 fn World.let_act_before(mut w: World, blocks: Blocks, id: i32) {
     let now = w.moment()
     while true {
-        let scene = entity.Scene<Chunks> { shelf: .Some(blocks.shelf(w.variants)), ..blocks.scene(w.chunks, w.people, w.pistons.solids, now) }
+        let scene = entity.Scene<Chunks> { shelf: .Some(blocks.shelf(w.game.variants)), ..blocks.scene(w.chunks, w.people, w.pistons.solids, now) }
         w.herd.act_before(scene, id, mut w.random)
         let .Some(wish) = std.mem.take(mut w.herd.wish) else { break }
         w.herd.is_granted = w.grant(blocks, wish)
@@ -218,7 +222,7 @@ fn World.let_act_before(mut w: World, blocks: Blocks, id: i32) {
 }
 
 fn World.run_entities(mut w: World, blocks: Blocks) {
-    w.meter.begin(.Entities, 0, NO_PLACE)
+    w.game.meter.begin(.Entities, 0, NO_PLACE)
     w.see_people()
     w.herd.start_turns(w.people.len())
     w.drops.start_turns()
@@ -235,7 +239,8 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
     // As in vanilla, players act after everybody else.
     let now = w.moment()
     let scene = blocks.scene(w.chunks, w.people, w.pistons.solids, now)
-    for i in 0..w.players.len() {
+    // Whoever a pearl has brought from another dimension is not among `people` yet, and begins in the next tick.
+    for i in 0..w.people.len() {
         let (drift, stands) = (w.players[i].drift, w.players[i].stands)
         w.herd.push_from(scene, i, mut drift, mut stands)
         if drift != w.players[i].drift || stands != w.players[i].stands {
@@ -245,7 +250,8 @@ fn World.run_entities(mut w: World, blocks: Blocks) {
         }
     }
     w.leave_loot(blocks)
-    w.meter.end()
+    w.settle_knocks(blocks)
+    w.game.meter.end()
 }
 
 fn World.see_people(mut w: World) {
@@ -267,7 +273,7 @@ fn Player.person(p: Player) -> entity.Person {
         eye_height: p.eye_height(),
         yaw: p.yaw, pitch: p.pitch,
         height: if p.sneaking { BODY_HEIGHTS[1] } else { BODY_HEIGHTS[p.height.to_u64()] },
-        is_sneaking: p.sneaking, is_spectator: p.mode == .Spectator, is_dead: p.health <= 0.0, is_mortal: p.mode.is_mortal(), is_flying: p.flying && !p.mode.is_mortal(), main: p.main_item, off: p.off_item, on_head: p.bag.slots[item.HEAD.to_u64()],
+        keys: p.keys, is_sneaking: p.sneaking, is_spectator: p.mode == .Spectator, is_dead: p.health <= 0.0, is_mortal: p.mode.is_mortal(), is_flying: p.flying && !p.mode.is_mortal(), main: p.main_item, off: p.off_item, on_head: p.bag.slots[item.HEAD.to_u64()],
     }
 }
 
@@ -275,19 +281,24 @@ fn Player.person(p: Player) -> entity.Person {
 fn Player.blow(p: Player) -> (f32, f32) { (p.value(.AttackDamage).to_f32(), 20.0 / p.value(.AttackSpeed).to_f32()) }
 
 /// Players touch what is so near to their eyes.
-fn World.reaches(w: World, i: u64, mob: u64) -> bool {
+fn World.reaches(w: World, i: u64, box: entity.Box, further: f64 = 0.0) -> bool {
     let person = w.players[i].person()
     let eyes = entity.Spot { y: person.at.y + person.eye_height, ..person.at }
-    let reach = w.players[i].value(.EntityRange) + MOB_PATIENCE
-    w.herd.bodies[mob].box().square_to(eyes) <= reach * reach
+    let reach = w.players[i].value(.EntityRange) + MOB_PATIENCE + further
+    box.square_to(eyes) <= reach * reach
 }
 
 /// Spawn eggs do something to a mob, then what its file says, and food.
 fn World.interact(mut w: World, blocks: Blocks, i: u64, id: i32, is_off_hand: bool) {
     let p = w.players[i]
-    if p.mode == .Spectator || p.teleported { return }
+    if w.herd.vehicles.find(id) is .Some(k) {
+        if !w.reaches(i, w.herd.vehicles.list[k].body.box()) { return }
+        if p.mode == .Spectator { w.open_hold(blocks, i, k) } else { w.use_vehicle(blocks, i, k, is_off_hand) }
+        return
+    }
+    if p.mode == .Spectator { return }
     let .Some(mob) = w.herd.find(id) else { return }
-    if !w.reaches(i, mob) || !w.herd.lives[mob].is_alive() { return }
+    if !w.reaches(i, w.herd.bodies[mob].box()) || !w.herd.lives[mob].is_alive() { return }
     let kind = blocks.entities.kinds[w.herd.lives[mob].kind.to_u64()]
     let held = if is_off_hand { p.off_item } else { p.main_item }
     let (player, stack) = (p.id, p.bag.slots[p.slot_of(is_off_hand)])
@@ -295,20 +306,20 @@ fn World.interact(mut w: World, blocks: Blocks, i: u64, id: i32, is_off_hand: bo
         let _ = w.climb(blocks, i, mob, is_off_hand)
         return
     }
+    let is_told = true
     let egg = w.egg_of(blocks, held, stack)
     if egg is .Some(egg) && egg.kind == .Some(w.herd.lives[mob].kind.to_u64()) {
         if !kind.has_young() { return }
         w.hatch_young(blocks, mob, egg)
-        w.outputs.push(.ArmMoved { player, is_off_hand, is_told: true })
     } else {
         if w.undress(blocks, i, mob, is_off_hand) || w.climb(blocks, i, mob, is_off_hand) { return }
         match w.treat(blocks, mob, stack, .Some(player)) {
             .Passed => {},
             .Refused => return,
             .Done { cost, .. } => {
-                w.outputs.push(.ArmMoved { player, is_off_hand, is_told: cost == .Wear })
                 w.collect_events()
-                let wears = cost == .Wear || cost == .Either && blocks.shelf(w.variants).get(stack).durability > 0
+                w.game.outputs.push(.ArmMoved { player, is_off_hand, is_told: cost == .Wear })
+                let wears = cost == .Wear || cost == .Either && blocks.shelf(w.game.variants).get(stack).durability > 0
                 if wears { w.wear(blocks, i, if is_off_hand { 1 } else { item.MAIN_HAND }, 1) } else { w.use_up(blocks, i, is_off_hand) }
                 return
             },
@@ -319,24 +330,25 @@ fn World.interact(mut w: World, blocks: Blocks, i: u64, id: i32, is_off_hand: bo
         }
         let meal = w.herd.feed(blocks.entities, mob)
         if meal == .Refused { return }
-        w.outputs.push(.ArmMoved { player, is_off_hand, is_told: meal == .Love })
+        is_told = meal == .Love
     }
-    w.use_up(blocks, i, is_off_hand)
     w.collect_events()
+    w.game.outputs.push(.ArmMoved { player, is_off_hand, is_told })
+    w.use_up(blocks, i, is_off_hand)
 }
 
 /// The next hit is weak for a while.
 fn World.gather_strength(mut w: World, i: u64) {
-    w.players[i].swung_at = w.tick
+    w.players[i].swung_at = w.game.tick
     w.players[i].changed = true
 }
 
 fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
-    if w.players[i].mode == .Spectator || w.players[i].teleported { return }
-    let .Some(mob) = w.herd.find(id) else { return }
+    if w.players[i].mode == .Spectator { return }
+    let (victim, box): (Being, entity.Box) = if w.herd.find(id) is .Some(k) { (.Mob { i: k }, w.herd.bodies[k].box()) } else if w.herd.vehicles.find(id) is .Some(k) { (.Vehicle { i: k }, w.herd.vehicles.list[k].body.box()) } else { return }
     let person = w.players[i].person()
-    if !w.reaches(i, mob) { return }
-    let ticks = std.num.min(w.tick - w.players[i].swung_at, 100).to_f32()
+    if !w.reaches(i, box) { return }
+    let ticks = std.num.min(w.game.tick - w.players[i].swung_at, 100).to_f32()
     let (base, pause) = w.players[i].blow()
     let strength = std.num.clamp((ticks + 0.5) / pause, 0.0, 1.0)
     w.gather_strength(i)
@@ -344,33 +356,50 @@ fn World.attack(mut w: World, blocks: Blocks, i: u64, id: i32) {
     let is_strong = strength > 0.9
     let held = w.players[i].bag.held()
     let harm = w.harm_with(blocks, held, .Player)
-    let types = w.types_of(blocks, .Player { i }, .Mob { i: mob })
-    let blow = blocks.blow(w.variants, held, harm, types)
-    let more = blocks.shelf(w.variants).enchant(held, .Damage, .None, base, blow, mut w.random.source) - base
+    let types = w.types_of(blocks, .Player { i }, victim)
+    let blow = blocks.blow(w.game.variants, held, harm, types)
+    let more = blocks.shelf(w.game.variants).enchant(held, .Damage, .None, base, blow, mut w.random.source) - base
     if base <= 0.0 && more * strength <= 0.0 { return }
     let is_running = w.players[i].sprinting && is_strong
     let is_critical = is_strong && w.players[i].fall > 0.0 && !w.players[i].on_ground && !w.players[i].sprinting && !w.is_riding(i)
     if is_running { w.speak_attack(person, entity.ATTACK_KNOCKBACK) }
-    let knockback = blocks.shelf(w.variants).enchant(held, .Knockback, .None, w.players[i].value(.AttackKnockback).to_f32(), blow, mut w.random.source)
-    let amount = base * (0.2f32 + strength * strength * 0.8) * (if is_critical { 1.5f32 } else { 1.0f32 }) + more * strength
+    let knockback = blocks.shelf(w.game.variants).enchant(held, .Knockback, .None, w.players[i].value(.AttackKnockback).to_f32(), blow, mut w.random.source)
+    let sweeps = is_strong && !is_running && !is_critical && w.is_steady_with_sword(blocks, i, held)
+    let charged = base * (0.2f32 + strength * strength * 0.8)
+    let before = if victim is .Mob { i: mob } { w.herd.lives[mob].health } else { 0.0f32 }
+    let amount = charged * (if is_critical { 1.5f32 } else { 1.0f32 }) + more * strength
     let by = w.culprit(.Player { i })
-    let speed = w.herd.bodies[mob].velocity
-    if !w.hurt(blocks, .Mob { i: mob }, harm, amount, by) {
+    let speed = if victim is .Mob { i: mob } { w.herd.bodies[mob].velocity } else { entity.Spot {} }
+    if !w.hurt(blocks, victim, harm, amount, by) {
         w.speak_attack(person, entity.ATTACK_NO_DAMAGE)
         return
     }
     w.players[i].tire(ATTACK_COST)
-    w.answer_blow(blocks, .Player { i }, .Mob { i: mob }, harm)
     w.leave_loot(blocks, by)
-    w.wear(blocks, i, item.MAIN_HAND, blocks.shelf(w.variants).get(held).hit_wear.to_u32())
     let push = knockback.to_f64() / 2.0 + (if is_running { SPRINT_KNOCKBACK } else { 0.0 })
     if push > 0.0 {
-        w.herd.knock_back(blocks.entities, mob, push, w.players[i].yaw)
+        match victim {
+            .Mob { i: mob } => w.herd.knock_back(blocks.entities, mob, push, w.players[i].yaw),
+            .Vehicle { i: vehicle } => w.push_off(blocks, vehicle, push, w.players[i].yaw),
+            .Player { .. } => {},
+        }
+        if w.players[i].sprinting { w.game.outputs.push(.SprintEnded { player: w.players[i].id }) }
         w.players[i].sprinting = false
         w.players[i].changed = true
     }
-    w.push_steerer(blocks, mob, speed)
-    w.speak_attack(person, if is_critical { entity.ATTACK_CRITICAL } else if is_strong { entity.ATTACK_STRONG } else { entity.ATTACK_WEAK })
+    if victim is .Mob { i: mob } { w.push_steerer(blocks, mob, speed) }
+    w.speak_attack(person, if sweeps { entity.ATTACK_SWEEP } else if is_critical { entity.ATTACK_CRITICAL } else if is_strong { entity.ATTACK_STRONG } else { entity.ATTACK_WEAK })
+    if sweeps {
+        let damage = 1.0f32 + w.players[i].tuning.value_at(entity.SWEEPING_DAMAGE, entity.usual_of_player(entity.SWEEPING_DAMAGE)).to_f32() * charged
+        w.sweep(blocks, i, Sweep { harm, held, damage, strength, struck: victim, around: box }, by)
+    }
+    w.answer_blow(blocks, .Player { i }, victim, harm)
+    w.leave_loot(blocks, by)
+    if victim is .Mob { i: mob } {
+        w.wear(blocks, i, item.MAIN_HAND, blocks.shelf(w.game.variants).get(held).hit_wear.to_u32())
+        w.show_wound(mob, before - w.herd.lives[mob].health)
+        w.collect_events()
+    }
 }
 
 /// The client of whoever steers the mob moves it, so the push is only for him. The mob goes on with the `speed` from before.
@@ -378,7 +407,7 @@ fn World.push_steerer(mut w: World, blocks: Blocks, mob: u64, speed: entity.Spot
     if w.herd.rides.is_empty() || !w.herd.lives[mob].is_thrown { return }
     let .Some(person) = w.steerer_of(blocks, w.herd.lives[mob].id) else { return }
     let .Some(k) = w.players.find_index({ p => p.id.number() == person }) else { return }
-    w.outputs.push(.VehiclePushed { player: w.players[k].id, vehicle: w.herd.lives[mob].id, velocity: w.herd.bodies[mob].velocity })
+    w.game.outputs.push(.VehiclePushed { player: w.players[k].id, vehicle: w.herd.lives[mob].id, velocity: w.herd.bodies[mob].velocity })
     w.herd.bodies[mob].velocity = speed
     w.herd.lives[mob].is_thrown = false
 }

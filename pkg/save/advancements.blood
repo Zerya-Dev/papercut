@@ -1,0 +1,74 @@
+/// The file of what a player has achieved. It is JSON, unlike his other file, and has the time of each criterion.
+namespace save
+
+const ACHIEVEMENT_FILES: str = "players/advancements/"
+
+struct AchievedFile {
+    text: Vec<u8> = [],
+    all: Vec<item.Achieved> = [],
+    /// When each criterion was met, by the names of the advancement and of the criterion.
+    times: Map<(str, str), str> = Map.new(),
+    is_broken: bool = false,
+}
+
+fn achieved_path(uuid: (u64, u64)) -> str { "$ACHIEVEMENT_FILES${uuid_text(uuid)}.json" }
+
+/// Nothing in it if there is no file.
+fn Store.achieved_file(s: Store, uuid: (u64, u64)) -> AchievedFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = achieved_path(uuid)
+    let held = s.held.with { mut held => held.files.get_cloned(path.clone()) }
+    if held is .Some(file) { return read_achieved(file.bytes) }
+    let whole = "${s.folder}/$path"
+    if std.sys.Fs.exists(whole)? { read_achieved(std.sys.Fs.read(whole)?) } else { AchievedFile {} }
+}
+
+fn read_achieved(text: [u8]) -> AchievedFile {
+    let file = AchievedFile { text: text.to_vec() }
+    let doc = try { std.json.Doc.parse_bytes(text)? } catch { std.json.Bad { .. } => {
+        file.is_broken = true
+        return file
+    } }
+    let root = doc.root()
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let .Some(met) = field.value.get("criteria") else { continue }
+        let achieved = item.Achieved { id: pack.full_id(field.key_str()), criteria: [] }
+        let criteria = met.fields()
+        while criteria.next(met) is .Some(criterion) {
+            achieved.criteria.push(criterion.key_str())
+            file.times.insert((achieved.id.clone(), criterion.key_str()), criterion.value.as_str() ?? "")
+        }
+        file.all.push(achieved)
+    }
+    file
+}
+
+fn text_of_achieved(all: [item.Achieved], times: Map<(str, str), str>, now: str) -> str {
+    let out = "{\n"
+    for one in all {
+        out.push("  ${std.json.encode(one.id)}: {\n    \"criteria\": {")
+        for i in 0..one.criteria.len() {
+            let name = one.criteria[i]
+            let time = times.get((one.id.clone(), name.clone())) ?? now
+            out.push("${if i == 0 { "" } else { "," }}\n      ${std.json.encode(name)}: ${std.json.encode(time)}")
+        }
+        out.push("\n    },\n    \"done\": ${one.is_done}\n  },\n")
+    }
+    out.push("  \"DataVersion\": $DATA_VERSION\n}")
+    out
+}
+
+fn Store.pack_achieved(
+    s: Store, uuid: (u64, u64), all: [item.Achieved], is_new: bool, stamp: str
+) -> Vec<NewFile> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let files: Vec<NewFile> = []
+    let old = if is_new { AchievedFile {} } else { s.achieved_file(uuid)? }
+    if all.is_empty() && old.text.is_empty() { return files }
+    let path = achieved_path(uuid)
+    let now = std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%Y-%m-%d %H:%M:%S +0000")
+    let bytes = std.bytes.of_str(text_of_achieved(all, old.times, now))
+    if bytes == old.text { return files }
+    if old.is_broken { files.push(NewFile { path: "${path[..path.len() - 5]}_corrupted_$stamp.json", bytes: old.text.clone() }) }
+    files.push(NewFile { path, bytes })
+    files
+}
