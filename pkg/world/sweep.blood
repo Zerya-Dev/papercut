@@ -1,0 +1,87 @@
+namespace world
+
+const SWORDS: str = "minecraft:swords"
+const SWEEP_AROUND: entity.Spot = entity.Spot { x: 1.0, y: 0.25, z: 1.0 }
+const SWEEP_REACH: f64 = 3.0
+const SWEEP_PUSH: f64 = 0.4
+/// Whoever moves further than so many times his speed in a tick runs too fast to sweep.
+const STEADY: f64 = 2.5
+
+/// A charged blow that goes on to those beside the one who is struck.
+@derive(Copy)
+struct Sweep { harm: entity.Harm, held: item.Stack, damage: f32, strength: f32, struck: Being, around: entity.Box }
+
+/// Whether a charged blow of this player, neither critical nor out of a run, sweeps.
+fn World.is_steady_with_sword(w: World, blocks: Blocks, i: u64, held: item.Stack) -> bool {
+    let p = w.players[i]
+    let most = STEADY * p.value(.MovementSpeed)
+    if held.is_empty() || !p.on_ground || p.way.flat_square() >= most * most { return false }
+    let .Some(swords) = blocks.items.components.registries.members("item", SWORDS) else { return false }
+    std.slice.any(swords, { sword => sword == held.item.to_u32() })
+}
+
+fn World.sweep(mut w: World, blocks: Blocks, i: u64, sweep: Sweep, by: Culprit) {
+    let person = w.players[i].person()
+    let area = entity.Box { low: sweep.around.low.minus(SWEEP_AROUND), high: sweep.around.high.plus(SWEEP_AROUND) }
+    for (id, what) in w.beside(area, person) {
+        let victim: Being = if what is .Player { id: player } { .Player { i: w.find_player(player) ?? { continue } } } else { .Mob { i: w.herd.find(id) ?? { continue } } }
+        w.sweep_at(blocks, i, victim, sweep, by)
+    }
+    let (x, z) = w.ahead_of(blocks, person.yaw)
+    w.herd.note(.Swept { at: entity.Spot { x: person.at.x + x, y: person.at.y + person.height / 2.0, z: person.at.z + z }, way: entity.Spot { x, z } })
+}
+
+/// Everybody alive in this area whose feet are close to those of `person`, in vanilla's order.
+fn World.beside(mut w: World, area: entity.Box, person: entity.Person) -> Vec<(i32, Blown)> {
+    let near = BlastCircle { center: person.at, square: SWEEP_REACH * SWEEP_REACH, source: person.id }
+    for k in w.herd.touching(area) { if w.herd.bodies[k.to_u64()].at.minus(person.at).square() < near.square { near.note(w.herd.bodies[k.to_u64()].at, w.herd.lives[k.to_u64()].id, .Mob) } }
+    for p in w.players {
+        let other = p.person()
+        if !other.is_spectator && !other.is_dead && other.box().touches(area) && other.at.minus(person.at).square() < near.square { near.note_at(other.at, p.came.to_i64() * 2 + 1, other.id, .Player { id: p.id }) }
+    }
+    near.sorted()
+}
+
+fn World.sweep_at(mut w: World, blocks: Blocks, i: u64, victim: Being, sweep: Sweep, by: Culprit) {
+    if victim == sweep.struck { return }
+    let blow = blocks.blow(w.game.variants, sweep.held, sweep.harm, w.types_of(blocks, .Player { i }, victim))
+    let damage = blocks.shelf(w.game.variants).enchant(sweep.held, .Damage, .None, sweep.damage, blow, mut w.random.source) * sweep.strength
+    let is_open = w.is_open_to(blocks, victim, sweep.harm)
+    let speed = if victim is .Mob { i: mob } { w.herd.bodies[mob].velocity } else { entity.Spot {} }
+    if !w.hurt(blocks, victim, sweep.harm, damage, by) { return }
+    w.leave_loot(blocks, by)
+    if is_open {
+        let yaw = w.players[i].yaw
+        let (x, z) = w.ahead_of(blocks, yaw)
+        match victim {
+            .Player { i: k } => w.push_player(blocks, k, SWEEP_PUSH, -x, -z, false),
+            .Mob { i: k } => w.herd.knock_back(blocks.entities, k, SWEEP_PUSH, yaw),
+            .Vehicle { .. } => {},
+        }
+        if victim is .Mob { i: k } { w.push_steerer(blocks, k, speed) }
+    }
+    w.answer_blow(blocks, .Player { i }, victim, sweep.harm)
+}
+
+/// One step the way that somebody with this yaw looks, to x and to z.
+fn World.ahead_of(w: World, blocks: Blocks, yaw: f32) -> (f64, f64) {
+    let turn = yaw * RADIANS
+    (-blocks.entities.circle.sin(turn).to_f64(), blocks.entities.circle.cos(turn).to_f64())
+}
+
+/// Whether all of a blow counts for him, not only what is more than the last one.
+fn World.is_open_to(w: World, blocks: Blocks, who: Being, harm: entity.Harm) -> bool {
+    let facts = blocks.entities.harm(harm)
+    match who {
+        .Player { i } => facts.ignores_cooldown || w.players[i].pause <= PAUSE_THAT_COUNTS,
+        .Mob { i } => w.herd.lives[i].is_open_to(facts),
+        .Vehicle { .. } => true,
+    }
+}
+
+/// Players see hearts fly from whoever lost more than one of them.
+fn World.show_wound(mut w: World, mob: u64, lost: f32) {
+    if lost <= 2.0 { return }
+    let body = w.herd.bodies[mob]
+    w.herd.note(.Wounded { at: entity.Spot { y: body.at.y + body.height / 2.0, ..body.at }, hearts: (lost / 2.0).to_i32() })
+}

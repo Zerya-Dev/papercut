@@ -170,6 +170,7 @@ Our own families are in `packs/papercut/`.
 | `stays` | false | asks for support only when it is placed |
 | `water` | `""` | `full`: `waterlogged` in falling water too, `any`: in flowing water too, `only`: fits nowhere but in full water, `never`: fits into no fluid, `none`: never `waterlogged` |
 | `keeps_dry` | false | no fluid flows into it, and a bucket changes it only for creative players, if it can be `waterlogged` |
+| `dries` | false | random ticks dry it when no water is near, and then turn it into `partner`; it needs `moisture` |
 | `placed` | `""` | what differs from the default state when an item places it, like `age=4` |
 | `partner` | `""` | the block it turns into: the body of a tip, the stem below a leaf, dirt for farmland, the frame of a portal. A `*` is what the pattern in `blocks` stands for |
 | `fruit` | `""` | what grows at the end of an attached stem |
@@ -441,8 +442,40 @@ is used up, like the bucket of water. `dyes` has two colors for each value of th
 `spark` for fireworks. Recipes themselves are Minecraft's files in `recipe/`. As in Minecraft, one with a mistake refuses
 the whole load, and the log names the file and the field.
 
-Of the files in `advancement/` only those count that give recipes for one thing: an item in the bag, a number of slots in
-use or a block that the player stands in.
+## `advancement/<name>.json`
+
+Minecraft's own files. All of them load, are shown and can be granted with `/advancement`. They are earned in play if
+Papercut knows the trigger **and** every condition of a criterion. If it does not, the criterion waits for nothing.
+
+| Trigger | Conditions |
+| --- | --- |
+| `tick` | none |
+| `inventory_changed` | `items`, `slots` |
+| `recipe_unlocked` | `recipes` |
+| `changed_dimension` | `from`, `to` |
+| `location` | `player`, only with `biomes` |
+| `enter_block` | `blocks` |
+| `consume_item` | `item` |
+
+A trigger is an entry in `TRIGGERS` of `pkg/item/advancements.blood`, its conditions in `AdvancementReader.waits`, and one
+call of `World.heed` where the thing happens. Criteria are found by trigger and subject, such as the item, so that no change
+of a slot looks at all of them.
+
+What a player has achieved is in `players/advancements/<uuid>.json` of the world, as in Minecraft.
+
+**Known gap:** all other triggers are missing. Those that Minecraft's own files ask for:
+
+- making and using: `recipe_crafted`, `placed_block`, `item_used_on_block`, `using_item`, `item_durability_changed`, `enchanted_item`,
+  `brewed_potion`, `construct_beacon`, `filled_bucket`, `crafter_recipe_crafted`, `player_generates_container_loot`,
+  `player_sheared_equipment`
+- fighting: `player_killed_entity`, `entity_killed_player`, `player_hurt_entity`, `entity_hurt_player`, `killed_by_arrow`,
+  `channeled_lightning`, `lightning_strike`, `target_hit`, `shot_crossbow`, `spear_mobs`, `kill_mob_near_sculk_catalyst`
+- moving: `location` with structures or equipment, `nether_travel`, `levitation`, `fall_from_height`,
+  `fall_after_explosion`, `slide_down_block`, `started_riding`, `ride_entity_in_lava`, `slept_in_bed`, `avoid_vibration`
+- creatures: `bred_animals`, `tame_animal`, `summoned_entity`, `villager_trade`, `cured_zombie_villager`,
+  `player_interacted_with_entity`, `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`,
+  `allay_drop_item_on_block`, `bee_nest_destroyed`, `fishing_rod_hooked`, `effects_changed`, `used_totem`,
+  `hero_of_the_village`
 
 ## Features and structures
 

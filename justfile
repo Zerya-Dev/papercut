@@ -163,6 +163,11 @@ net-check: extract mpt-install
 world-check *options: extract mpt-install
     @node mpt/engines/generated-world.check.ts {{ options }}
 
+# Do portals work on a server as people start it, with its own clock and chunks that stream?
+[group("check one part")]
+real-game-check *binary: extract mpt-install
+    @node mpt/engines/real-game.check.ts {{ binary }}
+
 # Does a world survive a change between Papercut and vanilla? Takes many minutes: `just saving-check player`. For new tests, `-e vanilla` adds vanilla alone
 [group("check one part")]
 saving-check *arguments: extract mpt-install
@@ -293,4 +298,4 @@ refusals-check:
 
 # Compares with what vanilla did when somebody recorded it, so no Minecraft server runs
 [private]
-behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check saving-check-alone
+behaviour-check: mpt-test driver-check control-check (mpt "worldgen" "--threads" "4") world-check saving-check-alone real-game-check

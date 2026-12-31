@@ -17,6 +17,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -46,6 +47,9 @@ import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ThreadedLevelLightEngine;
+import net.minecraft.server.permissions.LevelBasedPermissionSet;
+import net.minecraft.server.permissions.PermissionLevel;
+import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.PlayerList;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.clock.WorldClocks;
@@ -192,6 +196,32 @@ public final class World {
             overworld.getRandom().setSeed(Driver.parseSeed(params));
         }
         return Map.of("random", Mobs.state(overworld.getRandom()));
+    }
+
+    /** As {@code /op} and {@code /deop} do it, with a level of the test's choice. */
+    void rights(JsonObject params) {
+        NameAndId player = NameAndId.createOffline(params.get("player").getAsString());
+        int level = params.get("level").getAsInt();
+        LevelBasedPermissionSet set = LevelBasedPermissionSet.forLevel(PermissionLevel.byId(level));
+        ((ServerInternals) server).mpt$rights().put(player.id(), set);
+        // Only those on the list of operators hear what other operators do.
+        ServerPlayer online = server.getPlayerList().getPlayer(player.id());
+        if (level > 0) {
+            server.getPlayerList().op(player, Optional.of(set), Optional.empty());
+        } else if (server.getPlayerList().isOp(player)) {
+            server.getPlayerList().deop(player);
+        } else if (online != null) {
+            // Taking someone off the list who is not on it says nothing.
+            server.getPlayerList().sendPlayerPermissionLevel(online);
+        }
+    }
+
+    private void resetRights() {
+        PlayerList list = server.getPlayerList();
+        for (String name : list.getOps().getUserList()) {
+            list.deop(NameAndId.createOffline(name));
+        }
+        ((ServerInternals) server).mpt$rights().clear();
     }
 
     Object spawnInChunk(JsonObject params) throws RequestError {
@@ -344,6 +374,7 @@ public final class World {
         }
         Mobs.forgetBirths();
         server.getPlayerList().getPlayers().forEach(ServerPlayer::doCloseContainer);
+        resetRights();
         resetRules();
         // The dead are told nothing, so they would not learn that the blocks go away.
         if (server.getPlayerList().getPlayers().stream().anyMatch(Entity::isRemoved)) {

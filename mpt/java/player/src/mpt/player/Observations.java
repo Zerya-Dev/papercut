@@ -11,6 +11,9 @@ import net.minecraft.core.BlockPos;
 
 /** What the player saw, cut into ticks by the markers. Used only on the player's network thread. */
 final class Observations {
+    /** Far above what a scene shows between two markers, far below what fills the heap. */
+    private static final int ROOM = 200_000;
+
     /** With `left` a chunk with this block went away, otherwise the block changed beside a chunk that is not there. */
     record LostSight(long tick, int[] pos, boolean left) {}
 
@@ -28,17 +31,39 @@ final class Observations {
     private long lastTick;
     private JsonObject lost;
     private LostSight lostSight;
+    private int held;
+    private boolean full;
 
     Observations(LongSupplier sent) {
         this.sent = sent;
     }
 
     void add(JsonObject event) {
-        current.add(event);
+        keep(current, event);
     }
 
     void probe(JsonObject probe) {
-        probes.add(probe);
+        keep(probes, probe);
+    }
+
+    /** No server has to send markers, so what waits for them has a limit. A marker 0 starts again. */
+    boolean isFull() {
+        return full;
+    }
+
+    private void keep(List<JsonObject> kept, JsonObject told) {
+        if (full) {
+            return;
+        }
+        kept.add(told);
+        if (++held > ROOM) {
+            full = true;
+            finished.clear();
+            current = new ArrayList<>();
+            probes = new ArrayList<>();
+            held = 0;
+            answerWaiting();
+        }
     }
 
     void losesSight(BlockPos pos, boolean left) {
@@ -48,6 +73,9 @@ final class Observations {
     }
 
     void tickEnded(long number) {
+        if (number == 0) {
+            full = false;
+        }
         finish(number);
         lastTick = number;
         answerWaiting();
@@ -81,6 +109,12 @@ final class Observations {
     private void answerWaiting() {
         while (!waiting.isEmpty()) {
             Waiting next = waiting.peek();
+            // Tick 0 may be asked for before its marker ends what was too much.
+            if (full && next.tick != 0 && lost == null) {
+                waiting.remove();
+                next.answer.completeExceptionally(RequestError.invalid("this world is too full for observe"));
+                continue;
+            }
             boolean seen = finished.stream().anyMatch(tick -> tick.number == next.tick);
             if (!seen && lost == null) {
                 return;
@@ -95,6 +129,7 @@ final class Observations {
         List<JsonObject> probes = new ArrayList<>();
         while (!finished.isEmpty()) {
             Tick next = finished.remove();
+            held -= next.events.size() + next.probes.size();
             events.addAll(next.events);
             probes.addAll(next.probes);
             if (seen && next.number == tick) {

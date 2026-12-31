@@ -2,7 +2,7 @@ import { dirname, resolve } from "node:path"
 import { setImmediate as nextTurn } from "node:timers/promises"
 import { isDeepStrictEqual } from "node:util"
 import type {
-  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome, Key
+  Action, BreakPhase, ClickInput, Difference, Event, Face, Hello, GameMode, InnerEntity, Items, MoveStep, Operation, Place, Pos, Probe, Received, RunFile, RunStep, Source, SpawnCategory, SpawnedInChunk, SpawnInChunk, Status, Welcome, Key
 } from "./protocol.ts"
 import { add, comparePos, formatPos, matches, normalizeState, parsePlace, parsePoint, parsePos, subtract, PACK_FORMAT } from "./blocks.ts"
 import { Failure, messageOf, OutOfSight, Stopped } from "./failure.ts"
@@ -130,6 +130,10 @@ export interface Player {
   respawn(): Promise<void>
   sneak(on?: boolean): Promise<void>
   fly(on?: boolean): Promise<void>
+  /** Asks for a game mode, as the switcher that F3+F4 opens does. */
+  switchMode(mode: GameMode): Promise<void>
+  /** `tab` is the id of a root advancement, such as `minecraft:story/root`. */
+  openAdvancements(tab: string): Promise<void>
   /** Steers the vehicle that the player sits on to a place, as a client does in every tick. */
   drive(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
   /** Rows the boat that the player steers, as a client tells the server which paddles move. */
@@ -235,6 +239,8 @@ export interface Context<Name extends string = string> {
     spawnInChunk(chunk: [x: number, z: number], category: SpawnCategory, options: { seed: string; times: number; keep?: boolean }): Promise<SpawnedInChunk>
     /** The state of the world's source in decimal. With a `seed` it gets that seed first, as `setSeed` of Java's `Random` does. */
     worldRandom(seed?: string): Promise<string>
+    /** Makes a player an operator of this level, from 1 to 4, or no operator with 0. Everyone starts with 4. */
+    rights(player: string, level: 0 | 1 | 2 | 3 | 4): Promise<void>
   }
   player: Player
   players: Record<Name, Player>
@@ -559,6 +565,14 @@ export class Run {
           const call = new Call()
           return this.#do(`spawning of ${category}`, () => this.#spawnInChunk({ chunk, category, seed, times, keep }, call))
         },
+        rights: (player, level) => {
+          const call = new Call()
+          return this.#do(`the rights of ${player}`, async () => {
+            this.#require("rights", "cannot change the rights of a player")
+            this.#begin({ tick: this.#session.tick, kind: "rights", player, level }, call)
+            await this.#session.setRights(player, level)
+          })
+        },
         worldRandom: (seed) => {
           const call = new Call()
           return this.#do("the world's source", () => this.#worldRandom(seed, call))
@@ -602,6 +616,8 @@ export class Run {
       respawn: () => act({ kind: "respawn" }),
       sneak: (on = true) => act({ kind: "sneak", on }),
       fly: (on = true) => act({ kind: "fly", on }),
+      switchMode: (mode) => act({ kind: "switch-mode", mode }),
+      openAdvancements: (tab) => act({ kind: "advancement-tab", tab }),
       drive: async (place, look) => act({ kind: "drive", to: parsePlace(place), ...look }),
       paddle: (left, right) => act({ kind: "paddle", left, right }),
       keys: (...held) => act({ kind: "keys", held }),

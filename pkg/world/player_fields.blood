@@ -9,6 +9,7 @@ pub const SLOTS_IN_BAG: u64 = 36
 const WORN: [(str, u64); 5] = [("feet", 36), ("legs", 37), ("chest", 38), ("head", 39), ("offhand", 40)]
 /// Items that Papercut does not know and whose place has got something else. Vanilla would lose them.
 const KEPT_ITEMS: str = "papercut:kept_items"
+const RECIPE_BOOK: str = "recipeBook"
 const ROOT_VEHICLE: str = "RootVehicle"
 const YELLOW_HEARTS: str = "AbsorptionAmount"
 
@@ -28,6 +29,7 @@ pub fn read_player<N: EntityNames>(n: N, c: nbt.Compound, spawn: entity.Spot) ->
     b.barred = read_cooldown(c)
     b.has_seen_credits = (c.whole("seenCredits") ?? 0) != 0
     b.mode = mode_of(c.whole("playerGameType") ?? 0)
+    b.flying = b.mode == .Spectator || b.mode == .Creative && c.compound("abilities").and_then({ move a => a.whole("flying") }) == .Some(1)
     let (values, modifiers) = read_attributes(c, { place => entity.usual_of_player(place) })
     b.values = values
     b.modifiers = modifiers
@@ -61,8 +63,44 @@ pub fn read_player<N: EntityNames>(n: N, c: nbt.Compound, spawn: entity.Spot) ->
     let chosen = c.whole("SelectedItemSlot") ?? 0
     b.ridden = read_ridden(n, c)
     b.pearls = read_pearls(n, c)
+    b.icon = read_icon(c)
+    if c.compound(RECIPE_BOOK) is .Some(book) { b.book = read_book(book) }
     b.chosen = if chosen >= 0 && chosen < 9 { chosen.to_u8() } else { 0 }
     b
+}
+
+/// The windows of `item.Book.looks`, in the names of the file.
+const BOOK_WINDOWS: [(str, str); 4] = [
+    ("isGuiOpen", "isFilteringCraftable"), ("isFurnaceGuiOpen", "isFurnaceFilteringCraftable"),
+    ("isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable"), ("isSmokerGuiOpen", "isSmokerFilteringCraftable"),
+]
+
+fn read_book(c: nbt.Compound) -> item.KeptBook {
+    let book = item.KeptBook { known: names_of(c, "recipes"), fresh: names_of(c, "toBeDisplayed") }
+    for i in 0..BOOK_WINDOWS.len() {
+        let (open, filtered) = BOOK_WINDOWS[i]
+        book.looks[i] = item.BookLook { is_open: (c.whole(open) ?? 0) != 0, is_filtered: (c.whole(filtered) ?? 0) != 0 }
+    }
+    book
+}
+
+fn names_of(c: nbt.Compound, name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let list = c.list(name) ?? return names
+    for one in list.items() { if one is .Text(text) { names.push(text.to_str()) } }
+    names
+}
+
+fn book_fields(book: item.KeptBook) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.set("recipes", .List(nbt.List.of([nbt.Value.of(id) for id in book.known])))
+    c.set("toBeDisplayed", .List(nbt.List.of([nbt.Value.of(id) for id in book.fresh])))
+    for i in 0..BOOK_WINDOWS.len() {
+        let (open, filtered) = BOOK_WINDOWS[i]
+        c.set(open, yes_or_no(book.looks[i].is_open))
+        c.set(filtered, yes_or_no(book.looks[i].is_filtered))
+    }
+    c
 }
 
 const FARTHEST: f64 = 30000000.0
@@ -94,9 +132,10 @@ pub fn write_player<N: EntityNames>(n: N, mut c: nbt.Compound, b: Belongings, uu
     c.set("Pos", .List(nbt.List.of([.Double(b.x), .Double(b.y), .Double(b.z)])))
     c.set("Rotation", .List(nbt.List.of([.Float(b.yaw), .Float(b.pitch)])))
     c.set("fall_distance", .Double(b.fall))
+    if b.stance is .Some(stance) { write_stance(mut c, stance) }
     c.set("PortalCooldown", .Int(b.barred))
     c.set("seenCredits", yes_or_no(b.has_seen_credits))
-    if was.map({ move old => old.mode }) != .Some(b.mode) { change_mode(mut c, b.mode) }
+    if was.map({ move old => (old.mode, old.flying) }) != .Some((b.mode, b.flying)) { change_mode(mut c, b.mode, b.flying) }
     c.set("Health", .Float(b.health))
     if b.absorption != 0.0 || c.has(YELLOW_HEARTS) { c.set(YELLOW_HEARTS, .Float(b.absorption)) }
     c.set("Fire", short_value(b.fire))
@@ -114,7 +153,14 @@ pub fn write_player<N: EntityNames>(n: N, mut c: nbt.Compound, b: Belongings, uu
     if !c.has("current_impulse_context_reset_grace_time") { c.set("current_impulse_context_reset_grace_time", .Int(0)) }
     write_attributes(mut c, b.values, b.modifiers, { place => entity.usual_of_player(place) })
     write_effects(mut c, b.effects)
+    if b.icon != read_icon(c) { write_icon(mut c, b.icon) }
+    c.set(RECIPE_BOOK, .Compound(book_fields(b.book)))
     write_bag(items, mut c, b)
+}
+
+fn write_stance(mut c: nbt.Compound, stance: Stance) {
+    c.set("OnGround", yes_or_no(stance.on_ground))
+    if stance.motion is .Some(motion) { c.set("Motion", three(motion)) } else { c.remove("Motion") }
 }
 
 /// Nothing if Papercut does not know one of the tower. Then it stays in the file.
@@ -199,12 +245,12 @@ fn write_bag(items: item.Items, mut c: nbt.Compound, b: Belongings) {
     if lost.is_empty() { c.remove(KEPT_ITEMS) } else { c.set(KEPT_ITEMS, .List(nbt.List.of([.Compound(fields.clone()) for fields in lost]))) }
 }
 
-fn change_mode(mut c: nbt.Compound, mode: Mode) {
-    if c.whole("playerGameType") is .Some(old) { c.set("previousPlayerGameType", .Int(old.to_i32())) }
+fn change_mode(mut c: nbt.Compound, mode: Mode, flying: bool) {
+    if c.whole("playerGameType") is .Some(old) && old != mode_number(mode).to_i64() { c.set("previousPlayerGameType", .Int(old.to_i32())) }
     c.set("playerGameType", .Int(mode_number(mode)))
     let (flies, creates) = (mode == .Creative || mode == .Spectator, mode == .Creative)
     c.change("abilities", { mut a =>
-        a.set("flying", yes_or_no(mode == .Spectator || flies && (a.whole("flying") ?? 0) != 0))
+        a.set("flying", yes_or_no(flying))
         a.set("mayfly", yes_or_no(flies))
         a.set("instabuild", yes_or_no(creates))
         a.set("invulnerable", yes_or_no(flies))
@@ -372,16 +418,19 @@ fn younger(layers: [(EffectKind, nbt.Compound)], kind: EffectKind, dose: Dose) -
 
 const FALL_ONTO_FLOOR: f64 = -0.0784000015258789
 
+pub fn World.stance_of(w: World, blocks: Blocks, i: u64) -> Stance {
+    let p = w.players[i]
+    let stands = p.on_ground || p.is_crossing || blocks.scene(w.chunks, w.people, w.pistons.solids, w.moment()).has_floor(p.person().box())
+    let motion: Option<entity.Spot> = if p.flying || p.mode == .Spectator { .Some(entity.Spot {}) } else if stands { .Some(entity.Spot { y: FALL_ONTO_FLOOR }) } else { .None }
+    Stance { on_ground: p.on_ground, motion }
+}
+
 /// What a file of a new player would get, and what vanilla adds for commands.
 fn World.player_data(w: World, blocks: Blocks, i: u64) -> nbt.Compound {
     let p = w.players[i]
     let belongings = w.belongings_of(blocks, i)
     let c = nbt.Compound.new()
     write_player(blocks, mut c, belongings, p.uuid(), blocks.dimension(w.place).id)
-    c.set("OnGround", yes_or_no(p.on_ground))
-    // Clients move players. Of its own the server only knows who falls against the floor and who hangs in the air.
-    let stands = p.on_ground || p.is_crossing || blocks.scene(w.chunks, w.people, w.pistons.solids, w.moment()).has_floor(p.person().box())
-    if p.flying || p.mode == .Spectator { c.set("Motion", three(entity.Spot {})) } else if stands { c.set("Motion", three(entity.Spot { y: FALL_ONTO_FLOOR })) }
     let held = p.bag.held()
     if !held.is_empty() { c.set("SelectedItem", .Compound(blocks.items.saved(blocks.shelf(w.game.variants).kept(held)))) }
     c

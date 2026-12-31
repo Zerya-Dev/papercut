@@ -195,6 +195,10 @@ export class Session {
     return ((await this.#drive("block", { pos, ...(dimension !== undefined && { dimension }) })) as { state: string }).state
   }
 
+  async setRights(player: string, level: number): Promise<void> {
+    await this.#drive("set_rights", { player, level })
+  }
+
   async worldRandom(seed?: string): Promise<string> {
     return ((await this.#drive("world_random", seed === undefined ? {} : { seed })) as { random: string }).random
   }

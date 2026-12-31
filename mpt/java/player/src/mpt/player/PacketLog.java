@@ -10,6 +10,9 @@ final class PacketLog {
     // Sent by the clock of the machine or of the server process, not by anything a test does.
     private static final Set<String> BY_THE_CLOCK = Set.of("keep_alive", "ping", "set_time", "custom_payload", "bundle");
 
+    // A server without markers never has the log cleared.
+    private static final int MOST_RUNS = 10_000;
+
     private final List<String> names = new ArrayList<>();
     private final List<Integer> times = new ArrayList<>();
 
@@ -20,7 +23,7 @@ final class PacketLog {
         }
         if (!names.isEmpty() && names.getLast().equals(name)) {
             times.set(times.size() - 1, times.getLast() + 1);
-        } else {
+        } else if (names.size() < MOST_RUNS) {
             names.add(name);
             times.add(1);
         }

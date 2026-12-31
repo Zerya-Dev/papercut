@@ -197,7 +197,7 @@ priv fn MobNews.about(news: MobNews) -> i32 {
 /// Afterwards both lists have the same things, in the order of their numbers. What is missing in the world is gone.
 priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], within: u8, seats: Vec<Seat>, mut news: HerdNews) {
     if things.is_empty() && known.is_empty() { return }
-    let looks_anew = seats.any({ s => s.looks_anew })
+    let asking = asking(seats)
     let (kept, next) = (0u64, 0u64)
     for thing in things {
         while next < known.len() && known[next].portrait.id < T.id(thing) {
@@ -208,9 +208,9 @@ priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], within: u8, se
         if kept != next { known.swap(kept, next) }
         let section = section_at(T.seen_at(thing))
         let is_new = section != known[kept].section || known[kept].counter == 0
-        if looks_anew || is_new {
+        if is_new || !asking.is_empty() {
             known[kept].section = section
-            known[kept].choose_viewers(within, T.seen_at(thing), T.range(thing), is_new, seats, mut news)
+            known[kept].choose_viewers(within, T.seen_at(thing), T.range(thing), is_new, seats, asking, mut news)
         }
         kept += 1
         next += 1
@@ -220,13 +220,13 @@ priv fn meet<T: Thing>(mut known: Vec<TrackedThing>, things: [T], within: u8, se
 }
 
 /// Tells about all vehicles from place `next` on whose numbers are below `end`.
-fn Tracker.tell_vehicles(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec<Seat>, end: i32, has_rides: bool, mut next: u64, mut news: HerdNews) {
+fn Tracker.tell_vehicles(mut t: Tracker, w: world.World, blocks: world.Blocks, seats: Vec<Seat>, asking: [u64], end: i32, has_rides: bool, mut next: u64, mut news: HerdNews) {
     let list = w.herd.vehicles.list
     while next < list.len() && list[next].id < end {
         let id = list[next].id
         t.drop_vehicles(next, id, mut news)
         if next == t.vehicles.len() || t.vehicles[next].portrait.id != id { let _ = t.vehicles.insert(next, TrackedThing.of(list[next])) ?? () }
-        t.vehicles[next].tell_vehicle(w, blocks, list[next], has_rides, seats, mut news)
+        t.vehicles[next].tell_vehicle(w, blocks, list[next], has_rides, seats, asking, mut news)
         next += 1
     }
 }
@@ -239,7 +239,7 @@ fn Tracker.drop_vehicles(mut t: Tracker, next: u64, end: i32, mut news: HerdNews
     }
 }
 
-priv fn TrackedThing.tell_vehicle(mut t: TrackedThing, w: world.World, blocks: world.Blocks, v: entity.Vehicle, has_rides: bool, seats: Vec<Seat>, mut news: HerdNews) {
+priv fn TrackedThing.tell_vehicle(mut t: TrackedThing, w: world.World, blocks: world.Blocks, v: entity.Vehicle, has_rides: bool, seats: Vec<Seat>, asking: [u64], mut news: HerdNews) {
     let section = section_at(v.body.at)
     let range = v.sight.range
     let has_others = false
@@ -250,9 +250,9 @@ priv fn TrackedThing.tell_vehicle(mut t: TrackedThing, w: world.World, blocks: w
         if !t.riders.is_empty() { range = std.num.max(range, seen_above(w, blocks, v.id)) }
     }
     let is_new = section != t.section || t.counter == 0
-    if seats.any({ s => s.looks_anew }) || is_new || has_others {
+    if is_new || !asking.is_empty() {
         t.section = section
-        t.choose_viewers(w.place, v.body.at, range, is_new, seats, mut news)
+        t.choose_viewers(w.place, v.body.at, range, is_new, seats, asking, mut news)
     }
     if has_others { t.tell(.Riders { ride: Ride { vehicle: v.id, riders: t.riders.clone() } }, mut news) }
     t.send(v, mut news)
@@ -260,7 +260,7 @@ priv fn TrackedThing.tell_vehicle(mut t: TrackedThing, w: world.World, blocks: w
 
 fn forget_viewer(mut things: Vec<TrackedThing>, player: world.PlayerId, mut seen: Vec<i32>) {
     for t in mut things {
-        if t.viewers.contains(player.raw) { seen.push(t.portrait.id) }
+        if t.viewers.contains(player.raw) && !t.is_gone { seen.push(t.portrait.id) }
         t.viewers.retain { v => v != player.raw }
     }
 }
@@ -337,23 +337,12 @@ fn Tracker.viewers_of_drop(t: Tracker, id: i32) -> Vec<u32> {
     []
 }
 
-priv fn TrackedThing.choose_viewers(mut t: TrackedThing, within: u8, at: entity.Spot, range: f64, is_new: bool, seats: Vec<Seat>, mut news: HerdNews) {
-    let viewers: Vec<u32> = []
-    for s in seats {
-        let was_seen = t.viewers.contains(s.player.raw)
-        if s.in_world && (was_seen || is_new || s.waits_in.is_none()) && s.sees_mob(within, at, range) {
-            viewers.push(s.player.raw)
-            if !was_seen {
-                let who = news.audience([s.player.raw])
-                news.notices.push(Notice { who, news: .ThingAppears { thing: t.portrait } })
-                if !t.riders.is_empty() { news.notices.push(Notice { who, news: .Riders { ride: Ride { vehicle: t.portrait.id, riders: t.riders.clone() } } }) }
-            }
-        } else if was_seen && s.in_world {
-            let who = news.audience([s.player.raw])
-            news.notices.push(Notice { who, news: .Disappears { id: t.portrait.id } })
-        }
+priv fn TrackedThing.choose_viewers(mut t: TrackedThing, within: u8, at: entity.Spot, range: f64, is_new: bool, seats: Vec<Seat>, asking: [u64], mut news: HerdNews) {
+    for (player, sees) in look_anew(mut t.viewers, within, at, range, is_new, seats, asking) {
+        let who = news.audience([player])
+        news.notices.push(Notice { who, news: if sees { .ThingAppears { thing: t.portrait } } else { .Disappears { id: t.portrait.id } } })
+        if sees && !t.riders.is_empty() { news.notices.push(Notice { who, news: .Riders { ride: Ride { vehicle: t.portrait.id, riders: t.riders.clone() } } }) }
     }
-    t.viewers = viewers
 }
 
 priv fn TrackedThing.tell(t: TrackedThing, move what: MobNews, mut news: HerdNews) {

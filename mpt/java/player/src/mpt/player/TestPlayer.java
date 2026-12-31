@@ -87,6 +87,7 @@ import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
 import net.minecraft.network.protocol.game.ServerboundAttackPacket;
 import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
+import net.minecraft.network.protocol.game.ServerboundChangeGameModePacket;
 import net.minecraft.network.protocol.game.ServerboundChatPacket;
 import net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket;
 import net.minecraft.network.protocol.game.ServerboundClientCommandPacket;
@@ -128,6 +129,7 @@ import net.minecraft.world.entity.PositionMoveRotation;
 import net.minecraft.world.entity.player.Abilities;
 import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
@@ -397,6 +399,8 @@ final class TestPlayer {
                 abilities.flying = action.get("on").getAsBoolean();
                 play(new ServerboundPlayerAbilitiesPacket(abilities));
             }
+            case "switch-mode" -> play(new ServerboundChangeGameModePacket(GameType.byName(action.get("mode").getAsString())));
+            case "advancement-tab" -> play(probes.advancementTab(action.get("tab").getAsString()));
             case "sprint" -> sprint(action.get("on").getAsBoolean());
             case "break" -> destroy(blockPos(action), phase(action));
             case "say" -> say(action.get("text").getAsString());
@@ -747,7 +751,7 @@ final class TestPlayer {
             case ClientboundLevelChunkWithLightPacket p -> {
                 chunks.load(p);
                 // What the player finds in a dimension that they have gone to is news to them, unlike the scene at a join.
-                if (beenElsewhere) {
+                if (beenElsewhere && keepsBlocks()) {
                     chunks.solid(p.x(), p.z(), this::seen);
                 }
                 // Paper sends chunks one by one, without batches.
@@ -785,8 +789,14 @@ final class TestPlayer {
     }
 
     private void leaveWorld() {
-        chunks.solid((pos, state) -> seen(pos, "minecraft:air"));
+        if (keepsBlocks()) {
+            chunks.solid((pos, state) -> seen(pos, "minecraft:air"));
+        }
         beenElsewhere = true;
+    }
+
+    private boolean keepsBlocks() {
+        return watch == null && !observations.isFull();
     }
 
     private void seen(BlockPos pos, String state) {

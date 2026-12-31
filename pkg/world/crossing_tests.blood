@@ -1,0 +1,95 @@
+namespace world
+
+/// Stone up to y 63 in each of the three dimensions of vanilla.
+layer ChunkSource.Floors: ChunkSource {
+    fn chunk(_seed: i64, pos: ChunkPos, place: u8) -> Chunk {
+        let heights = if place == 0 { OVERWORLD } else { Heights { lowest: 0, count: 16 } }
+        flat_chunk(heights, [1u16 for _ in heights.min_y()..64], 0, pos)
+    }
+    fn heights() -> Heights { OVERWORLD }
+    fn climate() -> Climate { Climate {} }
+    fn kind() -> SourceKind { .Generated { dimension: "floors", version: 1 } }
+    fn memory() -> Vec<Holder> { [] }
+    fn stay_near(_centers: Vec<ChunkPos>, _radius: i32, _place: u8) {}
+}
+
+/// A tick of a server whose threads are done before the next one.
+fn Engine.tick_loaded_by(mut e: Engine, mut s: LoaderState, inputs: [Input]) needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    e.bring(s.take(MAX_ARRIVALS))?
+    e.tick(inputs)?
+    let _ = e.take_outputs()
+    for place in e.places() { s.order(e.take_orders(place)) }
+    s.work(100000)
+}
+
+fn Engine.arrives(mut e: Engine, mut s: LoaderState, place: u8) -> bool needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    for _ in 0..100u64 {
+        e.tick_loaded_by(mut s, [])?
+        if e.place_of(CLICKER) == .Some(place) { return true }
+    }
+    false
+}
+
+/// What the client says first from the dimension that it was taken to.
+fn Engine.accepts(e: Engine, place: u8) -> Input fails { std.NotFound } {
+    let p = e.world_at(place).get()?.players[0].clone()
+    .Move { player: CLICKER, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch, on_ground: true, flying: false }
+}
+
+@tag("minecraft")
+test "on a server a player goes to the Nether and back into an overworld left empty, and to the End" {
+    provide { std.sys.Host, Journal.Off, ChunkSource.Floors } {
+        let e = Engine.streamed(load_builtin()?, 7, Distances { view: 3, simulation: 3 })?
+        let s = LoaderState {}
+        e.tick_loaded_by(mut s, [.Join { player: CLICKER, uuid_high: 1, uuid_low: 2, name: "Clicker", level: 4 }])?
+        for _ in 0..5 { e.tick_loaded_by(mut s, [])? }
+        e.place([(pos, e.blocks.parse(state)?) for (pos, state) in gate(0, 64, 0)])?
+        e.tick_loaded_by(mut s, [command("tp @s 1.5 65 0.5")])?
+        assert e.arrives(mut s, 1)?
+        e.tick_loaded_by(mut s, [e.accepts(1)?])?
+        for _ in 0..LINGERING_TICKS + 5 { e.tick_loaded_by(mut s, [])? }
+        let back = e.world_at(1).get()?.players[0].clone()
+        e.tick_loaded_by(mut s, [command("execute in the_nether run tp @s ${back.x + 8.0} ${back.y} ${back.z + 8.0}")])?
+        for _ in 0..20 { e.tick_loaded_by(mut s, [])? }
+        e.tick_loaded_by(mut s, [command("execute in the_nether run tp @s ${back.x} ${back.y} ${back.z}")])?
+        assert e.arrives(mut s, 0)?
+        e.tick_loaded_by(mut s, [e.accepts(0)?])?
+        e.tick_loaded_by(mut s, [command("tp @s 20.5 70 20.5")])?
+        for _ in 0..20 { e.tick_loaded_by(mut s, [])? }
+        e.tick_loaded_by(mut s, [command("setblock 20 70 20 end_portal")])?
+        assert e.arrives(mut s, 2)?
+    }
+}
+
+/// Some ticks of a server whose threads make all that is ordered in each of them.
+fn Engine.run_loaded_by(mut e: Engine, loader: Loader, inputs: [Input]) needs { Journal, ChunkSource } fails { std.sys.IoError } {
+    e.tick(inputs)?
+    for _ in 0..3u64 {
+        for place in e.places() { loader.order(e.take_orders(place)) }
+        loader.wait()
+        e.bring(loader.take(1000000))?
+        e.tick([])?
+    }
+}
+
+@tag("minecraft")
+test "threads make what is forced far from every player and in another dimension, with a player around and with none" {
+    provide { std.sys.Host, Journal.Off, ChunkSource.Floors, std.tasks.PoolTasks } {
+        let e = Engine.streamed(load_builtin()?, 5, Distances { view: 3, simulation: 3 })?
+        let loader = Loader.new()
+        defer Loader.release(move loader)
+        scope {
+            let workers = fork { std.tasks.par_for([0u8, 1, 2, 3], { _ => loader.run() }) }
+            defer std.tasks.Task.join_ok(move workers)
+            defer loader.stop()
+            e.run_loaded_by(loader, [joining(CLICKER)])?
+            e.run_loaded_by(loader, [command("forceload add 1600 1600"), command("execute in the_nether run forceload add 0 0")])?
+            assert e.world.chunks.is_ready(ChunkPos { x: 100, z: 100 })
+            assert e.world_at(1).get()?.chunks.is_ready(ChunkPos { x: 0, z: 0 })
+            e.tick([command("forceload add 3200 3200"), command("execute in the_nether run forceload add 1600 0"), .Leave { player: CLICKER }])?
+            e.run_loaded_by(loader, [])?
+            assert e.world.chunks.is_ready(ChunkPos { x: 200, z: 200 })
+            assert e.world_at(1).get()?.chunks.is_ready(ChunkPos { x: 100, z: 0 })
+        }
+    }
+}

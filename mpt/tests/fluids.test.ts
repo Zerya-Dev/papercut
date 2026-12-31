@@ -235,3 +235,19 @@ test("bucket: eyes inside of water or grass", async ({ scene, player, step, chec
   await step()
   check("grass", { eyes: player.block("6 2 0"), ahead: player.block("6 2 1"), behind: player.block("6 2 -1") })
 })
+
+test("water: a pig less than 0.001 deep in it falls as in air", async (context) => {
+  const { scene, player, step, check } = context
+  await scene.floor("stone", { size: 5 })
+  for (const at of ["1 65 0", "-1 65 0", "0 65 1", "0 65 -1"]) await player.command(`setblock ${at} stone`)
+  await player.command("setblock 0 65 0 water")
+  await step(5)
+  for (const y of ["65.8879889", "65.8877889"]) {
+    await player.command(`summon pig 0.5 ${y} 0.5`)
+    await step(1)
+    await player.command("data get entity @e[type=pig,limit=1] Motion")
+    await player.command("kill @e[type=pig]")
+    await step(25)
+  }
+  check("motion after one tick", player.messages())
+})

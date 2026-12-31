@@ -174,25 +174,87 @@ fn World.follow_players(mut w: World, blocks: Blocks) {
 /// So long, and so near to where a player or a ticket was, entities can still be found.
 const LINGERING_TICKS: u64 = 20
 const LINGERING: Distances = Distances { view: 1, simulation: 0 }
+/// When a chunk begins to load that nobody wants any more.
+const UNWANTED: u64 = 4611686018427387904
 
 /// In a world that has every chunk. Who comes or what is forced counts at once, as the dimension may still have its turn.
+/// What nothing held before waits as long as it would load on a server.
 fn World.renew_horizon(mut w: World) {
     let (distances, before, ending) = if w.chunks.horizon is .Some(h) { (h.distances, h.holds.clone(), h.ending.clone()) } else { return }
     let holds = [Hold { chunk: p.chunk(), reach: distances } for p in w.players]
     for chunk in w.forced { holds.push(Hold { chunk, reach: FORCED }) }
     for one in w.tickets { holds.push(one.hold) }
-    // Before anybody comes, functions and commands of the server may work everywhere.
-    let is_open = holds.is_empty() && w.place == OVERWORLD_PLACE && w.count_players() == 0
     let now = w.game.tick
     let was_ending = ending.len()
     ending.retain { one => one.1 > now }
-    if w.chunks.horizon is .Some(h) && h.is_open == is_open && before == holds && ending.len() == was_ending { return }
+    if w.chunks.horizon is .Some(h) && before == holds && ending.len() == was_ending { return }
     for one in before {
         if !holds.contains(one) { ending.push((Hold { chunk: one.chunk, reach: if one.reach.view > LINGERING.view { LINGERING } else { one.reach } }, now + LINGERING_TICKS)) }
     }
-    let earlier = if w.chunks.horizon is .Some(h) && h.changed == now { h.before.clone() } else { before.clone() }
-    w.chunks.horizon = .Some(Horizon { distances, holds, before: earlier, changed: now, ending, is_open })
+    let waiting = w.await_chunks(before, ending)
+    // What lingers keeps what is there already. It does not go on loading.
+    for pos in [pos for pos in waiting.keys() if (waiting.get_cloned(pos) ?? 0) + GROWING_AFTER > w.chunks.clock && !holds.any({ one => one.loads(pos) })] { waiting.insert(pos, UNWANTED) }
+    w.chunks.horizon = .Some(Horizon { distances, holds, ending, waiting })
     w.loading.has_new_horizon = true
+}
+
+/// The chunks that begin to load now, beside those that wait already.
+fn World.await_chunks(w: World, before: [Hold], ending: [(Hold, u64)]) -> Map<ChunkPos, u64> {
+    let .Some(h) = w.chunks.horizon else { return Map.new() }
+    let waiting = h.waiting.clone()
+    let clock = w.chunks.clock
+    let asked: Vec<Claim> = []
+    for p in w.players {
+        let hold = Hold { chunk: p.chunk(), reach: h.distances }
+        if p.born == w.game.tick && !p.is_crossing {
+            asked.push(Claim { hold, start: w.game.tick, own: w.game.tick, open: WELCOME })
+        } else {
+            asked.push(Claim { hold, start: if p.leap == .Ordered && !p.is_crossing { clock + 1 } else { clock }, own: clock })
+        }
+    }
+    for chunk in w.forced { asked.push(Claim { hold: Hold { chunk, reach: FORCED }, start: clock, own: clock }) }
+    for one in w.tickets { asked.push(Claim { hold: one.hold, start: clock, own: clock }) }
+    for one in asked {
+        if before.any({ held => held == one.hold }) { continue }
+        for pos in square(one.hold.chunk, one.hold.reach.loading(), .None) {
+            let is_waiting = waiting.contains(pos)
+            if !is_waiting && (before.any({ held => held.loads(pos) }) || ending.any({ held => held.0.loads(pos) })) { continue }
+            let far = one.hold.chunk.distance(pos).to_i32()
+            if far <= one.open {
+                let _ = waiting.remove(pos)
+                continue
+            }
+            let begins = if far == 0 { one.own } else { one.start }
+            // A chunk that is asked for twice keeps the earlier tick.
+            if !is_waiting || (waiting.get_cloned(pos) ?? 0) > begins { waiting.insert(pos, begins) }
+        }
+    }
+    waiting
+}
+
+/// Something new that holds chunks: they begin to load in `start`, its own in `own`, and those up to `open` away are there at once.
+struct Claim { hold: Hold, start: u64, own: u64, open: i32 = -1 }
+
+/// Nothing of a new world has to load.
+fn World.welcome_everywhere(mut w: World) {
+    if w.chunks.horizon is .Some(h) { w.chunks.horizon = .Some(Horizon { waiting: Map.new(), ..h.clone() }) }
+}
+
+/// In a world that has every chunk: what began to load long enough ago runs from now on, and what nothing holds stops.
+fn World.open_chunks(mut w: World, blocks: Blocks) {
+    let .Some(h) = w.chunks.horizon else { return }
+    if !h.is_news && h.waiting.is_empty() && w.unsettled.is_empty() { return }
+    let clock = w.chunks.clock
+    let waiting = h.waiting.clone()
+    waiting.retain { pos, start => start + RUNNING_AFTER > clock && h.loads(pos) }
+    w.chunks.horizon = .Some(Horizon { waiting, is_news: false, ..h.clone() })
+    w.schedule.wake_running(w.chunks)
+    w.flows.wake_running(w.chunks)
+    for chunk in w.workers.by_chunk.keys() { if w.chunks.runs_blocks(chunk) { w.workers.start(chunk) } else { w.workers.stop(chunk) } }
+    for one in std.mem.take(mut w.unsettled) {
+        if w.chunks.runs_blocks(one.pos) { w.settle(blocks, one.pos, one.marks, one.resting) } else { w.unsettled.push(one.clone()) }
+    }
+    w.welcome_strays(blocks)
 }
 
 /// In a world that has every chunk: entities rest where nothing is near any more.
@@ -295,8 +357,8 @@ fn World.let_go(mut w: World, blocks: Blocks, chunks: Vec<ChunkPos>) {
         }
     }
     if gone.is_empty() { return }
-    for corner in w.lava_sections { if gone.contains(ChunkPos.of(corner)) { let _ = w.known_lava.remove(corner) } }
-    w.lava_sections.retain { corner => !gone.contains(ChunkPos.of(corner)) }
+    for corner in w.restless { if gone.contains(ChunkPos.of(corner)) { let _ = w.known_restless.remove(corner) } }
+    w.restless.retain { corner => !gone.contains(ChunkPos.of(corner)) }
     let kept: Map<ChunkPos, KeptChunk> = Map.new()
     let waiting = [(tick, false) for tick in w.schedule.take(gone)]
     for tick in w.flows.take(gone) { waiting.push((tick, true)) }
@@ -549,7 +611,7 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
         w.loading.passages.push(Passage { pos, came: true, business: kept.business.hashes() })
         w.bring_back(blocks, move kept, move chunk)
         w.bring_strays(blocks, pos)
-        w.look_for_lava(blocks, pos)
+        w.look_for_restless(blocks, pos)
         return
     }
     w.loading.passages.push(Passage { pos, came: true, business: chunk.business.hashes() })
@@ -570,7 +632,7 @@ fn World.accept(mut w: World, blocks: Blocks, move delivery: Delivery) {
     let _ = w.chunks.columns.modify(pos, { mut c => c.is_changed = has_guests })
     w.bring_strays(blocks, pos)
     w.count_neighbour(pos, true)
-    w.look_for_lava(blocks, pos)
+    w.look_for_restless(blocks, pos)
 }
 
 /// The rule `spawn_mobs` only counts in the moment in which a chunk comes for the first time.
@@ -595,7 +657,16 @@ fn World.accept_anywhere(mut w: World, blocks: Blocks, move delivery: Delivery) 
     w.bring_data(blocks, data)
     w.pistons.moving.append_move(moving)
     if marks.count() > 0 || !resting.is_empty() { w.unsettled.push(Unsettled { pos, marks, resting }) }
-    w.bring_guests(blocks, pos, mobs, drops, falling, orbs, tnt, projectiles, vehicles)
+    w.look_for_restless(blocks, pos)
+    if w.chunks.is_populated(pos) {
+        w.bring_guests(blocks, pos, mobs, drops, falling, orbs, tnt, projectiles, vehicles)
+        return
+    }
+    let guests = Business { mobs, drops, falling, orbs, tnt, projectiles, vehicles }
+    if !guests.has_guests() { return }
+    let found: Map<ChunkPos, Business> = Map.new()
+    found.insert(pos, move guests)
+    w.rest_as_strays(move found)
 }
 
 /// Tells the 3 x 3 chunks that `pos` came or went.
@@ -640,7 +711,7 @@ fn World.start_chunk(mut w: World, pos: ChunkPos) {
 
 /// The first thing that chunks do when they run: what was marked adapts, and then their ticks wait like all others.
 fn World.start_young(mut w: World, blocks: Blocks) {
-    for one in std.mem.take(mut w.unsettled) { w.settle(blocks, one.pos, one.marks, one.resting) }
+    if w.chunks.horizon is .None { for one in std.mem.take(mut w.unsettled) { w.settle(blocks, one.pos, one.marks, one.resting) } }
     let (work, begun) = (0u64, 0u64)
     let young = std.mem.take(mut w.young)
     for pos in young {
@@ -659,7 +730,7 @@ fn World.start_young(mut w: World, blocks: Blocks) {
     w.young.append_move(young[begun..].to_vec())
 }
 
-/// A chunk of a world without borders whose marked blocks and ticks wait for the first tick.
+/// A chunk of a world without borders whose marked blocks and ticks wait for the first tick in which it runs.
 struct Unsettled { pos: ChunkPos, marks: Marks, resting: Vec<RestingTick> }
 
 fn World.settle(mut w: World, blocks: Blocks, pos: ChunkPos, marks: Marks, resting: [RestingTick]) {

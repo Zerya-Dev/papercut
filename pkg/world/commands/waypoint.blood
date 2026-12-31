@@ -1,0 +1,145 @@
+namespace world
+
+@derive(Eq, Show, Syntax)
+@Syntax(usage: "waypoint", level: 2)
+enum WaypointCommand {
+    @Syntax(usage: "list") List
+    @Syntax(usage: "modify <waypoint> color hex <color>") Tint { waypoint: OneEntity, color: HexColor }
+    @Syntax(usage: "modify <waypoint> color reset") Untint { waypoint: OneEntity }
+    @Syntax(usage: "modify <waypoint> color <color>") Dye { waypoint: OneEntity, color: TextColor }
+    @Syntax(usage: "modify <waypoint> style reset") Unstyle { waypoint: OneEntity }
+    @Syntax(usage: "modify <waypoint> style set <style>") Restyle { waypoint: OneEntity, style: BarStyle }
+}
+
+/// A place in `item.LETTER_COLORS`.
+@derive(Copy, Eq, Show)
+struct TextColor { place: u8 }
+
+@derive(Copy, Eq, Show)
+struct HexColor { color: i32 }
+
+/// Clients know the styles, so any id will do.
+@derive(Eq, Show)
+struct BarStyle { id: str }
+
+const WHITE: i32 = 0xffffff
+
+impl Syntax for TextColor {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .TeamColor, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> TextColor fails { Confusion, Missing } {
+        let name = line.plain_word()
+        for place in 0..item.LETTER_COLORS.len() { if item.LETTER_COLORS[place] == name { return TextColor { place: place.to_u8() } } }
+        fail Confusion { key: "argument.color.invalid", words: [text_word(name)], at: line.at }
+    }
+}
+
+impl Syntax for HexColor {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .HexColor, mut ends) }
+
+    fn read(mut line: Line, _blocks: Blocks) -> HexColor fails { Confusion, Missing } {
+        let digits = line.plain_word()
+        let width: u64 = match digits.len() { 3 => 1, 6 => 2, _ => fail Confusion { key: "argument.hexcolor.invalid", words: [text_word(digits)], at: line.at } }
+        let color: i32 = 0
+        for part in 0..3 {
+            let text = digits[part * width..(part + 1) * width].clone()
+            for i in 0..width {
+                let digit = hex_digit(text.byte(i)) ?? {
+                    // Java first goes past a sign.
+                    let at: u64 = if i == 0 && (text.starts_with("-") || text.starts_with("+")) { 1 } else { i }
+                    fail Confusion { key: "command.exception", words: [text_word("Error at index $at in: \"$text\"")], at: line.at }
+                }
+                color = color * 16 + digit
+            }
+            if width == 1 { color = color * 16 + color % 16 }
+        }
+        HexColor { color }
+    }
+}
+
+impl Syntax for BarStyle {
+    fn grow(mut tree: CommandTree, from: Vec<End>, name: str, mut ends: Vec<End>) { tree.argument(from, name, .ResourceLocation, mut ends) }
+    fn read(mut line: Line, _blocks: Blocks) -> BarStyle fails { Confusion, Missing } { BarStyle { id: line.id()? } }
+}
+
+fn hex_digit(byte: u8) -> Option<i32> {
+    if byte >= '0' && byte <= '9' { return .Some((byte - '0').to_i32()) }
+    if byte >= 'a' && byte <= 'f' { return .Some((byte - 'a').to_i32() + 10) }
+    if byte >= 'A' && byte <= 'F' { .Some((byte - 'A').to_i32() + 10) } else { .None }
+}
+
+/// As `#5555FF`.
+fn hex_of(color: i32) -> str {
+    let text = "#"
+    for i in 0..6 {
+        let digit = ((color >> (20 - 4 * i.to_i32())) & 15).to_u64()
+        text = "$text${"0123456789ABCDEF"[digit..digit + 1]}"
+    }
+    text
+}
+
+impl Command for WaypointCommand {
+    fn run(c: WaypointCommand, mut w: World, blocks: Blocks, source: Source) -> i64 fails { Failure, Missing } {
+        match c {
+            .List => return w.list_waypoints(blocks, source),
+            .Dye { waypoint, color } => {
+                let name = item.LETTER_COLORS[color.place.to_u64()]
+                w.recolor(blocks, source, waypoint, .Some(item.LETTER_TINTS[color.place.to_u64()]))?
+                w.answer(blocks, source, "commands.waypoint.modify.color", [.Tinted { names: [(name.clone(), text_word(name))] }])
+            },
+            .Tint { waypoint, color: HexColor { color } } => {
+                w.recolor(blocks, source, waypoint, .Some(color))?
+                let (name, digits) = (hex_of(color), hex_of(color)[1..].clone())
+                w.answer(blocks, source, "commands.waypoint.modify.color", [.Tinted { names: [(name.clone(), text_word(digits))] }])
+            },
+            .Untint { waypoint } => {
+                w.recolor(blocks, source, waypoint, .None)?
+                w.answer(blocks, source, "commands.waypoint.modify.color.reset", [])
+            },
+            .Restyle { waypoint, style } => w.restyle(blocks, source, waypoint, style.id)?,
+            .Unstyle { waypoint } => w.restyle(blocks, source, waypoint, USUAL_STYLE)?,
+        }
+        0
+    }
+}
+
+/// Also of those whom nobody can see, as from vanilla.
+fn World.list_waypoints(mut w: World, blocks: Blocks, source: Source) -> i64 {
+    w.look_out(blocks)
+    let here = text_word(blocks.dimension(w.place).id)
+    let shown: Vec<(i32, bool)> = [(b.id, b.is_player) for b in w.bar.blips if b.is_shown]
+    if shown.is_empty() {
+        w.inform(source, "commands.waypoint.list.empty", [here])
+        return 0
+    }
+    shown.sort_by_key({ one => one.0 })
+    let names: Vec<(str, Word)> = []
+    for (id, is_player) in shown {
+        let who: Entity = if is_player { .Player { id: PlayerId { raw: id.to_u32() } } } else { .Mob { id } }
+        names.push((hex_of(w.icon_of(who).color ?? WHITE), w.name_of(blocks, who)))
+    }
+    let count = names.len().to_i64()
+    w.inform(source, "commands.waypoint.list.success", [number_word(count), here, .Tinted { names }])
+    count
+}
+
+fn World.recolor(mut w: World, blocks: Blocks, source: Source, waypoint: OneEntity, color: Option<i32>) fails { Failure } {
+    let who = w.waypoint_named(source, waypoint)?
+    w.put_icon(blocks, who, Icon { color, ..w.icon_of(who) })
+}
+
+fn World.restyle(mut w: World, blocks: Blocks, source: Source, waypoint: OneEntity, style: str) fails { Failure } {
+    let who = w.waypoint_named(source, waypoint)?
+    w.put_icon(blocks, who, Icon { style: if style == USUAL_STYLE { "" } else { style.clone() }, ..w.icon_of(who) })
+    w.answer(blocks, source, "commands.waypoint.modify.style", [])
+}
+
+/// Goes to whom a command names. Only players and mobs can be on a bar.
+fn World.waypoint_named(mut w: World, source: Source, waypoint: OneEntity) -> Entity fails { Failure } {
+    let who = waypoint.found(mut w, source)?.entity
+    if who is .Player { .. } | .Mob { .. } {
+        w.go_after(who)
+        return who
+    }
+    fail Failure { key: "argument.entity.notfound.entity" }
+}

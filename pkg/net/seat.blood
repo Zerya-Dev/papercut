@@ -37,6 +37,8 @@ pub struct Seat {
     /// Where the keys lead: ahead and to the left.
     pub keys: (i8, i8),
     pub sprinting: bool,
+    /// The flags that the player himself knows.
+    told_flags: u8 = 0,
     pub flying: bool,
     /// How far this player sees, in chunks.
     pub radius: i32,
@@ -47,16 +49,12 @@ pub struct Seat {
     swing_age: u8,
     /// Dead for so long that nobody sees the body, and it sees nobody.
     pub vanished: bool,
-    /// It came back in this tick, and sees the others from the next one on.
-    pub is_back: bool,
-    /// Whoever crosses or respawns first sees what was there before when its client answers, it leaves this section, or somebody else arrives.
-    waits_in: Option<(i32, i32, i32)> = .None,
-    /// Nothing moved where he arrived. While he waits he sees only the players who came like that too.
-    woke_it: bool = false,
     /// The world was emptied around everybody. They do not see each other until one of them moves, as in vanilla.
     put_back: bool = false,
-    /// This player may see others now, or no longer.
-    pub looks_anew: bool,
+    /// The server looks in this tick what this player sees. Otherwise only what is new or changes its section appears.
+    pub asks: bool = false,
+    /// It looks in this tick who sees this player.
+    pub is_asked: bool = false,
     /// What others last saw of this player.
     pub shown: Option<Body>,
     pub seen: Set<u32>,
@@ -85,6 +83,15 @@ pub struct Seat {
     priv ack: Option<i32>,
     priv center: Option<world.ChunkPos>,
     priv has: Set<world.ChunkPos>,
+    /// Those of `has` that wait to be sent, as far as vanilla is concerned. What is there does not appear.
+    priv late: Map<world.ChunkPos, Wait> = Map.new(),
+    /// The last tick that had ended when a frame was published.
+    pub now: u64 = 0,
+    /// The tick of its join has not ended. In vanilla the answer to the first placement comes with the next one.
+    priv is_entering: bool = false,
+    priv asks_next: bool = false,
+    /// It joined on a vehicle, and nothing waits to be sent.
+    priv joined_riding: bool = false,
     /// Chunks that the client still shows as they were before a reload.
     priv outdated: Set<world.ChunkPos>,
     /// Chunks to send, the nearest first.
@@ -100,6 +107,10 @@ pub struct Seat {
 
 @derive(Copy, Eq, Ord)
 priv struct Missing { distance: i64, x: i32, z: i32 }
+
+/// The ticks in which a chunk waits to be sent, both included.
+@derive(Copy)
+priv struct Wait { from: u64, until: u64 }
 
 pub struct ViewChange { pub center: Option<world.ChunkPos>, pub forget: Vec<world.ChunkPos>, pub add: Vec<world.ChunkPos> }
 
@@ -121,8 +132,6 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
         swung: .None,
         swing_age: 0,
         vanished: false,
-        is_back: false,
-        looks_anew: false,
         shown: .None,
         uses: .None,
         seen: Set.new(),
@@ -147,26 +156,56 @@ pub fn Seat.new(player: world.PlayerId, settings: Settings) -> Seat {
 pub fn Seat.body(s: Seat) -> Body {
     Body {
         place: s.place, look: s.look, on_ground: s.on_ground, outfit: s.outfit, sneaking: s.sneaking,
-        sprinting: s.sprinting, flying: s.flying, mode: s.mode, settings: s.settings, uses: s.uses, is_alight: s.sight.is_alight, is_riding: s.ride.is_some(),
+        sprinting: s.sprinting, flying: s.flying, mode: s.mode, settings: s.settings, uses: s.uses, is_alight: s.sight.is_alight, is_invisible: s.sight.is_invisible, is_riding: s.ride.is_some(),
     }
+}
+
+fn Seat.end_sprint(mut s: Seat) {
+    s.sprinting = false
+    s.touched = true
+}
+
+/// The flags that a player is told of himself, if they are others than the last time.
+fn Seat.take_flags(mut s: Seat) -> Option<u8> {
+    let flags = s.body().flags()
+    if std.mem.replace(mut s.told_flags, flags) == flags { .None } else { .Some(flags) }
 }
 
 /// Moves an arm. False if it is still busy with the last time.
 pub fn Seat.swing(mut s: Seat, hand: Hand) -> bool {
-    if s.swing_age > 0 && s.swing_age <= HALF_WHACK { return false }
+    if s.swung.is_some() || s.swing_age > 0 && s.swing_age <= HALF_WHACK { return false }
     s.swung = .Some(hand)
     s.touched = true
     true
 }
 
-pub fn Seat.change_mode(mut s: Seat, mode: world.Mode) {
+pub fn Seat.change_mode(mut s: Seat, mode: world.Mode, flying: bool) {
     s.mode = mode
-    s.flying = !mode.is_mortal()
+    s.flying = flying
     s.touched = true
-    s.looks_anew = true
 }
 
-pub fn Seat.has_chunk(s: Seat, chunk: world.ChunkPos) -> bool { s.has.contains(chunk) }
+/// The server looks anew whom this player sees, and who sees him.
+fn Seat.stir(mut s: Seat) {
+    if s.is_entering { s.asks_next = true } else { s.asks = true }
+    s.is_asked = true
+}
+
+/// Whether what is in this chunk can appear to the player.
+pub fn Seat.has_chunk(s: Seat, chunk: world.ChunkPos) -> bool {
+    if s.late.get_cloned(chunk) is .Some(wait) && s.now >= wait.from && s.now <= wait.until { return false }
+    s.has.contains(chunk) || s.outdated.contains(chunk)
+}
+
+/// The chunks of this tick are out.
+fn Seat.end_frame(mut s: Seat, ends_tick: bool) {
+    s.asks = false
+    s.is_asked = false
+    if ends_tick && std.mem.replace(mut s.is_entering, false) && std.mem.replace(mut s.asks_next, false) { s.stir() }
+    if s.late.is_empty() { return }
+    let now = s.now
+    s.late.retain { _, wait => wait.until > now }
+}
 
 /// Drops everything the player sends until they confirm the next teleport.
 pub fn Seat.ignore_until_teleport(mut s: Seat) {
@@ -174,6 +213,7 @@ pub fn Seat.ignore_until_teleport(mut s: Seat) {
     s.sneaking = false
     s.sprinting = false
     s.keys = (0, 0)
+    s.told_flags = s.body().flags()
     s.distrust()
     s.touched = true
 }
@@ -188,9 +228,12 @@ fn world_of(engine: world.Engine, place: u8) -> view world.World from { engine }
 fn Seat.take_up(mut s: Seat, engine: world.Engine) {
     for p in world_of(engine, s.within).players {
         if p.id != s.player { continue }
-        if p.mode != s.mode { s.change_mode(p.mode) }
+        if p.mode != s.mode || p.flying != s.flying { s.change_mode(p.mode, p.flying) }
         s.selected = p.bag.chosen.to_i32()
     }
+    s.is_asked = true
+    s.is_entering = true
+    s.joined_riding = world_of(engine, s.within).shown_vehicle(s.player.raw.to_i32()).is_some()
 }
 
 /// Changes what the server believes of the window that the client looks at.
@@ -259,20 +302,12 @@ fn Seat.look_at_outfit(mut s: Seat, engine: world.Engine) {
     }
 }
 
-fn Seat.is_blind(s: Seat) -> bool { s.vanished || s.is_back }
-
 fn Seat.section(s: Seat) -> (i32, i32, i32) { section_at(entity.Spot { x: s.place.x, y: s.place.y, z: s.place.z }) }
-
-fn Seat.stop_waiting(mut s: Seat) {
-    if s.waits_in.is_none() { return }
-    s.waits_in = .None
-    s.woke_it = false
-    s.looks_anew = true
-}
 
 /// The client starts from nothing after a respawn, and gets everything again.
 pub fn Seat.start_anew(mut s: Seat) {
     s.has = Set.new()
+    s.late = Map.new()
     s.outdated = Set.new()
     s.seen = Set.new()
     s.center = .None
@@ -282,18 +317,24 @@ pub fn Seat.start_anew(mut s: Seat) {
     s.sprinting = false
     s.keys = (0, 0)
     s.vanished = false
-    s.is_back = true
-    s.looks_anew = true
+    s.is_asked = true
     s.touched = true
+    s.told_flags = s.body().flags()
 }
 
 pub fn Seat.teleport(mut s: Seat, place: Place, look: Look) -> Teleport {
     s.teleports = s.teleports.wrapping_add(1)
-    s.place = place
+    s.put(place)
     s.look = look
     s.touched = true
-    s.looks_anew = true
     Teleport { id: s.teleports, place, look }
+}
+
+/// He gets there without a word of his client.
+priv fn Seat.put(mut s: Seat, place: Place) {
+    let before = s.section()
+    s.place = place
+    if s.section() != before { s.stir() }
 }
 
 /// Sends the player to where the world has them.
@@ -323,9 +364,7 @@ fn Seat.ride_along(mut s: Seat, engine: world.Engine) {
     s.ride = .Some(Ride { vehicle: id, riders: w.shown_riders(id) })
     for p in world_of(engine, s.within).players {
         if p.id != s.player { continue }
-        let place = Place { x: p.x, y: p.y, z: p.z }
-        s.looks_anew = s.looks_anew || place != s.place
-        s.place = place
+        s.put(Place { x: p.x, y: p.y, z: p.z })
         s.on_ground = false
     }
 }
@@ -342,7 +381,6 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             s.confirmed = id
             s.ignoring = false
             s.go(if s.ride.is_some() { s.place } else { place }, look, false)
-            s.stop_waiting()
             rest.push(s.movement())
             if s.sneaking || s.sprinting || s.keys != (0, 0) { rest.push(s.standing()) }
         },
@@ -350,7 +388,6 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             if s.ignoring || !settled { return }
             // Whoever rides is where the world puts him.
             s.go(if s.ride.is_some() { s.place } else { place ?? s.place }, look ?? s.look, on_ground && s.ride.is_none())
-            s.stop_waiting()
             s.strides = 2
             rest.push(s.movement())
         },
@@ -360,7 +397,7 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         },
         .Drive { place, look, on_ground } => {
             if s.ignoring || !settled { return }
-            s.stop_waiting()
+            s.stir()
             rest.push(.Drive { player, x: place.x, y: place.y, z: place.z, yaw: look.yaw, pitch: look.pitch, on_ground })
         },
         .Row { left, right } => if !s.ignoring && settled { rest.push(.Row { player, left, right }) },
@@ -400,6 +437,7 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         .LayRecipe { window, recipe, all } => if !s.ignoring { rest.push(.LayRecipe { player, window, recipe, all }) },
         .SeeRecipe { recipe } => if !s.ignoring { rest.push(.SeeRecipe { player, recipe }) },
         .ArrangeBook { book, look } => if !s.ignoring { rest.push(.ArrangeBook { player, book, look }) },
+        .OpenTab { name } => if !s.ignoring { rest.push(.OpenTab { player, name }) },
         .Respawn => if !s.ignoring { rest.push(.Respawn { player }) },
         .Loaded => if !s.ignoring { rest.push(.Loaded { player }) },
         .Chat { text } => if !s.ignoring { rest.push(.Chat { player, text }) },
@@ -419,6 +457,7 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
         },
         .Complete { question, text } => rest.push(.Complete { player, question, text }),
         .Settings { settings } => {
+            if settings.view != s.settings.view { rest.push(.SeeFar { player, view: settings.view }) }
             s.settings = settings
             s.touched = true
         },
@@ -428,10 +467,7 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             if s.unanswered == 0 { s.budget = 1.0 }
             s.has_answered = true
         },
-        .Punch => {
-            let _ = s.swing(.Main)
-            if !s.ignoring { rest.push(.Swing { player }) }
-        },
+        .Punch => if !s.ignoring { rest.push(.Swing { player }) },
         .Attack { entity } => if !s.ignoring && settled { rest.push(.Attack { player, entity }) },
         .Interact { entity, is_off_hand } => if !s.ignoring && settled { rest.push(.Interact { player, entity, is_off_hand }) },
         .Press { sneaks, ahead, aside } => {
@@ -453,12 +489,13 @@ pub fn Seat.handle(mut s: Seat, move request: Request, mut commands: Vec<world.I
             s.flying = flying
             s.touched = true
         },
+        .ChangeMode { mode } => rest.push(.SwitchMode { player, mode }),
         .KeepAlive { .. } | .Skipped => (),
     }
 }
 
 priv fn Seat.go(mut s: Seat, place: Place, look: Look, on_ground: bool) {
-    s.looks_anew = s.looks_anew || place != s.place
+    s.stir()
     s.touched = true
     s.place = place
     s.look = look
@@ -501,9 +538,10 @@ pub fn Seat.return_anew(mut s: Seat) {
 }
 
 fn Seat.returned(s: Seat, engine: world.Engine) -> Returned {
-    let found = Returned { player: s.player, mode: s.mode, selected: s.selected, health: 0.0 }
+    let found = Returned { player: s.player, mode: s.mode, flying: s.flying, selected: s.selected, health: 0.0 }
     for p in world_of(engine, s.within).players {
         if p.id == s.player {
+            found.level = p.level
             found.health = p.health
             found.food = p.food
             found.tuned = p.tuning.since(0)
@@ -541,10 +579,11 @@ pub fn Seat.update_view(mut s: Seat, chunks: world.Chunks, farthest: i32, limit:
     let change = ViewChange { center: .None, forget: [], add: [] }
     let here = chunk_around(s.place)
     let radius = std.num.min(s.settings.view, farthest)
+    let is_elsewhere = s.center.is_none()
     if s.center != .Some(here) || s.radius != radius {
         if s.center != .Some(here) { change.center = .Some(here) }
         s.radius = radius
-        s.looks_anew = true
+        s.asks = true
         s.center = .Some(here)
         drop_unseen(mut s.has, here, radius, mut change.forget)
         drop_unseen(mut s.outdated, here, radius, mut change.forget)
@@ -558,16 +597,25 @@ pub fn Seat.update_view(mut s: Seat, chunks: world.Chunks, farthest: i32, limit:
     }
     while change.add.len() < limit && s.missing.pop() is .Some(next) {
         let chunk = world.ChunkPos { x: next.value.x, z: next.value.z }
-        s.has.insert(chunk)
-        s.outdated.remove(chunk)
+        if s.has.insert(chunk) && !s.outdated.remove(chunk) { s.late.insert(chunk, s.wait_for(chunks, chunk, chunk == here && !is_elsewhere)) }
         change.add.push(chunk)
     }
+    if std.mem.replace(mut s.joined_riding, false) { s.late.clear() }
     if !change.add.is_empty() {
         s.unanswered += 1
         s.budget -= change.add.len().to_f32()
-        s.looks_anew = true
     }
     change
+}
+
+/// A chunk goes out at the end of its tick, and in a world of tests once it has loaded, although the client has it before.
+/// The one that a teleport ends in loads at once.
+priv fn Seat.wait_for(s: Seat, chunks: world.Chunks, chunk: world.ChunkPos, is_goal: bool) -> Wait {
+    let sent = Wait { from: 0, until: s.now }
+    if is_goal { return sent }
+    let .Some(start) = chunks.loads_since(chunk) else { return sent }
+    // Before it loads there is nothing to send, and whoever arrives with him appears.
+    if start == s.now && !s.is_entering { Wait { from: start + 1, until: start + 1 } } else { Wait { from: 0, until: start + 1 } }
 }
 
 priv fn drop_unseen(mut chunks: Set<world.ChunkPos>, center: world.ChunkPos, radius: i32, mut into: Vec<world.ChunkPos>) {

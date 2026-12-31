@@ -23,7 +23,7 @@ impl Command for Rotate {
         }
         if w.player_of(target.entity).is_none() { fail Missing { what: "/rotate for mobs" } }
         w.put_at(blocks, source, target.entity, target.feet(), aim)
-        w.answer(source, "commands.rotate.success", [w.name_of(blocks, target.entity)])
+        w.answer(blocks, source, "commands.rotate.success", [w.name_of(blocks, target.entity)])
         1
     }
 }
@@ -81,6 +81,10 @@ plain words needs only `@derive(Syntax)`.
 
 `Source` has a place, a look, an entity or none, a level, and who gets the answers. Use it and never the player who typed:
 `/execute` and functions change it. `w.own_player(source)?` is for commands that need a player.
+
+`w.answer` says what a command did, `w.inform` answers a question. The other players of `ops.json` hear of the first in gray, so
+a question that uses `answer` disturbs them. `gamerule send_command_feedback false` silences both; what fails is always said.
+If the command may take away or move its own source, get `w.caller` before that and use `w.answer_as`.
 
 ## Levels
 

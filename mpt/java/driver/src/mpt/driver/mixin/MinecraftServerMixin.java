@@ -2,7 +2,9 @@ package mpt.driver.mixin;
 
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import mpt.driver.Driver;
 import mpt.driver.ServerInternals;
 import net.minecraft.resources.ResourceKey;
@@ -82,7 +84,15 @@ public abstract class MinecraftServerMixin implements ServerInternals {
 
     @Inject(method = "getProfilePermissions", at = @At("HEAD"), cancellable = true)
     private void mpt$everyoneIsOperator(NameAndId player, CallbackInfoReturnable<LevelBasedPermissionSet> info) {
-        info.setReturnValue(LevelBasedPermissionSet.OWNER);
+        info.setReturnValue(mpt$rights.getOrDefault(player.id(), LevelBasedPermissionSet.OWNER));
+    }
+
+    @Unique
+    private final Map<UUID, LevelBasedPermissionSet> mpt$rights = new HashMap<>();
+
+    @Override
+    public Map<UUID, LevelBasedPermissionSet> mpt$rights() {
+        return mpt$rights;
     }
 
     @Override

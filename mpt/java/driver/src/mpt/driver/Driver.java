@@ -184,6 +184,10 @@ public final class Driver {
             case "block" -> world.block(params);
             case "spawn_in_chunk" -> world.spawnInChunk(params);
             case "world_random" -> world.random(params);
+            case "set_rights" -> {
+                world.rights(params);
+                yield Map.of();
+            }
             case "vanilla:blocks" -> world.blocks(params);
             default -> throw RequestError.unsupported("unknown method " + request.method());
         };
@@ -216,7 +220,7 @@ public final class Driver {
             "engine", "vanilla",
             "engineVersion", version,
             "minecraft", version,
-            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "spawn-in-chunk", "world-random", "saves-world", "dimensions"),
+            "capabilities", List.of("exact-step", "seeded-mobs", "entities", "spawn-in-chunk", "world-random", "rights", "saves-world", "dimensions"),
             "extensions", List.of("vanilla:blocks"));
     }
 
