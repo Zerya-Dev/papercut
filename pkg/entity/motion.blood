@@ -2,6 +2,7 @@ namespace entity
 
 /// Shapes that are closer than this do not touch, and shorter ways are none.
 const HAIR: f64 = 0.0000001
+const LONG_WAY: f64 = 3.0
 /// How far from the end of its way a player may be stopped, measured on vanilla.
 const WAY_SLACK: f64 = 0.25
 /// Somebody so close above a block stands on it.
@@ -13,7 +14,7 @@ const SAME_WAY: f64 = 0.00001
 const SUPPORT_LAYER: f64 = 0.000001
 /// How far below the feet the block lies that brakes.
 const BRAKING_DEPTH: f64 = 0.500001
-/// The same for things.
+/// The same for most things.
 const THING_BRAKING_DEPTH: f64 = 0.9999989867210388
 /// So much of a bounce is left for things.
 const THING_BOUNCE: f64 = 0.800000011920929
@@ -45,6 +46,10 @@ pub struct Body {
     pub step: f64 = 0.0,
     /// Not alive, like an item that lies around.
     pub is_thing: bool = false,
+    priv braking_depth: f64 = BRAKING_DEPTH,
+    /// How far pistons moved it in the tick `shoved_in`.
+    priv shoved: Spot = Spot {},
+    priv shoved_in: i64 = -1,
     /// The last move threw it back up, so its way has a corner here.
     pub has_bounced: bool = false,
     /// The last move ended early at a floor or a ceiling.
@@ -83,6 +88,19 @@ fn Scene.is_resting<T>(s: Scene<T>, b: Body) -> bool { b.rest.version == s.versi
 @derive(Copy)
 struct Landing { found: Spot, landed_from: Option<f64> }
 
+/// Throws it. `acts_later` if its turn in this tick is still to come.
+pub fn Body.blow(mut b: Body, push: Spot, acts_later: bool) {
+    b.velocity = b.velocity.plus(push)
+    b.is_marked = true
+    b.is_marked_next = acts_later
+}
+
+/// For the start of its turn.
+fn Body.take_mark(mut b: Body) {
+    b.is_marked = b.is_marked_next
+    b.is_marked_next = false
+}
+
 pub fn Body.box(b: Body) -> Box { Box.around(b.at, b.half, b.height) }
 
 /// Everything that an entity can look at while it acts, and nothing that it changes.
@@ -119,6 +137,13 @@ fn Scene.state<T: Terrain>(s: Scene<T>, x: i32, y: i32, z: i32) -> u16 { T.state
 fn Scene.heights<T: Terrain>(s: Scene<T>) -> (i32, i32) { T.heights(s.terrain) }
 
 fn Scene.is_active<T: Terrain>(s: Scene<T>, x: i32, z: i32) -> bool { T.is_active(s.terrain, x, z) }
+
+fn Scene.holds<T: Terrain>(s: Scene<T>, at: Spot) -> bool { T.exists(s.terrain, whole(at.x), whole(at.z)) }
+
+/// Whether a move took somebody out of the world. Only at the borders of chunks it has to look.
+pub fn Scene.loses<T: Terrain>(s: Scene<T>, from: Spot, to: Spot) -> bool {
+    (whole(from.x) >> 4 != whole(to.x) >> 4 || whole(from.z) >> 4 != whole(to.z) >> 4) && !s.holds(to)
+}
 
 fn Scene.everybody<T>(s: Scene<T>) -> [Person] { s.people.view_of() }
 
@@ -229,12 +254,34 @@ fn solve(start: Box, way: Spot, solids: [Box]) -> Spot {
     found
 }
 
+/// The way as `solve` finds it among all blocks around it. There are too many around a long one, so it looks only along each
+/// axis, which gives the same.
+fn Scene.find_plain_way<T: Terrain>(s: Scene<T>, start: Box, way: Spot, mut solids: Vec<Box>) -> Spot {
+    if way.square() < LONG_WAY * LONG_WAY || is_hair(way.x) || is_hair(way.y) || is_hair(way.z) {
+        solids.clear()
+        s.gather(start.stretched(way), mut solids)
+        return solve(start, way, solids)
+    }
+    let found = Spot {}
+    let legs = if way.x.abs() >= way.z.abs() { [Spot { y: way.y }, Spot { x: way.x }, Spot { z: way.z }] } else { [Spot { y: way.y }, Spot { z: way.z }, Spot { x: way.x }] }
+    let from = start
+    for leg in legs {
+        solids.clear()
+        s.gather(from.stretched(leg), mut solids)
+        let free = solve(from, leg, solids)
+        from = from.moved(free)
+        found = Spot { x: if leg.x != 0.0 { free.x } else { found.x }, y: if leg.y != 0.0 { free.y } else { found.y }, z: if leg.z != 0.0 { free.z } else { found.z } }
+    }
+    found
+}
+
+/// So little that any solid block near stops it.
+fn is_hair(way: f64) -> bool { way != 0.0 && way.abs() < HAIR }
+
 /// The way that the body can go, with a step up where that leads further.
 fn Scene.find_way<T: Terrain>(s: Scene<T>, body: Body, way: Spot, mut solids: Vec<Box>) -> Spot {
     let start = body.box()
-    solids.clear()
-    s.gather(start.stretched(way), mut solids)
-    let plain = solve(start, way, solids)
+    let plain = s.find_plain_way(start, way, mut solids)
     let is_stopped = plain.x != way.x || plain.z != way.z
     let lands = way.y < 0.0 && plain.y != way.y
     if body.step <= 0.0 || !is_stopped || !(body.on_ground || lands) { return plain }
@@ -494,6 +541,7 @@ fn Scene.touch<T: Terrain>(s: Scene<T>, area: Box, first: Box, mut held: Passage
                 if state == 0 { continue }
                 let facts = s.rules.ground.facts(state)
                 let matter = facts.matter
+                if matter.is_powder && s.powder_height > 0.0 && area.low.y - y.to_f64() >= s.powder_height { continue }
                 if matter.is_powder { held.snow_web = matter.web } else if matter.web.holds() { held.web = matter.web }
                 held.catches = held.catches || matter.catches
                 held.hurts = held.hurts || matter.hurts
@@ -576,7 +624,7 @@ fn Scene.rebound<T: Terrain>(s: Scene<T>, body: Body, wanted: f64, found: f64, g
 fn Scene.speed_factor<T: Terrain>(s: Scene<T>, body: Body) -> f32 {
     let here = s.facts_at(body.at.cell())
     if here.matter.speed != 1.0 || here.water > 0 { return here.matter.speed }
-    s.facts_at(s.cell_below(body, if body.is_thing { THING_BRAKING_DEPTH } else { BRAKING_DEPTH })).matter.speed
+    s.facts_at(s.cell_below(body, body.braking_depth)).matter.speed
 }
 
 fn Scene.jump_factor<T: Terrain>(s: Scene<T>, body: Body) -> f32 {

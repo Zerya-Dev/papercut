@@ -1,0 +1,91 @@
+/// Projectiles as vanilla writes them in its files.
+namespace world
+
+const ARROW_HIT_SOUND: str = "minecraft:entity.arrow.hit"
+
+pub fn read_saved_projectile<N: EntityNames>(n: N, c: nbt.Compound) -> Option<entity.KeptProjectile> {
+    let name = pack.full_id(c.text("id")?)
+    let kind = n.projectile_forms().find_index({ form => form.name == name })?
+    if carries_somebody(c) { return .None }
+    let kept = read_flight(n, kind.to_u16(), c)
+    kept.uuid = uuid_of(c, "UUID")?
+    kept.at = spot_of(numbers_of(c, "Pos", 3)?)
+    kept.extra = nbt.write_file(nbt.Root { fields: c.clone() })
+    .Some(kept)
+}
+
+/// Everything but who and where it is.
+fn read_flight<N: EntityNames>(n: N, kind: u16, c: nbt.Compound) -> entity.KeptProjectile {
+    let form = n.projectile_forms()[kind.to_u64()]
+    let turn = numbers_of(c, "Rotation", 2) ?? [0.0, 0.0]
+    let fire = ticks_of(c, "Fire", 0)
+    let shot = entity.Shot {
+        kind, owner: uuid_of(c, "Owner") ?? entity.NO_OWNER, has_left_owner: is_set(c, "LeftOwner"), has_been_shot: is_set(c, "HasBeenShot"),
+        has_gravity: has_gravity(c), plight: entity.Plight.with(fire, ticks_of(c, "Air", entity.FULL_AIR), whole_i32(c, "TicksFrozen", 0)), damage: form.damage,
+    }
+    let kept = entity.KeptProjectile {
+        velocity: motion_of(c), yaw: turn[0].to_f32(), pitch: turn[1].to_f32(), shot, fall: c.number("fall_distance") ?? 0.0,
+        stack: if c.compound(item_field(form)) is .Some(fields) { read_stack(n.item_list(), fields) } else { item.Kept { item: form.item, count: 1 } },
+    }
+    if !form.sticks { return kept }
+    kept.shot = entity.Shot {
+        damage: c.number("damage") ?? form.damage, is_critical: is_set(c, "crit"), pierces: (c.whole("PierceLevel") ?? 0).to_u8(), in_ground: is_set(c, "inGround"),
+        state: if c.get("inBlockState") is .Some(state) { n.state_in(state) ?? 0 } else { 0 }, life: ticks_of(c, "life", 0), shake: (c.whole("shake") ?? 0).to_u8(),
+        pickup: match c.whole("pickup") ?? 0 { 1 => .Anybody, 2 => .Creative, _ => .Nobody }, ..shot
+    }
+    if c.compound("weapon") is .Some(fields) { kept.weapon = read_stack(n.item_list(), fields) }
+    kept
+}
+
+fn item_field(form: ProjectileForm) -> str { if form.sticks { "item" } else { "Item" } }
+
+fn pose_of_projectile(p: entity.KeptProjectile) -> Pose { Pose { at: p.at, velocity: p.velocity, yaw: p.yaw, pitch: p.pitch, fall: p.fall, on_ground: false } }
+
+pub fn projectile_fields<N: EntityNames>(n: N, p: entity.KeptProjectile) -> nbt.Compound {
+    let form = n.projectile_forms()[p.shot.kind.to_u64()]
+    let c = fields_before(p.extra)
+    let was = read_saved_projectile(n, c)
+    if was.is_none() { c.set("id", .of(form.name)) }
+    change_body(mut c, p.uuid, if was is .Some(old) { .Some(pose_of_projectile(old)) } else { .None }, pose_of_projectile(p))
+    let shot = p.shot
+    c.set("Fire", short_value(shot.plight.fire))
+    c.set("Air", short_value(shot.plight.air))
+    write_frost(mut c, shot.plight.frost)
+    if !shot.has_gravity { c.set("NoGravity", yes_or_no(true)) } else { c.remove("NoGravity") }
+    if shot.owner == entity.NO_OWNER { c.remove("Owner") } else { c.set("Owner", uuid_value(shot.owner)) }
+    if shot.has_left_owner { c.set("LeftOwner", yes_or_no(true)) } else { c.remove("LeftOwner") }
+    c.set("HasBeenShot", yes_or_no(shot.has_been_shot))
+    let old_item = c.compound(item_field(form)).map({ move old => old.to_owned() })
+    c.set(item_field(form), .Compound(stack_fields(n.item_list(), p.stack, old_item)))
+    if !form.sticks { return c }
+    c.set("life", short_value(shot.life))
+    if shot.in_ground { c.set("inBlockState", n.state_value(shot.state)) } else { c.remove("inBlockState") }
+    c.set("shake", .Byte(shot.shake.to_i8()))
+    c.set("inGround", yes_or_no(shot.in_ground))
+    c.set("pickup", .Byte(match shot.pickup { .Nobody => 0, .Anybody => 1, .Creative => 2 }))
+    c.set("damage", .Double(shot.damage))
+    c.set("crit", yes_or_no(shot.is_critical))
+    c.set("PierceLevel", .Byte(shot.pierces.to_i8()))
+    if !c.has("SoundEvent") { c.set("SoundEvent", .of(ARROW_HIT_SOUND)) }
+    if p.weapon.is_empty() { c.remove("weapon") } else {
+        let old = c.compound("weapon").map({ move old => old.to_owned() })
+        c.set("weapon", .Compound(stack_fields(n.item_list(), p.weapon, old)))
+    }
+    c
+}
+
+const PROJECTILE_FIELDS: [str; 14] = ["Motion", "Rotation", "Fire", "Air", "NoGravity", "Silent", "Owner", "LeftOwner", "HasBeenShot", "id", "Pos", "UUID", "OnGround", "fall_distance"]
+const ARROW_FIELDS: [str; 11] = ["item", "life", "inBlockState", "shake", "inGround", "pickup", "damage", "crit", "PierceLevel", "SoundEvent", "weapon"]
+
+/// What `/summon` and tests say about a projectile, in the names of vanilla's files.
+pub fn Blocks.read_projectile(blocks: Blocks, kind: u16, mut spawn: Spawn, given: nbt.Compound) fails { Missing } {
+    let form = blocks.projectile_forms[kind.to_u64()]
+    for field in given.fields {
+        let name = field.name.to_str()
+        let is_known = std.slice.any(PROJECTILE_FIELDS, { one => one == name }) || std.slice.any(ONLY_KEPT, { one => one == name })
+            || if form.sticks { std.slice.any(ARROW_FIELDS, { one => one == name }) } else { name == "Item" }
+        if !is_known { fail Missing { what: "$name in the data of ${form.name}" } }
+    }
+    let kept = read_flight(blocks, kind, given)
+    spawn.projectile = .Some(kept)
+}

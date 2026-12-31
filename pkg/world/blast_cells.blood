@@ -1,0 +1,312 @@
+namespace world
+
+/// Up to this power no ray gets further than the sections beside that of the center.
+const QUICK_POWER: f32 = 9.0
+/// No ray has more than so many times the power.
+const STRONGEST: f32 = 1.3000001
+const NO_PAGE: u64 = 0xffffffffffffffff
+/// Sections in a row around the center.
+const SPAN: u64 = 3
+const ROWS: u64 = 256
+/// How near the edge of a cell a line may be led into the next one by rounding.
+const EDGE_DOUBT: f64 = 0.000001
+
+/// What rays pay in the cells around the explosions of one tick, so that the next one has it at hand. `World.changes` says
+/// what is different since.
+struct BlastCells {
+    pages: Map<u64, u64> = Map.new(),
+    /// One for each cell of a page, as in `Shelter.tolls`. Without end where the world ends.
+    tolls: Vec<f32> = [],
+    /// Which explosion took the cell last.
+    taken_by: Vec<u32> = [],
+    /// The cells in a row along x that are not air.
+    filled: Vec<u16> = [],
+    seen_changes: u64 = 0,
+    /// Whether they are those around the explosion that goes on. The first of a tick does without them.
+    is_aimed: bool = false,
+    is_first: bool = true,
+    /// The last explosion took blocks, so this one probably does too.
+    has_blocks: bool = false,
+    explosion: u32 = 0,
+    /// The lowest corner of the sections around the last center, and their pages.
+    corner: BlockPos = BlockPos { x: 1, y: 0, z: 0 },
+    around: [u64; 27] = [NO_PAGE; 27],
+    fronts: Fronts = Fronts {},
+    /// By `heart_key`. They are the same in every world.
+    hearts: Map<u32, Heart> = Map.new(),
+}
+
+/// Where all rays are after some steps through air, and what strength they have.
+struct Fronts { x: Vec<f64> = [], y: Vec<f64> = [], z: Vec<f64> = [], strength: Vec<f32> = [] }
+
+/// Four rays at a time, but one step after the other, because every sum is rounded.
+fn Fronts.lead(mut f: Fronts, shelter: Shelter, center: entity.Spot, power: f32, steps: u64, mut random: entity.Random) {
+    let n = shelter.strides.len()
+    if f.x.len() != n { f = Fronts { x: Vec.filled(n, 0.0), y: Vec.filled(n, 0.0), z: Vec.filled(n, 0.0), strength: Vec.filled(n, 0.0f32) } }
+    for i in 0..n { f.strength[i] = power * (0.7f32 + random.float() * 0.6f32) }
+    let cost = std.simd.f32x4.splat(STRIDE_COST)
+    for four in 0..n / 4 {
+        let at = four * 4
+        let (by_x, by_y, by_z) = (std.simd.f64x4.load_slice(shelter.x, at), std.simd.f64x4.load_slice(shelter.y, at), std.simd.f64x4.load_slice(shelter.z, at))
+        let (x, y, z) = (std.simd.f64x4.splat(center.x), std.simd.f64x4.splat(center.y), std.simd.f64x4.splat(center.z))
+        let strength = std.simd.f32x4.load_slice(f.strength, at)
+        for _ in 0..steps {
+            x = x + by_x
+            y = y + by_y
+            z = z + by_z
+            strength = strength - cost
+        }
+        std.simd.f64x4.store_slice(x, mut f.x, at)
+        std.simd.f64x4.store_slice(y, mut f.y, at)
+        std.simd.f64x4.store_slice(z, mut f.z, at)
+        std.simd.f32x4.store_slice(strength, mut f.strength, at)
+    }
+}
+
+/// What an explosion takes. Without `places` it is only air, and nothing but the number counts.
+struct Takings { count: u64, places: Vec<BlockPos> }
+
+fn BlastCells.forget(mut c: BlastCells) {
+    c.is_aimed = false
+    c.is_first = true
+    c.has_blocks = false
+    if c.pages.is_empty() { return }
+    c.pages.clear()
+    c.tolls.clear()
+    c.taken_by.clear()
+    c.filled.clear()
+    c.explosion = 0
+    c.corner = BlockPos { x: 1, y: 0, z: 0 }
+}
+
+/// Goes to where the next explosion is.
+fn BlastCells.aim(mut c: BlastCells, tolls: [f32], chunks: Chunks, changes: [Change], center: entity.Spot) {
+    c.is_aimed = true
+    if c.pages.is_empty() { c.seen_changes = changes.len() }
+    for change in changes[c.seen_changes..] {
+        let page = c.pages.lookup(section_key(change.pos)) ?? { continue }
+        c.note(page, cell_of(change.pos), tolls[chunks.get(change.pos).id.to_u64()])
+    }
+    c.seen_changes = changes.len()
+    let corner = section_origin(BlockPos.under(center))
+    corner = BlockPos { x: corner.x - 16, y: corner.y - 16, z: corner.z - 16 }
+    if corner == c.corner { return }
+    c.corner = corner
+    c.around = [NO_PAGE; 27]
+}
+
+fn BlastCells.note(mut c: BlastCells, page: u64, cell: u64, toll: f32) {
+    c.tolls[page * SECTION_CELLS + cell] = toll
+    let (row, bit) = (page * ROWS + cell / 16, 1u16 << (cell % 16).to_u16())
+    if toll == 0.0 { c.filled[row] &= ~bit } else { c.filled[row] |= bit }
+}
+
+/// The page of a section, by its place around the center.
+fn BlastCells.page(mut c: BlastCells, tolls: [f32], chunks: Chunks, x: u64, y: u64, z: u64) -> u64 {
+    let place = (y * SPAN + z) * SPAN + x
+    if c.around[place] != NO_PAGE { return c.around[place] }
+    let origin = BlockPos { x: c.corner.x + x.to_i32() * 16, y: c.corner.y + y.to_i32() * 16, z: c.corner.z + z.to_i32() * 16 }
+    let page = c.pages.lookup(section_key(origin)) ?? c.read_section(tolls, chunks, origin)
+    c.around[place] = page
+    page
+}
+
+fn BlastCells.read_section(mut c: BlastCells, tolls: [f32], chunks: Chunks, origin: BlockPos) -> u64 {
+    let page = c.pages.len()
+    c.pages.insert(section_key(origin), page)
+    c.tolls.append_move(Vec.filled(SECTION_CELLS, 0.0f32))
+    c.taken_by.append_move(Vec.filled(SECTION_CELLS, 0u32))
+    c.filled.append_move(Vec.filled(ROWS, 0u16))
+    let is_at_edge = !chunks.has_cell(origin) || std.num.max(origin.x.abs(), origin.z.abs()) + 16 >= WORLD_EDGE
+    let section = chunks.section_at(origin)
+    if section == MISSING && !is_at_edge { return page }
+    for cell in 0..SECTION_CELLS {
+        let state = if section == MISSING { BlockState.AIR } else { chunks.cell(section, cell) }
+        let toll = tolls[state.id.to_u64()]
+        if is_at_edge && !chunks.has_cell(BlockPos { x: origin.x + (cell & 15).to_i32(), y: origin.y + (cell >> 8).to_i32(), z: origin.z + (cell >> 4 & 15).to_i32() }) { toll = std.f32.INFINITY }
+        if toll != 0.0 { c.note(page, cell, toll) }
+    }
+    page
+}
+
+/// The same as `cells_in_reach`, for a power up to `QUICK_POWER`. `aim` comes first.
+fn BlastCells.take(mut c: BlastCells, shelter: Shelter, chunks: Chunks, center: entity.Spot, power: f32, mut random: entity.Random) -> Takings {
+    let middle = c.index_of(shelter.tolls, chunks, BlockPos.under(center))
+    if c.tolls[middle] >= power * STRONGEST {
+        random.source.skip(shelter.strides.len())
+        return Takings { count: 0, places: [] }
+    }
+    if !c.has_blocks {
+        let before = random
+        let clear = c.clear_steps(shelter.tolls, chunks, center, power)
+        let (known, sure) = c.take_heart(shelter, chunks, center, clear)
+        let (others, has_blocks) = c.count(shelter, chunks, center, power, known, mut random)
+        if !has_blocks { return Takings { count: sure + others, places: [] } }
+        random = before
+    }
+    let places = c.collect(shelter, chunks, center, power, mut random)
+    Takings { count: places.len(), places: if c.has_blocks { places } else { [] } }
+}
+
+/// How many steps every ray makes through nothing but air.
+fn BlastCells.clear_steps(mut c: BlastCells, tolls: [f32], chunks: Chunks, center: entity.Spot, power: f32) -> u64 {
+    let nearest = (HEART_REACH * HEART_REACH).to_f64()
+    let middle = BlockPos.under(center)
+    let x = middle.x - c.corner.x
+    let wanted = (1u64 << (x + HEART_REACH + 1).to_u32()) - (1u64 << (x - HEART_REACH).to_u32())
+    for y in middle.y - HEART_REACH..=middle.y + HEART_REACH {
+        for z in middle.z - HEART_REACH..=middle.z + HEART_REACH {
+            let aside = entity.Spot { y: gap(y, center.y, 0.0), z: gap(z, center.z, 0.0) }
+            if aside.square() >= nearest { continue }
+            let filled = c.row(tolls, chunks, y, z) & wanted
+            while filled != 0 {
+                let at = filled.trailing_zeros().to_i32()
+                filled &= filled - 1
+                nearest = std.num.min(nearest, entity.Spot { x: gap(c.corner.x + at, center.x, 0.0), ..aside }.square())
+            }
+        }
+    }
+    let (strength, steps) = (power * 0.7f32, 0u64)
+    while strength > 0.0 {
+        strength -= STRIDE_COST
+        steps += 1
+    }
+    std.num.min(steps, steps_before(nearest.sqrt()))
+}
+
+/// The cells along x that are not air, in all three sections around the center.
+fn BlastCells.row(mut c: BlastCells, tolls: [f32], chunks: Chunks, y: i32, z: i32) -> u64 {
+    let (up, aside) = ((y - c.corner.y).to_u64(), (z - c.corner.z).to_u64())
+    let filled: u64 = 0
+    for x in 0..SPAN { filled |= c.filled[c.page(tolls, chunks, x, up / 16, aside / 16) * ROWS + up % 16 * 16 + aside % 16].to_u64() << (16 * x).to_u32() }
+    filled
+}
+
+/// Takes what is sure, and tells how many steps of each ray lead to nothing else, and how much it is.
+fn BlastCells.take_heart(mut c: BlastCells, shelter: Shelter, chunks: Chunks, center: entity.Spot, clear: u64) -> (u64, u64) {
+    c.explosion += 1
+    let key = heart_key(center)
+    if !c.hearts.contains(key) { c.hearts.insert(key, heart_of(shelter.strides, center)) }
+    let heart = c.hearts.remove(key) ?? { return (0, 0) }
+    let known = heart.known[clear]
+    let (middle, sure) = (BlockPos.under(center), 0u64)
+    if known > 0 {
+        for (cell, step) in heart.cells {
+            if step >= clear { break }
+            let index = c.index_of(shelter.tolls, chunks, BlockPos { x: middle.x + cell.x, y: middle.y + cell.y, z: middle.z + cell.z })
+            c.taken_by[index] = c.explosion
+            sure += 1
+        }
+    }
+    c.hearts.insert(key, move heart)
+    (known, sure)
+}
+
+/// How many cells the rays take that nobody has yet, and whether there is a block among them. The first steps go without
+/// looking. There is no branch on what is in a cell, as nothing could foresee it.
+fn BlastCells.count(mut c: BlastCells, shelter: Shelter, chunks: Chunks, center: entity.Spot, power: f32, known: u64, mut random: entity.Random) -> (u64, bool) {
+    let (count, blocks) = (0u32, 0u32)
+    let (corner, explosion) = (c.corner, c.explosion)
+    let starts = c.pages_in_reach(shelter.tolls, chunks, center, power)
+    c.fronts.lead(shelter, center, power, known, mut random)
+    for ray in 0..shelter.strides.len() {
+        let stride = shelter.strides[ray]
+        let (x, y, z, strength) = (c.fronts.x[ray], c.fronts.y[ray], c.fronts.z[ray], c.fronts.strength[ray])
+        while strength > 0.0 {
+            let (right, up, back) = ((x.floor().to_i32() - corner.x).to_u32(), (y.floor().to_i32() - corner.y).to_u32(), (z.floor().to_i32() - corner.z).to_u32())
+            let section = ((up >> 4) * 9 + (back >> 4) * 3 + (right >> 4)).to_u64()
+            let index = starts[section] + ((up & 15) << 8 | (back & 15) << 4 | (right & 15)).to_u64()
+            let cost = c.tolls[index]
+            strength -= cost
+            let (taken, before) = (if strength > 0.0 { 1u32 } else { 0u32 }, c.taken_by[index])
+            c.taken_by[index] = before + (explosion - before) * taken
+            count += if before != explosion { taken } else { 0u32 }
+            blocks += if cost != 0.0 { taken } else { 0u32 }
+            strength -= STRIDE_COST
+            x += stride.x
+            y += stride.y
+            z += stride.z
+        }
+    }
+    (count.to_u64(), blocks > 0)
+}
+
+/// Where the cells of each section around the center begin, if a ray can get there.
+fn BlastCells.pages_in_reach(mut c: BlastCells, tolls: [f32], chunks: Chunks, center: entity.Spot, power: f32) -> [u64; 27] {
+    let reach = (power * STRONGEST / STRIDE_COST * RAY_STRIDE).to_i32() + 2
+    let middle = BlockPos.under(center)
+    let (low, high) = (BlockPos { x: middle.x - reach, y: middle.y - reach, z: middle.z - reach }, BlockPos { x: middle.x + reach, y: middle.y + reach, z: middle.z + reach })
+    let starts = [0u64; 27]
+    for y in 0..SPAN {
+        for z in 0..SPAN {
+            for x in 0..SPAN {
+                let from = BlockPos { x: c.corner.x + x.to_i32() * 16, y: c.corner.y + y.to_i32() * 16, z: c.corner.z + z.to_i32() * 16 }
+                if from.x > high.x || from.y > high.y || from.z > high.z || from.x + 15 < low.x || from.y + 15 < low.y || from.z + 15 < low.z { continue }
+                starts[(y * SPAN + z) * SPAN + x] = c.page(tolls, chunks, x, y, z) * SECTION_CELLS
+            }
+        }
+    }
+    starts
+}
+
+/// All cells in the order in which the rays first come to them.
+fn BlastCells.collect(mut c: BlastCells, shelter: Shelter, chunks: Chunks, center: entity.Spot, power: f32, mut random: entity.Random) -> Vec<BlockPos> {
+    c.explosion += 1
+    c.has_blocks = false
+    let (corner, explosion) = (c.corner, c.explosion)
+    let starts = c.pages_in_reach(shelter.tolls, chunks, center, power)
+    let first = BlockPos.under(center)
+    let places: Vec<BlockPos> = []
+    for stride in shelter.strides {
+        let strength = power * (0.7f32 + random.float() * 0.6f32)
+        let (x, y, z) = (center.x, center.y, center.z)
+        let here = BlockPos { x: first.x ^ 1, y: first.y, z: first.z }
+        let cost: f32 = 0.0
+        while strength > 0.0 {
+            let pos = BlockPos { x: x.floor().to_i32(), y: y.floor().to_i32(), z: z.floor().to_i32() }
+            if pos != here {
+                here = pos
+                let (right, up, back) = ((pos.x - corner.x).to_u32(), (pos.y - corner.y).to_u32(), (pos.z - corner.z).to_u32())
+                let index = starts[((up >> 4) * 9 + (back >> 4) * 3 + (right >> 4)).to_u64()] + ((up & 15) << 8 | (back & 15) << 4 | (right & 15)).to_u64()
+                cost = c.tolls[index]
+                if strength - cost > 0.0 && c.taken_by[index] != explosion {
+                    c.taken_by[index] = explosion
+                    places.push(pos)
+                    if cost != 0.0 { c.has_blocks = true }
+                }
+            }
+            strength = strength - cost - STRIDE_COST
+            x += stride.x
+            y += stride.y
+            z += stride.z
+        }
+    }
+    places
+}
+
+fn BlastCells.index_of(mut c: BlastCells, tolls: [f32], chunks: Chunks, pos: BlockPos) -> u64 {
+    let (x, y, z) = ((pos.x - c.corner.x).to_u64(), (pos.y - c.corner.y).to_u64(), (pos.z - c.corner.z).to_u64())
+    c.page(tolls, chunks, x / 16, y / 16, z / 16) * SECTION_CELLS + (y & 15) * 256 + (z & 15) * 16 + (x & 15)
+}
+
+/// Whether nothing at all can stand between a box and the center. Then the center sees all of the box.
+fn BlastCells.is_clear(mut c: BlastCells, tolls: [f32], chunks: Chunks, box: entity.Box, center: entity.Spot) -> bool {
+    if !c.is_aimed { return false }
+    let low = BlockPos.under(entity.Spot { x: std.num.min(box.low.x, center.x - EDGE_DOUBT), y: std.num.min(box.low.y, center.y - EDGE_DOUBT), z: std.num.min(box.low.z, center.z - EDGE_DOUBT) })
+    // The points of a narrow box reach over its edge, see `Scene.exposure`.
+    let over = if box.high.x - box.low.x < 0.5 { 0.5 } else { 0.0 }
+    let high = BlockPos.under(entity.Spot { x: std.num.max(box.high.x + over, center.x) + EDGE_DOUBT, y: std.num.max(box.high.y, center.y) + EDGE_DOUBT, z: std.num.max(box.high.z + over, center.z) + EDGE_DOUBT })
+    let from = (low.x - c.corner.x, low.y - c.corner.y, low.z - c.corner.z)
+    let to = (high.x - c.corner.x, high.y - c.corner.y, high.z - c.corner.z)
+    if from.0 < 0 || from.1 < 0 || from.2 < 0 || to.0 > 47 || to.1 > 47 || to.2 > 47 { return false }
+    let wanted = ((1u64 << (to.0 + 1).to_u32()) - 1) ^ ((1u64 << from.0.to_u32()) - 1)
+    for y in from.1.to_u64()..=to.1.to_u64() {
+        for z in from.2.to_u64()..=to.2.to_u64() {
+            for x in (from.0 / 16).to_u64()..=(to.0 / 16).to_u64() {
+                let row = c.page(tolls, chunks, x, y / 16, z / 16) * ROWS + (y & 15) * 16 + (z & 15)
+                if c.filled[row].to_u64() & (wanted >> (16 * x).to_u32()) != 0 { return false }
+            }
+        }
+    }
+    true
+}

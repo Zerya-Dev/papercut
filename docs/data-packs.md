@@ -178,6 +178,7 @@ Our own families are in `packs/papercut/`.
 | `comparator` | | a fact: the strength that a comparator gives behind the block, instead of its power |
 | `picked` | `[]` | components and properties that the item has when a player picks the block, `*` for all components |
 | `left_in_creative` | `[]` | the same for a block that breaks in creative mode. Without any of it nothing falls out |
+| `when_shot` | `""` | what it does when a projectile hits it: `ring`, `tilt`, `signal`, `break`, `light` (a burning one lights it) or `press` (only one that sticks) |
 | `lacks` | `""` | what is missing until it does the same as in vanilla. Players may place it, MPT refuses it in scenes |
 
 A `"family"` in the file of the block itself decides first, then a family that names the block, then the one with the
@@ -265,7 +266,7 @@ and `young` each part counts for itself. A kind can also have everything in `mob
 
 | field | meaning |
 | --- | --- |
-| `sounds` | `volume`, `step_volume`; `category` (`neutral` or `hostile`); `small_fall`, `big_fall`, `swim` and `splash`, if they are not the usual ones. Without `sound_variants` also `ambient`, `hurt`, `death` and `step` |
+| `sounds` | `volume`, `step_volume`; `category` (`neutral` or `hostile`); `small_fall`, `big_fall`, `swim` and `splash`, if they are not the usual ones. Without `sound_variants` also `hurt`, `death`, `ambient` (without it the kind is silent) and `step` (without it the block below is heard) |
 | `variants`, `sound_variants` | `registry` with a file for each look or voice, for example `cow_variant`, and the `usual` one. Need the part `variant` |
 | `young.modifiers` | what changes the attributes of a young one that stays young: `attribute`, `id`, `amount` and `operation` |
 | `ambient_interval` | ticks until it can be heard again |
@@ -274,13 +275,15 @@ and `young` each part counts for itself. A kind can also have everything in `mob
 | `food` | items or tags that make it fall in love or grow. Needs the part `growth` |
 | `appears` | where a new one looks for a place: `on` a block of the tag, with `least_light`, so far `from_sea` or up to `below_sea` above it; `there` has another `on` for some `biomes`; it `likes` a block; one in `absent_one_in` stays away. For spawning during the game also `custom`, a rule of its own like `dark` or `slime`, with `home` for biomes with an exception; `liking` (`bright`, `dim` or `anything`), which also decides where it strolls; `most` of them at once in a chunk; and `most_light`, `never_on`, `within`, `under`, `over_water`, `on_firm`, `stays_on`, `one_in`, `is_peaceful`, `from_afar` and `room`, which `pkg/entity/arrival.blood` explains |
 | `unharmed_by` | what others would not begin in: `heat`, `wither_rose`, `berry_bush`, `cactus`, `powder_snow` |
+| `braves_falls` | it jumps down as deep as its health allows while it has a target |
+| `trophies` | the loot table that a charged one rolls about the first whom its explosion kills. Needs the part `creeper` |
 | `is_sketch` | the server does not have this kind, see below |
 | `equipment` | what is special about its [eight places](entities.md#what-mobs-hold-and-wear) `mainhand`, `offhand`, `feet`, `legs`, `chest`, `head`, `body` and `saddle`: `only_grown` (places that young ones cannot use), `by_hand` (a player fills them with a click), `from_dispensers` (dispensers fill them also if it does not pick up things), `sounds` (what it sounds like in place of the item, by the sound of the item), `refuses` (items or tags that it never picks up), `young_rider_refuses` (the same for a young one that rides) and `prefers` (better in its hand than all others) |
 | `riding` | who sits on it and how it sits itself, see below |
 | `path_costs` | by kinds of ground from `pkg/entity/step.blood`; below 0 the mob never goes there |
 
 `parts` lists what it has beyond other mobs: `growth` (it can be young), `love`, `variant`, `wool`, `eggs`, `steering` (a rider
-can make it rush, see `riding`) and `zombie` (young for good, doors, and how long it has been under water).
+can make it rush, see `riding`), `creeper` (it can explode and be charged) and `zombie` (young for good, doors, and how long it has been under water).
 
 `riding` has no counterpart in the facts of Minecraft, so its numbers are measured, with all the digits that vanilla has:
 
@@ -299,7 +302,8 @@ it), `hold` (one thing, always or with luck), `pieces` (armour, each by itself),
 and `coat` draw a field that no part has yet, `coat` by the biome. A few belong to one kind or its kin: `steed`, `load`, `horns`,
 `mouthful`, `rider`, `mount`, `passenger`, `caravan`, `boon`, `bulk`, `leader`, `bones`, `piglin`, `school` and `treat`. A number that ends in `by_strain` is multiplied by how hard the game is at that place, from 0 to 1.
 
-`habits` are what it does by itself, in this order: `grow_up` (needs `growth`), `calm_down` (love goes by, needs `love`),
+`habits` are what it does by itself, in this order: `swell` (counts up to the explosion and back at the very start of its turn, with a `sound`
+as it begins, needs `creeper`), `grow_up` (needs `growth`), `calm_down` (love goes by, needs `love`),
 `fall_slowly` (`share` is how much of its speed downwards it keeps in each tick), `lay_eggs` (rolls `loot_table` every `least`
 to `least + spread` ticks, needs `eggs`), `burn_by_day` (only for kinds in the tag `burn_in_daylight`; what is on its head
 protects it and wears), `tire_by_day` (in bright light it counts `ticks` more as idle) and `pick_up` (takes better things that lie beside it, if
@@ -309,14 +313,16 @@ protects it and wears), `tire_by_day` (in bright light it counts `ticks` more as
 goals are `float`, `panic`, `breed` (needs `growth` and `love`), `tempt` (with `items`), `follow_parent` (needs `growth`),
 `eat`, `stroll`, `look_at_player` (with `range`) and `look_around`. Those that walk have a `speed`, 1 if it is missing. `eat` takes the
 `plants` at its feet or the `turf` below, which becomes `leaves`; it begins in one of `one_in` passes over the goals, or `one_in_when_young`.
-Monsters have `attack` (raises its arms `arms_after` ticks, and `spreads_fire` when it burns), `break_door` (only on hard, needs `zombie`) and
+Monsters have `attack` (raises its arms `arms_after` ticks, `spreads_fire` when it burns, and only comes close if it is `harmless`), `swell` (stands and
+swells from `near` until the target is `far`, needs `creeper`), `break_door` (only on hard, needs `zombie`) and
 `trample_turtle_egg` (does nothing yet). Put goals into vanilla's order, because each draws random numbers.
 
 `targets` are goals too, up to 32, with a `priority` of their own. `nearest` looks for `kinds` in one of `one_in` passes; without `must_see` it
 finds them behind walls, and with `young_on_land` only young ones out of water. `hurt_by_target` goes for whoever hurt it,
-even unseen or far away, and calls the kinds in `alerts`.
+even unseen or far away, unless `spares` has the kind, and calls the kinds in `alerts`.
 
-`uses` are what an item does to it: `shear` (with `loot_table`) and `dye`, each with `items` and a `sound`.
+`uses` are what an item does to it: `shear` (with `loot_table`) and `dye`, each with `items` and a `sound`, and `ignite`,
+where `sounds` has other sounds for some of the `items`; dispensers cannot do that one.
 
 ```json
 {
@@ -333,6 +339,36 @@ New ones need code, see [entities.md](entities.md).
 A file with `"is_sketch": true` is a kind that new chunks have in Minecraft and Papercut has not: nobody can summon or meet it, but the
 generator looks for its places and draws its birth, because all mobs after it depend on that. It only needs `parts`, `appears` and
 `births`. Take the line out and add the rest, and the server has the kind. One without any file counts as a sketch with `basics`.
+
+## `projectile/<name>.json`
+
+A kind of projectile, see [entities.md](entities.md).
+
+| field | default | meaning |
+| --- | --- | --- |
+| `entity` | | the name without `minecraft:` |
+| `width`, `height`, `eye_height` | | in blocks |
+| `tracking_range`, `update_interval` | | in chunks and in ticks |
+| `item` | | what it is made of, and what clients see |
+| `other_items` | `[]` | more items that make one, like the coloured eggs |
+| `throw` | | only for items that a hand throws: `speed`, `spread` and `sound`. `by_player` hurts in the name of the thrower |
+| `flight` | | `gravity`, `drag`, `drag_in_water`. With `moves_first` it moves before drag and gravity, as arrows do |
+| `signal_ticks` | 8 | how long a target gives a signal after it |
+| `hits` | `[]` | what happens when it hits, in this order |
+
+| piece of `hits` | fields |
+| --- | --- |
+| `strike` | hurts by its speed: `harm`, a kind of damage, `damage` per block and tick, `sound` |
+| `hurt` | hurts by a fixed number: `harm`, `damage`, and `against` with other numbers for kinds of mobs |
+| `stick` | stays in a block: `life` in ticks, `shake`, `sound` |
+| `hatch` | brings young of `mob`: one time in `one_in`, and then `many` instead of one in `many_in` |
+| `teleport` | takes its owner there: `harm`, `damage`, `sound`, and with `guest_chance` a `guest` |
+| `burst` | shows its pieces and is gone |
+
+## `launcher/<name>.json`
+
+An item that is drawn and let go: `item`, `ammunition` (a tag), `usual` (what flies when a creative player has none), `speed`, `spread`,
+`ticks` until it is drawn, `least` (the pull below which nothing flies) and `sound`.
 
 ## `entity/<name>.json`
 

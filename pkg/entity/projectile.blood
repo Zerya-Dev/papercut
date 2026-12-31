@@ -1,0 +1,299 @@
+/// What flies until it meets something, like an arrow or a snowball. `docs/entities.md` says how to add a kind.
+namespace entity
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ProjectileFile {
+    entity: str, width: f32, height: f32, eye_height: f32, tracking_range: i32, update_interval: u32, item: str,
+    other_items: Vec<str> = [], throw: Option<Throw> = .None, flight: Flight, @std.Json(raw) hits: str = "[]",
+    signal_ticks: u32 = 8,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Flight {
+    gravity: f64,
+    /// What is left of the speed after a tick.
+    drag: f32, drag_in_water: f32,
+    /// It moves with the speed that it had, and loses some of it only then.
+    pub moves_first: bool = false,
+}
+
+/// How a player throws it from the hand, with a sound at his feet that may count as one of players.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Throw { pub speed: f64, pub spread: f64, pub sound: Label, pub by_player: bool = false }
+
+/// What it does to whom or what it meets. A kind has them in the order of its file, and each knows whether it is meant.
+@derive(Choice)
+pub enum Impact {
+    Strike(ImpactStrike), Hurt(ImpactHurt), Stick(ImpactStick), Burst(ImpactBurst), Hatch(ImpactHatch), Teleport(ImpactTeleport),
+}
+
+/// Hurts somebody by its own damage and by how fast it is. Whoever does not take it throws it back.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactStrike { pub harm: str, pub damage: f64, pub sound: Label }
+
+/// Hurts somebody, and pushes him even where it does no damage.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactHurt { pub harm: str, pub damage: f32 = 0.0, pub against: Map<str, f32> = Map.new() }
+
+/// Stays in a block for `life` ticks. Nobody picks it up while it shakes.
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Stick { pub life: i32, pub shake: u8 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactStick { life: i32, shake: u8, pub sound: Label }
+
+/// Players see the pieces of its item.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactBurst {}
+
+/// One time in `one_in` a young one comes out, and of those one time in `many_in` it is `many`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactHatch { pub mob: str, pub one_in: i32, pub many_in: i32, pub many: i32 }
+
+/// Its owner comes to where it was, which hurts a player, and sometimes `guest` comes to where he was.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ImpactTeleport { pub harm: str, pub damage: f32, pub guest: str, pub guest_chance: f32, pub sound: Label }
+
+pub struct ProjectileKind {
+    pub name: str,
+    pub half: f64,
+    pub height: f64,
+    pub eye_height: f64,
+    pub sight: Sight,
+    /// The number of the item that it was.
+    pub item: u16,
+    /// Others that become one too.
+    other_items: Vec<u16> = [],
+    pub throw: Option<Throw> = .None,
+    pub flight: Flight,
+    pub hits: Vec<Impact>,
+    /// How it stays in blocks, if it does.
+    pub stick: Option<Stick> = .None,
+    /// The damage of one that nobody made stronger.
+    pub damage: f64 = 0.0,
+    /// How long a target gives a signal after it was hit.
+    pub signal_ticks: u32,
+}
+
+/// What its viewers need to know of its kind.
+@derive(Copy)
+pub struct Sight {
+    /// Its number in the registry `entity_type`.
+    pub type: u16,
+    /// In blocks.
+    pub range: f64,
+    /// Ticks from one word about it to the next.
+    pub pause: u32,
+    pub shows_item: bool,
+}
+
+/// Adds a kind of projectile from its file. The kinds of damage must be there already.
+pub fn Rules.add_projectile(mut r: Rules, text: [u8], known: item.Registries) fails { BadKind } {
+    let file: ProjectileFile = try { std.json.decode_bytes<ProjectileFile>(text)? } catch {
+        bad => fail wrong(bad.field ?? "", bad.format_in(text))
+    }
+    let name = file.entity
+    if file.update_interval == 0 { fail wrong("update_interval", "$name: update_interval begins at 1") }
+    let type = known.number("entity_type", "minecraft:$name") ?? { fail wrong("entity", "there is no entity $name") }
+    let made_of = known.number("item", file.item) ?? { fail wrong("item", "$name: there is no item ${file.item}") }
+    let kind = ProjectileKind {
+        name: name.clone(), half: (file.width / 2.0).to_f64(), height: file.height.to_f64(), eye_height: file.eye_height.to_f64(),
+        sight: Sight { type: type.to_u16(), range: (file.tracking_range * 16).to_f64(), pause: file.update_interval, shows_item: true }, item: made_of.to_u16(), flight: file.flight, hits: [], signal_ticks: file.signal_ticks,
+    }
+    for other in file.other_items { kind.other_items.push((known.number("item", other) ?? { fail wrong("other_items", "$name: there is no item $other") }).to_u16()) }
+    if file.throw is .Some(throw) { kind.throw = .Some(Throw { speed: throw.speed, spread: throw.spread, sound: throw.sound.in_list(mut r.sounds), by_player: throw.by_player }) }
+    for entry in entries_of(file.hits, "hit")? {
+        let impact = entry.choose<Impact>("hits")?
+        match impact {
+            .Strike(strike) => {
+                r.check_harm(strike.harm)?
+                kind.damage = strike.damage
+            },
+            .Hurt(hurt) => r.check_harm(hurt.harm)?,
+            .Stick(stick) => {
+                kind.stick = .Some(Stick { life: stick.life, shake: stick.shake })
+                kind.sight.shows_item = false
+            },
+            .Teleport(teleport) => r.check_harm(teleport.harm)?,
+            .Hatch(hatch) => if hatch.one_in < 1 || hatch.many_in < 1 { fail wrong("hits", "$name: one_in and many_in begin at 1") },
+            .Burst(_) => {},
+        }
+        kind.hits.push(r.with_sounds(impact))
+    }
+    if r.find_projectile(name) is .Some(_) { fail wrong("entity", "there are two files for $name") }
+    r.projectiles.push(kind)
+}
+
+fn Rules.with_sounds(mut r: Rules, move impact: Impact) -> Impact {
+    match move impact {
+        .Strike(strike) => .Strike(ImpactStrike { sound: strike.sound.in_list(mut r.sounds), ..strike }),
+        .Stick(stick) => .Stick(ImpactStick { sound: stick.sound.in_list(mut r.sounds), ..stick }),
+        .Teleport(teleport) => .Teleport(ImpactTeleport { sound: teleport.sound.in_list(mut r.sounds), ..teleport }),
+        other => other,
+    }
+}
+
+fn Rules.check_harm(r: Rules, name: str) fails { BadKind } { if r.find_harm(name) is .None { fail wrong("hits", "there is no damage type $name") } }
+
+pub fn Rules.find_projectile(r: Rules, name: str) -> Option<u16> { .Some(r.projectiles.find_index({ k => k.name == name })?.to_u16()) }
+
+/// What this item becomes when it is thrown or shot.
+pub fn Rules.projectile_of(r: Rules, thing: u16) -> Option<u16> {
+    .Some(r.projectiles.find_index({ k => k.item == thing || k.other_items.contains(thing) })?.to_u16())
+}
+
+/// The number of a sound for `Event.Sound`.
+pub fn Rules.add_sound(mut r: Rules, name: str) -> u16 { place_in(mut r.sounds, name) }
+
+/// Gives these kinds the first numbers, in this order. Says which one is missing.
+pub fn Rules.put_projectiles_first(mut r: Rules, names: [str]) -> Option<str> {
+    for i in 0..names.len() {
+        let at = r.projectiles.find_index({ k => k.name == names[i] }) ?? { return .Some(names[i].clone()) }
+        r.projectiles.swap(i, at)
+    }
+    .None
+}
+
+/// Who may take it out of a block.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Pickup {
+    Nobody, Anybody,
+    /// Only in creative mode, and he gets nothing.
+    Creative,
+}
+
+/// What makes one projectile different from another one of its kind.
+@derive(Copy, Eq, Show, bind.Pack)
+pub struct Shot {
+    pub kind: u16,
+    /// The UUID of whoever shot it, or `NO_OWNER`.
+    pub owner: (u64, u64) = NO_OWNER,
+    /// It was away from him once and can hit him now.
+    pub has_left_owner: bool = false,
+    pub has_been_shot: bool = false,
+    pub has_gravity: bool = true,
+    pub plight: Plight = Plight.new(),
+    pub damage: f64 = 0.0,
+    pub is_critical: bool = false,
+    /// It flies on through so many.
+    pub pierces: u8 = 0,
+    pub pickup: Pickup = .Nobody,
+    /// It stays in this block.
+    pub in_ground: bool = false,
+    pub state: u16 = 0,
+    pub life: i32 = 0,
+    pub shake: u8 = 0,
+}
+
+pub struct Projectile {
+    pub id: i32,
+    pub uuid: (u64, u64),
+    pub body: Body,
+    pub shot: Shot,
+    pub random: Random,
+    /// Ticks in which it has moved.
+    pub ticks: i32 = 0,
+    /// Where it began and how fast, which is what players see first.
+    pub born: (Spot, Spot),
+    pub born_turn: (f32, f32),
+    /// Where it was before this tick.
+    pub before: Spot,
+    was_in_water: bool = false,
+    pub stack: item.Stack = item.Stack {},
+    /// What shot it.
+    pub weapon: item.Stack = item.Stack {},
+    pub sight: Sight,
+    /// The number of its owner while he was there at its birth, or 0.
+    pub owner_id: i32 = 0,
+    /// Whom it went through.
+    passed: Vec<i32> = [],
+    pub is_out: bool = false,
+    /// What only a file knows about it.
+    extra: Vec<u8> = [],
+}
+
+/// They are in the order of their numbers.
+pub struct Projectiles {
+    pub list: Vec<Projectile> = [],
+    /// What others have to know. The world puts it to the events of the mobs.
+    pub events: Vec<Event> = [],
+    /// Who left the world since somebody asked.
+    pub strays: Vec<Projectile> = [],
+    priv solids: Vec<Box> = [],
+    priv near: Vec<u32> = [],
+    priv has_gone: bool = false,
+}
+
+pub fn Projectiles.new() -> Projectiles { Projectiles {} }
+
+pub fn Projectiles.is_empty(p: Projectiles) -> bool { p.list.is_empty() }
+
+pub fn Projectiles.len(p: Projectiles) -> u64 { p.list.len() }
+
+/// The place of a projectile in `list`.
+pub fn Projectiles.find(p: Projectiles, id: i32) -> Option<u64> {
+    let (low, high) = (0u64, p.list.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if p.list[middle].id < id { low = middle + 1 } else { high = middle }
+    }
+    if low < p.list.len() && p.list[low].id == id && !p.list[low].is_out { .Some(low) } else { .None }
+}
+
+/// What a new one is, before it is anywhere.
+pub struct ProjectileBirth { pub id: i32, pub uuid: (u64, u64), pub at: Spot, pub velocity: Spot = Spot {}, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0, pub seed: i64 }
+
+/// Its place in the list. Whoever has the greatest number is the last.
+pub fn Projectiles.add(mut p: Projectiles, rules: Rules, b: ProjectileBirth, shot: Shot, stack: item.Stack) -> u64 {
+    let kind = rules.projectiles[shot.kind.to_u64()]
+    let random = Random.new(b.seed)
+    skip_uuid(mut random)
+    let body = Body { at: b.at, velocity: b.velocity, yaw: b.yaw, pitch: b.pitch, half: kind.half, height: kind.height, is_thing: true }
+    p.list.push(Projectile { id: b.id, uuid: b.uuid, body, shot, random, born: (b.at, b.velocity), born_turn: (b.yaw, b.pitch), before: b.at, sight: kind.sight, stack })
+    p.list.len() - 1
+}
+
+/// The place stays in the list until `sweep`.
+pub fn Projectiles.end(mut p: Projectiles, i: u64) {
+    p.list[i].is_out = true
+    p.has_gone = true
+}
+
+/// It leaves the world, and somebody keeps it with its chunk.
+pub fn Projectiles.stray(mut p: Projectiles, i: u64) {
+    p.strays.push(p.list[i].clone())
+    p.end(i)
+}
+
+pub fn Projectiles.sweep(mut p: Projectiles) {
+    if !std.mem.replace(mut p.has_gone, false) { return }
+    p.list.retain { one => !one.is_out }
+}
+
+pub fn Projectiles.hash(p: Projectiles) -> u64 {
+    let sum = Digest { sum: p.list.len() }
+    for one in p.list {
+        let shot = one.shot
+        sum.add_two(one.id, one.ticks)
+        one.body.digest(mut sum)
+        sum.add_floats(one.body.yaw, one.body.pitch)
+        sum.add(one.random.state())
+        sum.add(shot.owner.0 ^ shot.owner.1)
+        sum.add(shot.damage.to_bits())
+        sum.add(shot.plight.code())
+        sum.add_two(shot.life, shot.state.to_i32() << 16 | shot.shake.to_i32() << 8 | shot.pierces.to_i32())
+        sum.add(flag(shot.has_left_owner, 0) | flag(shot.has_been_shot, 1) | flag(shot.is_critical, 2) | flag(shot.in_ground, 3) | flag(one.was_in_water, 4) | flag(shot.has_gravity, 5))
+        sum.add(one.passed.len())
+    }
+    sum.sum
+}

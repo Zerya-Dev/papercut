@@ -68,6 +68,8 @@ pub struct Entities {
     priv turn: Option<Turn> = .None,
     pub wish: Option<Wish> = .None,
     pub is_granted: bool = false,
+    /// Who left the world since somebody asked, as they were.
+    pub strays: Vec<KeptMob> = [],
 }
 
 /// A fall of a vehicle, for the player on it.
@@ -250,7 +252,7 @@ fn Kind.values(kind: Kind, tuning: Tuning) -> [f64; 14] {
 pub fn Entities.speak(mut e: Entities, rules: Rules, id: i32) {
     let .Some(i) = e.find(id) else { return }
     let kind = rules.kinds[e.lives[i].kind.to_u64()]
-    e.lives[i].cry(kind.cries(e.lives[i].parts).ambient, e.bodies[i], kind, mut e.events)
+    if kind.cries(e.lives[i].parts).ambient is .Some(sound) { e.lives[i].cry(sound, e.bodies[i], kind, mut e.events) }
 }
 
 /// What everything about the mob with this number follows from.
@@ -312,6 +314,11 @@ pub fn Entities.hurt(mut e: Entities, rules: Rules, i: u64, hit: Hit, shelf: Opt
 pub fn Entities.ignite(mut e: Entities, rules: Rules, i: u64, ticks: i32) {
     let nature = e.lives[i].nature(rules.kinds[e.lives[i].kind.to_u64()], .None)
     e.lives[i].plight.ignite(nature, ticks)
+}
+
+pub fn Entities.throw(mut e: Entities, i: u64, push: Spot) {
+    e.bodies[i].velocity = e.bodies[i].velocity.plus(push)
+    e.lives[i].is_thrown = true
 }
 
 pub fn Entities.knock_back(mut e: Entities, rules: Rules, i: u64, strength: f64, yaw: f32) {
@@ -384,7 +391,7 @@ fn Entities.begin_turn<T: Terrain>(mut e: Entities, s: Scene<T>, id: i32, mut ou
         let i = e.next_turn
         e.next_turn += 1
         let turn = e.begin_own(s, i, mut out)
-        if turn.is_some() { return turn }
+        if turn.is_some() || out.wish.is_some() { return turn }
         if !e.waiting.is_empty() {
             let ride = e.begin_ride(s, mut out)
             if ride.is_some() || out.wish.is_some() { return ride }
@@ -400,14 +407,30 @@ fn Entities.begin_own<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut out:
     if e.lives[i].is_out { return .None }
     let is_riding = !e.rides.is_empty() && e.rides.vehicle_of(e.lives[i].id).is_some()
     if !s.outlives(mut e.lives[i], e.bodies[i], s.rules.kinds[e.lives[i].kind.to_u64()], is_riding) {
-        e.lives[i].is_out = true
-        e.has_gone = true
-        if !e.rides.is_empty() { e.leave_tower(s, i, mut out.events) }
-        out.events.push(.Gone { id: e.lives[i].id })
+        e.depart(s, i, mut out.events)
         return .None
     }
-    if is_riding || !s.is_active(whole(at.x), whole(at.z)) { return .None }
-    let around = s.wake(mut e.lives[i], mut e.bodies[i], s.rules.kinds[e.lives[i].kind.to_u64()], mut out.events)
+    if is_riding { return .None }
+    if !s.is_active(whole(at.x), whole(at.z)) {
+        if !s.holds(at) { e.stray(s, i, mut out.events) }
+        return .None
+    }
+    e.wake(s, i, mut out)
+}
+
+/// Nothing if a habit already left a wish.
+@inline(always)
+fn Entities.wake<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut out: Out) -> Option<Turn> {
+    let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+    let at = e.bodies[i].at
+    if kind.opens_turns {
+        for habit in kind.habits { habit.open_turn(mut e.lives[i], e.bodies[i], kind, mut out) }
+        if out.wish.is_some() {
+            e.turn = .Some(Turn { i, at, around: Surroundings {}, after: .Some(.Start) })
+            return .None
+        }
+    }
+    let around = s.wake(mut e.lives[i], mut e.bodies[i], kind, mut out.events)
     .Some(Turn { i, at, around })
 }
 
@@ -417,7 +440,8 @@ fn Entities.begin_ride<T: Terrain>(mut e: Entities, s: Scene<T>, mut out: Out) -
     while e.waiting.try_pop() is .Some(id) {
         let .Some(vehicle) = e.rides.vehicle_of(id) else {
             // It just lost the one it was born on, and has a turn of its own.
-            if e.find(id) is .Some(i) && e.begin_own(s, i, mut out) is .Some(turn) { return .Some(turn) }
+            let turn: Option<Turn> = if e.find(id) is .Some(i) { e.begin_own(s, i, mut out) } else { .None }
+            if turn.is_some() || out.wish.is_some() { return turn }
             continue
         }
         let .Some(i) = e.find(id) else {
@@ -429,8 +453,7 @@ fn Entities.begin_ride<T: Terrain>(mut e: Entities, s: Scene<T>, mut out: Out) -
         e.bodies[i].velocity = Spot {}
         let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
         if e.sheds(s.rules, vehicle) && s.surroundings(e.bodies[i], e.lives[i].eye_height(kind)).eyes_in_water { e.dismount(s, id) }
-        let around = s.wake(mut e.lives[i], mut e.bodies[i], kind, mut out.events)
-        return .Some(Turn { i, at: e.bodies[i].at, around })
+        return e.wake(s, i, mut out)
     }
     .None
 }
@@ -453,6 +476,10 @@ fn Entities.end_ride<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64) {
 fn Entities.go_on<T: Terrain>(mut e: Entities, s: Scene<T>, turn: Turn, mut random: Random, mut out: Out) {
     let i = turn.i
     let kind = s.rules.kinds[e.lives[i].kind.to_u64()]
+    if turn.after is .Some(.Start) {
+        e.depart(s, i, mut out.events)
+        return
+    }
     let first_habit: u64 = 0
     if turn.after is .Some(.Habit(asker)) {
         kind.habits[asker].hears(e.is_granted, mut e.lives[i], e.bodies[i], kind, mut out.events)
@@ -488,11 +515,30 @@ fn Entities.go_on<T: Terrain>(mut e: Entities, s: Scene<T>, turn: Turn, mut rand
     if out.wish.is_some() { return }
     let is_free = e.rides.is_empty() || !e.carries_mob(e.lives[i].id)
     e.minds[i].turn_body(e.bodies[i], turn.at, is_free)
-    if e.lives[i].is_out {
-        e.has_gone = true
-        if !e.rides.is_empty() { e.leave_tower(s, i, mut out.events) }
-        out.events.push(.Gone { id: e.lives[i].id })
-    } else if !e.rides.is_empty() { e.end_ride(s, i) }
+    if e.lives[i].is_out { e.depart(s, i, mut out.events) } else if !e.rides.is_empty() { e.end_ride(s, i) }
+    if e.sections.take_moved() && s.loses(turn.at, e.bodies[i].at) { e.stray(s, i, mut out.events) }
+}
+
+/// It leaves the world for ever.
+@cold
+fn Entities.depart<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
+    e.lives[i].is_out = true
+    e.has_gone = true
+    if !e.rides.is_empty() { e.leave_tower(s, i, mut events) }
+    events.push(.Gone { id: e.lives[i].id })
+}
+
+/// It leaves the world with everybody above it, and somebody keeps them with their chunk. Riders and whoever carries a
+/// player stay.
+@cold
+fn Entities.stray<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut events: Vec<Event>) {
+    let id = e.lives[i].id
+    let .Some(shelf) = s.shelf else { return }
+    if e.lives[i].is_out || !e.rides.is_empty() && (e.rides.vehicle_of(id).is_some() || e.players_above(id) > 0) { return }
+    e.strays.push(e.kept(s.rules, shelf, i))
+    std.mem.swap(mut e.events, mut events)
+    e.take_tower(id)
+    std.mem.swap(mut e.events, mut events)
 }
 
 /// Everybody above it falls as far as it did.
@@ -503,7 +549,9 @@ fn Entities.jolt_riders<T: Terrain>(mut e: Entities, s: Scene<T>, i: u64, mut ev
     let matter = s.facts_at(s.cell_below(e.bodies[i], LANDING_DEPTH)).matter
     for id in e.rides.above(e.lives[i].id) {
         if e.find(id) is .Some(k) {
-            let _ = s.suffer_fall(mut e.lives[k], mut e.bodies[k], s.rules.kinds[e.lives[k].kind.to_u64()], matter, height, mut events)
+            let kind = s.rules.kinds[e.lives[k].kind.to_u64()]
+            let _ = s.suffer_fall(mut e.lives[k], mut e.bodies[k], kind, matter, height, mut events)
+            e.lives[k].feel_landing(kind, matter, height)
         } else { e.jolts.push(Jolt { person: id, height, matter }) }
     }
 }
@@ -562,7 +610,7 @@ fn Scene.wake<T: Terrain>(s: Scene<T>, mut l: Life, mut body: Body, kind: Kind, 
         l.silence += 1
         if l.random.below(1000) < silence {
             l.silence = -kind.ambient_interval
-            l.cry(kind.cries(l.parts).ambient, body, kind, mut events)
+            if kind.cries(l.parts).ambient is .Some(sound) { l.cry(sound, body, kind, mut events) }
         }
     }
     if !l.gear.is_empty() && s.shelf is .Some(shelf) { l.notice_gear(mut body, kind, shelf, mut events) }

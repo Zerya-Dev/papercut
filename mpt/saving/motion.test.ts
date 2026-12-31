@@ -223,3 +223,17 @@ test("item: loot goes on where it stopped", { timeout: 60_000 }, async ({ scene,
     await player.join()
   }
 })
+
+test("tnt: burns on after a stop in the air and one on the ground", { timeout: 60_000 }, async ({ scene, player, server, step, check }) => {
+  await scene.floor("stone", { size: 9 })
+  await scene.spawn("tnt", "0.5 4 0.5", '{Motion:[0.1d,0.2d,0d],fuse:200,explosion_power:6f,block_state:"stone",Silent:1b,owner:[I;1,2,3,4]}')
+  for (const stop of ["in the air", "on the ground"]) {
+    await step(stop === "in the air" ? 5 : 30)
+    await server.restart()
+    await player.join()
+    await step(2)
+    for (const field of ["fuse", "Pos", "Motion", "explosion_power", "block_state", "Silent", "owner"]) await player.command(`data get entity @e[type=tnt,limit=1] ${field}`)
+    await step(1)
+    check(stop, player.messageKeys())
+  }
+})

@@ -1,0 +1,149 @@
+/// What a block does when a projectile hits it, as `when_shot` of its family says.
+namespace world
+
+@derive(Copy, Eq)
+enum WhenShot { Nothing, Rings, Tilts, Signals, Breaks, Lights, Pressed }
+
+/// `ring`, `tilt`, `signal`, `break`, `light` or `press`.
+fn read_when_shot(sheet: Sheet) -> WhenShot fails { pack.BadPack } {
+    match sheet.text("when_shot", "")? {
+        "" => .Nothing,
+        "ring" => .Rings,
+        "tilt" => .Tilts,
+        "signal" => .Signals,
+        "break" => .Breaks,
+        "light" => .Lights,
+        "press" => .Pressed,
+        _ => fail sheet.bad("when_shot", "nothing happens like this when it is shot"),
+    }
+}
+
+/// The projectile is still on its way: what it does itself comes after this.
+fn World.answer_shot(mut w: World, blocks: Blocks, i: u64, dent: entity.Dent, state: BlockState, owner: Option<Entity>) {
+    let pos = BlockPos { x: dent.cell.x, y: dent.cell.y, z: dent.cell.z }
+    match blocks.kind(state).when_shot {
+        .Nothing | .Pressed => {},
+        .Rings => w.ring_bell(blocks, pos, state, dent),
+        .Tilts => if blocks.property(state, "tilt") != .Some("full") {
+            w.tilt_leaf(blocks, pos, state, "full")
+            w.schedule_tick(pos, blocks.kind(state).block, TILTED_TICKS, PRIORITY_NORMAL)
+        },
+        .Signals => w.hit_target(blocks, pos, state, dent, blocks.entities.projectiles[w.projectiles.list[i].shot.kind.to_u64()].signal_ticks),
+        .Breaks => if w.shots.break_blocks && w.may_change_blocks(owner) { w.shatter_shot(blocks, pos, state) },
+        .Lights => if w.projectiles.list[i].shot.plight.is_alight && w.may_change_blocks(owner) { w.light_shot(blocks, pos, state, w.projectiles.list[i].shot.owner) },
+    }
+}
+
+fn World.may_change_blocks(w: World, owner: Option<Entity>) -> bool {
+    match owner {
+        .None => true,
+        .Some(.Player { id }) => w.players.find_index({ p => p.id == id }) is .Some(i) && !(w.players[i].mode is .Adventure | .Spectator),
+        .Some(_) => w.mobs_grief,
+    }
+}
+
+const BELL_SOUND: str = "block.bell.use"
+const BELL_VOLUME: f32 = 2.0
+const BELL_SWINGS: u8 = 1
+/// Above it hangs only what the bell hangs from.
+const TOP_OF_BELL: f32 = 0.8124
+
+fn World.ring_bell(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, dent: entity.Dent) {
+    let side = Face.from_index(dent.side)
+    if side is .Down | .Up || (dent.at.y - pos.y.to_f64()).to_f32() > TOP_OF_BELL { return }
+    let along = side.is_same_axis(blocks.kind(state).face(state))
+    let rings = match blocks.property(state, "attachment") ?? "" {
+        "floor" => along,
+        "ceiling" => true,
+        _ => !along,
+    }
+    if !rings { return }
+    w.outputs.push(.BlockHeard { pos, sound: BELL_SOUND, volume: BELL_VOLUME, pitch: 1.0 })
+    w.outputs.push(.BlockActed { pos, state, action: BELL_SWINGS, value: dent.side })
+}
+
+const TILTED_TICKS: u32 = 100
+
+fn World.tilt_leaf(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, tilt: str) {
+    w.change(blocks, pos, blocks.with_text(state, "tilt=$tilt"), .Ordinary)
+    let sound = if tilt == "none" { "block.big_dripleaf.tilt_up" } else { "block.big_dripleaf.tilt_down" }
+    w.outputs.push(.BlockHeard { pos, sound, volume: 1.0, pitch: w.random.float() * 0.4 + 0.8 })
+}
+
+fn World.raise_leaf(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    if !w.is_held(blocks, pos, state) { w.fall_off(blocks, pos) } else if blocks.property(state, "tilt") != .Some("none") { w.tilt_leaf(blocks, pos, state, "none") }
+}
+
+fn World.hit_target(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, dent: entity.Dent, ticks: u32) {
+    let kind = blocks.kind(state)
+    if w.schedule.is_waiting(pos, kind.block) { return }
+    let far = match Face.from_index(dent.side) {
+        .Down | .Up => std.num.max(off_middle(dent.at.x), off_middle(dent.at.z)),
+        .North | .South => std.num.max(off_middle(dent.at.x), off_middle(dent.at.y)),
+        .West | .East => std.num.max(off_middle(dent.at.y), off_middle(dent.at.z)),
+    }
+    let power = (FULL_POWER.to_f64() * std.num.clamp((0.5 - far) / 0.5, 0.0, 1.0)).ceil().to_u8()
+    w.set_target(blocks, pos, state, std.num.max(power, 1))
+    w.schedule_tick(pos, kind.block, ticks, PRIORITY_NORMAL)
+}
+
+/// How far it is from the middle of its block on this axis.
+fn off_middle(at: f64) -> f64 { (at - at.floor() - 0.5).abs() }
+
+fn World.set_target(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, power: u8) {
+    let kind = blocks.kind(state)
+    if kind.get(kind.power, state) == power { return }
+    w.change(blocks, pos, kind.with(state, kind.power, power), .Ordinary)
+    w.tell_round(blocks, pos)
+}
+
+fn World.shatter_shot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState) {
+    let broken = if blocks.property(state, "cracked").is_some() { blocks.with_text(state, "cracked=true") } else { state }
+    w.outputs.push(.BlockBroken { player: .None, pos, state: broken })
+    for stack in w.roll_loot(blocks, pos, broken, item.Stack {}, true) { w.leave_at_block(blocks, pos, stack) }
+    w.remove(blocks, pos)
+}
+
+fn World.light_shot(mut w: World, blocks: Blocks, pos: BlockPos, state: BlockState, by: (u64, u64)) {
+    let kind = blocks.kind(state)
+    if kind.behavior == .Tnt {
+        let _ = w.light_tnt(blocks, pos, by)
+        return
+    }
+    if kind.is(kind.lit, state) || kind.is(kind.water, state) { return }
+    let next = kind.with_flag(state, kind.lit, true)
+    if next != state { w.change(blocks, pos, next, .Ordinary) }
+}
+
+/// An arrow presses the buttons that it touches.
+fn World.press_shot(mut w: World, blocks: Blocks, i: u64) {
+    let area = w.projectiles.list[i].body.box()
+    let (low, high) = (BlockPos.under(area.low), BlockPos.under(area.high))
+    for x in low.x..high.x + 1 {
+        for y in low.y..high.y + 1 {
+            for z in low.z..high.z + 1 {
+                let pos = BlockPos { x, y, z }
+                let state = w.chunks.get(pos)
+                let kind = blocks.kind(state)
+                if kind.when_shot != .Pressed || kind.is(kind.powered, state) || !blocks.touches(state, pos, area) { continue }
+                w.set_switch(blocks, pos, state, true)
+                w.schedule_tick(pos, kind.block, kind.delay, PRIORITY_NORMAL)
+                w.sound(blocks, .None, pos, state, true)
+            }
+        }
+    }
+}
+
+/// Whether the outline of this block meets the area.
+fn Blocks.touches(blocks: Blocks, state: BlockState, pos: BlockPos, area: entity.Box) -> bool {
+    let corner = blocks.corner(state, pos)
+    blocks.shapes.boxes[blocks.facts(state).outline.to_u64()].any({ b =>
+        let one = b.at(corner)
+        one.low.x < area.high.x && one.high.x > area.low.x && one.low.y < area.high.y && one.high.y > area.low.y && one.low.z < area.high.z && one.high.z > area.low.z
+    })
+}
+
+fn World.is_held_down(w: World, blocks: Blocks, pos: BlockPos, state: BlockState) -> bool {
+    if blocks.kind(state).when_shot != .Pressed || w.projectiles.is_empty() { return false }
+    w.projectiles.list.any({ one => !one.is_out && blocks.entities.projectiles[one.shot.kind.to_u64()].stick.is_some() && blocks.touches(state, pos, one.body.box()) })
+}

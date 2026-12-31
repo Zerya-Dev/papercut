@@ -22,7 +22,7 @@ Only what no kind does yet needs code:
   something that Papercut has not got yet. `Birth.note` keeps what no part can hold, only for comparisons with vanilla. What a mob draws from its own source, it draws in `Entities.add`.
 - **Habits** are what a mob does by itself, like growing up. A new one is a file in `pkg/entity/habits/` with a struct for its
   numbers in JSON, a variant of `Habit`, and its arms in `habits.blood`. They act at the end of the turn
-  (`end_turn`) or just before the mob thinks (`before_thinking`). One that acts at another point needs a function like those.
+  (`end_turn`), at its very start (`open_turn`, only if `Habit.opens_turn`), after a fall (`land`) or just before the mob thinks (`before_thinking`). One that acts at another point needs a function like those.
 - **Goals** are what a mob decides. A new one is a file in `pkg/entity/goals/` with a struct for its numbers, `wants` (does it
   begin, does it go on) and `does` (start, act, stop), a variant of `Task`, and its arms in `goals.blood`. `Memo` is what
   it remembers, also while it does not run. In the file they stand in the order in which vanilla asks them, which is the order of their
@@ -120,6 +120,46 @@ hears from a neighbour, so sand that hangs in the air of a generated world stays
 
 `World.water_on_way` is where water ends a fall, and `is_beside_water` where it hardens concrete powder.
 
+## TNT
+
+`pkg/entity/tnt.blood` moves TNT that burns and counts its fuse. `pkg/world/tnt.blood` has every way to light it: `light_tnt` for a
+block that goes, `prime` for a cell where none is any more. Falling blocks and TNT take turns by their numbers in `run_loose_blocks`,
+and mobs, items and orbs act in between.
+
+## Projectiles
+
+A kind is a file in a data pack: its numbers, how it is thrown, and `hits`, the pieces that run in order when it hits. The fields are in
+[data-packs.md](data-packs.md). A bow is a file in `launcher`. Code is only needed for a hit that no piece does yet: a struct in
+`pkg/entity/projectile.blood`, a variant of `Impact`, and its arm in `pkg/world/projectile_hits.blood`.
+
+- `pkg/entity/flight.blood` flies one tick and says what is in the way. It changes nothing else, and it has vanilla's digits.
+- `pkg/world/projectiles.blood` gives turns, by number among falling blocks and TNT, and knows owners.
+- `pkg/world/shots.blood` has all who shoot: hands, bows and dispensers.
+- `pkg/world/shot_blocks.blood` is what blocks do when they are hit. `when_shot` in the block's family names it, so a projectile never
+  asks which block it hit.
+
+## Explosions
+
+`World.explode` in `pkg/world/blast.blood` takes a `Blast`: where, how strong, whether TNT, a mob or a block explodes, and who did it.
+It knows nothing of TNT, so a new source only makes a `Blast`. `BlastCause` decides which rules count for the blocks.
+
+- `rays.blood` finds the cells. Each ray draws one number, so the state of the world's random numbers afterwards does not depend on
+  what stands around. `Blocks.shelter` holds what a ray pays, by state.
+- `blown.blood` hurts and throws. `Scene.exposure` in `pkg/entity` counts how much of a body the center sees.
+- `World.raze` takes the blocks, in the order of a Java `HashSet` (`hash_order.blood`) that is shuffled then. Every drop, and every
+  slot of a container, draws its place even if nothing is there.
+
+Many explosions in one tick share work, and all of it ends with `World.end_blasts`:
+
+- `pkg/entity/crowd.blood`: TNT with the same place and velocity is thrown as one. Whatever else touches TNT during the turns has to
+  call `PrimedTnts.leave` first, because until then its velocity in the list is an old one.
+- `blast_cells.blood` keeps what rays pay in the cells around, and reads `World.changes` to see what is different since.
+- `blast_heart.blood` knows which cells rays take first while there is only air, so they start behind these.
+
+`World.short_ways` turns this off. `short_ways_tests.blood` compares random scenes with and without it, to the last digit.
+
+What a moving piston does to anything is in `pkg/entity/push.blood`, and what honey does in `honey.blood`.
+
 ## Players
 
 Mobs and items are saved with their chunk, and players in files of their own, see `pkg/save`. A mob that comes back has a new
@@ -151,4 +191,5 @@ What players see is compared by the MPT tests `cow`, `breeding`, `entities`, `fa
 behind players with wheat. Finding ways and pushing each other cost the most. `falling 32` measures a cube of 32 × 32 ×
 32 blocks of sand that falls. A block that falls straight down through air takes a short way, `Scene.fall_freely`, which
 has to give the same numbers as `move_body`. `drops packed resting 10000 80` lays 10,000 stacks down, 100 on
-each block, and ticks 80 times; `measure.main` names the other cases.
+each block, and ticks 80 times; `tnt 1000` lets so much TNT
+explode in one place, in water and in stone, and `tnt block` lights a block of 50 × 10 × 50 in one corner. `measure.main` names the other cases.

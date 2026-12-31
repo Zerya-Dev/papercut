@@ -159,6 +159,13 @@ public final class World {
         return Mobs.describe(overworld);
     }
 
+    Object random(JsonObject params) throws RequestError {
+        if (params.has("seed")) {
+            overworld.getRandom().setSeed(Driver.parseSeed(params));
+        }
+        return Map.of("random", Mobs.state(overworld.getRandom()));
+    }
+
     Object spawnInChunk(JsonObject params) throws RequestError {
         return Spawning.inChunk(overworld, params);
     }

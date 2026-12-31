@@ -92,6 +92,8 @@ export interface Player {
   useAhead(reach: number): Promise<void>
   /** A right click into the air with the other hand. */
   useOffhand(): Promise<void>
+  /** Lets go of the item in use, such as a drawn bow. */
+  release(): Promise<void>
   /** What this player sees at a position now. */
   block(pos: string): string
   /** A hash of all changes this player has seen, to check a machine with too many of them to keep. */
@@ -125,6 +127,9 @@ export interface Player {
   /** Comes back after death. */
   respawn(): Promise<void>
   sneak(on?: boolean): Promise<void>
+  fly(on?: boolean): Promise<void>
+  /** Steers the vehicle that the player sits on to a place, as a client does in every tick. */
+  drive(place: string, look?: { yaw?: number; pitch?: number; ground?: boolean }): Promise<void>
   sprint(on?: boolean): Promise<void>
   /** Leaving takes no time, joining takes a tick. */
   leave(): Promise<void>
@@ -134,7 +139,8 @@ export interface Player {
   entities(type?: string): SeenEntity[]
   entity(name: string): SeenEntity | null
   /** Everything of one kind that this player has seen in this test, in order. */
-  saw<Kind extends Probe["kind"]>(kind: Kind): Extract<Probe, { kind: Kind }>[]
+  /** Several kinds come in the order in which the player was told. */
+  saw<Kind extends Probe["kind"]>(...kinds: Kind[]): Extract<Probe, { kind: Kind }>[]
   /** What the player carries, by slot. */
   readonly inventory: Record<string, string>
   readonly health: number
@@ -217,6 +223,8 @@ export interface Context<Name extends string = string> {
      * this seed. No caps and no rules are asked, and no tick passes. Without `keep`, each time's mobs are taken away.
      */
     spawnInChunk(chunk: [x: number, z: number], category: SpawnCategory, options: { seed: string; times: number; keep?: boolean }): Promise<SpawnedInChunk>
+    /** The state of the world's source in decimal. With a `seed` it gets that seed first, as `setSeed` of Java's `Random` does. */
+    worldRandom(seed?: string): Promise<string>
   }
   player: Player
   players: Record<Name, Player>
@@ -537,6 +545,10 @@ export class Run {
           const call = new Call()
           return this.#do(`spawning of ${category}`, () => this.#spawnInChunk({ chunk, category, seed, times, keep }, call))
         },
+        worldRandom: (seed) => {
+          const call = new Call()
+          return this.#do("the world's source", () => this.#worldRandom(seed, call))
+        },
       },
       player: players[this.#names[0]!]!,
       players,
@@ -575,6 +587,8 @@ export class Run {
       write: async (pos, lines, options) => act({ kind: "write", pos: parsePos(pos), lines: [0, 1, 2, 3].map((line) => lines[line] ?? ""), ...options }),
       respawn: () => act({ kind: "respawn" }),
       sneak: (on = true) => act({ kind: "sneak", on }),
+      fly: (on = true) => act({ kind: "fly", on }),
+      drive: async (place, look) => act({ kind: "drive", to: parsePlace(place), ...look }),
       sprint: (on = true) => act({ kind: "sprint", on }),
       leave: () => {
         const call = new Call()
@@ -589,9 +603,10 @@ export class Run {
         const entity = view("entity").entities.get(wanted)
         return entity ? shown(entity) : null
       },
-      saw: <Kind extends Probe["kind"]>(kind: Kind) => {
-        view(kind)
-        return this.#file.probes![name]!.filter((probe): probe is Extract<Probe, { kind: Kind }> => probe.kind === kind)
+      saw: <Kind extends Probe["kind"]>(...kinds: Kind[]) => {
+        kinds.forEach(view)
+        const wanted: readonly string[] = kinds
+        return this.#file.probes![name]!.filter((probe): probe is Extract<Probe, { kind: Kind }> => wanted.includes(probe.kind))
       },
       get inventory() {
         return Object.fromEntries([...view("inventory").inventory].sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true })))
@@ -621,6 +636,7 @@ export class Run {
       select: async (slot) => act({ kind: "select", slot }),
       useAhead: async (reach) => act({ kind: "use-ahead", reach }),
       useOffhand: async () => act({ kind: "use-offhand" }),
+      release: async () => act({ kind: "release" }),
       received: () => this.#do(`what ${name} received`, () => this.#session.received(name)),
       items: () => this.#do(`items of ${name}`, () => this.#session.inventory(name)),
       digest: () => this.#digest(name),
@@ -675,6 +691,12 @@ export class Run {
       pos: subtract(pos, ORIGIN),
       ...(path !== undefined && { path: path && { ...path, nodes: path.nodes.map((node) => subtract(node, ORIGIN)) } }),
     }))
+  }
+
+  async #worldRandom(seed: string | undefined, call: Call): Promise<string> {
+    this.#require("world-random", "cannot set or read the world's source")
+    this.#begin({ tick: this.#session.tick, kind: "world-random", ...(seed !== undefined && { seed }) }, call)
+    return this.#session.worldRandom(seed)
   }
 
   async #spawnInChunk(wanted: SpawnInChunk, call: Call): Promise<SpawnedInChunk> {
@@ -1127,7 +1149,7 @@ function toScene<Kind extends Probe>(probe: Kind): Kind {
 }
 
 function toWorld(action: Action): Action {
-  if (action.kind === "move") return { ...action, to: add(action.to, ORIGIN) }
+  if (action.kind === "move" || action.kind === "drive") return { ...action, to: add(action.to, ORIGIN) }
   if (action.kind === "use" || action.kind === "break" || action.kind === "pick" || action.kind === "write") return { ...action, pos: add(action.pos, ORIGIN) }
   return action
 }

@@ -90,7 +90,9 @@ enum MobNews {
     Riders { ride: Ride }
     Dressed { id: i32, news: Vec<(u8, item.Stack)> }
     ThingAppears { thing: ThingPortrait }
-    ThingChanges { id: i32, looks: ThingLooks, before: Option<ThingLooks> }
+    /// It is there for a moment only.
+    ThingFlashes { thing: ThingPortrait }
+    ThingChanges { id: i32, looks: ThingLooks, before: Option<ThingLooks>, floats: bool = false }
 }
 
 /// News for those players whose place in `HerdNews.audiences` is `who`.
@@ -115,15 +117,19 @@ fn HerdNews.audience(mut h: HerdNews, viewers: [u32]) -> u32 {
 @derive(Copy, Eq, Show)
 struct Corner { place: Place, ticks: i32 }
 
-/// A sound of a mob, or of the block it falls on.
+/// A sound of a mob, or of the block it falls or walks on.
 struct Call { event: item.Heard, place: Place, volume: f32, pitch: f32, from: entity.SoundCategory }
 
 fn Call.of(data: GameData, event: entity.Event) -> Option<Call> {
     match event {
-        .Sound { sound, from, at, volume, pitch } => .Some(Call { event: known_sound(data.mobs.sounds[sound.to_u64()]), place: place_at(at), volume, pitch, from }),
+        .Sound { sound, from, at, volume, pitch, .. } => .Some(Call { event: known_sound(data.mobs.sounds[sound.to_u64()]), place: place_at(at), volume, pitch, from }),
         .HardLanding { state, from, at } => {
             let .Some(heard) = data.fall_sound(state) else { return .None }
             .Some(Call { event: known_sound(heard.event), place: place_at(at), volume: heard.volume, pitch: heard.pitch, from })
+        },
+        .Step { state, from, at, volume } => {
+            let .Some(heard) = data.step_sound(state) else { return .None }
+            .Some(Call { event: known_sound(heard.event), place: place_at(at), volume: heard.volume * volume, pitch: heard.pitch, from })
         },
         .PutOn { sound, from, at } => .Some(Call { event: sound.clone(), place: place_at(at), volume: 1.0, pitch: 1.0, from }),
         _ => .None,
@@ -164,6 +170,8 @@ struct Tracked {
     is_gone: bool = false,
     /// How many changes of its attributes are told.
     told_tuning: u64 = 0,
+    /// The same for the direction in which it swells.
+    told_swelling: i32 = 0,
     /// All fields of its parts, as they were told.
     parts: Vec<DataField>,
     variant: VariantPlace,
@@ -177,6 +185,8 @@ struct Tracker {
     drops: Vec<TrackedThing> = [],
     falling: Vec<TrackedThing> = [],
     orbs: Vec<TrackedThing> = [],
+    tnt: Vec<TrackedThing> = [],
+    projectiles: Vec<TrackedThing> = [],
     /// Of the frames before, because a large item takes long to write.
     looks: ItemLooks = ItemLooks {},
     /// The fields of the parts of one mob at a time, here so that a tick needs no new memory for them.
@@ -195,6 +205,8 @@ fn Tracker.lose_viewer(mut t: Tracker, player: world.PlayerId) -> Vec<i32> {
     forget_viewer(mut t.drops, player, mut seen)
     forget_viewer(mut t.falling, player, mut seen)
     forget_viewer(mut t.orbs, player, mut seen)
+    forget_viewer(mut t.tnt, player, mut seen)
+    forget_viewer(mut t.projectiles, player, mut seen)
     seen
 }
 
@@ -269,7 +281,7 @@ fn Tracker.hear_all(mut t: Tracker, engine: world.Engine, outputs: [world.Output
 /// An event of the world, before the end of its tick.
 priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, seats: Vec<Seat>, mut news: HerdNews) {
     let (id, told): (i32, MobNews) = match event {
-        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Spark { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } => { return },
+        .Sound { .. } | .PutOn { .. } | .HardLanding { .. } | .Step { .. } | .Spark { .. } | .Cooled { .. } | .Cracked { .. } | .Happened { .. } | .Unseated { .. } => { return },
         .Appeared { birth } => {
             let kind = engine.blocks.entities.kinds[birth.kind.to_u64()]
             let parts = part_fields(birth.parts, birth.has_ai, false, kind)
@@ -295,6 +307,14 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
             (birth.id, .Appears { portrait })
         },
         .Gone { id } => (id, .Disappears { id }),
+        .Dropped { id } => {
+            t.hear_drop(engine, id, seats, mut news)
+            return
+        },
+        .Flashed { id, uuid, born, charge } => {
+            t.flash(entity.PrimedTnt.new(id, uuid, charge, born.0, born.1), seats, mut news)
+            return
+        },
         .Hurt { id, harm, origin } => (id, .Hurt { id, harm: harm.place(), origin }),
         .Status { id, code } => (id, .Status { id, code }),
         .Swung { id } => (id, .Swung { id }),
@@ -305,7 +325,7 @@ priv fn Tracker.hear(mut t: Tracker, engine: world.Engine, event: entity.Event, 
     }
     let found = t.find(id)
     let viewers: Vec<u32> = if found is .Some(i) { t.mobs[i].viewers.clone() }
-        else if told is .Disappears { .. } { t.lose_falling(id) } else { t.viewers_of_drop(id) }
+        else if told is .Disappears { .. } { t.lose_thing(id) } else { t.viewers_of_drop(id) }
     let who = news.audience(viewers)
     if told is .Disappears { .. } && found is .Some(i) { t.mobs[i].is_gone = true }
     news.events.push(Notice { who, news: move told })
@@ -387,7 +407,7 @@ priv fn Tracked.send(mut m: Tracked, body: entity.Body, life: entity.Life, mind:
         m.corners.push(Corner { place: place_at(body.at), ticks: (m.counter - m.way_since).to_i32() })
         m.way_since = m.counter
     }
-    let is_due = m.counter % m.pause == 0 || body.is_marked || is_first || looks != m.portrait.looks || parts != m.parts
+    let is_due = m.counter % m.pause == 0 || body.is_marked || is_first || looks != m.portrait.looks || parts != m.parts || life.parts.creeper.changes != m.told_swelling
     if is_due { m.send_changes(body, life, mind, kind, looks, parts, is_first, mut news) }
     if life.is_thrown { m.tell(.Pushed { id: m.id, motion: motion_of(body.velocity) }, mut news) }
     m.counter += 1
@@ -412,11 +432,17 @@ priv fn Tracked.send_changes(
         m.tell(.Pushed { id, motion: m.portrait.motion }, mut news)
     }
     if is_riding { m.send_turn(body, mut news) } else { m.send_way(body, mind, mut news) }
-    if is_first || looks != m.portrait.looks || parts != m.parts {
+    let has_wavered = life.parts.creeper.changes != m.told_swelling
+    if is_first || looks != m.portrait.looks || parts != m.parts || has_wavered {
         let before = m.portrait.looks
         // Vanilla repeats in the first tick what is not as usual.
         let told = if is_first { unusual(parts, kind) } else { [] }
         for field in changed_fields(parts, m.parts) { if !told.contains(field) { told.push(field.clone()) } }
+        if has_wavered {
+            m.told_swelling = life.parts.creeper.changes
+            let swelling = swelling_field(life.parts)
+            if !told.contains(swelling) { told.push(swelling) }
+        }
         m.portrait.looks = looks
         m.parts = parts.to_vec()
         m.portrait.parts = unusual(parts, kind)
@@ -543,7 +569,11 @@ fn put_mob_news(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks, news
         .Riders { ride } => c.put(mut out, ride.packet()),
         .Dressed { id, news } => c.put(mut out, equipment_of(data, items, id, news)),
         .ThingAppears { thing } => put_thing(mut out, data, items, thing),
-        .ThingChanges { id, looks, before } => c.put(mut out, looks_of_thing(data, items, id, looks, before, false)),
+        .ThingFlashes { thing } => {
+            put_thing(mut out, data, items, thing)
+            c.put(mut out, .RemoveEntities { entities: [VarInt(thing.id)] })
+        },
+        .ThingChanges { id, looks, before, floats } => put_looks(mut out, data, items, id, looks, before, floats),
     }
 }
 
@@ -603,7 +633,7 @@ priv fn put_portrait(mut out: std.bytes.Bytes, data: GameData, items: ItemLooks,
     if p.looks.is_dying { fields.push(DataField { number: FIELD_POSE, value: .Pose { value: VarInt(DYING) } }) }
     if p.looks.health != UNTOLD_HEALTH { fields.push(DataField { number: FIELD_HEALTH, value: .Float { value: p.looks.health } }) }
     for field in p.parts { fields.push(field.clone()) }
-    c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } })
+    if !fields.is_empty() { c.put(mut out, .SetEntityData { entity: id, data: EntityData { fields } }) }
     if !p.tuned.is_empty() { c.put(mut out, attributes_of(data, id, p.tuned)) }
     if !p.worn.is_empty() { c.put(mut out, equipment_of(data, items, p.id, p.worn)) }
     if !p.riders.is_empty() { c.put(mut out, Ride { vehicle: p.id, riders: p.riders.clone() }.packet()) }

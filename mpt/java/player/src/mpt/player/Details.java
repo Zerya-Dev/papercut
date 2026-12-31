@@ -12,6 +12,8 @@ import net.minecraft.core.Holder;
 import net.minecraft.network.syncher.EntityDataAccessor;
 import net.minecraft.network.syncher.SynchedEntityData;
 import net.minecraft.util.StringRepresentable;
+import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
@@ -68,6 +70,14 @@ final class Details {
             case Integer points when value.id() == POINTS && entity == ExperienceOrb.class -> state.addProperty("points", points);
             case Integer air when value.id() == AIR -> state.addProperty("air", air);
             case Integer frost when value.id() == FROST -> state.addProperty("frost", frost);
+            case Integer fuse when entity == PrimedTnt.class && value.id() == idOf(entity, "DATA_FUSE_ID") -> state.addProperty("fuse", fuse);
+            case Integer swelling when entity == Creeper.class && value.id() == idOf(entity, "DATA_SWELL_DIR") ->
+                state.addProperty("swelling", swelling);
+            case Boolean charged when entity == Creeper.class && value.id() == idOf(entity, "DATA_IS_POWERED") ->
+                state.addProperty("charged", charged);
+            case Boolean lit when entity == Creeper.class && value.id() == idOf(entity, "DATA_IS_IGNITED") ->
+                state.addProperty("lit", lit);
+            case Integer boost when value.id() == idOf(entity, "DATA_BOOST_TIME") -> state.addProperty("boost", boost);
             case Boolean baby when value.id() == idOf(entity, "DATA_BABY_ID") -> state.addProperty("baby", baby);
             case Integer size when value.id() == idOf(entity, "ID_SIZE") -> state.addProperty("size", size);
             case Integer number when NUMBERED.get(entity) instanceof Numbered of && value.id() == idOf(entity, of.field) -> {

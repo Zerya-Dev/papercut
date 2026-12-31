@@ -1,0 +1,124 @@
+namespace world
+
+/// Below this an explosion does nothing to anybody.
+const LEAST_POWER: f32 = 0.00001
+/// A pile that explosions leave takes from others only up to this.
+const FULL_PILE: u8 = 16
+
+/// Who explodes, which decides what becomes of the blocks.
+@derive(Copy, Eq, Show)
+enum BlastCause { Tnt, Mob, Block }
+
+@derive(Copy, Eq, Show)
+enum Razing { Keep, Destroy, Decay }
+
+/// An explosion, whatever its source.
+@derive(Copy)
+struct Blast {
+    center: entity.Spot,
+    power: f32,
+    cause: BlastCause,
+    /// `direct` is what explodes, and `by` who is responsible for it.
+    by: Culprit = Culprit {},
+    /// The part of the usual throw.
+    push: f64 = 1.0,
+    is_silent: bool = false,
+}
+
+fn World.razing(w: World, cause: BlastCause) -> Razing {
+    let decays = match cause {
+        .Tnt => w.blasts.tnt_decays,
+        .Mob => {
+            if !w.mobs_grief { return .Keep }
+            w.blasts.mob_decays
+        },
+        .Block => w.blasts.block_decays,
+    }
+    if decays { .Decay } else { .Destroy }
+}
+
+/// It has to be told in this order: what happened before, who is hurt and thrown, and at last the explosion.
+fn World.explode(mut w: World, blocks: Blocks, blast: Blast) {
+    w.leave_loot(blocks)
+    let razing = w.razing(blast.cause)
+    let takings = w.find_takings(blocks, blast)
+    if blast.power >= LEAST_POWER { w.strike_around(blocks, blast) }
+    if razing != .Keep { w.raze(blocks, blast, takings, razing) }
+    w.leave_loot(blocks)
+    w.outputs.push(.Exploded { center: blast.center, power: blast.power, cells: takings.count.to_i32(), is_small: blast.power < 2.0 || razing == .Keep, is_silent: blast.is_silent })
+    for player in std.mem.take(mut w.hurt_by_blast) { w.tell_way(player) }
+    if !w.is_in_turns { w.end_blasts() }
+}
+
+/// What explosions keep for each other holds only as long as nothing else acts on TNT and `World.changes` grows.
+fn World.end_blasts(mut w: World) {
+    w.tnt.settle()
+    w.blast_cells.forget()
+}
+
+fn World.find_takings(mut w: World, blocks: Blocks, blast: Blast) -> Takings {
+    if w.is_in_turns && !w.blast_cells.is_first && blast.power <= w.short_ways.power {
+        w.blast_cells.aim(blocks.shelter.tolls, w.chunks, w.changes, blast.center)
+        return w.blast_cells.take(blocks.shelter, w.chunks, blast.center, blast.power, mut w.random)
+    }
+    w.blast_cells.is_first = false
+    w.blast_cells.is_aimed = false
+    let random = w.random
+    let places = cells_in_reach(blocks.shelter.strides, blast.center, blast.power, mut random, { pos =>
+        if w.chunks.has_cell(pos) { .Some(blocks.shelter.tolls[w.chunks.get(pos).id.to_u64()]) } else { .None }
+    })
+    w.random = random
+    Takings { count: places.len(), places }
+}
+
+fn World.raze(mut w: World, blocks: Blocks, blast: Blast, takings: Takings, razing: Razing) {
+    if takings.places.is_empty() {
+        skip_shuffle(mut w.random, takings.count)
+        return
+    }
+    let order = in_hash_set_order(takings.places)
+    let n = order.len()
+    while n > 1 {
+        order.swap(n - 1, w.random.below(n.to_i32()).to_u64())
+        n -= 1
+    }
+    let piles: Vec<(BlockPos, item.Stack)> = []
+    let decay: Option<f32> = if razing == .Decay { .Some(blast.power) } else { .None }
+    for pos in order {
+        let state = w.chunks.get(pos)
+        if blocks.facts(state).is_air() { continue }
+        if blocks.kind(state).behavior == .Tnt {
+            w.change(blocks, pos, BlockState.AIR, .Ordinary)
+            w.prime_early(blocks, pos, state, blast.by)
+            continue
+        }
+        if blast.by.by is .Some(.Player { .. }) { w.yield_points(blocks, pos, state, item.Stack {}) }
+        for stack in w.roll_loot(blocks, pos, state, item.Stack {}, blast.by.direct.is_some(), decay) { heap(mut piles, pos, stack, blocks.shelf(w.variants).most(stack)) }
+        w.change(blocks, pos, BlockState.AIR, .Ordinary)
+    }
+    for (pos, stack) in piles { w.leave_at_block(blocks, pos, stack) }
+}
+
+/// Draws what a shuffle of so many would draw.
+fn skip_shuffle(mut random: entity.Random, count: u64) {
+    let n = count.to_i32()
+    while n > 1 {
+        let _ = random.below(n)
+        n -= 1
+    }
+}
+
+/// Puts a stack onto those that lie there, and what is left becomes a new one. Nothing goes to a pile that could not take
+/// all of it. Of empty stacks the first one is a pile too.
+fn heap(mut piles: Vec<(BlockPos, item.Stack)>, pos: BlockPos, stack: item.Stack, most: u8) {
+    let left = stack
+    for i in 0..piles.len() {
+        let pile = piles[i].1
+        if !pile.is_like(left) || pile.count.to_u32() + left.count.to_u32() > most.to_u32() { continue }
+        let moved = std.num.min(FULL_PILE - std.num.min(pile.count, FULL_PILE), left.count)
+        piles[i].1.count += moved
+        left.count -= moved
+        if left.is_empty() { return }
+    }
+    piles.push((pos, left))
+}

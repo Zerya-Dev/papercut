@@ -191,6 +191,10 @@ export class Session {
     return ((await this.#drive("entities", {})) as { entities: InnerEntity[] }).entities
   }
 
+  async worldRandom(seed?: string): Promise<string> {
+    return ((await this.#drive("world_random", seed === undefined ? {} : { seed })) as { random: string }).random
+  }
+
   async spawnInChunk(wanted: SpawnInChunk): Promise<SpawnedInChunk> {
     return (await this.#drive("spawn_in_chunk", wanted)) as SpawnedInChunk
   }

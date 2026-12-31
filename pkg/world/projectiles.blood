@@ -1,0 +1,85 @@
+/// Projectiles in the world: how they begin, their turns, and whom and what they hit.
+namespace world
+
+/// A new one. It has its first turn in this tick if it began before the falling blocks had theirs.
+fn World.launch(mut w: World, blocks: Blocks, move shot: entity.KeptProjectile) -> u64 {
+    shot.uuid = w.herd.uuid_of(w.herd.next_id)
+    let seed = w.herd.take_seed()
+    w.add_projectile(blocks, shot, seed)
+}
+
+fn World.add_projectile(mut w: World, blocks: Blocks, kept: entity.KeptProjectile, seed: i64) -> u64 {
+    let stack = w.variants.take(blocks.items, kept.stack)
+    let weapon = w.variants.take(blocks.items, kept.weapon)
+    let id = w.herd.next_id
+    w.herd.next_id += 1
+    let i = w.projectiles.bring(blocks.entities, id, seed, kept, stack, weapon)
+    if w.owner_of(kept.shot.owner) is .Some(owner) { w.projectiles.list[i].owner_id = owner.number() }
+    i
+}
+
+fn World.spawn_projectile(mut w: World, blocks: Blocks, spawn: Spawn, kept: entity.KeptProjectile) -> i32 {
+    let i = w.launch(blocks, entity.KeptProjectile { at: entity.Spot { x: spawn.x, y: spawn.y, z: spawn.z }, stack: kept.stack.clone(), weapon: kept.weapon.clone(), extra: kept.extra.clone(), ..kept })
+    if spawn.seed is .Some(seed) { w.projectiles.list[i].random = entity.Random.new(seed) }
+    w.projectiles.list[i].id
+}
+
+fn World.fly_on(mut w: World, blocks: Blocks, i: u64) {
+    if w.projectiles.list[i].is_out { return }
+    let from = w.projectiles.list[i].body.at
+    if !w.chunks.runs_entities(chunk_at(from)) {
+        if !w.chunks.exists(chunk_at(from)) { w.projectiles.stray(i) }
+        return
+    }
+    let shot = w.projectiles.list[i].shot
+    if w.is_forsaken(blocks, i) {
+        w.projectiles.end(i)
+        w.tell_gone(w.projectiles.list[i].id)
+        return
+    }
+    let owner_id: Option<i32> = if shot.has_left_owner { .None } else { w.owner_of(shot.owner).map({ move who => who.number() }) }
+    let now = w.moment()
+    let leg = w.projectiles.fly(blocks.scene(w.chunks, w.people, w.pistons.solids, now), i, w.herd, owner_id)
+    let moves_first = blocks.entities.projectiles[shot.kind.to_u64()].flight.moves_first
+    let stop = entity.Stop {}
+    if leg is .Some(leg) && !w.projectiles.list[i].is_out {
+        stop = w.projectiles.advance(blocks.scene(w.chunks, w.people, w.pistons.solids, now), i, leg, w.herd, owner_id)
+        while moves_first && w.meet(blocks, i, stop) {
+            stop = w.projectiles.advance(blocks.scene(w.chunks, w.people, w.pistons.solids, now), i, leg, w.herd, owner_id)
+        }
+    }
+    if !w.projectiles.list[i].is_out {
+        w.projectiles.settle(blocks.scene(w.chunks, w.people, w.pistons.solids, now), i, leg.is_some(), w.herd, owner_id)
+        if !moves_first { let _ = w.meet(blocks, i, stop) }
+        if !w.projectiles.list[i].is_out && blocks.entities.projectiles[shot.kind.to_u64()].stick.is_some() { w.press_shot(blocks, i) }
+    }
+    for event in move std.mem.take(mut w.projectiles.events) { w.herd.note(move event) }
+    if w.projectiles.list[i].is_out { w.tell_gone(w.projectiles.list[i].id) } else {
+        w.collect_events()
+        if w.loses(from, w.projectiles.list[i].body.at) { w.projectiles.stray(i) }
+    }
+}
+
+/// Whether it would bring back a dead player, which the rule `ender_pearls_vanish_on_death` forbids.
+fn World.is_forsaken(w: World, blocks: Blocks, i: u64) -> bool {
+    let shot = w.projectiles.list[i].shot
+    if !w.shots.pearls_vanish || !blocks.entities.projectiles[shot.kind.to_u64()].hits.any({ hit => hit is .Teleport(_) }) { return false }
+    w.players.any({ p => p.health <= 0.0 && p.uuid() == shot.owner })
+}
+
+/// Whether it has gone through everybody and flies on in this tick.
+fn World.meet(mut w: World, blocks: Blocks, i: u64, stop: entity.Stop) -> bool {
+    if stop.dent.is_none() && stop.ids.is_empty() { return false }
+    let owner = w.owner_of(w.projectiles.list[i].shot.owner)
+    if stop.dent is .Some(dent) {
+        w.dent(blocks, i, dent, owner)
+        return false
+    }
+    let goes_on = false
+    for id in stop.ids {
+        let who = if w.herd.find(id) is .Some(j) { Being.Mob { i: j } } else if w.players.find_index({ p => p.id.raw.to_i32() == id }) is .Some(j) { Being.Player { i: j } } else { continue }
+        goes_on = w.strike_down(blocks, i, id, who, owner)
+        if !goes_on { break }
+    }
+    goes_on
+}

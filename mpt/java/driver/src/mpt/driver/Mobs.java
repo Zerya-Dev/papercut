@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.StreamSupport;
+import mpt.driver.mixin.CreeperAccessor;
 import mpt.driver.mixin.EntityAccessor;
 import mpt.driver.mixin.LegacyRandomSourceAccessor;
 import mpt.driver.mixin.MobAccessor;
@@ -24,6 +25,8 @@ import net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal;
 import net.minecraft.world.entity.animal.Animal;
 import net.minecraft.world.entity.animal.golem.IronGolem;
 import net.minecraft.world.entity.animal.turtle.Turtle;
+import net.minecraft.world.entity.item.PrimedTnt;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.npc.villager.AbstractVillager;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.pathfinder.Path;
@@ -32,15 +35,17 @@ import net.minecraft.world.phys.Vec3;
 /** Gives new entities a seed, and tells what is inside them. */
 public final class Mobs {
     /** Other servers have these goals too, so they do not have the names of Mojang's classes. */
-    private static final Map<String, String> GOALS = Map.of(
-        "WaterAvoidingRandomStrollGoal", "stroll",
-        "RandomStrollGoal", "stroll",
-        "RandomLookAroundGoal", "look_around",
-        "EatBlockGoal", "eat",
-        "ZombieAttackGoal", "attack",
-        "SpearUseGoal", "spear",
-        "MoveThroughVillageGoal", "through_village",
-        "ZombieAttackTurtleEggGoal", "trample_turtle_egg");
+    private static final Map<String, String> GOALS = Map.ofEntries(
+        Map.entry("WaterAvoidingRandomStrollGoal", "stroll"),
+        Map.entry("RandomStrollGoal", "stroll"),
+        Map.entry("RandomLookAroundGoal", "look_around"),
+        Map.entry("EatBlockGoal", "eat"),
+        Map.entry("ZombieAttackGoal", "attack"),
+        Map.entry("MeleeAttackGoal", "attack"),
+        Map.entry("AvoidEntityGoal", "avoid"),
+        Map.entry("SpearUseGoal", "spear"),
+        Map.entry("MoveThroughVillageGoal", "through_village"),
+        Map.entry("ZombieAttackTurtleEggGoal", "trample_turtle_egg"));
     /** The goals that look for the nearest of a kind are one class. */
     private static final Map<Class<?>, String> SOUGHT = Map.of(
         Player.class, "player",
@@ -93,6 +98,9 @@ public final class Mobs {
         described.put("ground", entity.onGround());
         described.put("fall", entity.fallDistance);
         described.put("age", entity.tickCount);
+        if (entity.getVehicle() != null) {
+            described.put("vehicle", entity.getVehicle().getId());
+        }
         if (entity instanceof LivingEntity living) {
             described.put("head", (double) living.yHeadRot);
             described.put("body", (double) living.yBodyRot);
@@ -116,6 +124,12 @@ public final class Mobs {
                 .filter(WrappedGoal::isRunning).map(Mobs::nameOf).toList());
             described.put("target", mob.getTarget() == null ? 0 : mob.getTarget().getId());
             described.put("aggressive", mob.isAggressive());
+        }
+        if (entity instanceof Creeper) {
+            described.put("swell", ((CreeperAccessor) entity).mpt$swell());
+        }
+        if (entity instanceof PrimedTnt tnt) {
+            described.put("fuse", tnt.getFuse());
         }
         String random = state(((EntityAccessor) entity).mpt$random());
         if (random != null) {

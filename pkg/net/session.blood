@@ -553,6 +553,8 @@ priv const EVENT_RANGE: f64 = 64.0
 priv const LEVEL_VOLUME: f32 = 0.75
 priv const LOUDEST_LEVEL: i32 = 30
 
+priv const BLAST_RANGE: f64 = 64.0
+
 /// More damage than this makes another sound.
 priv const BIG_FALL: f32 = 4.0
 /// Particles while a tool hits a block, without and with a sound.
@@ -609,6 +611,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
     let mob_events: u64 = 0
     let takings: u64 = 0
     let sights: u64 = 0
+    // As in vanilla, everybody hears of their velocity after what else changed about them.
+    let thrown: Vec<(world.PlayerId, entity.Spot)> = []
+    // Somebody hears of his own health after everything that he sees.
+    let healths: Vec<News> = []
     for output in frame.outputs {
         let from = news.len()
         match output {
@@ -676,9 +682,15 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                     packets.put(mut news, .HurtAnimation { entity: entity(player), tilt: angle })
                     pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
                 }
-                let start = news.len()
-                packets.put(mut news, .SetEntityMotion { entity: entity(player), motion: motion_of(velocity) })
-                pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from: start, to: news.len() })
+                thrown.push((player, velocity))
+            },
+            .PlayerBlown { player, push } => {
+                packets.put(mut news, .AddEntityMotion { entity: entity(player), motion: motion_of(push) })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
+            .Exploded { center, power, cells, is_small, is_silent } => {
+                packets.put(mut news, PlayOut.explosion(data.blast, center, power, cells, is_small, is_silent))
+                pieces.push(News { player: .None, chunk: .None, near: .Some(Near { place: place_at(center), range: BLAST_RANGE }), from, to: news.len() })
             },
             .PlayerLanded { player, state, damage } => {
                 let place = place_of(frame, player)
@@ -712,7 +724,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             },
             .HealthChanged { player, health, food, saturation } => {
                 packets.put(mut news, .SetHealth { health, food: VarInt(food.to_i32()), saturation })
-                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+                healths.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .GearBroke { player, place } => {
                 packets.put(mut news, .EntityEvent { entity: player.raw.to_i32(), event: entity.BREAKS[place.to_u64()] })
@@ -811,9 +823,9 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, PlayOut.broken(data.blocks, pos, state))
                 pieces.push(News { player: .None, not: player, chunk: .None, near: .Some(Near.event(pos)), from, to: news.len() })
             },
-            .SoundPlayed { player, pos, state, sound } => {
+            .SoundPlayed { player, pos, state, sound, drawn } => {
                 let .Some(voice) = data.sounds.voices.get_cloned(state.id) else { continue }
-                let .Some(heard) = voice.say(sound, pos, frame.tick) else { continue }
+                let .Some(heard) = voice.say(sound, drawn) else { continue }
                 packets.put(mut news, PlayOut.sound(heard, pos, seed))
                 pieces.push(News {
                     player: .None, not: player, chunk: .None, near: .Some(Near.sound(pos, heard.volume)), from, to: news.len(),
@@ -846,8 +858,8 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .AddTransientBlock { pos, state: VarInt(data.blocks.shown(state.id)) })
                 pieces.push(News { player: .None, chunk: .Some(world.ChunkPos.of(pos)), from, to: news.len() })
             },
-            .Rang { except, pos, sound, pitch } => {
-                packets.put(mut news, PlayOut.sound(PlaceSound { event: sound.to_i32(), pitch }, pos, seed))
+            .Rang { except, pos, sound, pitch, from: source } => {
+                packets.put(mut news, PlayOut.sound(PlaceSound { event: sound.to_i32(), pitch, category: category_number(source) }, pos, seed))
                 pieces.push(News { player: .None, not: except, chunk: .None, near: .Some(Near.sound(pos, 1.0)), from, to: news.len() })
             },
             .Happened { pos, event, detail } => {
@@ -860,10 +872,11 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
             .Entity { event } => {
-                if event is .Sound { .. } || event is .HardLanding { .. } || event is .PutOn { .. } {
+                if event is .Sound { .. } || event is .HardLanding { .. } || event is .Step { .. } || event is .PutOn { .. } {
                     let .Some(call) = Call.of(data, event) else { continue }
                     packets.put(mut news, call.packet(seed))
-                    pieces.push(News { player: .None, chunk: .None, near: .Some(call.near()), from, to: news.len() })
+                    let except: Option<world.PlayerId> = if event is .Sound { except: .Some(id), .. } { .Some(world.PlayerId { raw: id.to_u32() }) } else { .None }
+                    pieces.push(News { player: .None, not: except, chunk: .None, near: .Some(call.near()), from, to: news.len() })
                 } else if event is .Spark { at } {
                     packets.put(mut news, .LevelParticles {
                         particle: VarInt(data.spark), is_urgent: false, is_always_shown: false, x: at.x, y: at.y, z: at.z, spread_x: 0.0, spread_y: 0.0, spread_z: 0.0,
@@ -911,6 +924,10 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
                 packets.put(mut news, .PlaceGhostRecipe { window: VarInt(window.to_i32()), look: Rest { bytes: data.recipes.look(recipe).to_vec() } })
                 pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
             },
+            .ShotLanded { player } => {
+                packets.put(mut news, .GameEvent { event: SHOT_LANDED, value: 0.0 })
+                pieces.push(News { player: .Some(player), chunk: .None, from, to: news.len() })
+            },
             .CraftingLimited => {
                 packets.put(mut news, .GameEvent { event: CRAFTING_LIMITED, value: if frame.limits_crafting { 1.0 } else { 0.0 } })
                 pieces.push(News { player: .None, chunk: .None, from, to: news.len() })
@@ -932,6 +949,11 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             .BagChanged { .. } | .WindowClosed { .. } | .ItemThrown { .. } | .PlayerRespawned { .. } => (),
             .ChunkReady { .. } | .BlockAck { .. } | .BlockUsed { .. } | .PlayerMoved { .. } | .PlayerTeleported { .. } | .RidersTold { .. } => (),
         }
+    }
+    for (player, velocity) in thrown {
+        let from = news.len()
+        packets.put(mut news, .SetEntityMotion { entity: entity(player), motion: motion_of(velocity) })
+        pieces.push(News { player: .None, chunk: .None, audience: watchers(frame, player), from, to: news.len() })
     }
     let lights = move io.lights.take() ?? light.Lights.new(data.blocks.light.clone(), frame.light.has_sky)
     let relit = frame.light.apply(data.blocks.light, frame.chunks, mut lights)
@@ -1003,6 +1025,7 @@ fn Io.deliver(mut io: Io, data: GameData, options: Options, frame: Frame, now: u
             if sights.get_view(id) is .Some(ranges) {
                 for i in 0..ranges.len() { s.outbox.push_bytes(news.view_range(ranges[i].0, ranges[i].1)) }
             }
+            for own in healths { if own.player == .Some(player) { s.outbox.push_bytes(news.view_range(own.from, own.to)) } }
             for ack in frame.acks { if ack.0 == player { packets.put(mut s.outbox, .BlockChangedAck { sequence: VarInt(ack.1) }) } }
             s.outbox.push_bytes(marker)
         }
